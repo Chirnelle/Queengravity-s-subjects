@@ -24,6 +24,7 @@ import {
 } from '../hub/drivers/cliSubagent';
 import { createHubRuntime, type HubRuntime } from '../hub/index';
 import { isWorkbuddyAuthLoggedIn, reconcileWorkbuddyAuthForProfile } from '../hub/workbuddyProfiles';
+import { parseProviderId } from '../hub/providers/types';
 import { deriveHudVisualTelemetry, type HudVisualSnapshot } from '../hub/hudVisualState';
 import type { HubPublicSnapshot as HubPublicSnapshotForRuntime } from '../hub/types';
 import { fallbackVisualState } from '../hud/types';
@@ -325,6 +326,10 @@ describe('§2.1 WorkBuddy bundled desktop CLI resolution & login', () => {
         isWorkbuddyAuthLoggedIn,
         reconcileWorkbuddyAuthForProfile,
       },
+      './hub/providers/types': { parseProviderId },
+      './hub/providerDelete': { deleteProviderForHub: vi.fn() },
+      './hub/providerDiscovery': { discoverProviderModelsForHub: vi.fn() },
+      './hub/providerPricing': { refreshProviderPricingForHub: vi.fn() },
       './proxy/deepseekMonitor': {
         getDeepseekStats: getStatsSpy,
         getReasoningEffort: () => ({}),

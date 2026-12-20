@@ -4,6 +4,7 @@ exports.HudVisualStateTracker = exports.FALLBACK_SIGNAL_TTL_MS = exports.SETTLED
 exports.deriveHudVisualTelemetry = deriveHudVisualTelemetry;
 exports.createHudVisualStateTracker = createHudVisualStateTracker;
 exports.createHudVisualTracker = createHudVisualTracker;
+const types_1 = require("./types");
 exports.WAITING_THRESHOLD_MS = 12000;
 exports.SETTLED_DURATION_MS = 850;
 exports.SETTLED_MIN_RUN_MS = 400;
@@ -817,7 +818,7 @@ function extractVisualFacts(snapshot, nowMs, options = DEFAULT_EXTRACT_OPTIONS) 
             routingLocked = routing.allowAgentPickEngine === false;
         }
         else if (typeof routing.lockedTarget === 'string') {
-            routingLocked = routing.lockedTarget !== '' && routing.lockedTarget !== 'auto';
+            routingLocked = (0, types_1.normalizeRoutingTarget)(routing.lockedTarget) !== 'auto';
         }
     }
     let hasPendingTodo = Boolean(signals?.checkinPending || signals?.expiringSoon || signals?.hasPendingTodo);

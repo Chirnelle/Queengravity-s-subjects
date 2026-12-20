@@ -13,6 +13,14 @@ export interface AnalyticsRecordEntry {
     costCny?: number;
     creditsSpent?: number;
     window5hUnits?: number;
+    /** REQ-017 §4.4 — selected model pricing (canonical USD per 1M tokens). */
+    modelPricing?: {
+        is_free?: boolean;
+        price_per_1m_in?: number;
+        price_per_1m_out?: number;
+        price_per_1m_cache_read?: number;
+        price_currency?: string;
+    };
 }
 export interface DeepseekCostInput {
     inputTokens?: number;

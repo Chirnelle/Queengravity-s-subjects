@@ -275,10 +275,20 @@ function extractActivityUsage(raw: unknown): ActivityUsageDelta {
   return { input, output, cacheHit, cacheMiss, total };
 }
 
+function estimateTextTokens(text: string): number {
+  let ascii = 0;
+  let other = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    if (text.charCodeAt(i) < 128) ascii += 1;
+    else other += 1;
+  }
+  return ascii / 4 + other * 0.75;
+}
+
 function streamedOutputChars(chunk: Record<string, any>): number {
-  let chars = 0;
+  let tokens = 0;
   const add = (value: unknown) => {
-    if (typeof value === 'string') chars += value.length;
+    if (typeof value === 'string') tokens += estimateTextTokens(value);
   };
   const delta = chunk.choices?.[0]?.delta;
   if (delta && typeof delta === 'object') {
@@ -300,13 +310,13 @@ function streamedOutputChars(chunk: Record<string, any>): number {
       if (part && part.thought !== true) add(part.text);
     }
   }
-  return chars;
+  return tokens;
 }
 
 function responseOutputChars(parsed: Record<string, any>): number {
-  let chars = 0;
+  let tokens = 0;
   const add = (value: unknown) => {
-    if (typeof value === 'string') chars += value.length;
+    if (typeof value === 'string') tokens += estimateTextTokens(value);
   };
   const message = parsed.choices?.[0]?.message;
   if (message && typeof message === 'object') {
@@ -331,7 +341,7 @@ function responseOutputChars(parsed: Record<string, any>): number {
       if (part && part.thought !== true) add(part.text);
     }
   }
-  return chars;
+  return tokens;
 }
 
 /** The sole retry/fallback owner; nothing is retried after any model output was received. */
@@ -406,6 +416,10 @@ export async function runCustomModelRequest(
   let activityStreamChars = 0;
   let activityEstimatedOutput = 0;
   let activityTokensPerSec = 0;
+  const ACTIVITY_SPEED_WINDOW_MS = 3000;
+  const ACTIVITY_MIN_RATE_DT_MS = 200;
+  let activityFirstOutputAt = 0;
+  let activityOutputWindow: Array<{ at: number; tokens: number }> = [];
   let activityProviderId = isDeepseekModel(primary) ? 'deepseek' : primary.provider || 'custom';
   let activityModelId = primary.externalModelName || primary.name;
   const providerUsage = { input: 0, output: 0, cacheHit: 0, cacheMiss: 0, total: 0 };
@@ -456,10 +470,21 @@ export async function runCustomModelRequest(
     const deltaTotal = Math.max(0, totals.total - reportedUsage.total);
     if (!deltaInput && !deltaOutput && !deltaCacheHit && !deltaCacheMiss && !deltaTotal) return;
     activityLastEmitAt = now;
-    const elapsedMs = Math.max(1, now - activityStartedAt);
-    const produced = totals.output > 0 ? totals.output : totals.total;
-    if (produced > 0) {
-      activityTokensPerSec = Math.round((produced / (elapsedMs / 1000)) * 10) / 10;
+    if (deltaOutput > 0) {
+      if (activityFirstOutputAt === 0) activityFirstOutputAt = now;
+      activityOutputWindow.push({ at: now, tokens: deltaOutput });
+      const cutoff = now - ACTIVITY_SPEED_WINDOW_MS;
+      while (activityOutputWindow.length > 0 && activityOutputWindow[0]!.at < cutoff) {
+        activityOutputWindow.shift();
+      }
+      let windowTokens = 0;
+      for (const sample of activityOutputWindow) windowTokens += sample.tokens;
+      const firstAt = activityOutputWindow[0]?.at ?? now;
+      const spanMs = Math.max(ACTIVITY_MIN_RATE_DT_MS, now - firstAt);
+      const rate = windowTokens / (spanMs / 1000);
+      if (Number.isFinite(rate) && rate > 0) {
+        activityTokensPerSec = Math.round(rate * 10) / 10;
+      }
     }
     reportedUsage.input = totals.input;
     reportedUsage.output = totals.output;
@@ -474,7 +499,7 @@ export async function runCustomModelRequest(
       ...(deltaCacheHit > 0 ? { cacheHitTokens: deltaCacheHit, cachedTokens: deltaCacheHit } : {}),
       ...(deltaCacheMiss > 0 ? { cacheMissTokens: deltaCacheMiss } : {}),
       ...(deltaTotal > 0 ? { totalTokens: deltaTotal } : {}),
-      ...(activityTokensPerSec > 0 ? { tokensPerSec: activityTokensPerSec } : {}),
+      ...(deltaOutput > 0 && activityTokensPerSec > 0 ? { tokensPerSec: activityTokensPerSec } : {}),
     });
   };
   const observeActivityChunk = (chunk: Record<string, any>, completeResponse = false): void => {
@@ -488,7 +513,7 @@ export async function runCustomModelRequest(
     const chars = completeResponse ? responseOutputChars(chunk) : streamedOutputChars(chunk);
     if (chars > 0) {
       activityStreamChars += chars;
-      activityEstimatedOutput = Math.max(activityEstimatedOutput, Math.ceil(activityStreamChars / 4));
+      activityEstimatedOutput = Math.max(activityEstimatedOutput, Math.ceil(activityStreamChars));
     }
     flushActivity(completeResponse);
   };
@@ -1042,10 +1067,22 @@ export async function runCustomModelRequest(
       }
       const totals = currentActivityTotals();
       const now = Date.now();
-      const elapsedMs = Math.max(1, now - activityStartedAt);
-      const produced = totals.output > 0 ? totals.output : totals.total;
-      if (produced > 0) {
-        activityTokensPerSec = Math.round((produced / (elapsedMs / 1000)) * 10) / 10;
+      const finalOutput = totals.output > 0 ? totals.output : 0;
+      if (finalOutput > 0) {
+        let rateStart = activityFirstOutputAt > 0 ? activityFirstOutputAt : activityStartedAt;
+        let elapsedMs = now - rateStart;
+        if (!Number.isFinite(elapsedMs) || elapsedMs <= 0) {
+          rateStart = activityStartedAt;
+          elapsedMs = now - rateStart;
+        }
+        if (Number.isFinite(elapsedMs) && elapsedMs > 0) {
+          const finalRate = finalOutput / (elapsedMs / 1000);
+          if (Number.isFinite(finalRate) && finalRate > 0) {
+            activityTokensPerSec = Math.round(finalRate * 10) / 10;
+          }
+        }
+      } else {
+        activityTokensPerSec = 0;
       }
       callReportActivity({
         phase: 'end',

@@ -15,4 +15,49 @@ export declare class WorkspaceLock {
     withLock<T>(cwd: string, fn: () => Promise<T>, options?: AcquireOptions): Promise<T>;
     activeCount(cwd?: string): number;
 }
+/**
+ * REQ-002 — fail-fast, per-WorkBuddy-profile lock. Distinct WorkBuddy
+ * editions/profiles/accounts may run concurrently; dispatch to the SAME
+ * profile must fail fast rather than queue. Node stdlib only.
+ */
+export interface WorkbuddyProfileLockHolder {
+    taskId: string;
+    acquiredAtMs: number;
+    retryAfterMs?: number;
+}
+export interface WorkbuddyProfileBusyResult {
+    ok: false;
+    busy: true;
+    holderTaskId: string;
+    acquiredAtMs: number;
+    retryAfterMs?: number;
+}
+export interface WorkbuddyProfileLease {
+    ok: true;
+    release: () => void;
+}
+export declare function workbuddyProfileLockKey(input: {
+    edition: string;
+    profileDir?: string;
+    accountKey?: string;
+}): string;
+export declare class WorkbuddyProfileLock {
+    private readonly holders;
+    private readonly waiters;
+    tryAcquire(key: string, taskId: string, opts?: {
+        retryAfterMs?: number;
+        nowMs?: number;
+    }): WorkbuddyProfileLease | WorkbuddyProfileBusyResult;
+    private detachWaiter;
+    private drain;
+    waitFor(key: string, taskId: string, opts?: {
+        timeoutMs?: number;
+        signal?: AbortSignal;
+        retryAfterMs?: number;
+        nowMs?: number;
+    }): Promise<WorkbuddyProfileLease>;
+    getHolder(key: string): WorkbuddyProfileLockHolder | undefined;
+    isLocked(key: string): boolean;
+    activeCount(): number;
+}
 //# sourceMappingURL=workspaceLock.d.ts.map

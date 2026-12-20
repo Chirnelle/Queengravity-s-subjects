@@ -5,6 +5,8 @@
  * Node stdlib only; no Electron imports.
  */
 import { randomUUID } from 'node:crypto';
+import * as os from 'node:os';
+import * as path from 'node:path';
 import { packContextFiles, runApiAgentTask, ApiAgentError } from './drivers/apiAgent';
 import {
   runCliSubagentTask,
@@ -64,7 +66,12 @@ import type {
   TaskSnapshot,
   ThinkingLevel,
 } from './types';
-import { WorkspaceLock } from './workspaceLock';
+import {
+  WorkspaceLock,
+  WorkbuddyProfileLock,
+  workbuddyProfileLockKey,
+  type WorkbuddyProfileLease,
+} from './workspaceLock';
 import {
   createDefaultCompactionConfig,
   normalizeCompactionConfig,
@@ -89,6 +96,7 @@ export interface TaskManagerOptions {
   workbuddyModelsBySource?: Partial<Record<WorkbuddySourceId, WorkbuddyModelsManager>>;
   hubDir?: string;
   lock?: WorkspaceLock;
+  profileLock?: WorkbuddyProfileLock;
   resolveDeps?: ResolveDeps;
   cliReady?: boolean;
   cliBinary?: ResolvedCliBinary;
@@ -105,6 +113,7 @@ export interface TaskManagerOptions {
 
 export interface OffloadRequest {
   prompt: string;
+  signal?: AbortSignal;
   context?: string;
   files?: string[];
   tier?: string;
@@ -120,6 +129,7 @@ export interface OffloadRequest {
 
 export interface DelegateRequest {
   prompt: string;
+  signal?: AbortSignal;
   context?: string;
   files?: string[];
   engine?: string;
@@ -244,13 +254,16 @@ function classifyFallbackError(error: unknown): FallbackClassification {
     if (e.errorCategory === 'context_overflow' || /context (window|length)|too many tokens/i.test(message)) {
       return { kind: 'context', ...(retryAfterSec !== undefined ? { retryAfterSec } : {}) };
     }
-    if (/quota[_ ]?exhausted|insufficient[_ ]?(balance|quota|credits)/i.test(message)) {
+    if (e.errorCategory === 'network_error') {
+      return { kind: 'network', ...(retryAfterSec !== undefined ? { retryAfterSec } : {}) };
+    }
+    if (/quota[_ ]?exhausted|credits?\s+exhausted|quota[_\s-]?balance[_\s-]?exhausted|insufficient[_ ]?(balance|quota|credits)|额度(?:已)?用尽|余额不足/i.test(message)) {
       return { kind: 'quota_exhausted', ...(retryAfterSec !== undefined ? { retryAfterSec } : {}) };
     }
     return { kind: 'error', ...(retryAfterSec !== undefined ? { retryAfterSec } : {}) };
   }
 
-  if (code === 'quota_exhausted' || /quota[_ ]?exhausted|insufficient[_ ]?(balance|quota|credits)/i.test(message)) {
+  if (code === 'quota_exhausted' || /quota[_ ]?exhausted|credits?\s+exhausted|quota[_\s-]?balance[_\s-]?exhausted|insufficient[_ ]?(balance|quota|credits)|额度(?:已)?用尽|余额不足/i.test(message)) {
     return { kind: 'quota_exhausted', ...(retryAfterSec !== undefined ? { retryAfterSec } : {}) };
   }
   if (status === 429 || code === 'rate_limit' || /rate[_ ]?limit|too many requests/i.test(message)) {
@@ -264,6 +277,9 @@ function classifyFallbackError(error: unknown): FallbackClassification {
   }
   if (code === 'context' || /context (window|length)|too many tokens/i.test(message)) {
     return { kind: 'context', ...(retryAfterSec !== undefined ? { retryAfterSec } : {}) };
+  }
+  if (/econnreset|econnrefused|etimedout|enotfound|eai_again|socket\s+hang\s+up|network\s+error|fetch\s+failed|connection\s+(?:reset|closed|refused)/i.test(message)) {
+    return { kind: 'network', ...(retryAfterSec !== undefined ? { retryAfterSec } : {}) };
   }
   if (status !== undefined && status >= 500) {
     return { kind: '503', ...(retryAfterSec !== undefined ? { retryAfterSec } : {}) };
@@ -319,6 +335,10 @@ function canonicalFallbackToken(token: string): string {
     case 'quota':
     case 'quota-exhausted':
       return 'quota_exhausted';
+    case 'network':
+    case 'network_error':
+    case 'network-error':
+      return '503';
     case '503':
     case 'server_error':
     case 'server-error':
@@ -341,6 +361,16 @@ function shouldFallback(kind: string, fallbackOn: string[]): boolean {
   return false;
 }
 
+function defaultCooldownSec(kind: string): number {
+  switch (canonicalFallbackToken(kind)) {
+    case 'quota_exhausted': return 600;
+    case '429': return 120;
+    case 'timeout': return 30;
+    case '503': return kind === 'network' ? 30 : 60;
+    default: return 60;
+  }
+}
+
 export class TaskManager {
   private readonly store: HubStateStore;
   private readonly quota: QuotaManager;
@@ -348,6 +378,7 @@ export class TaskManager {
   private readonly workbuddyModelsBySource?: Partial<Record<WorkbuddySourceId, WorkbuddyModelsManager>>;
   private readonly hubDir?: string;
   private readonly lock: WorkspaceLock;
+  private readonly profileLock: WorkbuddyProfileLock;
   private readonly resolveDeps: ResolveDeps;
   private cliReady: boolean;
   private cliBinary?: ResolvedCliBinary;
@@ -368,6 +399,7 @@ export class TaskManager {
     this.workbuddyModelsBySource = options.workbuddyModelsBySource;
     this.hubDir = options.hubDir;
     this.lock = options.lock ?? new WorkspaceLock();
+    this.profileLock = options.profileLock ?? new WorkbuddyProfileLock();
     this.resolveDeps = options.resolveDeps ?? {};
     this.cliReady = options.cliReady === true;
     this.cliBinary = options.cliBinary;
@@ -583,7 +615,7 @@ export class TaskManager {
 
   private async run(
     tool: HubToolName,
-    request: { prompt: string; context?: string; files?: string[]; tier?: string; engine?: string; thinking_level?: ThinkingLevel; permission_mode?: string; cwd?: string; workbuddy_model?: string; session_id?: string; messages?: ContextMessage[]; compaction?: Partial<ContextCompactionConfig> },
+    request: { prompt: string; context?: string; files?: string[]; tier?: string; engine?: string; thinking_level?: ThinkingLevel; permission_mode?: string; cwd?: string; workbuddy_model?: string; session_id?: string; messages?: ContextMessage[]; compaction?: Partial<ContextCompactionConfig>; signal?: AbortSignal },
   ): Promise<TaskResult> {
     const initialState = this.store.getState();
     const initialConfigs = this.store.getConfigs();
@@ -721,6 +753,19 @@ export class TaskManager {
         ...(decision.providerId ? { provider: decision.providerId } : {}),
         ...(decision.modelId ? { model: decision.modelId } : {}),
       });
+      if (decision.rejectedCode === 'SOLO_MODE_ACTIVE') {
+        throw new TaskManagerError(
+          'SOLO_MODE_ACTIVE',
+          decision.reason || 'Solo mode is active; subagent dispatch is forbidden.',
+          {
+            status: 409,
+            details: {
+              ...baseDetails,
+              hint: decision.hint ?? 'Switch the Subagent Hub architecture away from Solo to dispatch subagents.',
+            },
+          },
+        );
+      }
       if (decision.rejectedCode === 'CLI_NOT_CONFIGURED') {
         throw new TaskManagerError('CLI_NOT_CONFIGURED', CLI_NOT_CONFIGURED, {
           status: 409,
@@ -758,6 +803,12 @@ export class TaskManager {
       ...(request.session_id ? { sessionId: request.session_id } : {}),
     });
     const controller = new AbortController();
+    const externalSignal = request.signal;
+    const onExternalAbort = () => controller.abort();
+    if (externalSignal) {
+      if (externalSignal.aborted) controller.abort();
+      else externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
     this.controllers.set(task.taskId, controller);
     this.patchTask(task.taskId, { status: 'running' });
     this.log(task.taskId, `policy: ${decision.reason} (${decision.displayBadge})`);
@@ -966,7 +1017,7 @@ export class TaskManager {
               Boolean((wbModelMeta as { freeQuota?: unknown } | undefined)?.freeQuota) ||
               wbModelMeta.freeQuotaMode !== undefined
             : sourceId === WORKBUDDY_SOURCE_CN
-              ? cliModel === 'Hy4 flash' || cliModel === 'Deepseek-V4.1-Flash'
+              ? cliModel === 'Hy4 flash' || cliModel === 'hy4flash-free'
               : false;
           const explicitWorkbuddyLock =
             !freshState.routing.allowAgentPickEngine ||
@@ -1008,7 +1059,46 @@ export class TaskManager {
           const compactionConfig = this.getEffectiveCompaction(request.compaction);
 
           let attemptSessionId: string | undefined = request.session_id;
+          const effectiveProfileDir =
+            profileDir ??
+            path.join(
+              os.homedir(),
+              '.workbuddy-hub',
+              'profiles',
+              edition === 'intl' ? 'wb-intl' : 'wb-cn',
+            );
+          const profileLockKey = workbuddyProfileLockKey({
+            edition,
+            profileDir: effectiveProfileDir,
+          });
+          let profileLease: WorkbuddyProfileLease | undefined;
           try {
+            const lease = this.profileLock.tryAcquire(profileLockKey, task.taskId, {
+              retryAfterMs: 30_000,
+            });
+            if (!lease.ok) {
+              const busy = lease as unknown as { holderTaskId: string; retryAfterMs?: number };
+              this.log(
+                task.taskId,
+                `blocked: WORKBUDDY_PROFILE_BUSY (${sourceId}, holder=${busy.holderTaskId})`,
+              );
+              throw new TaskManagerError(
+                'WORKBUDDY_PROFILE_BUSY',
+                `WorkBuddy profile is busy (held by task ${busy.holderTaskId}); wait, switch edition/account, or run directly.`,
+                {
+                  status: 409,
+                  details: buildErrorDetails({
+                    holderTaskId: busy.holderTaskId,
+                    retryAfterMs: busy.retryAfterMs ?? 30_000,
+                    hint: 'Wait for the active WorkBuddy task to finish, or switch WorkBuddy edition/account.',
+                    edition,
+                    sourceId,
+                  }),
+                },
+              );
+            }
+            profileLease = lease as WorkbuddyProfileLease;
+            let progressPrev = { input: 0, output: 0, cached: 0 };
             const cliResult = await this.runCliTask({
               prompt: request.prompt,
               ...(context ? { context } : {}),
@@ -1029,15 +1119,30 @@ export class TaskManager {
               ...(this.hubDir ? { hubDir: this.hubDir } : {}),
               onProgress: (info) => {
                 const t = info.totals;
-                const cacheHit = t.cached > 0 ? t.cached : undefined;
-                const cacheMiss =
-                  cacheHit !== undefined ? Math.max(0, t.input - cacheHit) : undefined;
+                const cur = {
+                  input: Math.max(0, t.input),
+                  output: Math.max(0, t.output),
+                  cached: Math.max(0, t.cached),
+                };
+                const reset =
+                  cur.input < progressPrev.input ||
+                  cur.output < progressPrev.output ||
+                  cur.cached < progressPrev.cached;
+                const base = reset ? { input: 0, output: 0, cached: 0 } : progressPrev;
+                const dInput = Math.max(0, cur.input - base.input);
+                const dOutput = Math.max(0, cur.output - base.output);
+                const dCached = Math.max(0, cur.cached - base.cached);
+                const dMiss = Math.max(
+                  0,
+                  Math.max(0, cur.input - cur.cached) - Math.max(0, base.input - base.cached),
+                );
+                progressPrev = cur;
                 this.telemetry?.updateActivity(activityId, {
-                  inputTokens: t.input,
-                  outputTokens: t.output,
-                  ...(cacheHit !== undefined ? { cacheHitTokens: cacheHit } : {}),
-                  ...(cacheMiss !== undefined ? { cacheMissTokens: cacheMiss } : {}),
-                  totalTokens: t.input + t.output,
+                  ...(dInput > 0 ? { inputTokens: dInput } : {}),
+                  ...(dOutput > 0 ? { outputTokens: dOutput } : {}),
+                  ...(dCached > 0 ? { cacheHitTokens: dCached } : {}),
+                  ...(dMiss > 0 ? { cacheMissTokens: dMiss } : {}),
+                  ...(dInput + dOutput > 0 ? { totalTokens: dInput + dOutput } : {}),
                 });
                 if (info.sessionId) {
                   attemptSessionId = info.sessionId;
@@ -1081,6 +1186,14 @@ export class TaskManager {
               lastCostUsd = cliResult.usage.costUsd;
             }
             const resolvedModel = cliModel || cliResult.model;
+            try {
+              const observedModel = cliResult.model || cliModel;
+              if (observedModel) {
+                this.getWorkbuddyModelsManager(sourceId)?.recordObservedModel(observedModel);
+              }
+            } catch {
+              /* model observation is best-effort */
+            }
             if (!ledgerUsed) {
               this.quota.recordWorkbuddyCredits(
                 creditsUsed,
@@ -1206,6 +1319,7 @@ export class TaskManager {
             this.log(task.taskId, `completed: ${sourceId}:${resolvedModel} spent=${spent}`);
             return final;
           } catch (error) {
+            if (error instanceof TaskManagerError && error.code === 'WORKBUDDY_PROFILE_BUSY') throw error;
             if (error instanceof CliSubagentError) {
               const quotaWithLedger = this.quota as unknown as {
                 recordWorkbuddyJsonlUsage?: (
@@ -1328,6 +1442,11 @@ export class TaskManager {
                 driver.setModelCooldown(cliModel, 24 * 3600_000, 'pro_required');
               } else if (error.errorCategory === 'model_rate_limited') {
                 driver.setModelCooldown(cliModel, 10 * 60_000, 'model_rate_limited');
+              } else if (
+                error.errorCategory === 'quota_exhausted' ||
+                error.code === 'QUOTA_EXHAUSTED'
+              ) {
+                driver.setModelCooldown(cliModel, 10 * 60_000, 'quota_exhausted');
               }
             }
             if (!controller.signal.aborted) {
@@ -1379,7 +1498,7 @@ export class TaskManager {
             if (explicitSingleTarget || !shouldFallback(kind, fallbackOn)) throw error;
             lastError = error;
             const cooldownKey = nodeKey;
-            const until = iso(this.now() + (retryAfterSec ?? 60) * 1000);
+            const until = iso(this.now() + (retryAfterSec ?? defaultCooldownSec(kind)) * 1000);
             this.store.setCooldown(cooldownKey, {
               until,
               reason: kind,
@@ -1418,6 +1537,8 @@ export class TaskManager {
               continue;
             }
             throw error;
+          } finally {
+            profileLease?.release();
           }
         }
 
@@ -1711,6 +1832,7 @@ export class TaskManager {
         details: { ...buildErrorDetails(), ...extraDetails },
       });
     } finally {
+      externalSignal?.removeEventListener('abort', onExternalAbort);
       this.controllers.delete(task.taskId);
     }
   }

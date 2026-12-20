@@ -259,9 +259,9 @@ describe('§1.1 WorkBuddy CLI merge into free_first & cheap_workhorse', () => {
         'openrouter_free:llama-free',
         'ollama:qwen-local',
         'workbuddy:Hy4 flash',
-        'workbuddy:Deepseek-V4.1-Flash',
       ]),
     );
+    expect(freeKeys).not.toContain('workbuddy:Deepseek-V4.1-Flash');
     expect(cheapKeys).toEqual(
       expect.arrayContaining([
         'deepseek:deepseek-chat',
@@ -358,7 +358,7 @@ describe('§1.1 WorkBuddy CLI merge into free_first & cheap_workhorse', () => {
     expect(free.map((c) => c.nodeKey)).not.toContain('workbuddy:Deepseek-V4.1-Flash');
   });
 
-  it('fallbackRouter prioritizes OpenRouter free -> local Ollama -> WorkBuddy free -> fallbacks', () => {
+  it('fallbackRouter prioritizes WorkBuddy free -> local Ollama -> OpenRouter free', () => {
     const openrouter = provider('openrouter_free', [
       { id: 'llama-free', context_window: 128000, is_free: true },
     ]);
@@ -379,11 +379,11 @@ describe('§1.1 WorkBuddy CLI merge into free_first & cheap_workhorse', () => {
       visibleProviderIds: new Set(['openrouter_free', 'ollama', 'workbuddy']),
       estimatedTokens: 1000,
     });
+    expect(candidates).toHaveLength(3);
     expect(candidates[0].provider.id).toBe('workbuddy');
-    expect(candidates[0].model.id).toBe('Deepseek-V4.1-Flash');
-    expect(candidates[1].provider.id).toBe('workbuddy');
-    expect(candidates[2].nodeKey).toBe('ollama:qwen-local');
-    expect(candidates[3].nodeKey).toBe('openrouter_free:llama-free');
+    expect(candidates[0].model.id).toBe('Hy4 flash');
+    expect(candidates[1].nodeKey).toBe('ollama:qwen-local');
+    expect(candidates[2].nodeKey).toBe('openrouter_free:llama-free');
   });
 
   it('policyGuard treats lockedTarget workbuddy_cli as cheap_workhorse and routes WorkBuddy low-cost / free models', () => {
@@ -870,12 +870,13 @@ describe('§1.4 Provider config update & add custom provider', () => {
     for (const badBody of [
       {},
       { allowAgentPickEngine: 'yes' },
-      { lockedTarget: '' },
-      { lockedTarget: '   ' },
       { lockedTarget: 123 },
+      { lockedTarget: 'no-such-provider' },
     ]) {
       const bad = await hubFetch(runtime.port, runtime.token, 'POST', '/_hub/routing', badBody);
       expect(bad.status).toBe(400);
+      expect(bad.json.ok).toBe(false);
+      expect(typeof bad.json.hint).toBe('string');
     }
 
     const updated = await hubFetch(runtime.port, runtime.token, 'POST', '/_hub/routing', {
@@ -916,6 +917,20 @@ describe('§1.4 Provider config update & add custom provider', () => {
       allowAgentPickEngine: true,
       lockedTarget: 'deepseek',
     });
+
+    // Explicit unlock clears the persisted target and re-enables Agent Auto.
+    for (const unlockBody of [{ lockedTarget: null }, { lockedTarget: '' }, { lockedTarget: 'auto' }]) {
+      await hubFetch(runtime.port, runtime.token, 'POST', '/_hub/routing', {
+        allowAgentPickEngine: false,
+        lockedTarget: 'deepseek',
+      });
+      const unlocked = await hubFetch(runtime.port, runtime.token, 'POST', '/_hub/routing', unlockBody);
+      expect(unlocked.status).toBe(200);
+      expect(unlocked.json.routing).toMatchObject({
+        allowAgentPickEngine: true,
+        lockedTarget: 'auto',
+      });
+    }
   });
 
   it('POST /_hub/provider/add creates api/local providers atomically with masked credentials', async () => {

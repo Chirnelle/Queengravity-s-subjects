@@ -27,7 +27,7 @@ import {
   WORKBUDDY_SOURCE_INTL,
   isProviderDisabled,
   nodeKey,
-  normalizeLockedTarget,
+  normalizeRoutingTarget,
   splitNodeKey,
 } from './types';
 import {
@@ -85,7 +85,9 @@ export type RoutingRejectedCode =
   | 'POLICY_DISABLED'
   | 'NO_CANDIDATES'
   | 'CLI_NOT_CONFIGURED'
-  | 'CONTEXT_TOO_LARGE';
+  | 'CONTEXT_TOO_LARGE'
+  | 'LOCKED_TARGET_COOLDOWN'
+  | 'SOLO_MODE_ACTIVE';
 
 export interface RoutingPlanRequest {
   channel: RoutingPlanChannel;
@@ -432,6 +434,8 @@ export function rankCandidates(
     if (strategy === 'free_then_cheap') {
       let cmp = cmpNumber(a.bucket, b.bucket);
       if (cmp !== 0) return cmp;
+      cmp = cmpNumber(effectiveProviderRank(a, rankMap), effectiveProviderRank(b, rankMap));
+      if (cmp !== 0) return cmp;
       cmp = cmpNumber(
         a.bucket === 2 ? costFamilyRank(a, state) : 0,
         b.bucket === 2 ? costFamilyRank(b, state) : 0,
@@ -441,8 +445,6 @@ export function rankCandidates(
         a.bucket === 0 ? 0 : a.nativeCost,
         b.bucket === 0 ? 0 : b.nativeCost,
       );
-      if (cmp !== 0) return cmp;
-      cmp = cmpNumber(effectiveProviderRank(a, rankMap), effectiveProviderRank(b, rankMap));
       if (cmp !== 0) return cmp;
       cmp = cmpNumber(a.chainIndex, b.chainIndex);
       if (cmp !== 0) return cmp;
@@ -549,7 +551,7 @@ export function getProviderPriorityEffectiveStatus(
   }
 
   if (!state.routing.allowAgentPickEngine) {
-    const rawLock = (state.routing.lockedTarget || 'auto').trim() || 'auto';
+    const rawLock = normalizeRoutingTarget(state.routing.lockedTarget);
     const classified = classifyLockTarget(rawLock, cfg, state);
     if (classified.isExplicitSingleTarget || classified.isCliSingleLock) {
       return {
@@ -598,7 +600,7 @@ function resolveTierStrategy(
   if (!id) return null;
   if (id.toLowerCase().startsWith('tier:')) id = id.slice('tier:'.length).trim();
   if (!id) return null;
-  const normalized = normalizeLockedTarget(id);
+  const normalized = normalizeRoutingTarget(id);
   if (DEFAULT_STRATEGIES.has(normalized)) {
     return { strategy: normalized as RoutingStrategy, tierId: normalized };
   }
@@ -661,7 +663,7 @@ function classifyLockTarget(
 ): TargetClassification {
   let raw = (rawTarget || '').trim();
   if (!raw) raw = 'auto';
-  const normalized = normalizeLockedTarget(raw);
+  const normalized = normalizeRoutingTarget(raw);
   const target = normalized || 'auto';
   const lower = target.toLowerCase();
 
@@ -781,8 +783,7 @@ function resolveScope(
 
   // 1. global_lock
   if (!routing.allowAgentPickEngine) {
-    const raw = (routing.lockedTarget || 'auto').trim() || 'auto';
-    const normalized = normalizeLockedTarget(raw);
+    const normalized = normalizeRoutingTarget(routing.lockedTarget);
     const classified = classifyLockTarget(normalized, configs, state);
     return {
       scope: withIgnored({
@@ -809,7 +810,7 @@ function resolveScope(
         typeof policy.target === 'string' &&
         policy.target.trim()
       ) {
-        const normalized = normalizeLockedTarget(policy.target.trim());
+        const normalized = normalizeRoutingTarget(policy.target.trim());
         const classified = classifyLockTarget(normalized, configs, state);
         return {
           scope: withIgnored({
@@ -835,7 +836,7 @@ function resolveScope(
     if (tierRaw) {
       const tier = resolveTierStrategy(tierRaw, configs);
       if (tier) {
-        const target = normalizeLockedTarget(tierRaw);
+        const target = normalizeRoutingTarget(tierRaw);
         return {
           scope: {
             source: 'agent_explicit',
@@ -850,7 +851,7 @@ function resolveScope(
         };
       }
       if (!engineRaw) {
-        const normalized = normalizeLockedTarget(tierRaw);
+        const normalized = normalizeRoutingTarget(tierRaw);
         const classified = classifyLockTarget(normalized, configs, state);
         return {
           scope: {
@@ -867,7 +868,7 @@ function resolveScope(
       }
     }
     if (engineRaw) {
-      const normalized = normalizeLockedTarget(engineRaw);
+      const normalized = normalizeRoutingTarget(engineRaw);
       const classified = classifyLockTarget(normalized, configs, state);
       return {
         scope: {
@@ -997,9 +998,9 @@ function resolveScope(
       return {
         scope: {
           source: 'subagent_default',
-          strategy: 'workbuddy_or_workhorse',
-          target: 'workbuddy',
-          tierId: 'cheap_workhorse',
+          strategy: 'free_then_cheap',
+          target: 'free_then_cheap',
+          tierId: 'free_then_cheap',
           isExplicitLock: false,
           isExplicitSingleTarget: false,
           isCliSingleLock: false,
@@ -1025,9 +1026,9 @@ function resolveScope(
   return {
     scope: {
       source: 'global_default',
-      strategy: 'cheap_workhorse',
-      target: 'cheap_workhorse',
-      tierId: 'cheap_workhorse',
+      strategy: 'free_then_cheap',
+      target: 'free_then_cheap',
+      tierId: 'free_then_cheap',
       isExplicitLock: false,
       isExplicitSingleTarget: false,
       isCliSingleLock: false,
@@ -1903,9 +1904,7 @@ function expandForScope(
 
     case 'free_first': {
       const tier = configs.tiers.tiers['free_first'];
-      if (!tier || !Array.isArray(tier.chain)) {
-        return buildConfiguredPool('all', state, configs, request);
-      }
+      if (!tier || !Array.isArray(tier.chain)) return buildConfiguredPool('all', state, configs, request);
       return expandChainEntries(tier.chain, state, configs, request, now);
     }
 
@@ -2293,6 +2292,7 @@ function rejectedMeta(
   skipped: Array<{ nodeKey: string; reason: string }>,
   providerId = '',
   targetOverride?: string,
+  extra?: { hint?: string; suggestedAction?: 'unlock_auto' },
 ): RoutingDecisionMeta {
   return {
     allowed: false,
@@ -2306,6 +2306,8 @@ function rejectedMeta(
     rejectedCode: code,
     scopeSource: scope.source,
     skipped,
+    ...(extra?.hint ? { hint: extra.hint } : {}),
+    ...(extra?.suggestedAction ? { suggestedAction: extra.suggestedAction } : {}),
   };
 }
 
@@ -2318,7 +2320,29 @@ export function resolveRoutingPlan(
 ): RoutingPlanResult {
   const cfg = configs ?? DEFAULT_CONFIGS;
   const now = request.now ?? Date.now();
-  const { scope, reasonHint } = resolveScope(request, state, cfg);
+  const resolvedScope = resolveScope(request, state, cfg);
+  let scope = resolvedScope.scope;
+  const reasonHint = resolvedScope.reasonHint;
+
+  // REQ-005 / REQ-022 — Solo architecture blocks every subagent dispatch path.
+  if (state.architecture?.mode === 'solo') {
+    const reason = 'Solo mode is active; the main agent must implement directly without dispatching subagents.';
+    return {
+      allowed: false,
+      scope,
+      decisionMeta: rejectedMeta(
+        scope,
+        'SOLO_MODE_ACTIVE',
+        reason,
+        '⛔ Solo mode',
+        [],
+        '',
+        undefined,
+        { hint: 'Switch the Subagent Hub architecture away from Solo to dispatch subagents.' },
+      ),
+      candidates: [],
+    };
+  }
 
   // Target-level disabled precheck (explicit single target / lock sentinel)
   const disabledLabel = precheckTargetDisabled(request, scope, state, cfg);
@@ -2358,7 +2382,12 @@ export function resolveRoutingPlan(
     };
   }
 
-  const built = buildEligible(scope, request, state, cfg, now);
+  let built = buildEligible(scope, request, state, cfg, now);
+  if (!built.reject && built.pairs.length === 0 && !scope.isExplicitSingleTarget && !scope.isCliSingleLock && !scope.isExplicitLock && (scope.strategy === 'free_first' || scope.strategy === 'free_then_cheap')) {
+    const fallbackScope: ScopeDecision = { ...scope, strategy: 'free_then_cheap', target: 'free_then_cheap', tierId: 'free_then_cheap', isExplicitLock: false };
+    const fallbackBuilt = buildEligible(fallbackScope, request, state, cfg, now);
+    if (!fallbackBuilt.reject && fallbackBuilt.pairs.length > 0) { scope = fallbackScope; built = fallbackBuilt; }
+  }
   if (built.reject) {
     const label = built.reject.label;
     if (built.reject.code === 'POLICY_DISABLED') {
@@ -2416,12 +2445,34 @@ export function resolveRoutingPlan(
       code = 'CONTEXT_TOO_LARGE';
       reason = 'Request exceeds the context window of all available candidates';
       badge = '⛔ context too large';
+    } else if (
+      skipped.length > 0 &&
+      skipped.every((entry) => entry.reason === 'cooldown') &&
+      (scope.source === 'global_lock' || scope.source === 'subagent_lock')
+    ) {
+      code = 'LOCKED_TARGET_COOLDOWN';
+      reason = `Routing is locked to ${scope.target}, which is in cooldown. Switch routing back to Agent Auto or retry later.`;
+      badge = `⏳ ${scope.target} (locked cooldown)`;
     }
 
     return {
       allowed: false,
       scope,
-      decisionMeta: rejectedMeta(scope, code, reason, badge, skipped),
+      decisionMeta: rejectedMeta(
+        scope,
+        code,
+        reason,
+        badge,
+        skipped,
+        '',
+        undefined,
+        code === 'LOCKED_TARGET_COOLDOWN'
+          ? {
+              hint: 'Unlock routing (POST /_hub/routing {"lockedTarget":null} or switch Agent Auto in HUD) to let the router pick another provider.',
+              suggestedAction: 'unlock_auto',
+            }
+          : undefined,
+      ),
       candidates: [],
     };
   }

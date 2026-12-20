@@ -135,7 +135,15 @@ const keys = (nodes: Array<{ nodeKey: string }>): string[] => nodes.map((n) => n
 
 describe('delegate_heavy_subagent pinOrder chain convergence', () => {
   it('orders primary WB active (1.0x) > secondary WB active > cheap_workhorse lowcost and dedupes nodeKey', () => {
-    const result = resolveRoutingPlan(makeRequest(), makeState(), configs);
+    const result = resolveRoutingPlan(
+      makeRequest(),
+      makeState({
+        subagentDefaults: {
+          delegate_heavy_subagent: { strategy: 'workbuddy_or_workhorse' },
+        },
+      }),
+      configs,
+    );
 
     expect(result.allowed).toBe(true);
     expect(result.scope).toMatchObject({
@@ -176,6 +184,9 @@ describe('delegate_heavy_subagent pinOrder chain convergence', () => {
       workbuddySources: {
         'workbuddy-cn': wbSource(),
         'workbuddy-intl': wbSource({ expiringSoon: [{ amount: 25, daysLeft: 1 }] }),
+      },
+      subagentDefaults: {
+        delegate_heavy_subagent: { strategy: 'workbuddy_or_workhorse' },
       },
     });
 

@@ -242,6 +242,7 @@ function persisted() {
         recent,
         efforts: { orchestrator: orchestratorEffort, subagent: subagentEffort },
         subagentModel,
+        orchestrator: { ...orchestrator },
     };
 }
 function persist() {
@@ -277,6 +278,11 @@ function loadPersisted() {
             orchestratorEffort = stringValue(efforts.orchestrator);
             subagentEffort = stringValue(efforts.subagent);
             subagentModel = stringValue(parsed.subagentModel);
+            const storedOrchestrator = asObject(parsed.orchestrator);
+            orchestrator = {
+                model: stringValue(storedOrchestrator.model),
+                isDeepseek: storedOrchestrator.isDeepseek === true,
+            };
         }
         if (Array.isArray(parsed.recent)) {
             recent = parsed.recent
@@ -566,7 +572,10 @@ function noteOrchestrator(model, deepseek) {
     const label = String(model || '').slice(0, 160);
     if (!label)
         return;
+    if (orchestrator.model === label && orchestrator.isDeepseek === deepseek)
+        return;
     orchestrator = { model: label, isDeepseek: deepseek };
+    persist();
 }
 function getDeepseekStats() {
     return {

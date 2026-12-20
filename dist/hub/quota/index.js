@@ -8,6 +8,7 @@ exports.WORKBUDDY_SOURCE_IDS = exports.WORKBUDDY_SOURCE_INTL = exports.WORKBUDDY
  * legacy methods mapping to CN for back-compat.
  */
 const config_1 = require("../config");
+const types_1 = require("../types");
 const balanceApi_1 = require("./balanceApi");
 const rateLimit_1 = require("./rateLimit");
 const localLedger_1 = require("./localLedger");
@@ -314,9 +315,11 @@ class QuotaManager {
         if (oauthData.source !== 'unconfigured') {
             return driver.snapshot(provider, wb, this.store.getPublicSnapshot().cliReady);
         }
+        const lockedTarget = (0, types_1.normalizeRoutingTarget)(state.routing.lockedTarget);
         const configured = state.routing.allowAgentPickEngine ||
-            state.routing.lockedTarget === provider.id ||
-            (0, workbuddyProfiles_1.normalizeWorkbuddySourceId)(state.routing.lockedTarget) === sourceId;
+            lockedTarget === provider.id ||
+            lockedTarget === 'workbuddy' ||
+            (0, workbuddyProfiles_1.normalizeWorkbuddySourceId)(lockedTarget) === sourceId;
         const source = wb.quotaSource;
         const usable = wb.enabled && configured && source !== 'unconfigured';
         if (!usable) {

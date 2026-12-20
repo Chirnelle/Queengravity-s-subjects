@@ -76,7 +76,7 @@ describe('Contract WorkBuddy v2 §1.1 — atomicJson', () => {
 });
 
 describe('Contract WorkBuddy v2 §1.2 — workbuddyModels', () => {
-  it('exposes 9-model baseline and merges overrides + staleFreeBadge rules', () => {
+  it('exposes 9-model baseline, sanitizes Deepseek free badge, and applies staleFreeBadge rules', () => {
     expect(DEFAULT_WORKBUDDY_MODELS).toHaveLength(9);
     const nowMs = Date.parse('2026-12-14T12:00:00Z');
     const freshIso = new Date(nowMs - 2 * 3600_000).toISOString();
@@ -84,6 +84,7 @@ describe('Contract WorkBuddy v2 §1.2 — workbuddyModels', () => {
 
     const base = [
       { id: 'Hy4 flash', label: 'Hy4 flash', multiplier: 0, badge: 'free_now' as const, source: 'local_cache' as const, fetchedAt: freshIso },
+      { id: 'Hy4', label: 'Hy4', multiplier: 0, badge: 'free_now' as const, source: 'local_cache' as const, fetchedAt: staleIso },
       { id: 'Deepseek-V4.1-Flash', label: 'Deepseek-V4.1-Flash', multiplier: 0, badge: 'free_now' as const, source: 'local_cache' as const, fetchedAt: staleIso },
       { id: 'Fast', label: 'Fast', multiplier: 0.15, badge: 'beta' as const, source: 'preset' as const },
     ];
@@ -98,12 +99,16 @@ describe('Contract WorkBuddy v2 §1.2 — workbuddyModels', () => {
     );
 
     const hy4 = merged.find((m) => m.id === 'Hy4 flash')!;
+    const stale = merged.find((m) => m.id === 'Hy4')!;
     const ds = merged.find((m) => m.id === 'Deepseek-V4.1-Flash')!;
     const fast = merged.find((m) => m.id === 'Fast')!;
     const custom = merged.find((m) => m.id === 'My-Custom')!;
 
     expect(hy4.staleFreeBadge).toBeUndefined();
-    expect(ds.staleFreeBadge).toBe(true);
+    expect(ds.staleFreeBadge).toBeUndefined();
+    expect(ds.badge).toBeNull();
+    expect(ds.multiplier).toBe(1);
+    expect(stale.staleFreeBadge).toBe(true);
     expect(fast.badge).toBeNull();
     expect(fast.multiplier).toBe(0.2);
     expect(fast.overridden).toBe(true);

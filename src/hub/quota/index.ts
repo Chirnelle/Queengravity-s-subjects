@@ -6,6 +6,7 @@
  */
 import { resolveProviderApiKey, type ResolveDeps } from '../config';
 import type { HubState, ProviderConfig, ProviderModelSpec, ProviderQuotaSnapshot } from '../types';
+import { normalizeRoutingTarget } from '../types';
 import type { HubStateStore } from '../stateStore';
 import { refreshBalanceApiQuota, nodeFetch, type FetchLike } from './balanceApi';
 import { RateLimitTracker, computeRateLimitCooldown, parseRateLimitHeaders, rateLimitSnapshot } from './rateLimit';
@@ -407,10 +408,12 @@ export class QuotaManager {
     if (oauthData.source !== 'unconfigured') {
       return driver.snapshot(provider, wb, this.store.getPublicSnapshot().cliReady);
     }
+    const lockedTarget = normalizeRoutingTarget(state.routing.lockedTarget);
     const configured =
       state.routing.allowAgentPickEngine ||
-      state.routing.lockedTarget === provider.id ||
-      normalizeWorkbuddySourceId(state.routing.lockedTarget) === sourceId;
+      lockedTarget === provider.id ||
+      lockedTarget === 'workbuddy' ||
+      normalizeWorkbuddySourceId(lockedTarget) === sourceId;
     const source = wb.quotaSource;
     const usable = wb.enabled && configured && source !== 'unconfigured';
     if (!usable) {

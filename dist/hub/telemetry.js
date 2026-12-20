@@ -312,6 +312,8 @@ const DISPLAY_MS = 10000;
 const COMPLETED_RETENTION_MS = 60000;
 const MAX_RECENT_COMPLETED = 12;
 const TOKEN_SPEED_WINDOW_MS = 30000;
+/** A running activity only feeds live speed while its output is this fresh. */
+const LIVE_SPEED_FRESH_MS = 5000;
 const TOKEN_SPEED_SAMPLE_CAPACITY = 1024;
 const PROVIDER_SPEED_SAMPLE_CAPACITY = 512;
 const REQUEST_WINDOW_CAPACITY = 64;
@@ -345,6 +347,7 @@ function cloneActivity(activity) {
 }
 class SubagentTelemetry {
     constructor(options = {}) {
+        this.extraAbortHandlers = new Set();
         this.activities = new Map();
         /** Sliding-window request timestamps keyed by `providerId:modelId` (fixed ring). */
         this.requestWindows = new Map();
@@ -357,6 +360,14 @@ class SubagentTelemetry {
         this.scratchCompleted = [];
         this.scratchRecent = [];
         this.scratchSorted = [];
+        this.orchestratorStats = {
+            runs: 0,
+            mainWakeups: 0,
+            rpcRounds: 0,
+            bytesReturnedToMain: 0,
+            savedTokensEst: 0,
+        };
+        this.hasOrchestratorStats = false;
         this.now = options.now ?? (() => Date.now());
         this.hangingThresholdMs =
             typeof options.hangingThresholdMs === 'number' && options.hangingThresholdMs > 0
@@ -369,6 +380,23 @@ class SubagentTelemetry {
         this.onUpdate = options.onUpdate;
         this.onAbort = options.onAbort;
         this.onRecover = options.onRecover;
+    }
+    /** Plan A Step 5 — allow the orchestrator service to intercept HUD Abort by runId. */
+    registerAbortHandler(handler) {
+        this.extraAbortHandlers.add(handler);
+        return () => {
+            this.extraAbortHandlers.delete(handler);
+        };
+    }
+    /** Plan A Step 5 — expose bounded orchestrator run summaries on telemetry snapshots. */
+    registerOrchestratorSummaryProvider(provider) {
+        const previous = this.orchestratorSummaryProvider;
+        this.orchestratorSummaryProvider = provider;
+        return () => {
+            if (this.orchestratorSummaryProvider === provider) {
+                this.orchestratorSummaryProvider = previous;
+            }
+        };
     }
     notify() {
         try {
@@ -408,6 +436,7 @@ class SubagentTelemetry {
                 speedSamples: new TimeValueRingBuffer(PROVIDER_SPEED_SAMPLE_CAPACITY),
                 activeCount: 0,
                 liveSpeed: 0,
+                hasFreshRunning: false,
             };
             this.providerAccumulators.set(providerId, acc);
         }
@@ -424,9 +453,13 @@ class SubagentTelemetry {
         const tokensDelta = activity.totalTokens - activity.lastRunTokens;
         if (tokensDelta !== 0) {
             acc.runTokens = Math.max(0, acc.runTokens + tokensDelta);
-            if (tokensDelta > 0)
-                this.pushProviderSpeedSample(acc, tokensDelta, at);
             activity.lastRunTokens = activity.totalTokens;
+        }
+        const outDelta = activity.outputTokens - activity.lastRunOutput;
+        if (outDelta !== 0) {
+            if (outDelta > 0)
+                this.pushProviderSpeedSample(acc, outDelta, at);
+            activity.lastRunOutput = activity.outputTokens;
         }
         const hitDelta = activity.cacheHitTokens - activity.lastRunCacheHit;
         if (hitDelta !== 0) {
@@ -464,6 +497,8 @@ class SubagentTelemetry {
             consecutiveToolFailures: 0,
             hangingFlagged: false,
             lastRunTokens: 0,
+            lastRunOutput: 0,
+            lastOutputAt: Number.NEGATIVE_INFINITY,
             lastRunCacheHit: 0,
             lastRunCacheMiss: 0,
         };
@@ -485,7 +520,7 @@ class SubagentTelemetry {
         if (!activity)
             return undefined;
         const at = this.now();
-        const prevTotal = activity.totalTokens;
+        const prevOutput = activity.outputTokens;
         if (typeof delta.inputTokens === 'number')
             activity.inputTokens += delta.inputTokens;
         if (typeof delta.outputTokens === 'number')
@@ -513,9 +548,11 @@ class SubagentTelemetry {
         }
         activity.lastActivityAt = at;
         activity.hangingFlagged = false;
-        const addedTokens = activity.totalTokens - prevTotal;
-        if (addedTokens > 0)
-            this.recordTokenSample(addedTokens, at);
+        const addedOutput = activity.outputTokens - prevOutput;
+        if (addedOutput > 0) {
+            this.recordTokenSample(addedOutput, at);
+            activity.lastOutputAt = at;
+        }
         this.syncProviderActivity(activity, at);
         if (typeof delta.tokensPerSec === 'number' &&
             Number.isFinite(delta.tokensPerSec) &&
@@ -524,10 +561,13 @@ class SubagentTelemetry {
         }
         else {
             const elapsedMs = at - activity.startedAt;
-            if (elapsedMs > 0) {
-                const produced = activity.outputTokens > 0 ? activity.outputTokens : activity.totalTokens;
-                if (produced > 0)
-                    activity.tokensPerSec = produced / (elapsedMs / 1000);
+            if (elapsedMs > 0 && Number.isFinite(elapsedMs)) {
+                const produced = activity.outputTokens;
+                if (produced > 0 && Number.isFinite(produced)) {
+                    const rate = produced / (elapsedMs / 1000);
+                    if (Number.isFinite(rate))
+                        activity.tokensPerSec = rate;
+                }
             }
         }
         // Self-resolved anomalies: real progress disproves the flag, so stale
@@ -634,7 +674,7 @@ class SubagentTelemetry {
         if (!activity)
             return undefined;
         const at = this.now();
-        const prevTotal = activity.totalTokens;
+        const prevOutput = activity.outputTokens;
         if (typeof outcome.inputTokens === 'number')
             activity.inputTokens = outcome.inputTokens;
         if (typeof outcome.outputTokens === 'number')
@@ -650,9 +690,11 @@ class SubagentTelemetry {
             activity.totalTokens =
                 activity.inputTokens + activity.outputTokens + activity.cacheHitTokens + activity.cacheMissTokens;
         }
-        const addedTokens = activity.totalTokens - prevTotal;
-        if (addedTokens > 0)
-            this.recordTokenSample(addedTokens, at);
+        const addedOutput = activity.outputTokens - prevOutput;
+        if (addedOutput > 0) {
+            this.recordTokenSample(addedOutput, at);
+            activity.lastOutputAt = at;
+        }
         this.syncProviderActivity(activity, at);
         activity.status = outcome.status;
         activity.endedAt = at;
@@ -707,8 +749,22 @@ class SubagentTelemetry {
     }
     abortActivity(id) {
         const activity = this.activities.get(id);
-        if (!activity)
-            return { ok: false };
+        if (!activity) {
+            let handled = false;
+            for (const handler of this.extraAbortHandlers) {
+                try {
+                    if (handler(id) === true)
+                        handled = true;
+                }
+                catch {
+                    /* abort handlers must not break the control path */
+                }
+            }
+            if (!handled)
+                return { ok: false };
+            this.notify();
+            return { ok: true, status: 'aborted' };
+        }
         const at = this.now();
         activity.status = 'aborted';
         activity.endedAt = at;
@@ -717,8 +773,20 @@ class SubagentTelemetry {
         let aborted = true;
         try {
             const result = this.onAbort?.(id);
-            if (result === false)
+            if (result === false) {
                 aborted = false;
+                for (const handler of this.extraAbortHandlers) {
+                    try {
+                        if (handler(id) === true) {
+                            aborted = true;
+                            break;
+                        }
+                    }
+                    catch {
+                        /* ignore extra abort handler errors */
+                    }
+                }
+            }
         }
         catch {
             aborted = false;
@@ -767,7 +835,7 @@ class SubagentTelemetry {
         active.length = 0;
         completed.length = 0;
         for (const activity of this.activities.values()) {
-            if (activity.status === 'completed' || activity.status === 'failed' || activity.status === 'aborted') {
+            if (activity.status === 'completed' || activity.status === 'failed' || activity.status === 'aborted' || activity.status === 'recovered') {
                 completed.push(activity);
             }
             else {
@@ -811,6 +879,50 @@ class SubagentTelemetry {
         const activeSubagents = new Array(sorted.length);
         for (let i = 0; i < sorted.length; i += 1)
             activeSubagents[i] = cloneActivity(sorted[i]);
+        // Plan A Step 5 — surface bounded orchestrator summaries through both the
+        // HTTP snapshot and hub.getPublicSnapshot() (which copies activeSubagents).
+        let orchestratorSummary;
+        if (this.orchestratorSummaryProvider) {
+            try {
+                const summary = this.orchestratorSummaryProvider();
+                if (summary && Array.isArray(summary.runs) && summary.runs.length > 0) {
+                    orchestratorSummary = summary;
+                    const existingIds = new Set(activeSubagents.map((activity) => activity.id));
+                    for (const run of summary.runs) {
+                        if (existingIds.has(run.runId))
+                            continue;
+                        const syntheticStatus = run.done
+                            ? run.status === 'ABORTED'
+                                ? 'aborted'
+                                : run.status === 'ALL_DONE'
+                                    ? 'completed'
+                                    : 'failed'
+                            : 'running';
+                        const synthetic = {
+                            id: run.runId,
+                            source: 'orchestrator',
+                            providerId: 'orchestrator',
+                            modelId: 'dag',
+                            status: syntheticStatus,
+                            startedAt: run.createdAt,
+                            lastActivityAt: run.updatedAt,
+                            ...(run.done ? { endedAt: run.updatedAt } : {}),
+                            inputTokens: 0,
+                            outputTokens: 0,
+                            cacheHitTokens: 0,
+                            cacheMissTokens: 0,
+                            totalTokens: 0,
+                            retryCount: run.stats.workerSwitches + run.stats.workerFaults,
+                            orchestrator: run,
+                        };
+                        activeSubagents.push(synthetic);
+                    }
+                }
+            }
+            catch {
+                /* summary provider must not break telemetry snapshots */
+            }
+        }
         let errorAgentCount = 0;
         for (let i = 0; i < active.length; i += 1) {
             const anomaly = active[i].anomaly;
@@ -821,20 +933,28 @@ class SubagentTelemetry {
             errorAgentCount += 1;
         }
         let liveSpeed = 0;
+        let hasFreshRunning = false;
         for (let i = 0; i < active.length; i += 1) {
-            const speed = active[i].tokensPerSec;
+            const activity = active[i];
+            if (activity.status !== 'running')
+                continue;
+            if (!(at - activity.lastOutputAt <= LIVE_SPEED_FRESH_MS))
+                continue;
+            hasFreshRunning = true;
+            const speed = activity.tokensPerSec;
             if (typeof speed === 'number' && Number.isFinite(speed) && speed > 0)
                 liveSpeed += speed;
         }
         const speedCutoff = at - TOKEN_SPEED_WINDOW_MS;
         this.tokenSpeedSamples.prune(speedCutoff);
-        let tokensPerSec = liveSpeed;
-        if (tokensPerSec <= 0 && this.tokenSpeedSamples.count > 0) {
+        let tokensPerSec = hasFreshRunning ? liveSpeed : 0;
+        if (tokensPerSec <= 0 && hasFreshRunning && this.tokenSpeedSamples.count > 0) {
             tokensPerSec = this.tokenSpeedSamples.sumValues() / (TOKEN_SPEED_WINDOW_MS / 1000);
         }
         for (const acc of this.providerAccumulators.values()) {
             acc.activeCount = 0;
             acc.liveSpeed = 0;
+            acc.hasFreshRunning = false;
         }
         for (let i = 0; i < active.length; i += 1) {
             const activity = active[i];
@@ -844,15 +964,20 @@ class SubagentTelemetry {
             if (!acc)
                 continue;
             acc.activeCount += 1;
+            if (activity.status !== 'running')
+                continue;
+            if (!(at - activity.lastOutputAt <= LIVE_SPEED_FRESH_MS))
+                continue;
+            acc.hasFreshRunning = true;
             const speed = activity.tokensPerSec;
             if (typeof speed === 'number' && Number.isFinite(speed) && speed > 0)
                 acc.liveSpeed += speed;
         }
         const providerStats = {};
         for (const [providerId, acc] of this.providerAccumulators) {
-            let providerSpeed = acc.liveSpeed;
+            let providerSpeed = acc.hasFreshRunning ? acc.liveSpeed : 0;
             acc.speedSamples.prune(speedCutoff);
-            if (providerSpeed <= 0 && acc.speedSamples.count > 0) {
+            if (providerSpeed <= 0 && acc.hasFreshRunning && acc.speedSamples.count > 0) {
                 providerSpeed = acc.speedSamples.sumValues() / (TOKEN_SPEED_WINDOW_MS / 1000);
             }
             const stat = {
@@ -872,7 +997,20 @@ class SubagentTelemetry {
             tokensPerSec,
             providerStats,
             ...(this.lastSessionTopBurn ? { lastSessionTopBurn: { ...this.lastSessionTopBurn } } : {}),
+            ...(this.hasOrchestratorStats ? { orchestrator: { ...this.orchestratorStats } } : {}),
+            ...(orchestratorSummary ? { orchestratorSummary } : {}),
         };
+    }
+    /** REQ-006 — record the bounded per-run orchestrator telemetry counters. */
+    recordOrchestratorRun(stats = {}) {
+        this.hasOrchestratorStats = true;
+        this.orchestratorStats.runs += 1;
+        for (const key of ['mainWakeups', 'rpcRounds', 'bytesReturnedToMain', 'savedTokensEst']) {
+            const value = stats[key];
+            if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+                this.orchestratorStats[key] += value;
+            }
+        }
     }
 }
 exports.SubagentTelemetry = SubagentTelemetry;

@@ -25,6 +25,7 @@ import {
   isWorkbuddyAuthLoggedIn,
   reconcileWorkbuddyAuthForProfile,
 } from '../hub/workbuddyProfiles';
+import { parseProviderId } from '../hub/providers/types';
 import { TaskManager } from '../hub/taskManager';
 import {
   CliSubagentError,
@@ -645,6 +646,10 @@ function loadCustomIpc(options: {
       isWorkbuddyAuthLoggedIn,
       reconcileWorkbuddyAuthForProfile,
     },
+    './hub/providers/types': { parseProviderId },
+    './hub/providerDelete': { deleteProviderForHub: vi.fn() },
+    './hub/providerDiscovery': { discoverProviderModelsForHub: vi.fn() },
+    './hub/providerPricing': { refreshProviderPricingForHub: vi.fn() },
     './modelManagement': { createModelManager: () => ({ store: { list: () => [] }, get: () => [] }) },
     './modelActions': { createModelActions: () => ({}) },
     './hub/iconResolver': {

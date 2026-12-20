@@ -452,8 +452,18 @@ describe('providerCards / taskDrawer', () => {
     expect(HUD_BASE_CSS).not.toContain('agy-hub-orbit');
     expect(HUD_BASE_CSS).not.toContain('filter:blur(7px)');
     expect(HUD_BASE_CSS).not.toContain('filter:blur(');
-    expect(HUD_BASE_CSS).toContain('animation:orb-spin-cw 4s linear infinite');
-    expect(HUD_BASE_CSS).toContain('animation:orb-spin-ccw 4s linear infinite');
+    expect(HUD_BASE_CSS).toContain(
+      '.orb-rainbow-ring{position:absolute;inset:0;border-radius:50%;padding:1.5px;pointer-events:none;z-index:1;overflow:hidden;-webkit-mask:linear-gradient(#000 0 0) content-box',
+    );
+    expect(HUD_BASE_CSS).toContain(
+      '.orb-rainbow-ring::before{content:"";position:absolute;left:50%;top:50%;width:600px;height:600px;background:conic-gradient(from 0deg, #4285F4, #EA4335, #FBBC05, #34A853, #4285F4)',
+    );
+    expect(HUD_BASE_CSS).toContain(
+      '.agy-hub-keystone[data-running="true"]:not([data-anomaly]) .orb-rainbow-ring::before{animation:ag-cap-rainbow-spin 3s linear infinite;}',
+    );
+    expect(HUD_BASE_CSS).toContain(
+      '.agy-hub-keystone .orb-glow-bloom,.agy-hub-keystone .orb-glow-spotlight,.agy-hub-keystone .orb-glow-rainbow{display:none !important;',
+    );
     expect(HUD_BASE_CSS).toContain('scale(1.06) rotate(45deg)');
     expect(HUD_BASE_CSS).toContain('260ms cubic-bezier(0.22, 1, 0.36, 1)');
     expect(HUD_BASE_CSS).toContain('[data-anomaly="high"] .agy-hub-keystone-shape');

@@ -44,6 +44,65 @@ export interface SubagentCheckpoint {
   savedAt: number;
 }
 
+export interface OrchestratorWorkerControl {
+  workerId: string;
+  providerId: string;
+  accountKey: string;
+  tier: string;
+  state: string;
+  maxConcurrency: number;
+  inFlight: number;
+  cooldownUntilMs?: number;
+  lastErrorCode?: string;
+  routable: boolean;
+}
+
+export interface OrchestratorTaskCounts {
+  total: number;
+  pending: number;
+  ready: number;
+  running: number;
+  done: number;
+  failed: number;
+  skipped: number;
+  canceled: number;
+  escalated: number;
+}
+
+export interface OrchestratorRunStatsSummary {
+  total: number;
+  done: number;
+  escalated: number;
+  skipped: number;
+  workerSwitches: number;
+  logicFailures: number;
+  reviewRejects: number;
+  workerFaults: number;
+  mainWakeups: number;
+  rpcRounds: number;
+  bytesReturnedToMain: number;
+  savedTokensEst: number;
+}
+
+export interface OrchestratorRunSummary {
+  runId: string;
+  status: string;
+  done: boolean;
+  createdAt: number;
+  updatedAt: number;
+  stats: OrchestratorRunStatsSummary;
+  tasks: OrchestratorTaskCounts;
+  workers: OrchestratorWorkerControl[];
+}
+
+/** Bounded HUD-safe projection: no prompts, logs, or absolute paths. */
+export interface OrchestratorSummary {
+  generatedAt: number;
+  totalRuns: number;
+  activeRuns: number;
+  runs: OrchestratorRunSummary[];
+}
+
 export interface SubagentActivity {
   id: string;
   source: 'native_subagent' | 'hub_mcp' | 'orchestrator';
@@ -63,6 +122,8 @@ export interface SubagentActivity {
   retryCount: number;
   anomaly?: SubagentAnomaly;
   checkpoint?: SubagentCheckpoint;
+  /** Plan A Step 5 — synthetic orchestrator run projection (telemetry bridge). */
+  orchestrator?: OrchestratorRunSummary;
 }
 
 export type AnalyticsRange = 'hour' | 'week' | 'month' | 'year';
@@ -157,6 +218,13 @@ export interface ProviderModelSpec {
   is_free?: boolean;
   price_per_1m_in?: number;
   price_per_1m_out?: number;
+  price_per_1m_cache_read?: number;
+  price_currency?: 'USD' | 'CNY' | string;
+  price_raw_in?: number;
+  price_raw_out?: number;
+  price_source?: 'manual' | 'provider_api' | 'models_dev' | 'official_web' | 'official_html' | 'builtin' | string;
+  price_source_url?: string;
+  price_updated_at?: string;
 }
 
 export interface VisibleProviderSummary {
@@ -174,6 +242,9 @@ export interface VisibleProviderSummary {
   workbuddySource?: 'cn' | 'intl';
   resetTimezone?: string;
   profileDirName?: string;
+  source?: 'builtin' | 'custom_config' | 'custom_models';
+  deletable?: boolean;
+  userAdded?: boolean;
 }
 
 export type WorkbuddyFreeQuotaSource = 'local_cache' | 'cli' | 'reconcile' | 'unavailable';
@@ -239,6 +310,14 @@ export function isWorkbuddyProviderId(value: unknown): boolean {
     raw === 'workbuddy-cn' ||
     raw === 'workbuddy-intl'
   );
+}
+
+/** REQ-018 part A — built-in check-in provider ids (Trae / Qoder, CN + Global). */
+export const CHECKIN_PROVIDER_IDS = ['trae-cn', 'trae-global', 'qoder-cn', 'qoder-global'] as const;
+
+export function isProviderCheckinId(value: unknown): boolean {
+  if (typeof value !== 'string') return false;
+  return (CHECKIN_PROVIDER_IDS as readonly string[]).includes(value.trim().toLowerCase());
 }
 
 export function sourceIdForHudWorkbuddy(value: unknown): WorkbuddySourceId {
@@ -730,6 +809,133 @@ export interface WorkbuddySourceState {
   resetTimezone?: string;
 }
 
+export type CapsuleMetricId = 'auto' | 'rate' | 'quota' | 'today_tokens' | 'today_cost' | 'checkin';
+
+/** REQ-022 — main-agent architecture control plane (HUD mirror). */
+export type AgentArchitectureMode = 'solo' | 'demiurge' | 'orchestrator' | 'boss' | 'custom';
+export type NonSoloArchitectureMode = Exclude<AgentArchitectureMode, 'solo'>;
+export const AGENT_ARCHITECTURE_MODES: readonly AgentArchitectureMode[] = [
+  'solo',
+  'demiurge',
+  'orchestrator',
+  'boss',
+  'custom',
+];
+export const DEFAULT_ARCHITECTURE_MODE: AgentArchitectureMode = 'demiurge';
+
+export interface CustomArchitectureRule {
+  version: 1;
+  allowSubagents: boolean;
+  allowDagOrchestrator: boolean;
+  blindMainAgent: boolean;
+  maxSubagentTurns?: number;
+  allowedTiers?: string[];
+  customPromptSnippet?: string;
+}
+
+export interface ArchitectureState {
+  mode: AgentArchitectureMode;
+  previousNonSoloMode?: NonSoloArchitectureMode;
+  customRule?: CustomArchitectureRule;
+}
+
+export type PeerReviewerStrategy = 'different_provider' | 'higher_tier' | 'any_other_worker';
+export type PeerReviewOnExhausted = 'escalate' | 'accept_with_warn' | 'fail';
+
+export interface PeerReviewPolicy {
+  enabled: boolean;
+  maxRounds: 1 | 2;
+  reviewerStrategy: PeerReviewerStrategy;
+  maxReviewCostUsd: number;
+  stopOnPassOrNoDiff: boolean;
+  onExhausted: PeerReviewOnExhausted;
+}
+
+export function isAgentArchitectureMode(value: unknown): value is AgentArchitectureMode {
+  return typeof value === 'string' && (AGENT_ARCHITECTURE_MODES as readonly string[]).includes(value);
+}
+
+export function normalizeHudArchitectureMode(value: unknown): AgentArchitectureMode {
+  return isAgentArchitectureMode(value) ? value : DEFAULT_ARCHITECTURE_MODE;
+}
+
+export function createDefaultHudCustomRule(): CustomArchitectureRule {
+  return { version: 1, allowSubagents: true, allowDagOrchestrator: true, blindMainAgent: false };
+}
+
+export function normalizeHudCustomRule(
+  raw: unknown,
+  base: CustomArchitectureRule = createDefaultHudCustomRule(),
+): CustomArchitectureRule {
+  const obj = raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
+  const out: CustomArchitectureRule = {
+    version: 1,
+    allowSubagents: typeof obj.allowSubagents === 'boolean' ? obj.allowSubagents : base.allowSubagents,
+    allowDagOrchestrator:
+      typeof obj.allowDagOrchestrator === 'boolean' ? obj.allowDagOrchestrator : base.allowDagOrchestrator,
+    blindMainAgent: typeof obj.blindMainAgent === 'boolean' ? obj.blindMainAgent : base.blindMainAgent,
+  };
+  if (typeof obj.maxSubagentTurns === 'number' && Number.isFinite(obj.maxSubagentTurns)) {
+    out.maxSubagentTurns = Math.min(100, Math.max(1, Math.round(obj.maxSubagentTurns)));
+  } else if (base.maxSubagentTurns !== undefined) {
+    out.maxSubagentTurns = base.maxSubagentTurns;
+  }
+  if (Array.isArray(obj.allowedTiers)) {
+    const tiers = Array.from(
+      new Set(obj.allowedTiers.filter((entry): entry is string => typeof entry === 'string').map((entry) => entry.trim()).filter(Boolean)),
+    ).slice(0, 16);
+    if (tiers.length > 0) out.allowedTiers = tiers;
+  } else if (base.allowedTiers && base.allowedTiers.length > 0) {
+    out.allowedTiers = [...base.allowedTiers];
+  }
+  if (typeof obj.customPromptSnippet === 'string') {
+    const snippet = obj.customPromptSnippet.trim().slice(0, 2000);
+    if (snippet) out.customPromptSnippet = snippet;
+  } else if (typeof base.customPromptSnippet === 'string' && base.customPromptSnippet) {
+    out.customPromptSnippet = base.customPromptSnippet;
+  }
+  return out;
+}
+
+export function createDefaultHudPeerReviewPolicy(): PeerReviewPolicy {
+  return {
+    enabled: false,
+    maxRounds: 1,
+    reviewerStrategy: 'different_provider',
+    maxReviewCostUsd: 0.1,
+    stopOnPassOrNoDiff: true,
+    onExhausted: 'escalate',
+  };
+}
+
+export function normalizeHudPeerReviewPolicy(raw: unknown): PeerReviewPolicy {
+  const base = createDefaultHudPeerReviewPolicy();
+  const obj = raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
+  const rawRounds = typeof obj.maxRounds === 'number' && Number.isFinite(obj.maxRounds) ? obj.maxRounds : base.maxRounds;
+  const maxRounds: 1 | 2 = Math.min(2, Math.max(1, Math.round(rawRounds))) === 2 ? 2 : 1;
+  const rawCost =
+    typeof obj.maxReviewCostUsd === 'number' && Number.isFinite(obj.maxReviewCostUsd)
+      ? obj.maxReviewCostUsd
+      : base.maxReviewCostUsd;
+  return {
+    enabled: typeof obj.enabled === 'boolean' ? obj.enabled : base.enabled,
+    maxRounds,
+    reviewerStrategy:
+      obj.reviewerStrategy === 'different_provider' ||
+      obj.reviewerStrategy === 'higher_tier' ||
+      obj.reviewerStrategy === 'any_other_worker'
+        ? obj.reviewerStrategy
+        : base.reviewerStrategy,
+    maxReviewCostUsd: Math.max(0, Math.min(1000, rawCost)),
+    stopOnPassOrNoDiff:
+      typeof obj.stopOnPassOrNoDiff === 'boolean' ? obj.stopOnPassOrNoDiff : base.stopOnPassOrNoDiff,
+    onExhausted:
+      obj.onExhausted === 'escalate' || obj.onExhausted === 'accept_with_warn' || obj.onExhausted === 'fail'
+        ? obj.onExhausted
+        : base.onExhausted,
+  };
+}
+
 export interface HubState {
   version: 1;
   updatedAt: string;
@@ -752,11 +958,15 @@ export interface HubState {
   cooldowns: Record<string, CooldownEntry>;
   quotas: Record<string, ProviderQuotaSnapshot>;
   tasks: TaskSnapshot[];
-  ui: { pinnedSlots: string[] };
+  ui: { pinnedSlots: string[]; capsuleMetric?: CapsuleMetricId };
   subagentOverrides?: Record<string, SubagentOverridePolicy>;
   subagentDefaults?: Record<string, SubagentDefaultPolicy>;
   disabledProviders?: string[];
   providerPriority?: ProviderPriorityConfig;
+  /** REQ-022 — main-agent architecture (optional for legacy persisted state). */
+  architecture?: ArchitectureState;
+  /** REQ-023 — bounded peer-review policy (optional for legacy persisted state). */
+  peerReview?: PeerReviewPolicy;
 }
 
 export type CapsuleVisualPhase =
@@ -843,6 +1053,60 @@ export interface WorkbuddySourcePublicSnapshot {
   auth?: WorkbuddyAuthInfo;
 }
 
+export interface WorkbuddyCheckinStatePublic {
+  sourceId: string;
+  lastBizDate: string | null;
+  status: string;
+  lastAttemptAt: number | null;
+  nextRetryAt: number | null;
+  retryCountToday: number;
+  lastErrorCode: string | null;
+  running?: boolean;
+}
+
+export interface ProviderCheckinQuotaPublic {
+  remaining: number;
+  total: number;
+  used?: number;
+  planName?: string;
+  updatedAt?: number;
+}
+
+export interface ProviderCheckinCapabilitiesPublic {
+  supportsQuota: boolean;
+  supportsCheckin: boolean;
+  routable: boolean;
+  engineKind?: 'cli' | 'none';
+}
+
+export interface ProviderCheckinStatePublic {
+  providerId: string;
+  accountKey: string;
+  provider: string;
+  region: string;
+  label: string;
+  loggedIn: boolean;
+  routable: boolean;
+  capabilities: ProviderCheckinCapabilitiesPublic;
+  lastBizDate: string | null;
+  status: string;
+  lastAttemptAt: number | null;
+  nextRetryAt: number | null;
+  retryCountToday: number;
+  lastErrorCode: string | null;
+  running: boolean;
+  quota: ProviderCheckinQuotaPublic | null;
+}
+
+/** Sanitized provider account slot (mirrors hub/types.ts; no credentials/paths). */
+export interface ProviderAccountPublic {
+  accountKey: string;
+  providerId: string;
+  accountId: string;
+  label: string;
+  active: boolean;
+}
+
 export interface HubPublicSnapshot {
   version: 1;
   state: HubState;
@@ -868,6 +1132,69 @@ export interface HubPublicSnapshot {
   /** Legacy active-source mirrors for back-compat. */
   workbuddyQuad?: unknown;
   workbuddyModels?: unknown;
+  /** Check-in scheduler status (sanitized metadata only, never tokens). */
+  workbuddyCheckinStates?: Record<string, WorkbuddyCheckinStatePublic>;
+  /** Trae/Qoder provider quota + check-in status (sanitized metadata only, never tokens). */
+  providerCheckins?: Record<string, ProviderCheckinStatePublic>;
+  /** Provider account slots grouped by providerId (sanitized metadata only). */
+  providerAccounts?: Record<string, ProviderAccountPublic[]>;
+  /** Plan A Step 5 — bounded read-only Orchestrator summary. */
+  orchestratorSummary?: OrchestratorSummary;
+}
+
+export function isOrchestratorRunSummary(value: unknown): value is OrchestratorRunSummary {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const run = value as Partial<OrchestratorRunSummary>;
+  return (
+    typeof run.runId === 'string' &&
+    run.runId.length > 0 &&
+    typeof run.status === 'string' &&
+    typeof run.done === 'boolean' &&
+    typeof run.createdAt === 'number' &&
+    typeof run.updatedAt === 'number' &&
+    Boolean(run.stats) &&
+    typeof run.stats === 'object' &&
+    Boolean(run.tasks) &&
+    typeof run.tasks === 'object' &&
+    Array.isArray(run.workers)
+  );
+}
+
+export function resolveOrchestratorSummary(
+  snapshot: HubPublicSnapshot | null | undefined,
+): OrchestratorSummary | undefined {
+  if (!snapshot) return undefined;
+  if (snapshot.orchestratorSummary && Array.isArray(snapshot.orchestratorSummary.runs)) {
+    return snapshot.orchestratorSummary;
+  }
+  const derived = new Map<string, OrchestratorRunSummary>();
+  for (const activity of snapshot.activeSubagents || []) {
+    if (activity.source !== 'orchestrator') continue;
+    const run = activity.orchestrator;
+    if (!isOrchestratorRunSummary(run)) continue;
+    derived.set(run.runId, run);
+  }
+  if (derived.size === 0) return undefined;
+  const runs = Array.from(derived.values()).sort((a, b) => {
+    if (a.done !== b.done) return a.done ? 1 : -1;
+    return b.updatedAt - a.updatedAt;
+  });
+  return {
+    generatedAt: runs.reduce((max, run) => Math.max(max, run.updatedAt), 0),
+    totalRuns: runs.length,
+    activeRuns: runs.filter((run) => !run.done).length,
+    runs,
+  };
+}
+
+export function withResolvedOrchestratorSummary(
+  snapshot: HubPublicSnapshot | null,
+): HubPublicSnapshot | null {
+  if (!snapshot) return null;
+  const resolved = resolveOrchestratorSummary(snapshot);
+  if (!resolved) return snapshot;
+  if (snapshot.orchestratorSummary === resolved) return snapshot;
+  return { ...snapshot, orchestratorSummary: resolved };
 }
 
 const HUD_LOW_BALANCE_CNY = 10;
@@ -1354,6 +1681,7 @@ export interface WorkbuddyModelsSnapshot {
   selectedModelId: string;
   lastSyncedAt?: string;
   syncSource: 'preset' | 'local_cache' | 'cli';
+  stale?: boolean;
   models: MergedWorkbuddyModel[];
   freeQuota?: WorkbuddyFreeQuota;
   freeQuotas?: Record<string, FreeModelDailyQuota>;
@@ -1433,6 +1761,7 @@ export const HUB_CHANNELS = {
   setWorkbuddy: 'hub:set-workbuddy',
   setProviderSetting: 'hub:set-provider-setting',
   setPinnedSlots: 'hub:set-pinned-slots',
+  setCapsuleMetric: 'hub:set-capsule-metric',
   refreshQuota: 'hub:refresh-quota',
   reloadConfig: 'hub:reload-config',
   abortTask: 'hub:abort-task',
@@ -1447,17 +1776,24 @@ export const HUB_CHANNELS = {
   installWorkbuddyCli: 'hub:install-workbuddy-cli',
   workbuddySnapshot: 'hub:workbuddy-snapshot',
   workbuddyAction: 'hub:workbuddy-action',
+  providerCheckinAction: 'hub:provider-checkin-action',
   updateProviderConfig: 'hub:update-provider-config',
   addProvider: 'hub:add-provider',
+  deleteProvider: 'hub:delete-provider',
+  discoverProviderModels: 'hub:discover-provider-models',
+  refreshProviderPricing: 'hub:refresh-provider-pricing',
 } as const;
 
 /** Every `hub:*` invoke action understood by the HUD. */
 export type HubIpcAction =
   | 'get-state'
   | 'set-routing'
+  | 'set-architecture'
+  | 'set-peer-review'
   | 'set-workbuddy'
   | 'set-provider-setting'
   | 'set-pinned-slots'
+  | 'set-capsule-metric'
   | 'refresh-quota'
   | 'reload-config'
   | 'abort-task'
@@ -1474,8 +1810,12 @@ export type HubIpcAction =
   | 'install-workbuddy-cli'
   | 'workbuddy-snapshot'
   | 'workbuddy-action'
+  | 'provider-checkin-action'
   | 'update-provider-config'
-  | 'add-provider';
+  | 'add-provider'
+  | 'delete-provider'
+  | 'discover-provider-models'
+  | 'refresh-provider-pricing';
 
 export function hubIpcChannel(name: HubIpcAction): string {
   return `hub:${name}`;

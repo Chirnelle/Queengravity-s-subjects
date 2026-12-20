@@ -36,6 +36,7 @@ import { createFloatingHub } from '../hud/floatingHub';
 import { HUD_CSS } from '../hud/styles';
 import type { HubPublicSnapshot } from '../hud/types';
 import { getWorkbuddyProfileAuthPath, isWorkbuddyAuthLoggedIn, reconcileWorkbuddyAuthForProfile } from '../hub/workbuddyProfiles';
+import { parseProviderId } from '../hub/providers/types';
 
 function makeFakeChild(pid = 5151) {
   return Object.assign(new EventEmitter(), {
@@ -549,6 +550,10 @@ describe('Contract UI v3.10 §2 — Real Silent CLI Login & Verified Success Det
         resolveCliBinary: () => sampleBin,
       },
       './hub/workbuddyProfiles': { isWorkbuddyAuthLoggedIn, reconcileWorkbuddyAuthForProfile },
+      './hub/providers/types': { parseProviderId },
+      './hub/providerDelete': { deleteProviderForHub: vi.fn() },
+      './hub/providerDiscovery': { discoverProviderModelsForHub: vi.fn() },
+      './hub/providerPricing': { refreshProviderPricingForHub: vi.fn() },
       './proxy/deepseekMonitor': {
         getDeepseekStats: () => ({ balance: null }),
         getReasoningEffort: () => ({}),

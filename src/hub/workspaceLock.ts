@@ -141,3 +141,202 @@ export class WorkspaceLock {
     return count;
   }
 }
+
+/**
+ * REQ-002 — fail-fast, per-WorkBuddy-profile lock. Distinct WorkBuddy
+ * editions/profiles/accounts may run concurrently; dispatch to the SAME
+ * profile must fail fast rather than queue. Node stdlib only.
+ */
+export interface WorkbuddyProfileLockHolder {
+  taskId: string;
+  acquiredAtMs: number;
+  retryAfterMs?: number;
+}
+
+export interface WorkbuddyProfileBusyResult {
+  ok: false;
+  busy: true;
+  holderTaskId: string;
+  acquiredAtMs: number;
+  retryAfterMs?: number;
+}
+
+export interface WorkbuddyProfileLease {
+  ok: true;
+  release: () => void;
+}
+
+export function workbuddyProfileLockKey(input: {
+  edition: string;
+  profileDir?: string;
+  accountKey?: string;
+}): string {
+  const accountKey = input.accountKey?.trim();
+  if (accountKey) return `workbuddy:${input.edition}:${accountKey}`;
+  const profileDir = input.profileDir?.trim();
+  if (profileDir) return `workbuddy:${input.edition}:${normalizeWorkspaceKey(profileDir)}`;
+  return `workbuddy:${input.edition}:default`;
+}
+
+interface ProfileWaiter {
+  taskId: string;
+  signal?: AbortSignal;
+  resolve: (lease: WorkbuddyProfileLease) => void;
+  reject: (error: Error) => void;
+  retryAfterMs?: number;
+  timer?: ReturnType<typeof setTimeout>;
+  onAbort?: () => void;
+}
+
+function profileLockError(code: 'WORKBUDDY_PROFILE_LOCK_TIMEOUT' | 'ABORTED', message: string): Error {
+  const error = new Error(message) as Error & { code?: string };
+  error.code = code;
+  return error;
+}
+
+export class WorkbuddyProfileLock {
+  private readonly holders = new Map<string, WorkbuddyProfileLockHolder>();
+  private readonly waiters = new Map<string, ProfileWaiter[]>();
+
+  tryAcquire(
+    key: string,
+    taskId: string,
+    opts?: { retryAfterMs?: number; nowMs?: number },
+  ): WorkbuddyProfileLease | WorkbuddyProfileBusyResult {
+    const existing = this.holders.get(key);
+    if (existing && existing.taskId !== taskId) {
+      return {
+        ok: false,
+        busy: true,
+        holderTaskId: existing.taskId,
+        acquiredAtMs: existing.acquiredAtMs,
+        ...(existing.retryAfterMs !== undefined ? { retryAfterMs: existing.retryAfterMs } : {}),
+      };
+    }
+    if (existing && existing.taskId === taskId) {
+      // Re-entrant acquire by the holder: safe lease that never disturbs the
+      // existing holder state (its release is a no-op).
+      return { ok: true, release: () => {} };
+    }
+    const holder: WorkbuddyProfileLockHolder = {
+      taskId,
+      acquiredAtMs: opts?.nowMs ?? Date.now(),
+      ...(opts?.retryAfterMs !== undefined ? { retryAfterMs: opts.retryAfterMs } : {}),
+    };
+    this.holders.set(key, holder);
+    let released = false;
+    return {
+      ok: true,
+      release: () => {
+        if (released) return;
+        released = true;
+        if (this.holders.get(key) === holder) {
+          this.holders.delete(key);
+          this.drain(key);
+        }
+      },
+    };
+  }
+
+  private detachWaiter(key: string, waiter: ProfileWaiter): void {
+    if (waiter.timer) {
+      clearTimeout(waiter.timer);
+      waiter.timer = undefined;
+    }
+    if (waiter.signal && waiter.onAbort) {
+      waiter.signal.removeEventListener('abort', waiter.onAbort);
+      waiter.onAbort = undefined;
+    }
+    const queue = this.waiters.get(key);
+    if (queue) {
+      const index = queue.indexOf(waiter);
+      if (index >= 0) queue.splice(index, 1);
+      if (queue.length === 0) this.waiters.delete(key);
+    }
+  }
+
+  private drain(key: string): void {
+    const queue = this.waiters.get(key);
+    const next = queue?.shift();
+    if (!next) {
+      this.waiters.delete(key);
+      return;
+    }
+    if (queue!.length === 0) this.waiters.delete(key);
+    this.detachWaiter(key, next);
+    const lease = this.tryAcquire(key, next.taskId, { retryAfterMs: next.retryAfterMs });
+    if (!lease.ok) {
+      this.drain(key);
+      return;
+    }
+    next.resolve(lease);
+  }
+
+  waitFor(
+    key: string,
+    taskId: string,
+    opts?: {
+      timeoutMs?: number;
+      signal?: AbortSignal;
+      retryAfterMs?: number;
+      nowMs?: number;
+    },
+  ): Promise<WorkbuddyProfileLease> {
+    if (opts?.signal?.aborted) {
+      return Promise.reject(profileLockError('ABORTED', 'WorkBuddy profile lock acquisition aborted'));
+    }
+    const immediate = this.tryAcquire(key, taskId, {
+      retryAfterMs: opts?.retryAfterMs,
+      nowMs: opts?.nowMs,
+    });
+    if (immediate.ok) return Promise.resolve(immediate);
+
+    return new Promise<WorkbuddyProfileLease>((resolve, reject) => {
+      const waiter: ProfileWaiter = {
+        taskId,
+        signal: opts?.signal,
+        resolve,
+        reject,
+        retryAfterMs: opts?.retryAfterMs,
+      };
+      let queue = this.waiters.get(key);
+      if (!queue) {
+        queue = [];
+        this.waiters.set(key, queue);
+      }
+      queue.push(waiter);
+
+      if (opts?.signal) {
+        waiter.onAbort = () => {
+          this.detachWaiter(key, waiter);
+          reject(profileLockError('ABORTED', 'WorkBuddy profile lock acquisition aborted'));
+        };
+        opts.signal.addEventListener('abort', waiter.onAbort, { once: true });
+      }
+      if (opts?.timeoutMs !== undefined) {
+        waiter.timer = setTimeout(() => {
+          this.detachWaiter(key, waiter);
+          reject(
+            profileLockError(
+              'WORKBUDDY_PROFILE_LOCK_TIMEOUT',
+              'WorkBuddy profile lock acquisition timed out',
+            ),
+          );
+        }, opts.timeoutMs);
+        waiter.timer.unref?.();
+      }
+    });
+  }
+
+  getHolder(key: string): WorkbuddyProfileLockHolder | undefined {
+    return this.holders.get(key);
+  }
+
+  isLocked(key: string): boolean {
+    return this.holders.has(key);
+  }
+
+  activeCount(): number {
+    return this.holders.size;
+  }
+}

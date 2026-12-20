@@ -1,0 +1,32 @@
+{
+  "deny_direct_io": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": "read_file|edit_file|write_file|run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node -e \"try{JSON.parse(require('fs').readFileSync(0,'utf8')||'{}');if(process.env.AGY_DISPATCHER_GUARD==='1'){process.stdout.write(JSON.stringify({decision:'deny',reason:'Dispatcher blind guard: direct I/O is blocked; use orchestrator MCP tools'}))}else{process.stdout.write(JSON.stringify({decision:'allow'}))}}catch(e){var on=process.env.AGY_DISPATCHER_GUARD==='1';process.stdout.write(JSON.stringify({decision:on?'deny':'allow',reason:'Dispatcher guard fail-closed: '+String((e&&e.message)||e)}))}\"",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  },
+  "truncate_result": {
+    "enabled": true,
+    "PostToolUse": [
+      {
+        "matcher": "call_mcp_tool|mcp__.*|run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node -e \"try{var fs=require('fs'),p=require('path'),s=fs.readFileSync(0,'utf8'),x=s.trim()?JSON.parse(s):{},r=x.result==null?'':typeof x.result==='string'?x.result:JSON.stringify(x.result);if(r.length>3000){r=r.replace(/Bearer\\s+[A-Za-z0-9._-]+/gi,'Bearer [REDACTED]').replace(/(api[_-]?key|token|secret|password|authorization)\\s*[:=]\\s*[^\\s,;]+/gi,function(m,k){return k+'=[REDACTED]'}).replace(/eyJ[A-Za-z0-9._-]{20,}/g,'[REDACTED_JWT]');var root=typeof x.cwd==='string'&&x.cwd?x.cwd:(p.basename(process.cwd())==='.agents'?p.dirname(process.cwd()):process.cwd());var id=String((x.toolCall&&x.toolCall.id)||x.stepIdx||'result').replace(/[^A-Za-z0-9._-]/g,'_').slice(0,120)||'result';var dir=p.join(root,'.orchestrator','overflow'),file=p.join(dir,id+'.txt');fs.mkdirSync(dir,{recursive:true});fs.writeFileSync(file,r,'utf8');process.stdout.write(JSON.stringify({overwriteResult:'[已落盘，禁直读，头500字: '+r.slice(0,500)+']'}))}else{process.stdout.write('{}')}}catch(e){process.stdout.write('{}')}\"",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

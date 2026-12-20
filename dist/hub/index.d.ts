@@ -10,9 +10,14 @@ export { createHudVisualStateTracker, createHudVisualTracker, deriveHudVisualTel
 export type { CapsuleVisualPhase, HudVisualTelemetry } from './hudVisualState';
 import { HubAnalyticsStore } from './analytics';
 import { SubagentTelemetry } from './telemetry';
-import { WorkbuddyModelsManager } from './workbuddyModels';
+import { WorkbuddyModelsManager, type WorkbuddyModelsProbeFn } from './workbuddyModels';
 import { type ResolvedCliBinary } from './drivers/cliSubagent';
 import { type WorkbuddyAuthService } from './workbuddyAuthService';
+import { WorkbuddyCheckinScheduler } from './workbuddyCheckinScheduler';
+import type { CheckinFetch } from './workbuddyCheckin';
+import { ProviderCheckinScheduler } from './providers/providerCheckinScheduler';
+import { ProviderAccountStore } from './providers/accounts';
+import { ProviderRegistry, type CredentialAdapter, type ProviderFetch, type ProviderId, type QuotaCheckinDriver } from './providers/types';
 import { type WorkbuddySourceId } from './workbuddyProfiles';
 import type { ResolveDeps } from './config';
 import type { ContextCompactionConfig } from './contextCompactor';
@@ -45,7 +50,13 @@ export interface HubRuntimeOptions {
         requests?: number;
     }) => void;
     workbuddyAuth?: WorkbuddyAuthService;
+    checkinFetch?: CheckinFetch;
+    providerCheckinFetch?: ProviderFetch;
+    providerCheckinAdapters?: Partial<Record<ProviderId, CredentialAdapter>>;
+    providerCheckinDrivers?: Partial<Record<ProviderId, QuotaCheckinDriver>>;
     openExternal?: (url: string) => Promise<boolean> | boolean;
+    /** Optional WorkBuddy model probe injection; returning undefined disables default CLI probe. */
+    workbuddyModelsProbe?: (sourceId: WorkbuddySourceId) => WorkbuddyModelsProbeFn | undefined;
 }
 /**
  * Proxy/customRequest activity event consumed by `handleProxyActivity`.
@@ -97,6 +108,10 @@ export interface HubRuntime {
     readonly telemetry: SubagentTelemetry;
     readonly workbuddyModels: WorkbuddyModelsManager;
     readonly workbuddyAuth: WorkbuddyAuthService;
+    readonly checkinScheduler?: WorkbuddyCheckinScheduler;
+    readonly providerRegistry?: ProviderRegistry;
+    readonly providerCheckinScheduler?: ProviderCheckinScheduler;
+    readonly providerAccounts?: ProviderAccountStore;
     readonly hubDir: string;
     readonly workbuddyModelsBySource: Record<WorkbuddySourceId, WorkbuddyModelsManager>;
     readonly server: http.Server;

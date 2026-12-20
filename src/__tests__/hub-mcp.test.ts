@@ -425,6 +425,55 @@ describe('hub MCP gateway protocol', () => {
     await new Promise((resolve) => setTimeout(resolve, 300));
     expect(f.requests.some((request: any) => request.url === '/_hub/events')).toBe(true);
   });
+
+  it('exposes an optional packet property and anyOf prompt/packet on both entry tools', () => {
+    const tools = buildHubTools(null);
+    for (const tool of tools.slice(0, 2)) {
+      expect(tool.inputSchema.properties.packet).toEqual({
+        type: 'object',
+        description: expect.stringContaining('REQ-015 Contract v1 TaskPacket'),
+      });
+      expect(tool.inputSchema.anyOf).toEqual([{ required: ['prompt'] }, { required: ['packet'] }]);
+      expect(tool.inputSchema.required).toBeUndefined();
+      expect(tool.inputSchema.additionalProperties).toBe(false);
+    }
+    expect(tools[2].inputSchema.properties.packet).toBeUndefined();
+  });
+
+  it('forwards a packet-only call to /_hub/delegate without a prompt', async () => {
+    const f = await fixture();
+    const { client } = await connect(f.dataDirectory);
+    const packet = { reqId: 'req-015', tool: 'delegate_heavy_subagent', writeDomain: '/tmp/wd', objective: 'do work' };
+    const result: any = await client.callTool({ name: 'delegate_heavy_subagent', arguments: { packet } });
+    expect(result.isError).toBeUndefined();
+    const call = f.requests.find((request: any) => request.url === '/_hub/delegate');
+    expect(call?.body).toEqual({ packet });
+  });
+
+  it('rejects a non-object packet before contacting the hub', async () => {
+    const f = await fixture();
+    const { client } = await connect(f.dataDirectory);
+    const result: any = await client.callTool({ name: 'delegate_heavy_subagent', arguments: { packet: 'not-an-object' } });
+    expect(result.isError).toBe(true);
+    expect(f.requests.filter((request: any) => request.url === '/_hub/delegate')).toEqual([]);
+  });
+
+  it('appends SubagentReport and Hub Contract blocks when the response carries them', async () => {
+    const f = await fixture();
+    const report = { packetId: 'p-1', taskId: 'task-1', sessionId: 'sess-1', tokens: 12, contractVersion: 'v1' };
+    const contract = { accepted: true, version: 'v1' };
+    f.result = {
+      ok: true, taskId: 'task-1', text: 'Subagent answer.', metaLine: 'meta', provider: 'deepseek', model: 'm',
+      tokens: {}, sessionId: 'sess-1', report, contract,
+    };
+    const { client } = await connect(f.dataDirectory);
+    const result: any = await client.callTool({ name: 'delegate_heavy_subagent', arguments: { prompt: 'x' } });
+    expect(result.isError).toBeUndefined();
+    const text = result.content[0].text;
+    expect(text).toContain(`[SubagentReport] ${JSON.stringify(report)}`);
+    expect(text).toContain(`[Hub Contract] ${JSON.stringify(contract)}`);
+    expect(text.trimEnd().endsWith('[Hub Routing: Agent Auto (free_first) -> deepseek/m]')).toBe(true);
+  });
 });
 
 describe('hub MCP installer', () => {

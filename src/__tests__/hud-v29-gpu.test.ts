@@ -398,10 +398,10 @@ describe('HUD v29 GPU budget CSS', () => {
     expect(styleOf(runningCap.rainbow, { pseudo: 'before' })['will-change']).toBe('transform');
 
     const runningKeystone = keystoneFixture({ 'data-running': 'true' });
-    expect(styleOf(orbLayer(runningKeystone, 'orb-glow-bloom'))['will-change']).toBe('opacity');
-    expect(styleOf(orbLayer(runningKeystone, 'orb-glow-spotlight'))['will-change']).toBe('transform');
-    expect(styleOf(orbLayer(runningKeystone, 'orb-glow-rainbow'))['will-change']).toBe('transform');
-    expect(styleOf(orbLayer(runningKeystone, 'orb-rainbow-ring'))['will-change']).toBe('transform');
+    expect(styleOf(orbLayer(runningKeystone, 'orb-glow-bloom'))['will-change']).toBe('auto');
+    expect(styleOf(orbLayer(runningKeystone, 'orb-glow-spotlight'))['will-change']).toBe('auto');
+    expect(styleOf(orbLayer(runningKeystone, 'orb-glow-rainbow'))['will-change']).toBe('auto');
+    expect(styleOf(orbLayer(runningKeystone, 'orb-rainbow-ring'))['will-change']).toBe('auto');
     expect(styleOf(orbLayer(runningKeystone, 'orb-anomaly-ring'))['will-change']).toBe('auto');
     expect(styleOf(orbLayer(runningKeystone, 'orb-anomaly-orbit-glow'))['will-change']).toBe('auto');
 
@@ -455,18 +455,22 @@ describe('HUD v29 GPU budget CSS', () => {
 
     const runningKeystone = keystoneFixture({ 'data-running': 'true' });
     const bloom = styleOf(orbLayer(runningKeystone, 'orb-glow-bloom'));
-    expect(bloom['display']).toBe('block');
+    expect(bloom['display']).toBe('none');
     expect(bloom['filter']).toBe('none');
-    expect(bloom['opacity']).toBe('0.92');
+    expect(bloom['opacity']).toBe('0');
     const spotlight = styleOf(orbLayer(runningKeystone, 'orb-glow-spotlight'));
-    expect(spotlight['display']).toBe('block');
-    expect(spotlight['animation']).toContain('orb-spin-cw 2s linear infinite');
+    expect(spotlight['display']).toBe('none');
+    expect(spotlight['animation']).toBe('none');
     const glowRainbow = styleOf(orbLayer(runningKeystone, 'orb-glow-rainbow'));
-    expect(glowRainbow['display']).toBe('block');
-    expect(glowRainbow['animation']).toContain('orb-spin-ccw 4s linear infinite');
+    expect(glowRainbow['display']).toBe('none');
+    expect(glowRainbow['animation']).toBe('none');
     const ring = styleOf(orbLayer(runningKeystone, 'orb-rainbow-ring'));
     expect(ring['display']).toBe('block');
-    expect(ring['animation']).toContain('orb-spin-cw 4s linear infinite');
+    expect(ring['animation']).toBe('none');
+    expect(ring['padding']).toBe('1.5px');
+    const ringBefore = styleOf(orbLayer(runningKeystone, 'orb-rainbow-ring'), { pseudo: 'before' });
+    expect(ringBefore['animation']).toContain('ag-cap-rainbow-spin 3s linear infinite');
+    expect(ringBefore['will-change']).toBe('transform');
     expect(styleOf(orbLayer(runningKeystone, 'orb-anomaly-ring'))['display']).toBe('none');
     expect(styleOf(orbLayer(runningKeystone, 'orb-anomaly-orbit-glow'))['display']).toBe('none');
 

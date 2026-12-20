@@ -7,7 +7,7 @@ import type { HubStateStore } from './stateStore';
 import { type HubAnalyticsStore } from './analytics';
 import type { SubagentTelemetry } from './telemetry';
 import type { ThinkingLevel } from './types';
-import { WorkspaceLock } from './workspaceLock';
+import { WorkspaceLock, WorkbuddyProfileLock } from './workspaceLock';
 import { type ContextCompactionConfig, type ContextMessage, type SemanticSummarizer } from './contextCompactor';
 export interface DeepseekUsageEvent {
     model: string;
@@ -24,6 +24,7 @@ export interface TaskManagerOptions {
     workbuddyModelsBySource?: Partial<Record<WorkbuddySourceId, WorkbuddyModelsManager>>;
     hubDir?: string;
     lock?: WorkspaceLock;
+    profileLock?: WorkbuddyProfileLock;
     resolveDeps?: ResolveDeps;
     cliReady?: boolean;
     cliBinary?: ResolvedCliBinary;
@@ -39,6 +40,7 @@ export interface TaskManagerOptions {
 }
 export interface OffloadRequest {
     prompt: string;
+    signal?: AbortSignal;
     context?: string;
     files?: string[];
     tier?: string;
@@ -53,6 +55,7 @@ export interface OffloadRequest {
 }
 export interface DelegateRequest {
     prompt: string;
+    signal?: AbortSignal;
     context?: string;
     files?: string[];
     engine?: string;
@@ -101,6 +104,7 @@ export declare class TaskManager {
     private readonly workbuddyModelsBySource?;
     private readonly hubDir?;
     private readonly lock;
+    private readonly profileLock;
     private readonly resolveDeps;
     private cliReady;
     private cliBinary?;

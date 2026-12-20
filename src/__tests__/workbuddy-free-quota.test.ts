@@ -27,6 +27,7 @@ import { QuotaManager } from '../hub/quota';
 import { HubStateStore } from '../hub/stateStore';
 import { WorkbuddyModelsManager } from '../hub/workbuddyModels';
 import { isWorkbuddyAuthLoggedIn, reconcileWorkbuddyAuthForProfile } from '../hub/workbuddyProfiles';
+import { parseProviderId } from '../hub/providers/types';
 import {
   isWorkbuddyFreeQuotaExhausted,
   rankFreeThenCheapCandidates,
@@ -880,35 +881,6 @@ describe('§1.3 Dual-signal decoupling — zero cost vs hard limit vs fallback v
     ).toContain('free_quota_exhausted_fallback');
     expect(flashes.some((f) => String(f.text).includes('free_quota_exhausted_fallback'))).toBe(true);
 
-    // Fresh model with zeroCostRunsToday === 0 and credits > 0 -> permanent drift strip.
-    runtime.store.setRouting({ allowAgentPickEngine: false, lockedTarget: 'workbuddy:Deepseek-V4.1-Flash' });
-    runtime.store.setWorkbuddyConfig({ selectedModel: 'Deepseek-V4.1-Flash', auth: { state: 'unverified_local', verifiedAt: null } });
-    const tmDrift = new TaskManager({
-      store: runtime.store,
-      quota: runtime.quota,
-      workbuddyModels: runtime.workbuddyModels,
-      cliReady: true,
-      now: () => now,
-      runCliTask: async () => ({
-        text: 'paid',
-        model: 'Deepseek-V4.1-Flash',
-        sessionId: 'sess-drift',
-        usage: { input: 1000, output: 200, cached: 0, reasoning: 0, creditsUsed: 1.5, costUsd: 0 },
-      }),
-    });
-    await tmDrift.runDelegate({ prompt: 'drift run', workbuddy_model: 'Deepseek-V4.1-Flash' });
-    const driftQuota = runtime.quota.oauthCredits.getFreeQuotaForModel(
-      'Deepseek-V4.1-Flash',
-      now,
-    )!;
-    expect(driftQuota.driftDetected).toBe(true);
-    expect(driftQuota.exhaustedToday).toBe(false);
-    const driftModel = runtime.workbuddyModels
-      .getSnapshot(now)
-      .models.find((m) => m.id === 'Deepseek-V4.1-Flash')!;
-    expect(driftModel.driftDetected).toBe(true);
-    expect(driftModel.badge).toBeNull();
-
     // Hard-limit CLI error -> hard_limit_error, no permanent drift.
     runtime.store.setRouting({ allowAgentPickEngine: false, lockedTarget: 'workbuddy:Hy4 flash' });
     runtime.store.setWorkbuddyConfig({ selectedModel: 'Hy4 flash', auth: { state: 'unverified_local', verifiedAt: null } });
@@ -945,6 +917,36 @@ describe('§1.3 Dual-signal decoupling — zero cost vs hard limit vs fallback v
     expect(hardQuota.exhaustedReason).toBe('hard_limit_error');
     expect(hardQuota.resetAt).toBe('2026-12-14T16:00:00.000Z');
     expect(hardQuota.driftDetected).toBeUndefined();
+
+    // Free model Hy4 flash with its day reset (zeroCostRunsToday === 0, credits > 0) -> permanent drift strip.
+    runtime.store.setRouting({ allowAgentPickEngine: false, lockedTarget: 'workbuddy:Hy4 flash' });
+    runtime.store.setWorkbuddyConfig({ selectedModel: 'Hy4 flash', auth: { state: 'unverified_local', verifiedAt: null } });
+    runtime.quota.oauthCredits.resetFreeQuotaDay('Hy4 flash', now);
+    const tmDrift = new TaskManager({
+      store: runtime.store,
+      quota: runtime.quota,
+      workbuddyModels: runtime.workbuddyModels,
+      cliReady: true,
+      now: () => now,
+      runCliTask: async () => ({
+        text: 'paid',
+        model: 'Hy4 flash',
+        sessionId: 'sess-drift',
+        usage: { input: 1000, output: 200, cached: 0, reasoning: 0, creditsUsed: 1.5, costUsd: 0 },
+      }),
+    });
+    await tmDrift.runDelegate({ prompt: 'drift run', workbuddy_model: 'Hy4 flash' });
+    const driftQuota = runtime.quota.oauthCredits.getFreeQuotaForModel(
+      'Hy4 flash',
+      now,
+    )!;
+    expect(driftQuota.driftDetected).toBe(true);
+    expect(driftQuota.exhaustedToday).toBe(false);
+    const driftModel = runtime.workbuddyModels
+      .getSnapshot(now)
+      .models.find((m) => m.id === 'Hy4 flash')!;
+    expect(driftModel.driftDetected).toBe(true);
+    expect(driftModel.badge).toBeNull();
   });
 
   it('preserves logical Hub model IDs for result/task/free-quota when CLI returns a slug model', async () => {
@@ -1291,8 +1293,8 @@ describe('§1.4 Persistence + routing stoploss + explicit lock warning', () => {
       },
     });
     const res = await tm.runDelegate({ prompt: 'free first', tier: 'free_first' });
-    expect(requestedModels).toEqual(['Deepseek-V4.1-Flash']);
-    expect(res.model).toBe('Deepseek-V4.1-Flash');
+    expect(requestedModels).toEqual(['Fast']);
+    expect(res.model).toBe('Fast');
   });
 
   it('uses zero timers, zero network probes, and never touches OAuth refresh tokens in the engine', () => {
@@ -1542,6 +1544,10 @@ describe('§1.5 HTTP routes, IPC hub:workbuddy-action & lightweight local UI', (
         isWorkbuddyAuthLoggedIn,
         reconcileWorkbuddyAuthForProfile,
       },
+      './hub/providers/types': { parseProviderId },
+      './hub/providerDelete': { deleteProviderForHub: () => ({ ok: true }) },
+      './hub/providerDiscovery': { discoverProviderModelsForHub: async () => ({ ok: true }) },
+      './hub/providerPricing': { refreshProviderPricingForHub: async () => ({ ok: true }) },
       './cryptoStore': { encryptString: (v: string) => v, decryptString: (v: string) => v },
       './modelManagement': {
         createModelManager: () => ({ store: { list: () => [] }, get: () => [] }),

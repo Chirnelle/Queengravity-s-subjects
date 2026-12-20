@@ -8,7 +8,13 @@ import * as cp from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { extractFreeQuotaFromStreamFrame, resolveWorkbuddyCliModelId } from '../workbuddyModels';
+import {
+  DEFAULT_WORKBUDDY_MODELS,
+  extractFreeQuotaFromStreamFrame,
+  resolveWorkbuddyCliModelId,
+  type WorkbuddyModelMeta,
+  type WorkbuddyModelsProbeResult,
+} from '../workbuddyModels';
 import {
   collectSanitizedFieldEntries,
   extractServerFreeQuota,
@@ -584,6 +590,7 @@ export type CliErrorCategory =
   | 'max_turns'
   | 'permission_required'
   | 'quota_exhausted'
+  | 'network_error'
   | 'cli_error';
 
 /** Detect CLI max-turns exhaustion across structured errors, stderr, and messages. */
@@ -675,7 +682,7 @@ function classifyStructuredError(code: number | string | undefined, message: str
     codeStr === '14018' ||
     code === 402 ||
     codeStr === '402' ||
-    /insufficient\s+credits?|quota\s+exhausted|14018/i.test(message)
+    /insufficient\s+credits?|credits?\s+exhausted|quota[_\s-]?balance[_\s-]?exhausted|quota\s+exhausted|14018|额度(?:已)?用尽|余额不足/i.test(message)
   ) {
     return 'quota_exhausted';
   }
@@ -711,7 +718,7 @@ export function classifyCliError(
     frameError?.kind === 'quota_exhausted' ||
     codeStr === '14018' ||
     codeStr === '402' ||
-    /14018|insufficient\s+credits?|quota\s+exhausted/i.test(combined)
+    /14018|insufficient\s+credits?|credits?\s+exhausted|quota[_\s-]?balance[_\s-]?exhausted|quota\s+exhausted|额度(?:已)?用尽|余额不足/i.test(combined)
   ) {
     return 'quota_exhausted';
   }
@@ -744,6 +751,11 @@ export function classifyCliError(
     /context\s*(length|window|limit)|too\s+many\s+tokens|max(?:imum)?\s+tokens?\s+exceeded/i.test(combined)
   ) {
     return 'context_overflow';
+  }
+  if (
+    /econnreset|econnrefused|etimedout|enotfound|eai_again|socket hang up|network\s+error|fetch\s+failed|connection\s+(?:reset|closed|refused)|dns|offline|网络断开|连接断开/i.test(combined)
+  ) {
+    return 'network_error';
   }
   return 'cli_error';
 }
@@ -931,20 +943,24 @@ export function createStreamJsonAccumulator(
     }
 
     // 4. Structured error detection
-    const errObj = asObj(f.error);
-    const rawCode = (f.code ?? errObj?.code ?? f.status ?? errObj?.status) as number | string | undefined;
+    const errRaw = f.error;
+    const errObj = asObj(errRaw);
+    const nestedObj = asObj(errObj?.error);
+    const rawCode = (f.code ?? errObj?.code ?? nestedObj?.code ?? f.status ?? errObj?.status ?? nestedObj?.status) as number | string | undefined;
     const isErrFrame =
       frameType === 'error' ||
       f.is_error === true ||
       rawCode === 14018 ||
       String(rawCode) === '14018' ||
-      errObj !== undefined;
+      errObj !== undefined ||
+      (frameType === 'result' && /^error/i.test(asStr(f.subtype) ?? ''));
 
     if (isErrFrame) {
       const errMsg =
+        asStr(nestedObj?.message) ??
         asStr(errObj?.message) ??
         asStr(f.message) ??
-        (typeof f.error === 'string' && f.error ? f.error : undefined) ??
+        (typeof errRaw === 'string' && errRaw ? errRaw : undefined) ??
         asStr(f.result) ??
         'CLI reported an error';
       structuredError = {
@@ -1609,6 +1625,23 @@ function runSingleCliSegment(seg: RunSingleCliSegmentOptions): Promise<CliSubage
                 ? 'CLI_FAILED'
                 : mapCliErrorCategoryToCode(errorCategory);
         let message = sanitizeErrorSnippet(structuredErr.message);
+        if (!message || message === 'CLI reported an error') {
+          message = sanitizeErrorSnippet(stderrBuf);
+          if (!message) {
+            message =
+              errorCategory === 'quota_exhausted'
+                ? 'WorkBuddy quota/credits exhausted'
+                : errorCategory === 'model_rate_limited'
+                  ? 'WorkBuddy rate limited (429)'
+                  : errorCategory === 'auth_expired'
+                    ? 'WorkBuddy auth expired'
+                    : errorCategory === 'account_restricted'
+                      ? 'WorkBuddy account restricted'
+                      : errorCategory === 'network_error'
+                        ? 'WorkBuddy CLI network error'
+                        : sanitizeErrorSnippet(structuredErr.message);
+          }
+        }
         if (treatAsMaxTurns && !/max\s*[_-]?turns?/i.test(message)) {
           message = message ? `Max turns exceeded: ${message}` : 'Max turns exceeded.';
         }
@@ -1947,7 +1980,7 @@ function ensureProfileTreeBestEffort(profileDir: string): void {
   }
 }
 
-function defaultWorkbuddyProfileDir(sourceId: WorkbuddySourceId): string {
+export function defaultWorkbuddyProfileDir(sourceId: WorkbuddySourceId): string {
   return path.join(
     DEFAULT_WORKBUDDY_PROFILE_ROOT,
     'profiles',
@@ -2816,4 +2849,238 @@ export function launchWorkbuddySilentLogin(
     ...(resolvedProfileDir ? { profileDir: resolvedProfileDir } : {}),
     cancel,
   };
+}
+
+export interface WorkbuddyCliModelProbeBinary {
+  available: boolean;
+  command?: string;
+  entryJs?: string;
+  nodePath?: string;
+}
+
+export interface WorkbuddyCliModelsProbeOptions {
+  binary?: WorkbuddyCliModelProbeBinary;
+  resolveBinary?: () => WorkbuddyCliModelProbeBinary | undefined;
+  env?: NodeJS.ProcessEnv;
+  sourceId?: string;
+  timeoutMs?: number;
+  now?: () => number;
+  spawnImpl?: typeof cp.spawn;
+}
+
+const WORKBUDDY_HELP_SLUG_RE = /^[a-z0-9][a-z0-9._-]{1,40}$/i;
+
+/**
+ * Pure parser for WorkBuddy CLI `--help` model choices. Returns [] when absent
+ * or unparseable; never throws.
+ */
+export function parseWorkbuddyCliModelsFromHelp(
+  helpText: string,
+  sourceId?: string,
+  fetchedAt?: string,
+): WorkbuddyModelMeta[] {
+  if (typeof helpText !== 'string' || !helpText.trim()) return [];
+  const flagIdx = helpText.search(/--model(?![a-z0-9-])/i);
+  if (flagIdx < 0) return [];
+  let section = helpText.slice(flagIdx);
+  section = section.replace(
+    /^--model(?![a-z0-9-])\s*(?:<[^>\r\n]+>|\[[^\]\r\n]+\]|[A-Z][A-Z0-9_]*)?/i,
+    '',
+  );
+  const nextOpt = section.search(/\r?\n\s*--[a-z0-9]/i);
+  if (nextOpt >= 0) section = section.slice(0, nextOpt);
+  section = section.slice(0, 2000);
+
+  const choiceMatch = section.match(/choices?\s*[:=]\s*([^)\r\n]+)/i);
+  const parseSection = choiceMatch && choiceMatch[1] ? choiceMatch[1] : section;
+
+  const slugs: string[] = [];
+  const seen = new Set<string>();
+  for (const rawPart of parseSection.split(/[,\r\n]+/)) {
+    let part = rawPart.trim();
+    if (!part) continue;
+    part = part.replace(/^[`'"(\[{*•\-\s]+/, '').replace(/[`'")\]}.,;\s]+$/, '');
+    const colonIdx = part.lastIndexOf(':');
+    if (colonIdx >= 0) {
+      part = part.slice(colonIdx + 1).trim();
+      part = part.replace(/^[`'"(\[{*•\-\s]+/, '').replace(/[`'")\]}.,;\s]+$/, '');
+    }
+    if (!WORKBUDDY_HELP_SLUG_RE.test(part)) continue;
+    const key = part.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    slugs.push(part);
+  }
+  if (!slugs.length) return [];
+
+  const presetBySlug = new Map<string, WorkbuddyModelMeta>();
+  for (const def of DEFAULT_WORKBUDDY_MODELS) {
+    presetBySlug.set(def.id.toLowerCase(), def);
+    const cliSlug = resolveWorkbuddyCliModelId(def.id, sourceId);
+    if (cliSlug) presetBySlug.set(cliSlug.toLowerCase(), def);
+  }
+
+  const out: WorkbuddyModelMeta[] = [];
+  const seenIds = new Set<string>();
+  for (const slug of slugs) {
+    const def = presetBySlug.get(slug.toLowerCase());
+    if (def) {
+      if (seenIds.has(def.id.toLowerCase())) continue;
+      seenIds.add(def.id.toLowerCase());
+      out.push({
+        id: def.id,
+        label: def.label,
+        multiplier: def.multiplier,
+        ...(def.badge !== undefined ? { badge: def.badge } : {}),
+        ...(def.iconKey !== undefined ? { iconKey: def.iconKey } : {}),
+        source: 'cli',
+        ...(fetchedAt ? { fetchedAt } : {}),
+      });
+    } else {
+      if (seenIds.has(slug.toLowerCase())) continue;
+      seenIds.add(slug.toLowerCase());
+      out.push({
+        id: slug,
+        label: slug,
+        multiplier: 1,
+        source: 'cli',
+        ...(fetchedAt ? { fetchedAt } : {}),
+      });
+    }
+  }
+  return out;
+}
+
+/**
+ * Read-only WorkBuddy CLI model probe: runs `--help` in an isolated temp env
+ * (edition-scoped), extracts model slugs and returns sanitized metadata.
+ * Returns null on any failure; never throws or logs raw help/env.
+ */
+export async function probeWorkbuddyCliModels(
+  opts: WorkbuddyCliModelsProbeOptions = {},
+): Promise<WorkbuddyModelsProbeResult | null> {
+  let resolvedBinary: WorkbuddyCliModelProbeBinary | undefined;
+  try {
+    resolvedBinary =
+      opts.binary ??
+      opts.resolveBinary?.() ??
+      (resolveCliBinary({ env: opts.env }) as unknown as WorkbuddyCliModelProbeBinary);
+  } catch {
+    return null;
+  }
+  if (!resolvedBinary?.available) return null;
+  let command: string;
+  let args: string[];
+  if (resolvedBinary.entryJs) {
+    command = resolvedBinary.nodePath || process.execPath;
+    args = [resolvedBinary.entryJs, '--help'];
+  } else if (resolvedBinary.command) {
+    command = resolvedBinary.command;
+    args = ['--help'];
+  } else {
+    return null;
+  }
+
+  const baseEnv = opts.env ?? process.env;
+  const env: NodeJS.ProcessEnv = { ...baseEnv };
+  const isCn =
+    opts.sourceId === WORKBUDDY_SOURCE_CN || String(opts.sourceId ?? '').toLowerCase() === 'cn';
+  if (isCn) {
+    env.CODEBUDDY_INTERNET_ENVIRONMENT = 'internal';
+    env.CODEBUDDY_COPILOT_INTERNET_ENVIRONMENT = 'internal';
+  } else {
+    delete env.CODEBUDDY_INTERNET_ENVIRONMENT;
+    delete env.CODEBUDDY_COPILOT_INTERNET_ENVIRONMENT;
+  }
+
+  let tempRoot: string;
+  try {
+    tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-models-probe-'));
+    const homeDir = path.join(tempRoot, 'home');
+    const appDataDir = path.join(tempRoot, 'appdata');
+    const localAppDataDir = path.join(tempRoot, 'localappdata');
+    for (const dir of [homeDir, appDataDir, localAppDataDir]) {
+      try {
+        fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      } catch {
+        /* best effort */
+      }
+    }
+    env.USERPROFILE = homeDir;
+    env.HOME = homeDir;
+    env.APPDATA = appDataDir;
+    env.LOCALAPPDATA = localAppDataDir;
+  } catch {
+    return null;
+  }
+
+  try {
+    const spawnFn = (opts.spawnImpl ?? cp.spawn) as typeof cp.spawn;
+    const timeoutMs =
+      typeof opts.timeoutMs === 'number' && opts.timeoutMs > 0 ? opts.timeoutMs : 3000;
+    const helpText = await new Promise<string | null>((resolvePromise) => {
+      let settled = false;
+      let stdout = '';
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const finish = (value: string | null) => {
+        if (settled) return;
+        settled = true;
+        if (timer) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+        resolvePromise(value);
+      };
+      let child: cp.ChildProcess;
+      try {
+        child = spawnFn(command, args, {
+          env,
+          windowsHide: true,
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+      } catch {
+        finish(null);
+        return;
+      }
+      child.stdout?.on('data', (chunk: Buffer | string) => {
+        if (stdout.length >= 512 * 1024) return;
+        stdout += chunk.toString();
+        if (stdout.length > 512 * 1024) stdout = stdout.slice(0, 512 * 1024);
+      });
+      child.stderr?.on('data', () => {
+        /* drain */
+      });
+      child.on('error', () => finish(null));
+      child.on('close', (code: number | null) => {
+        finish(code === 0 ? stdout : null);
+      });
+      timer = setTimeout(() => {
+        try {
+          child.kill();
+        } catch {
+          /* ignore */
+        }
+        finish(null);
+      }, timeoutMs);
+      timer.unref?.();
+    });
+    if (!helpText) return null;
+    const fetchedAt = new Date((opts.now ?? Date.now)()).toISOString();
+    const models = parseWorkbuddyCliModelsFromHelp(helpText, opts.sourceId, fetchedAt);
+    if (!models.length) return null;
+    return {
+      models,
+      source: 'cli',
+      fetchedAt,
+      rawSnapshot: { modelIds: models.map((m) => m.id) },
+    };
+  } catch {
+    return null;
+  } finally {
+    try {
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    } catch {
+      /* ignore */
+    }
+  }
 }

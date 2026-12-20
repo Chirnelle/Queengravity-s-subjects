@@ -6,10 +6,13 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import type {
   ApiFormat,
+  PriceCurrency,
+  PriceSource,
   ProviderCategory,
   ProviderConfig,
   ProviderModelSpec,
   ProvidersConfigFile,
+  ProviderSource,
   ThinkingMapping,
   TierConfig,
   TiersConfigFile,
@@ -51,6 +54,13 @@ export interface ResolveDeps {
 export interface UpdateProviderConfigInput {
   apiKey?: string;
   baseUrl?: string;
+  /** REQ-017 §3.4 — API format; additive, defaults to preserved value. */
+  apiFormat?: ApiFormat;
+  /** REQ-017 §3.4 — fetched model list; overrides a single default model. */
+  models?: ProviderModelSpec[];
+  mergeMode?: 'replace' | 'merge_preserve_manual';
+  /** REQ-017 §4.2 — pricing patch applied to the first model (or all when no models). */
+  pricing?: Partial<ProviderModelSpec>;
 }
 
 export interface AddProviderInput {
@@ -60,6 +70,12 @@ export interface AddProviderInput {
   baseUrl: string;
   apiKey?: string;
   defaultModel?: string;
+  /** REQ-017 §3.4 — no longer hardcoded to `openai`. */
+  apiFormat?: ApiFormat;
+  /** REQ-017 §3.4 — when non-empty, replaces the single default model. */
+  models?: ProviderModelSpec[];
+  /** REQ-017 §4.2 — pricing patch applied to the default / first model. */
+  pricing?: Partial<ProviderModelSpec>;
 }
 
 export class HubConfigError extends Error {
@@ -340,6 +356,113 @@ function readJson(file: string): unknown {
   }
 }
 
+// ───────────────────────────── REQ-017 §4.2 helpers ─────────────────────────────
+
+function isHttpUrl(value: string): boolean {
+  try {
+    const parsed = new URL(value.trim());
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+function isApiFormat(value: unknown): value is ApiFormat {
+  return (
+    value === 'openai' ||
+    value === 'anthropic' ||
+    value === 'google' ||
+    value === 'ollama' ||
+    value === 'auto'
+  );
+}
+
+/** Extract + validate all pricing metadata (canonical USD/1M + optional display fields). */
+function priceFieldsFrom(src: Record<string, unknown>): Partial<ProviderModelSpec> {
+  const out: Partial<ProviderModelSpec> = {};
+  const nonNeg = (v: unknown): number | undefined =>
+    typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : undefined;
+  if (typeof src.is_free === 'boolean') out.is_free = src.is_free;
+  const priceIn = nonNeg(src.price_per_1m_in);
+  if (priceIn !== undefined) out.price_per_1m_in = priceIn;
+  const priceOut = nonNeg(src.price_per_1m_out);
+  if (priceOut !== undefined) out.price_per_1m_out = priceOut;
+  const cacheRead = nonNeg(src.price_per_1m_cache_read);
+  if (cacheRead !== undefined) out.price_per_1m_cache_read = cacheRead;
+  if (src.price_currency === 'USD' || src.price_currency === 'CNY') out.price_currency = src.price_currency;
+  const rawIn = nonNeg(src.price_raw_in);
+  if (rawIn !== undefined) out.price_raw_in = rawIn;
+  const rawOut = nonNeg(src.price_raw_out);
+  if (rawOut !== undefined) out.price_raw_out = rawOut;
+  if (
+    src.price_source === 'manual' ||
+    src.price_source === 'provider_api' ||
+    src.price_source === 'models_dev' ||
+    src.price_source === 'official_web' ||
+    src.price_source === 'builtin'
+  ) {
+    out.price_source = src.price_source;
+  }
+  if (typeof src.price_source_url === 'string' && isHttpUrl(src.price_source_url)) {
+    out.price_source_url = src.price_source_url.trim();
+  }
+  if (typeof src.price_updated_at === 'string' && src.price_updated_at.trim()) {
+    out.price_updated_at = src.price_updated_at.trim();
+  }
+  return out;
+}
+
+function normalizeModelSpec(m: Record<string, unknown>): ProviderModelSpec {
+  return {
+    id: String(m.id),
+    context_window:
+      typeof m.context_window === 'number' && m.context_window > 0 ? m.context_window : 32768,
+    ...priceFieldsFrom(m),
+  };
+}
+
+/** REQ-017 §4.2 — apply a validated pricing patch to the first model. */
+function applyPricingPatch(
+  models: ProviderModelSpec[],
+  patch?: Partial<ProviderModelSpec>,
+): ProviderModelSpec[] {
+  if (!patch || typeof patch !== 'object' || !models.length) return models;
+  const clean = priceFieldsFrom(patch as unknown as Record<string, unknown>);
+  if (!Object.keys(clean).length) return models;
+  return models.map((m, index) => (index === 0 ? { ...m, ...clean } : m));
+}
+
+/** REQ-017 §3.4 — merge discovered models while preserving manual price overrides. */
+function mergeProviderModels(
+  existing: ProviderModelSpec[],
+  incoming: ProviderModelSpec[],
+  mode: 'replace' | 'merge_preserve_manual',
+): ProviderModelSpec[] {
+  if (mode === 'replace' || !existing.length) return incoming;
+  const byId = new Map<string, ProviderModelSpec>();
+  for (const m of existing) byId.set(m.id, m);
+  for (const m of incoming) {
+    const prev = byId.get(m.id);
+    if (!prev) {
+      byId.set(m.id, m);
+      continue;
+    }
+    let merged = m;
+    if (prev.price_source === 'manual') {
+      const preserved: Record<string, unknown> = {};
+      for (const key of Object.keys(prev) as Array<keyof ProviderModelSpec>) {
+        if (key.startsWith('price_') || key === 'is_free') {
+          const value = prev[key];
+          if (value !== undefined) preserved[key] = value;
+        }
+      }
+      merged = { ...m, ...preserved } as ProviderModelSpec;
+    }
+    byId.set(m.id, merged);
+  }
+  return [...byId.values()];
+}
+
 function normalizeProviderEntry(p: Record<string, unknown>): ProviderConfig {
   const id = String(p.id);
   const driver = p.driver === 'cli_subagent' ? 'cli_subagent' : 'api_agent';
@@ -354,13 +477,7 @@ function normalizeProviderEntry(p: Record<string, unknown>): ProviderConfig {
     ? p.models
         .filter((m): m is Record<string, unknown> => !!m && typeof m === 'object')
         .filter((m) => typeof m.id === 'string' && m.id)
-        .map((m) => ({
-          id: String(m.id),
-          context_window: typeof m.context_window === 'number' && m.context_window > 0 ? m.context_window : 32768,
-          ...(typeof m.is_free === 'boolean' ? { is_free: m.is_free } : {}),
-          ...(typeof m.price_per_1m_in === 'number' ? { price_per_1m_in: m.price_per_1m_in } : {}),
-          ...(typeof m.price_per_1m_out === 'number' ? { price_per_1m_out: m.price_per_1m_out } : {}),
-        }))
+        .map(normalizeModelSpec)
     : [];
 
   let workbuddySource: 'cn' | 'intl' | undefined;
@@ -401,9 +518,7 @@ function normalizeProviderEntry(p: Record<string, unknown>): ProviderConfig {
     ...(typeof p.label === 'string' ? { label: p.label } : {}),
     driver,
     quota_driver: quotaDriver,
-    ...(p.api_format === 'openai' || p.api_format === 'anthropic' || p.api_format === 'google'
-      ? { api_format: p.api_format }
-      : {}),
+    ...(isApiFormat(p.api_format) ? { api_format: p.api_format } : {}),
     ...(typeof p.base_url === 'string' ? { base_url: p.base_url } : {}),
     ...(typeof p.api_key_ref === 'string' ? { api_key_ref: p.api_key_ref } : {}),
     ...(typeof p.apiKey === 'string' && p.apiKey.trim() ? { apiKey: p.apiKey.trim() } : {}),
@@ -422,6 +537,7 @@ function normalizeProviderEntry(p: Record<string, unknown>): ProviderConfig {
     ...(workbuddySource ? { workbuddySource } : {}),
     ...(resetTimezone ? { resetTimezone } : {}),
     ...(profileDirName ? { profileDirName } : {}),
+    ...(typeof p.userAdded === 'boolean' ? { userAdded: p.userAdded } : {}),
     models,
   };
 }
@@ -757,6 +873,40 @@ function thinkingKinds(mapping: ThinkingMapping | undefined): 'none' | 'model_sw
   return mapping.kind;
 }
 
+/**
+ * REQ-017 §1.1 / §2.3 — built-in provider ids protected from hard deletion.
+ * Only `custom_config` providers (user-created in providers.json) are deletable.
+ */
+export const BUILTIN_PROVIDER_IDS: ReadonlySet<string> = new Set([
+  WORKBUDDY_SOURCE_CN,
+  WORKBUDDY_SOURCE_INTL,
+  'workbuddy',
+  'workbuddy_cli',
+  'deepseek',
+  'openrouter_free',
+  'google_gemini',
+  'zhipu',
+  'dashscope',
+  'minimax',
+  'trae-cn',
+  'trae-global',
+  'qoder-cn',
+  'qoder-global',
+]);
+
+/** Canonicalize WorkBuddy aliases before a built-in protection check. */
+function canonicalProtectedProviderId(providerId: string): string {
+  const id = providerId.trim().toLowerCase();
+  return id === 'workbuddy' || id === 'workbuddy_cli' || id === 'workbuddy:active'
+    ? WORKBUDDY_SOURCE_CN
+    : id;
+}
+
+/** REQ-017 §1.1 — true when `providerId` is a protected built-in provider. */
+export function isBuiltinProviderId(providerId: string): boolean {
+  return BUILTIN_PROVIDER_IDS.has(canonicalProtectedProviderId(providerId));
+}
+
 /** Contract v2 §4 — category tagging for the default provider set. */
 const DEFAULT_PROVIDER_CATEGORIES: Record<string, ProviderCategory> = {
   deepseek: 'official',
@@ -767,6 +917,10 @@ const DEFAULT_PROVIDER_CATEGORIES: Record<string, ProviderCategory> = {
   workbuddy: 'cli',
   'workbuddy-cn': 'cli',
   'workbuddy-intl': 'cli',
+  'trae-cn': 'cli',
+  'trae-global': 'cli',
+  'qoder-cn': 'cli',
+  'qoder-global': 'cli',
   openrouter_free: 'relay',
 };
 
@@ -835,6 +989,10 @@ export function getVisibleProviders(
     const category = categoryForProvider(provider);
     const isLocal = category === 'local';
     const explicitlyConfigured = provider.category !== undefined;
+    // REQ-017 §1.1 — dual-source projection: built-ins are read-only, only
+    // `custom_config` entries are hard-deletable; legacy non-builtin ids stay deletable.
+    const builtin = isBuiltinProviderId(provider.id);
+    const source: ProviderSource = builtin ? 'builtin' : 'custom_config';
     const key = resolveProviderApiKey(provider, deps);
     const hasApiKey = Boolean(key);
     const common = {
@@ -846,6 +1004,9 @@ export function getVisibleProviders(
       thinkingKinds: thinkingKinds(provider.thinking_mapping),
       category,
       hasApiKey,
+      source,
+      deletable: !builtin,
+      ...(builtin ? {} : { userAdded: provider.userAdded === true }),
       ...(provider.base_url ? { endpoint: provider.base_url, baseUrl: provider.base_url } : {}),
       ...(provider.workbuddySource ? { workbuddySource: provider.workbuddySource } : {}),
       ...(provider.resetTimezone ? { resetTimezone: provider.resetTimezone } : {}),
@@ -865,6 +1026,33 @@ export function getVisibleProviders(
       ...common,
       configured: hasApiKey || isLocal,
     });
+  }
+
+  // REQ-018 part A — synthetic built-in check-in providers (Trae / Qoder).
+  // These stay out of routing config (providers.json) and are projection-only:
+  // read-only CLI entries that obtain quota via the provider_checkin driver.
+  const CHECKIN_BUILTINS: ReadonlyArray<{ id: string; label: string }> = [
+    { id: 'trae-cn', label: 'Trae CN' },
+    { id: 'trae-global', label: 'Trae Global' },
+    { id: 'qoder-cn', label: 'Qoder CN' },
+    { id: 'qoder-global', label: 'Qoder Global' },
+  ];
+  for (const builtin of CHECKIN_BUILTINS) {
+    if (coveredIds.has(builtin.id)) continue;
+    result.push({
+      id: builtin.id,
+      label: builtin.label,
+      driver: 'cli_subagent',
+      quota_driver: 'provider_checkin',
+      configured: true,
+      models: [],
+      thinkingKinds: 'none',
+      category: 'cli',
+      hasApiKey: false,
+      source: 'builtin',
+      deletable: false,
+    });
+    coveredIds.add(builtin.id);
   }
 
   // Contract v2 §4 — scan enabled custom models for local providers & custom relays.
@@ -916,6 +1104,9 @@ export function getVisibleProviders(
       thinkingKinds: 'none',
       category: group.category,
       hasApiKey: group.hasApiKey,
+      /** REQ-017 §1.1 — custom_models pseudo-provider: read-only, never hard-deletable. */
+      source: 'custom_models',
+      deletable: false,
       ...(group.endpoint ? { endpoint: group.endpoint, baseUrl: group.endpoint } : {}),
     });
   }
@@ -996,8 +1187,15 @@ export function updateProviderConfigInFile(
   }
   const hasApiKey = patch.apiKey !== undefined;
   const hasBaseUrl = patch.baseUrl !== undefined;
-  if (!hasApiKey && !hasBaseUrl) {
-    throw new HubConfigError('patch_required', 'apiKey or baseUrl is required', 400);
+  const hasApiFormat = patch.apiFormat !== undefined;
+  const hasModels = Array.isArray(patch.models);
+  const hasPricing = patch.pricing !== undefined;
+  if (!hasApiKey && !hasBaseUrl && !hasApiFormat && !hasModels && !hasPricing) {
+    throw new HubConfigError(
+      'patch_required',
+      'apiKey, baseUrl, apiFormat, models or pricing is required',
+      400,
+    );
   }
   const { providersPath } = ensureHubConfigFiles(hubDir);
   const { value: config } = normalizeProviders(readJson(providersPath));
@@ -1032,6 +1230,32 @@ export function updateProviderConfigInFile(
   }
   if (hasBaseUrl) {
     provider.base_url = normalizeBaseUrl(patch.baseUrl);
+  }
+  if (hasApiFormat) {
+    if (!isApiFormat(patch.apiFormat)) {
+      throw new HubConfigError(
+        'invalid_api_format',
+        "apiFormat must be 'openai' | 'anthropic' | 'google' | 'ollama' | 'auto'",
+        400,
+      );
+    }
+    provider.api_format = patch.apiFormat;
+  }
+  if (hasModels) {
+    const incoming = (patch.models ?? [])
+      .filter(
+        (m): m is ProviderModelSpec =>
+          !!m && typeof m === 'object' && typeof m.id === 'string' && !!m.id,
+      )
+      .map((m) => normalizeModelSpec(m as unknown as Record<string, unknown>));
+    const priced = applyPricingPatch(incoming, patch.pricing);
+    provider.models = mergeProviderModels(
+      provider.models,
+      priced,
+      patch.mergeMode === 'replace' ? 'replace' : 'merge_preserve_manual',
+    );
+  } else if (hasPricing) {
+    provider.models = applyPricingPatch(provider.models, patch.pricing);
   }
   const cleanProvider = isSafeStorageAvailable() ? migrateProviderApiKey(provider).provider : provider;
   const nextConfig: ProvidersConfigFile = {
@@ -1090,12 +1314,23 @@ export function addProviderToConfigFile(
     typeof input.defaultModel === 'string' && input.defaultModel.trim()
       ? input.defaultModel.trim()
       : 'default';
+  const normalizedInputModels = Array.isArray(input.models)
+    ? input.models
+        .filter(
+          (m): m is ProviderModelSpec =>
+            !!m && typeof m === 'object' && typeof m.id === 'string' && !!m.id,
+        )
+        .map((m) => normalizeModelSpec(m as unknown as Record<string, unknown>))
+    : [];
+  const models: ProviderModelSpec[] = normalizedInputModels.length
+    ? normalizedInputModels
+    : [model(modelId, 32768)];
   const provider: ProviderConfig = {
     id,
     label,
     driver: 'api_agent',
     quota_driver: input.kind === 'local' ? 'local_ledger' : 'rate_limit',
-    api_format: 'openai',
+    api_format: isApiFormat(input.apiFormat) ? input.apiFormat : 'openai',
     base_url: baseUrl,
     ...(encryptedKey
       ? { apiKeyEnc: encryptedKey }
@@ -1103,7 +1338,8 @@ export function addProviderToConfigFile(
         ? { api_key_ref: `inline:${keyTrimmed}` }
         : {}),
     category: input.kind === 'local' ? 'local' : 'relay',
-    models: [model(modelId, 32768)],
+    userAdded: true,
+    models: applyPricingPatch(models, input.pricing),
   };
   const cleanProvider = isSafeStorageAvailable() ? migrateProviderApiKey(provider).provider : provider;
   const nextConfig: ProvidersConfigFile = {
@@ -1112,6 +1348,73 @@ export function addProviderToConfigFile(
   };
   writeJsonAtomic(providersPath, nextConfig);
   return { providers: nextConfig, provider: cleanProvider };
+}
+
+/**
+ * REQ-017 §2.3 / §2.4 — options for a provider hard-delete.
+ * `source` is the projection from `VisibleProviderSummary` so read-only sources
+ * can be rejected explicitly; `force` is accepted for API symmetry with the
+ * state layer (running-task guard lives there, never overrides these guards).
+ */
+export interface DeleteProviderOptions {
+  source?: ProviderSource;
+  force?: boolean;
+}
+
+/**
+ * REQ-017 §1.1 / §2.3 — hard-delete a user-created provider from `providers.json`.
+ * Built-in / protected ids and `custom_models` pseudo-providers are rejected; the
+ * remaining entries and all credential fields are preserved and written atomically.
+ */
+export function deleteProviderFromConfigFile(
+  hubDir: string,
+  providerId: string,
+  opts: DeleteProviderOptions = {},
+): { providers: ProvidersConfigFile; provider: ProviderConfig } {
+  const rawId = typeof providerId === 'string' ? providerId.trim() : '';
+  if (!rawId) throw new HubConfigError('provider_id_required', 'providerId is required', 400);
+  if (rawId.length > 200 || /[\u0000-\u001f\u007f]/.test(rawId)) {
+    throw new HubConfigError('invalid_provider_id', 'Invalid providerId', 400);
+  }
+  if (opts?.source === 'custom_models') {
+    throw new HubConfigError(
+      'custom_models_readonly',
+      'custom_models providers are read-only; disable in Hub or promote to a Hub provider instead',
+      403,
+    );
+  }
+  const id =
+    rawId === 'workbuddy' || rawId === 'workbuddy_cli' || rawId === 'workbuddy:active'
+      ? WORKBUDDY_SOURCE_CN
+      : rawId;
+  if (opts?.source === 'builtin' || isBuiltinProviderId(id)) {
+    throw new HubConfigError(
+      'builtin_provider_protected',
+      `Built-in provider cannot be deleted: ${id}`,
+      403,
+    );
+  }
+  const { providersPath } = ensureHubConfigFiles(hubDir);
+  const { value: config } = normalizeProviders(readJson(providersPath));
+  const index = config.providers.findIndex((p) => p.id === id);
+  if (index < 0) {
+    throw new HubConfigError('provider_not_found', `Provider not found: ${id}`, 404);
+  }
+  if (isBuiltinProviderId(config.providers[index].id)) {
+    throw new HubConfigError(
+      'builtin_provider_protected',
+      `Built-in provider cannot be deleted: ${id}`,
+      403,
+    );
+  }
+  const found = config.providers[index];
+  const provider = isSafeStorageAvailable() ? migrateProviderApiKey(found).provider : found;
+  const nextConfig: ProvidersConfigFile = {
+    version: 1,
+    providers: sanitizeProvidersForWrite(config.providers.filter((_, idx) => idx !== index)),
+  };
+  writeJsonAtomic(providersPath, nextConfig);
+  return { providers: nextConfig, provider };
 }
 
 // ───────────────────────────── Watching ─────────────────────────────

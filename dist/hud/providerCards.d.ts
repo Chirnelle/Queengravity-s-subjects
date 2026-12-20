@@ -7,10 +7,10 @@
  *
  * Only relative imports are allowed (HUD bundler constraint).
  */
-import { type HubPublicSnapshot, type ProviderQuotaSnapshot, type WorkbuddyAuthInfo, type WorkbuddyCredentialHealth, type WorkbuddyEdition, type WorkbuddyFreeQuota, type WorkbuddyModelsSnapshot, type WorkbuddyQuadState, type WorkbuddySourceId, type WorkbuddySourcePublicSnapshot, type WorkbuddySourceState, type WorkbuddyV2Snapshot } from './types';
+import { type HubPublicSnapshot, type ProviderQuotaSnapshot, type WorkbuddyAuthInfo, type WorkbuddyCredentialHealth, type WorkbuddyCheckinStatePublic, type WorkbuddyEdition, type WorkbuddyFreeQuota, type WorkbuddyModelsSnapshot, type WorkbuddyQuadState, type WorkbuddySourceId, type WorkbuddySourcePublicSnapshot, type WorkbuddySourceState, type WorkbuddyV2Snapshot } from './types';
 import { type ProviderCardDeps } from './overviewPanel';
 export type { ProviderCardDeps } from './overviewPanel';
-export { renderOverviewPanel, renderOverviewHeader, renderRoutingStrip } from './overviewPanel';
+export { renderOverviewPanel, renderOverviewHeader, renderRoutingStrip, renderArchitectureBar } from './overviewPanel';
 export { renderSourceDock } from './sourceDock';
 export type WorkbuddyCardDeps = ProviderCardDeps & {
     workbuddySnapshot?: WorkbuddyV2Snapshot | null;
@@ -65,6 +65,7 @@ export interface WorkbuddySourceView {
     cliMissing: boolean;
     cliReady: boolean;
     quotaSource: string;
+    checkinState?: WorkbuddyCheckinStatePublic;
 }
 export declare function resolveWorkbuddySourceView(deps: WorkbuddyCardDeps, providerIdOverride?: string): WorkbuddySourceView;
 /** Contract v1 §F — top-level CN/INTL switch rendered above WorkBuddy panel header. */

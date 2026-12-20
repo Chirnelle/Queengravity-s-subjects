@@ -16,7 +16,7 @@ export interface RoutingConfigs {
 export type RoutingPlanChannel = 'hub_mcp' | 'native_subagent';
 export type RoutingScopeSource = 'global_lock' | 'subagent_lock' | 'agent_explicit' | 'subagent_default' | 'global_default';
 export type RoutingStrategy = 'single_target' | 'free_first' | 'free_then_cheap' | 'cheap_workhorse' | 'workbuddy_or_workhorse' | 'custom_tier';
-export type RoutingRejectedCode = 'POLICY_DISABLED' | 'NO_CANDIDATES' | 'CLI_NOT_CONFIGURED' | 'CONTEXT_TOO_LARGE';
+export type RoutingRejectedCode = 'POLICY_DISABLED' | 'NO_CANDIDATES' | 'CLI_NOT_CONFIGURED' | 'CONTEXT_TOO_LARGE' | 'LOCKED_TARGET_COOLDOWN' | 'SOLO_MODE_ACTIVE';
 export interface RoutingPlanRequest {
     channel: RoutingPlanChannel;
     tool?: HubToolName | 'research' | (string & {});

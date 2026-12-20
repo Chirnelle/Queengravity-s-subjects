@@ -55,6 +55,14 @@ export interface AnalyticsRecordEntry {
   costCny?: number;
   creditsSpent?: number;
   window5hUnits?: number;
+  /** REQ-017 §4.4 — selected model pricing (canonical USD per 1M tokens). */
+  modelPricing?: {
+    is_free?: boolean;
+    price_per_1m_in?: number;
+    price_per_1m_out?: number;
+    price_per_1m_cache_read?: number;
+    price_currency?: string;
+  };
 }
 
 export interface DeepseekCostInput {
@@ -656,6 +664,30 @@ export class HubAnalyticsStore {
       typeof entry.inputCacheMiss === 'number' ||
       typeof entry.cachedTokens === 'number';
     let effectiveEntry = entry;
+    if (
+      entry.modelPricing &&
+      entry.modelPricing.is_free !== true &&
+      nonNeg(entry.costCny) === 0 &&
+      nonNeg(entry.costUsd) === 0
+    ) {
+      const rawHit = entry.inputCacheHit ?? entry.cachedTokens;
+      const cacheHit = nonNeg(rawHit);
+      const cacheMiss =
+        typeof entry.inputCacheMiss === 'number'
+          ? nonNeg(entry.inputCacheMiss)
+          : Math.max(0, nonNeg(entry.inputTokens) - cacheHit);
+      const estInput = hasCache ? cacheHit + cacheMiss : nonNeg(entry.inputTokens);
+      const outTok = nonNeg(entry.outputTokens);
+      const inRate = nonNeg(entry.modelPricing.price_per_1m_in);
+      const outRate = nonNeg(entry.modelPricing.price_per_1m_out);
+      const cacheRate = nonNeg(entry.modelPricing.price_per_1m_cache_read ?? inRate);
+      if ((estInput > 0 || outTok > 0) && (inRate > 0 || outRate > 0 || cacheRate > 0)) {
+        const effHit = hasCache ? Math.min(cacheHit, estInput) : 0;
+        const effMiss = Math.max(0, estInput - effHit);
+        const usd = (effHit / 1e6) * cacheRate + (effMiss / 1e6) * inRate + (outTok / 1e6) * outRate;
+        if (usd > 0) effectiveEntry = { ...entry, costUsd: usd, costCny: usd * 7.2 };
+      }
+    }
     if (
       isDeepseekProvider(entry.providerId) &&
       nonNeg(entry.costCny) === 0 &&

@@ -1,5 +1,5 @@
 /** Custom-model integration installed alongside the current vendor desktop runtime. */
-import { app, BrowserWindow, dialog, session, shell } from 'electron';
+import { app, BrowserWindow, dialog, powerMonitor, session, shell } from 'electron';
 import * as path from 'node:path';
 import { registerCustomModelHandlers } from './customIpc';
 import { getProxyPort, loadCustomModels, setHubHooks, setLanguageServerPortResolver, stopProxy } from './proxy';
@@ -184,6 +184,23 @@ export function install(getLanguageServerPort: () => number): void {
   });
 
   registerCustomModelHandlers(() => getHubRuntime());
+
+  // After OS sleep/wake, let networking settle then catch up missed check-ins.
+  try {
+    powerMonitor?.on('resume', () => {
+      const timer = setTimeout(() => {
+        try {
+          void getHubRuntime()?.checkinScheduler?.tick();
+          void getHubRuntime()?.providerCheckinScheduler?.tick();
+        } catch {
+          /* best-effort wake catch-up */
+        }
+      }, 10_000);
+      timer.unref?.();
+    });
+  } catch {
+    /* powerMonitor unavailable in headless/test environments */
+  }
 
   // Registered before the vendor's ready callback, without replacing its startup,
   // updater, WSL integration, certificate policy, or window configuration.

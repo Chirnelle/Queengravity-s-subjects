@@ -15,6 +15,10 @@ import {
   isWorkbuddyAuthLoggedIn,
   reconcileWorkbuddyAuthForProfile,
 } from './hub/workbuddyProfiles';
+import { parseProviderId } from './hub/providers/types';
+import { deleteProviderForHub } from './hub/providerDelete';
+import { discoverProviderModelsForHub } from './hub/providerDiscovery';
+import { refreshProviderPricingForHub } from './hub/providerPricing';
 import type { HudVisualTelemetry } from './hub/hudVisualState';
 import {
   getDeepseekStats,
@@ -369,8 +373,149 @@ export function registerCustomModelHandlers(hubOrGetter?: any): void {
   handle('hub:set-routing', (patch: Record<string, unknown>) => {
     const hub = getHub();
     if (!hub) return hubUnavailable;
-    const state = hub.store.setRouting(patch);
-    return { success: true, state };
+    if (!patch || typeof patch !== 'object') {
+      return { success: false, error: 'invalid_routing_patch', hint: 'Routing patch must be an object.' };
+    }
+    const routingPatch: {
+      allowAgentPickEngine?: boolean;
+      lockedTarget?: string | null;
+      paidFamilyOrder?: 'workbuddy_first' | 'api_first';
+      nativeTierFallbackMode?: 'passthrough_with_warning' | 'block';
+    } = {};
+    if (Object.prototype.hasOwnProperty.call(patch, 'allowAgentPickEngine') && patch.allowAgentPickEngine !== undefined) {
+      if (typeof patch.allowAgentPickEngine !== 'boolean') {
+        return {
+          success: false,
+          error: 'invalid_allow_agent_pick_engine',
+          hint: 'allowAgentPickEngine must be a boolean.',
+        };
+      }
+      routingPatch.allowAgentPickEngine = patch.allowAgentPickEngine;
+    }
+    if (Object.prototype.hasOwnProperty.call(patch, 'lockedTarget') && patch.lockedTarget !== undefined) {
+      if (patch.lockedTarget !== null && typeof patch.lockedTarget !== 'string') {
+        return {
+          success: false,
+          error: 'invalid_locked_target',
+          hint: 'lockedTarget must be a string or null (null, "", and "auto" unlock routing).',
+        };
+      }
+      routingPatch.lockedTarget = patch.lockedTarget as string | null;
+    }
+    if (patch.paidFamilyOrder === 'workbuddy_first' || patch.paidFamilyOrder === 'api_first') {
+      routingPatch.paidFamilyOrder = patch.paidFamilyOrder;
+    }
+    if (
+      patch.nativeTierFallbackMode === 'passthrough_with_warning' ||
+      patch.nativeTierFallbackMode === 'block'
+    ) {
+      routingPatch.nativeTierFallbackMode = patch.nativeTierFallbackMode;
+    }
+    try {
+      const state = hub.store.setRouting(routingPatch);
+      return { success: true, state };
+    } catch (error) {
+      const routeError = error as { code?: string; hint?: string; message?: string };
+      return {
+        success: false,
+        error: routeError.code ?? 'invalid_locked_target',
+        ...(routeError.hint ? { hint: routeError.hint } : {}),
+        ...(routeError.message ? { message: routeError.message } : {}),
+      };
+    }
+  });
+  handle('hub:set-architecture', (payload: unknown) => {
+    const hub = getHub();
+    if (!hub) return hubUnavailable;
+    let mode: string | undefined;
+    let restorePrevious: boolean | undefined;
+    let customRule: Record<string, unknown> | undefined;
+    let setRuleOnly = false;
+    if (typeof payload === 'string') {
+      mode = payload;
+    } else if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
+      const obj = payload as Record<string, unknown>;
+      if (obj.mode !== undefined && obj.mode !== null) {
+        if (typeof obj.mode !== 'string') {
+          return { success: false, error: 'invalid_architecture_mode', hint: 'mode must be a string.' };
+        }
+        mode = obj.mode;
+      }
+      if (obj.restorePrevious !== undefined) {
+        if (typeof obj.restorePrevious !== 'boolean') {
+          return { success: false, error: 'invalid_restore_previous', hint: 'restorePrevious must be a boolean.' };
+        }
+        restorePrevious = obj.restorePrevious;
+      }
+      if (obj.customRule !== undefined) {
+        if (obj.customRule === null || typeof obj.customRule !== 'object' || Array.isArray(obj.customRule)) {
+          return { success: false, error: 'invalid_custom_rule', hint: 'customRule must be an object.' };
+        }
+        customRule = obj.customRule as Record<string, unknown>;
+      }
+      setRuleOnly = !mode && restorePrevious !== true && customRule !== undefined;
+    } else {
+      return {
+        success: false,
+        error: 'invalid_architecture_payload',
+        hint: 'Provide { mode, restorePrevious?, customRule? }.',
+      };
+    }
+    try {
+      const state =
+        setRuleOnly && customRule
+          ? hub.store.setCustomArchitectureRule(customRule)
+          : hub.store.setArchitectureMode(mode, {
+              ...(restorePrevious !== undefined ? { restorePrevious } : {}),
+              ...(customRule !== undefined ? { customRule } : {}),
+            });
+      if (typeof hub.broadcastState === 'function') hub.broadcastState(true);
+      return { success: true, state, architecture: state.architecture, peerReview: state.peerReview };
+    } catch (error) {
+      const routeError = error as { code?: string; hint?: string; message?: string };
+      return {
+        success: false,
+        error: routeError.code ?? 'invalid_architecture',
+        ...(routeError.hint ? { hint: routeError.hint } : {}),
+        ...(routeError.message ? { message: routeError.message } : {}),
+      };
+    }
+  });
+  handle('hub:set-peer-review', (patch: unknown) => {
+    const hub = getHub();
+    if (!hub) return hubUnavailable;
+    if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+      return {
+        success: false,
+        error: 'invalid_peer_review_policy',
+        hint: 'Provide a peerReview patch object.',
+      };
+    }
+    const obj = patch as Record<string, unknown>;
+    const cleanPatch: Record<string, unknown> = {};
+    for (const key of [
+      'enabled',
+      'maxRounds',
+      'reviewerStrategy',
+      'maxReviewCostUsd',
+      'stopOnPassOrNoDiff',
+      'onExhausted',
+    ] as const) {
+      if (obj[key] !== undefined) cleanPatch[key] = obj[key];
+    }
+    try {
+      const state = hub.store.setPeerReviewPolicy(cleanPatch);
+      if (typeof hub.broadcastState === 'function') hub.broadcastState(true);
+      return { success: true, state, architecture: state.architecture, peerReview: state.peerReview };
+    } catch (error) {
+      const routeError = error as { code?: string; hint?: string; message?: string };
+      return {
+        success: false,
+        error: routeError.code ?? 'invalid_peer_review_policy',
+        ...(routeError.hint ? { hint: routeError.hint } : {}),
+        ...(routeError.message ? { message: routeError.message } : {}),
+      };
+    }
   });
   handle('hub:set-workbuddy', (patch: Record<string, unknown>) => {
     const hub = getHub();
@@ -418,6 +563,12 @@ export function registerCustomModelHandlers(hubOrGetter?: any): void {
     const hub = getHub();
     if (!hub) return hubUnavailable;
     const state = hub.store.setPinnedSlots(slots);
+    return { success: true, state };
+  });
+  handle('hub:set-capsule-metric', (metric: string) => {
+    const hub = getHub();
+    if (!hub) return hubUnavailable;
+    const state = hub.store.setCapsuleMetric(metric);
     return { success: true, state };
   });
   handle('hub:refresh-quota', async () => {
@@ -474,20 +625,42 @@ export function registerCustomModelHandlers(hubOrGetter?: any): void {
       const hub = getHub();
       if (!hub) return hubUnavailable;
       const { providerId, modelId, thinkingLevel, lockRouting } = input ?? ({} as typeof input);
-      if (!providerId) return { success: false, error: 'providerId is required' };
+      if (!providerId) return { success: false, error: 'providerId is required', hint: 'Pass a provider id to switch active subagent.' };
+
+      if (lockRouting === false) {
+        try {
+          hub.store.setRouting({ allowAgentPickEngine: true, lockedTarget: 'auto' });
+        } catch (error) {
+          const routeError = error as { code?: string; hint?: string; message?: string };
+          return {
+            success: false,
+            error: routeError.code ?? 'invalid_locked_target',
+            ...(routeError.hint ? { hint: routeError.hint } : {}),
+            ...(routeError.message ? { message: routeError.message } : {}),
+          };
+        }
+      } else if (lockRouting === true || modelId) {
+        const lockedTarget = modelId ? `${providerId}:${modelId}` : providerId;
+        try {
+          hub.store.setRouting({
+            lockedTarget,
+            ...(lockRouting !== undefined ? { allowAgentPickEngine: !lockRouting } : {}),
+          });
+        } catch (error) {
+          const routeError = error as { code?: string; hint?: string; message?: string };
+          return {
+            success: false,
+            error: routeError.code ?? 'invalid_locked_target',
+            ...(routeError.hint ? { hint: routeError.hint } : {}),
+            ...(routeError.message ? { message: routeError.message } : {}),
+          };
+        }
+      }
 
       hub.store.setProviderSetting(providerId, {
         ...(modelId ? { selectedModel: modelId } : {}),
         ...(thinkingLevel ? { thinkingLevel } : {}),
       });
-
-      if (lockRouting !== undefined || modelId) {
-        const lockedTarget = modelId ? `${providerId}:${modelId}` : providerId;
-        hub.store.setRouting({
-          lockedTarget,
-          ...(lockRouting !== undefined ? { allowAgentPickEngine: !lockRouting } : {}),
-        });
-      }
 
       if (providerId === 'deepseek') {
         if (modelId) setSubagentModel(modelId);
@@ -564,6 +737,10 @@ export function registerCustomModelHandlers(hubOrGetter?: any): void {
       patch = {
         ...(obj.apiKey !== undefined ? { apiKey: obj.apiKey } : {}),
         ...(obj.baseUrl !== undefined ? { baseUrl: obj.baseUrl } : {}),
+        ...(obj.apiFormat !== undefined ? { apiFormat: obj.apiFormat } : {}),
+        ...(obj.models !== undefined ? { models: obj.models } : {}),
+        ...(obj.mergeMode !== undefined ? { mergeMode: obj.mergeMode } : {}),
+        ...(obj.pricing !== undefined ? { pricing: obj.pricing } : {}),
       };
     }
     if (!providerId) return { success: false, error: 'provider_id_required' };
@@ -579,6 +756,81 @@ export function registerCustomModelHandlers(hubOrGetter?: any): void {
     if (!hub) return hubUnavailable;
     const snapshot = hub.store.addProvider(input);
     return { success: true, snapshot: typeof hub.getPublicSnapshot === 'function' ? hub.getPublicSnapshot() : snapshot };
+  });
+  handle('hub:delete-provider', (input: unknown) => {
+    const hub = getHub();
+    if (!hub) return hubUnavailable;
+    const raw =
+      typeof input === 'string'
+        ? { providerId: input }
+        : input && typeof input === 'object'
+          ? (input as Record<string, unknown>)
+          : {};
+    const rawId = raw.providerId ?? raw.id ?? raw.sourceId ?? raw.source;
+    const providerId = typeof rawId === 'string' ? rawId : '';
+    const force = raw.force === true;
+    const source =
+      raw.source === 'builtin' || raw.source === 'custom_config' || raw.source === 'custom_models'
+        ? raw.source
+        : undefined;
+    if (!providerId) return { success: false, error: 'provider_id_required' };
+    const result = deleteProviderForHub({
+      store: hub.store,
+      ...(hub.tasks ? { tasks: hub.tasks } : {}),
+      providerId,
+      force,
+      ...(source ? { source } : {}),
+    });
+    if (typeof hub.broadcastState === 'function') hub.broadcastState(true);
+    return { success: true, ...result };
+  });
+  handle('hub:discover-provider-models', async (input: unknown) => {
+    const hub = getHub();
+    if (!hub) return hubUnavailable;
+    const raw =
+      typeof input === 'string'
+        ? { providerId: input }
+        : input && typeof input === 'object'
+          ? (input as Record<string, unknown>)
+          : {};
+    const rawId = raw.providerId ?? raw.id ?? raw.sourceId ?? raw.source;
+    const providerId = typeof rawId === 'string' ? rawId : '';
+    const result = await discoverProviderModelsForHub(
+      {
+        store: hub.store,
+        ...(providerId ? { providerId } : {}),
+        ...(typeof raw.baseUrl === 'string' ? { baseUrl: raw.baseUrl } : {}),
+        ...(typeof raw.apiFormat === 'string' ? { apiFormat: raw.apiFormat } : {}),
+        ...(typeof raw.apiKey === 'string' ? { apiKey: raw.apiKey } : {}),
+        ...(raw.kind === 'api' || raw.kind === 'local' ? { kind: raw.kind } : {}),
+        ...(typeof raw.allowLan === 'boolean' ? { allowLan: raw.allowLan } : {}),
+        ...(typeof raw.providerHint === 'string' ? { providerHint: raw.providerHint } : {}),
+      },
+      { ...(hub.providerDiscoveryDeps ?? {}) },
+    );
+    return { success: result.ok, ...result };
+  });
+  handle('hub:refresh-provider-pricing', async (input: unknown) => {
+    const hub = getHub();
+    if (!hub) return hubUnavailable;
+    const raw =
+      typeof input === 'string'
+        ? { providerId: input }
+        : input && typeof input === 'object'
+          ? (input as Record<string, unknown>)
+          : {};
+    const rawId = raw.providerId ?? raw.id ?? raw.sourceId ?? raw.source;
+    const providerId = typeof rawId === 'string' ? rawId : '';
+    const force = raw.force !== false;
+    const result = await refreshProviderPricingForHub(
+      { store: hub.store, hubDir: hub.hubDir, providerId, force },
+      {
+        ...(hub.pricingCatalog ? { pricingCatalog: hub.pricingCatalog } : {}),
+        ...(hub.providerDiscoveryDeps ?? {}),
+      },
+    );
+    if (result.updatedModels > 0 && typeof hub.broadcastState === 'function') hub.broadcastState(true);
+    return { success: result.ok, ...result };
   });
   handle('hub:open-provider-login', async (providerIdOrPayload: unknown, optionsOrEdition?: unknown) => {
     const payloadObj =
@@ -1223,14 +1475,32 @@ export function registerCustomModelHandlers(hubOrGetter?: any): void {
         break;
       }
       case 'checkin-claim': {
-        const res = await driver.claimViaApi(undefined, {
-          ...(typeof body.endpoint === 'string' ? { endpoint: body.endpoint } : {}),
-          ...(typeof body.token === 'string' ? { token: body.token } : {}),
-        });
+        const scheduler = (hub as any)?.checkinScheduler as
+          | { trigger?: (sid: string) => Promise<any> }
+          | undefined;
+        let res: any;
+        if (!body.endpoint && typeof scheduler?.trigger === 'function') {
+          res = await scheduler.trigger(sourceId);
+          if (res?.ok) {
+            try {
+              driver?.dismissCheckinToday?.();
+            } catch {
+              /* local marker is best-effort */
+            }
+          }
+        } else {
+          res = await driver.claimViaApi(undefined, {
+            ...(typeof body.endpoint === 'string' ? { endpoint: body.endpoint } : {}),
+            ...(typeof body.token === 'string' ? { token: body.token } : {}),
+          });
+        }
         return {
           ...buildSuccess(),
-          success: res.ok,
+          success: Boolean(res?.ok),
+          ok: Boolean(res?.ok),
           result: res,
+          ...(res?.outcome ? { outcome: res.outcome } : {}),
+          ...(res?.message ? { message: res.message } : {}),
         };
       }
       case 'health-reset': {
@@ -1339,5 +1609,192 @@ export function registerCustomModelHandlers(hubOrGetter?: any): void {
         return { success: false, error: `Unknown workbuddy action: ${String(action)}` };
     }
     return buildSuccess();
+  });
+  handle('hub:provider-checkin-action', async (action: string, payload?: Record<string, unknown>) => {
+    const hub = getHub();
+    if (!hub) return hubUnavailable;
+    const accountAction = typeof action === 'string' ? action.trim().toLowerCase() : '';
+    if (
+      accountAction === 'accounts-list' ||
+      accountAction === 'add-account' ||
+      accountAction === 'switch-account' ||
+      accountAction === 'remove-account' ||
+      accountAction === 'launch-info'
+    ) {
+      const store = (hub as any).providerAccounts as
+        | {
+            listAccounts(): Array<{ accountKey: string; providerId: string; accountId: string; label: string }>;
+            getActiveAccount(providerId: string): { accountKey: string } | null;
+            addAccount(input: { providerId: string; accountId: string; label?: string }): any;
+            setActive(providerId: string, accountId: string): any;
+            removeAccount(accountKey: string): void;
+            getLaunchDescriptor(accountKey: string): any | null;
+          }
+        | undefined;
+      if (!store) {
+        return { success: false, ok: false, error: 'provider_accounts_unavailable' };
+      }
+      const broadcast = () => {
+        try {
+          if (typeof hub.broadcastState === 'function') hub.broadcastState(true);
+        } catch {
+          /* best-effort */
+        }
+      };
+      const p = payload && typeof payload === 'object' ? payload : {};
+      const publicOf = (a: any) => ({
+        accountKey: a.accountKey,
+        providerId: a.providerId,
+        accountId: a.accountId,
+        label: a.label,
+        active: a.accountKey === store.getActiveAccount(a.providerId)?.accountKey,
+      });
+      const keyToIds = (raw: unknown) => {
+        if (typeof raw !== 'string') return null;
+        const parts = raw.split(':').map((part) => part.trim());
+        if (parts.length < 2) return null;
+        const family = parts[0];
+        const region = parts[1] === 'intl' ? 'global' : parts[1];
+        const accountId = (parts[2] || 'default') || 'default';
+        if (family !== 'trae' && family !== 'qoder') return null;
+        if (region !== 'cn' && region !== 'global') return null;
+        return { providerId: `${family}-${region}`, accountId };
+      };
+      const buildKey = (providerId: string, accountId: string): string | null => {
+        const pid = parseProviderId(providerId);
+        if (!pid) return null;
+        return `${pid.startsWith('qoder') ? 'qoder' : 'trae'}:${pid.endsWith('-cn') ? 'cn' : 'global'}:${accountId}`;
+      };
+      try {
+        if (accountAction === 'accounts-list') {
+          const accounts = store.listAccounts().map(publicOf);
+          const activeByProvider: Record<string, string> = {};
+          for (const a of accounts) if (a.active) activeByProvider[a.providerId] = a.accountKey;
+          return { success: true, ok: true, accounts, activeByProvider };
+        }
+        if (accountAction === 'add-account') {
+          const providerId = parseProviderId(p.providerId ?? p.provider);
+          if (!providerId) return { success: false, ok: false, error: 'invalid_provider' };
+          if (typeof p.accountId !== 'string' || !p.accountId.trim())
+            return { success: false, ok: false, error: 'invalid_account_id' };
+          const account = store.addAccount({
+            providerId,
+            accountId: p.accountId,
+            ...(typeof p.label === 'string' ? { label: p.label } : {}),
+          });
+          broadcast();
+          return { success: true, ok: true, account: publicOf(account) };
+        }
+        if (accountAction === 'switch-account') {
+          let providerId = parseProviderId(p.providerId ?? p.provider);
+          let accountId = typeof p.accountId === 'string' ? p.accountId : undefined;
+          const fromKey = keyToIds(p.accountKey);
+          if (!providerId && fromKey) providerId = parseProviderId(fromKey.providerId);
+          if (!accountId && fromKey) accountId = fromKey.accountId;
+          if (!providerId || !accountId) return { success: false, ok: false, error: 'invalid_account' };
+          const account = store.setActive(providerId, accountId);
+          broadcast();
+          return { success: true, ok: true, account: publicOf(account) };
+        }
+        if (accountAction === 'launch-info') {
+          const key = typeof p.accountKey === 'string' ? p.accountKey.trim() : '';
+          if (!key) return { success: false, ok: false, error: 'invalid_account' };
+          const launch = store.getLaunchDescriptor(key);
+          if (!launch) return { success: false, ok: false, error: 'ACCOUNT_NOT_FOUND' };
+          return { success: true, ok: true, launch };
+        }
+        let accountKey = typeof p.accountKey === 'string' ? p.accountKey : undefined;
+        if (!accountKey) {
+          const providerId = parseProviderId(p.providerId ?? p.provider);
+          if (providerId && typeof p.accountId === 'string') {
+            accountKey = buildKey(providerId, p.accountId) ?? undefined;
+          }
+        }
+        if (!accountKey) return { success: false, ok: false, error: 'invalid_account' };
+        store.removeAccount(accountKey);
+        broadcast();
+        return { success: true, ok: true };
+      } catch (error) {
+        const code = (error as { code?: string }).code;
+        if (code) return { success: false, ok: false, error: code, message: (error as Error).message };
+        throw error;
+      }
+    }
+    const scheduler = hub?.providerCheckinScheduler as
+      | {
+          getRecords(): Array<Record<string, unknown> & { providerId: string }>;
+          isRunning(providerId: string): boolean;
+          trigger(providerId: string): Promise<any>;
+          refreshQuota(providerId: string): Promise<any>;
+        }
+      | undefined;
+    if (!scheduler) {
+      return { success: false, ok: false, error: 'provider_checkin_unavailable' };
+    }
+    const body = payload && typeof payload === 'object' ? payload : {};
+    const rawId = body.providerId ?? body.provider ?? body.accountKey;
+    const providerId = parseProviderId(rawId);
+    const invalidHint = 'Use trae-cn, trae-global, qoder-cn, or qoder-global.';
+    if (!providerId) {
+      return { success: false, ok: false, error: 'invalid_provider', hint: invalidHint };
+    }
+    const findRecord = () => {
+      const record = scheduler
+        .getRecords()
+        .find((rec) => rec.providerId === providerId);
+      return record ? { ...record, running: scheduler.isRunning(providerId) } : null;
+    };
+    if (!findRecord()) {
+      return { success: false, ok: false, error: 'invalid_provider', hint: invalidHint };
+    }
+    const actionName = typeof action === 'string' ? action.trim().toLowerCase() : '';
+    if (actionName === 'status') {
+      return {
+        success: true,
+        ok: true,
+        providerId,
+        records: scheduler.getRecords().map((rec) => ({
+          ...rec,
+          running: scheduler.isRunning(rec.providerId),
+        })),
+        record: findRecord(),
+      };
+    }
+    if (actionName === 'claim') {
+      const result = await scheduler.trigger(providerId);
+      if (result?.ok) {
+        try {
+          if (typeof hub.broadcastState === 'function') hub.broadcastState(true);
+        } catch {
+          /* state broadcast is best-effort */
+        }
+      }
+      return {
+        success: Boolean(result?.ok),
+        ok: Boolean(result?.ok),
+        providerId,
+        result,
+        record: findRecord(),
+      };
+    }
+    if (actionName === 'refresh-quota' || actionName === 'quota') {
+      const refreshed = await scheduler.refreshQuota(providerId);
+      if (refreshed?.ok) {
+        try {
+          if (typeof hub.broadcastState === 'function') hub.broadcastState(true);
+        } catch {
+          /* state broadcast is best-effort */
+        }
+      }
+      return {
+        success: Boolean(refreshed?.ok),
+        ok: Boolean(refreshed?.ok),
+        providerId,
+        ...(refreshed?.quota ? { quota: refreshed.quota } : {}),
+        ...(refreshed?.code ? { code: refreshed.code } : {}),
+        record: findRecord(),
+      };
+    }
+    return { success: false, ok: false, error: `Unknown provider checkin action: ${String(action)}` };
   });
 }

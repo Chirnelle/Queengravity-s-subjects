@@ -1,6 +1,70 @@
-import { createDefaultProvidersConfig, createDefaultTiersConfig, type AddProviderInput, type CustomModelLike, type UpdateProviderConfigInput } from './config';
-import type { CooldownEntry, HubFlashEvent, HubPublicSnapshot, HubRuntimeInfo, HubState, ProviderPriorityConfig, ProviderQuotaSnapshot, ProvidersConfigFile, SubagentDefaultPolicy, SubagentOverridePolicy, TaskSnapshot, ThinkingLevel, TiersConfigFile, VisibleProviderSummary, WorkbuddySourceId, WorkbuddySourceState } from './types';
+import { createDefaultProvidersConfig, createDefaultTiersConfig, type AddProviderInput, type CustomModelLike, type DeleteProviderOptions, type UpdateProviderConfigInput } from './config';
+import type { AgentArchitectureMode, CapsuleMetricId, CooldownEntry, CustomArchitectureRule, HubFlashEvent, HubPublicSnapshot, HubRuntimeInfo, HubState, MainAgentPublicSnapshot, MainAgentState, PeerReviewPolicy, ProviderPriorityConfig, ProviderQuotaSnapshot, ProvidersConfigFile, SubagentDefaultPolicy, SubagentOverridePolicy, TaskSnapshot, ThinkingLevel, TiersConfigFile, VisibleProviderSummary, WorkbuddySourceId, WorkbuddySourceState } from './types';
 import { type ContextCompactionConfig } from './contextCompactor';
+import { type SubagentReport, type TaskPacket } from './contractV1';
+import type { MainAgentCandidateView, MainAgentIdentity, MainAgentOperatingMode, MainAgentPermissions } from './types';
+import type { EvaluateMainAgentPermissionInput, EvaluateMainAgentPermissionResult, ListMainAgentCandidatesInput, MainAgentCompactReturn, MainAgentHandoffPackage, MainAgentTakeoverInput, MainAgentTakeoverRequest, MainAgentTakeoverResult } from './mainAgent';
+export declare const MAIN_AGENT_STATE_VERSION: 1;
+export declare const DEFAULT_MAIN_AGENT_MAX_RETURN_TOKENS = 800;
+export declare const MAIN_AGENT_MIN_RETURN_TOKENS = 64;
+export declare const MAIN_AGENT_MAX_RETURN_TOKENS = 3200;
+export declare function normalizeMainAgentMaxTokens(value: unknown, fallback?: number): number;
+export declare function normalizeMainAgentOperatingMode(value: unknown): MainAgentOperatingMode | null;
+export declare function normalizeMainAgentPath(value: unknown): string;
+export declare function mainAgentOwnerKey(identity: Pick<MainAgentIdentity, 'providerId' | 'modelId'>): string;
+export declare function createDefaultMainAgentPermissions(): MainAgentPermissions;
+export declare function createDefaultMainAgentState(seed?: {
+    modelId?: string;
+    thinkingLevel?: ThinkingLevel;
+    sessionId?: string;
+    cwd?: string;
+}): MainAgentState;
+export declare function deriveDefaultMainAgentState(hubState: Pick<HubState, 'deepseek' | 'providerSettings' | 'workbuddySources'>): MainAgentState;
+/** Normalize persisted MainAgent state; returns undefined when no state was persisted. */
+export declare function normalizeMainAgentState(raw: unknown, fallback?: MainAgentState): MainAgentState | undefined;
+export declare function collectMainAgentSelectedModels(hubState: Pick<HubState, 'providerSettings' | 'workbuddySources'>): Record<string, string>;
+/** Every configured, non-DeepSeek subagent provider is a takeover candidate; availability is annotated. */
+export declare function listMainAgentCandidates(input: ListMainAgentCandidatesInput): MainAgentCandidateView[];
+export declare function buildMainAgentView(input: {
+    state: HubState;
+    providers: VisibleProviderSummary[];
+    env?: NodeJS.ProcessEnv;
+    now?: number;
+}): MainAgentPublicSnapshot;
+/**
+ * Re-evaluate permissions during handoff. Never escalates permissions; bypassPermissions
+ * must be explicitly re-authorized and is otherwise downgraded to acceptEdits.
+ */
+export declare function evaluateMainAgentPermissions(input: EvaluateMainAgentPermissionInput): EvaluateMainAgentPermissionResult;
+/** Flexible parser for HTTP/IPC takeover payloads (nested target/sessionSnapshot or flat aliases). */
+export declare function parseMainAgentTakeoverRequest(raw: unknown): MainAgentTakeoverRequest;
+/**
+ * Promote any available subagent to unified MainAgent role with lossless continuity:
+ * task IDs/packet IDs, session snapshot, non-escalated permissions, and write-domain
+ * lock ownership transfer. Solo/DeepSeek guards are re-evaluated on every handoff.
+ */
+export declare function planMainAgentTakeover(input: MainAgentTakeoverInput): MainAgentTakeoverResult;
+/** Re-assert Solo/DeepSeek dispatch guards with MainAgent write-domain context. */
+export declare function assertMainAgentPacketDispatchAllowed(packet: TaskPacket, ctx?: {
+    env?: NodeJS.ProcessEnv;
+    dirs?: string[];
+    lockedTarget?: string | null;
+    mainModel?: string;
+    architectureMode?: AgentArchitectureMode | string | null;
+    soloMode?: boolean;
+    mainAgentState?: MainAgentState;
+}): void;
+/** Build the bounded, sanitized packet-only return handed back to the Main Agent. */
+export declare function buildMainAgentCompactReturn(input: {
+    report: SubagentReport;
+    acceptance?: {
+        accepted: boolean;
+        reasons: string[];
+    };
+    maxTokens?: number;
+    rawText?: string;
+    decisions?: string[];
+}): MainAgentCompactReturn;
 /** Contract UI v3.4 §2.3 — maximum pinned favorite providers (excluding Hub keystone). */
 export declare const MAX_PINNED_SLOTS = 6;
 export interface HubStateStoreOptions {
@@ -15,6 +79,22 @@ export interface HubStateStoreOptions {
 }
 /** Read per-source WorkBuddy state (legacy aliases and omitted ids resolve to CN). */
 export declare function getWorkbuddySourceState(state: HubState, sourceId?: WorkbuddySourceId | string | null): WorkbuddySourceState;
+/** Result of a provider-state cleanup, surfaced for UI hints (Contract v1 §2.4). */
+export interface ProviderStateCleanupResult {
+    /** Subagent override keys whose provider target was cleared (reset to inherit). */
+    clearedOverrides: string[];
+    /** True when an explicit routing lock on the deleted provider was unlocked. */
+    unlockedRouting: boolean;
+    /** True when the active WorkBuddy source pointed at the deleted id and was reset. */
+    switchedWorkbuddyActiveSource: boolean;
+}
+/**
+ * Remove every reference to `providerId` from a HubState in place (Contract v1 §2.4).
+ * Pure state mutation only — no config/IO — so it is safe inside `HubStateStore.commit`.
+ * WorkBuddy virtual sources / `deepseek` are built-in and never reference a deletable
+ * provider id, so they are intentionally left intact.
+ */
+export declare function cleanupProviderState(state: HubState, providerId: string): ProviderStateCleanupResult;
 export declare class HubStateStore {
     private readonly hubDir;
     private readonly statePath;
@@ -54,7 +134,11 @@ export declare class HubStateStore {
     setCliReady(ready: boolean): boolean;
     private buildWorkbuddySourceSnapshot;
     getPublicSnapshot(deepseekStats?: unknown): HubPublicSnapshot;
-    setRouting(patch: Partial<HubState['routing']>): HubState;
+    setRouting(patch: Partial<Omit<HubState['routing'], 'lockedTarget'>> & {
+        lockedTarget?: string | null;
+    }): HubState;
+    /** Single source of truth for explicit lock/unlock: null/""/"auto" unlock and clear stale targets. */
+    setLockedTarget(rawTarget: string | null | undefined): HubState;
     getWorkbuddyActiveSource(): WorkbuddySourceId;
     getWorkbuddySourceState(sourceId?: WorkbuddySourceId | string | null): WorkbuddySourceState;
     setWorkbuddyActiveSource(sourceId: string): HubState;
@@ -75,10 +159,46 @@ export declare class HubStateStore {
         enabledFreeModels?: string[];
     }): HubState;
     setPinnedSlots(slots: string[]): HubState;
+    setCapsuleMetric(metric: CapsuleMetricId | string): HubState;
+    /** REQ-022 — switch main-agent architecture; Solo remembers the previous non-solo mode for one-click restore. */
+    setArchitectureMode(modeInput?: AgentArchitectureMode | string | null, opts?: {
+        restorePrevious?: boolean;
+        customRule?: Record<string, unknown>;
+    }): HubState;
+    /** REQ-022 — update the persisted Custom architecture rule without changing mode. */
+    setCustomArchitectureRule(patch: Record<string, unknown> | Partial<CustomArchitectureRule>): HubState;
+    /** REQ-023 — bounded peer-review policy switch (placeholder wired in Batch 1). */
+    setPeerReviewPolicy(patch: Partial<PeerReviewPolicy> | Record<string, unknown>): HubState;
+    /** REQ-015 MVP2+ — normalized MainAgent state (derived lazily when not yet persisted). */
+    getMainAgentState(): MainAgentState;
+    /** REQ-015 MVP2+ — public MainAgent view + takeover candidates + guard telemetry. */
+    getMainAgentView(): MainAgentPublicSnapshot;
+    /** REQ-015 MVP2+ — switch operating mode (direct | packet_only) and clamp return-token cap. */
+    setMainAgentOperatingMode(modeInput: unknown, opts?: {
+        maxReturnTokens?: number;
+    }): {
+        state: HubState;
+        mainAgent: MainAgentPublicSnapshot;
+    };
+    /** REQ-015 MVP2+ — lossless promote/switch takeover with Solo/DeepSeek guards re-checked. */
+    takeoverMainAgent(payload: unknown, opts?: {
+        env?: NodeJS.ProcessEnv;
+    }): {
+        state: HubState;
+        action: 'promote' | 'switch';
+        handoff: MainAgentHandoffPackage;
+        mainAgent: MainAgentPublicSnapshot;
+    };
     /** Atomically update a provider's credential/endpoint, reload configs, and return the public snapshot. */
     updateProviderConfig(providerId: string, patch: UpdateProviderConfigInput): HubPublicSnapshot;
     /** Atomically append a new custom provider, reload configs, and return the public snapshot. */
     addProvider(input: AddProviderInput): HubPublicSnapshot;
+    /**
+     * Phase 2B — hard-delete a user-created provider and purge all of its references
+     * from HubState. Built-in / custom_models / not-found ids are rejected with the
+     * coded errors raised by `deleteProviderFromConfigFile` before any state mutation.
+     */
+    deleteProvider(providerId: string, opts?: DeleteProviderOptions): HubPublicSnapshot;
     /** Enable or disable a provider, maintaining a deduplicated sorted list. */
     setProviderDisabled(providerId: string, disabled: boolean): HubState;
     /** Update the user-defined subagent provider priority order and enabled flag. */
@@ -96,6 +216,8 @@ export declare class HubStateStore {
     upsertTask(task: TaskSnapshot): HubState;
     appendTaskLog(taskId: string, line: string): void;
     emitFlash(event: Omit<HubFlashEvent, 'timestamp'>): HubFlashEvent;
+    /** Reload config files from disk into memory without emitting events. */
+    private refreshConfigs;
     reloadConfigs(): void;
     onStateChange(fn: (snapshot: HubPublicSnapshot) => void): () => void;
     onSchemaDirty(fn: (reason: string, snapshot: HubPublicSnapshot) => void): () => void;

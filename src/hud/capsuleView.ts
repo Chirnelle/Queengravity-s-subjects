@@ -569,39 +569,39 @@ function degradedBadgeText(reason: HudVisualTelemetry['degradedReason'] | undefi
   }
 }
 
-/**
- * Live token consumption rate for the capsule (`tok/s`). Prefers the sum of live
- * running/waiting activities, then snapshot-level rate, then the focused activity
- * or active primary provider stats. Idle defaults to `0 tok/s`.
- */
 function resolveCapsuleRate(
   snapshot: HubPublicSnapshot | null,
   focus: CapsuleFocus,
   providerId: string,
+  now: number,
 ): number {
   if (!snapshot) return 0;
-  let liveSum = 0;
-  for (const activity of snapshot.activeSubagents ?? []) {
-    if (!activity || (activity.status !== 'running' && activity.status !== 'waiting')) continue;
-    if (
-      typeof activity.tokensPerSec === 'number' &&
-      Number.isFinite(activity.tokensPerSec) &&
-      activity.tokensPerSec > 0
-    ) {
-      liveSum += activity.tokensPerSec;
+  const activities = snapshot.activeSubagents ?? [];
+  const isFreshLive = (activity: { status?: string; lastActivityAt?: number }): boolean => {
+    if (activity.status !== 'running' && activity.status !== 'waiting') return false;
+    if (typeof activity.lastActivityAt !== 'number' || !Number.isFinite(activity.lastActivityAt)) return true;
+    if (activity.lastActivityAt <= 0) return true;
+    return now - activity.lastActivityAt <= 5_000;
+  };
+  let matchingLiveSum = 0;
+  let matchingLiveCount = 0;
+  let otherLiveCount = 0;
+  for (const activity of activities) {
+    if (!activity || !isFreshLive(activity)) continue;
+    if (hudProviderIdsMatch(activity.providerId, providerId)) {
+      matchingLiveCount += 1;
+      if (
+        typeof activity.tokensPerSec === 'number' &&
+        Number.isFinite(activity.tokensPerSec) &&
+        activity.tokensPerSec > 0
+      ) {
+        matchingLiveSum += activity.tokensPerSec;
+      }
+    } else {
+      otherLiveCount += 1;
     }
   }
-  if (liveSum > 0) return liveSum;
-  const snapSpeed = snapshot.tokensPerSec;
-  if (typeof snapSpeed === 'number' && Number.isFinite(snapSpeed) && snapSpeed > 0) return snapSpeed;
-  const focusSpeed = focus.activity?.tokensPerSec;
-  if (
-    typeof focusSpeed === 'number' &&
-    Number.isFinite(focusSpeed) &&
-    focusSpeed > 0
-  ) {
-    return focusSpeed;
-  }
+  if (matchingLiveSum > 0) return matchingLiveSum;
   const providerStat = hudLookupProviderEntry(snapshot.providerStats, providerId);
   if (
     providerStat &&
@@ -611,6 +611,22 @@ function resolveCapsuleRate(
     (providerStat.activeCount ?? 0) > 0
   ) {
     return providerStat.tokensPerSec;
+  }
+  const focusMatches = Boolean(
+    focus.activity?.providerId && hudProviderIdsMatch(focus.activity.providerId, providerId),
+  );
+  const focusSpeed = focus.activity?.tokensPerSec;
+  if (
+    focusMatches &&
+    typeof focusSpeed === 'number' &&
+    Number.isFinite(focusSpeed) &&
+    focusSpeed > 0
+  ) {
+    return focusSpeed;
+  }
+  if (matchingLiveCount === 0 && otherLiveCount === 0 && !focusMatches) {
+    const snapSpeed = snapshot.tokensPerSec;
+    if (typeof snapSpeed === 'number' && Number.isFinite(snapSpeed) && snapSpeed > 0) return snapSpeed;
   }
   return 0;
 }
@@ -743,7 +759,7 @@ export function buildCapsuleModel(state: CapsuleRenderState): CapsuleDomModel | 
 
   const alert = phase === 'anomaly_low' || phase === 'anomaly_high';
   const alertClass = alert ? ' agy-hub-alert-red' : '';
-  const rate = resolveCapsuleRate(snapshot, focus, primary);
+  const rate = resolveCapsuleRate(snapshot, focus, primary, now);
   const rateText = formatTokenSpeed(rate);
   const rateHtml = `<span class="agy-ds-text agy-hub-rate">${esc(rateText)}</span>`;
   const todayTokens = resolveCapsuleTodayTokens(snapshot, stats, primary);
@@ -764,15 +780,50 @@ export function buildCapsuleModel(state: CapsuleRenderState): CapsuleDomModel | 
     todayText,
     hasFlash,
   };
+  const metricRaw = snapshot?.state?.ui?.capsuleMetric;
+  const capsuleMetric =
+    metricRaw === 'rate' ||
+    metricRaw === 'quota' ||
+    metricRaw === 'today_tokens' ||
+    metricRaw === 'today_cost' ||
+    metricRaw === 'checkin'
+      ? metricRaw
+      : 'auto';
+  const todaySummary = hudLookupProviderEntry(snapshot?.windowStats?.byProvider, primary)?.today;
+  const todayCostText = (todaySummary?.spendLabel || '').trim() || '\u2014';
+  const todayCostHtml = `<span class="agy-hub-cost">\u00b7 Cost ${esc(todayCostText)}</span>`;
+  const checkinMap = snapshot?.providerCheckins;
+  const checkinEntry =
+    hudLookupProviderEntry(checkinMap, primary) ??
+    (checkinMap ? checkinMap[Object.keys(checkinMap)[0] ?? ''] : undefined);
+  let checkinText = '\u2014';
+  if (checkinEntry) {
+    if (!checkinEntry.loggedIn) checkinText = 'Login required';
+    else if (checkinEntry.quota) checkinText = `${checkinEntry.quota.remaining}/${checkinEntry.quota.total}`;
+    else checkinText = checkinEntry.status || 'Ready';
+  }
+  const checkinHtml = `<span class="agy-hub-checkin">\u00b7 Check-in ${esc(checkinText)}</span>`;
+  const bareSlotHtml = slotHtmlFromLeaves(primary, providerLabel, '', '');
   const labelHtml =
-    slotHtmlFromLeaves(primary, providerLabel, '', quota) + rateHtml + todayHtml;
+    capsuleMetric === 'rate'
+      ? bareSlotHtml + rateHtml
+      : capsuleMetric === 'quota'
+        ? slotHtmlFromLeaves(primary, providerLabel, '', quota || '\u2014')
+        : capsuleMetric === 'today_tokens'
+          ? bareSlotHtml + todayHtml
+          : capsuleMetric === 'today_cost'
+            ? bareSlotHtml + todayCostHtml
+            : capsuleMetric === 'checkin'
+              ? bareSlotHtml + checkinHtml
+              : slotHtmlFromLeaves(primary, providerLabel, '', quota) + rateHtml + todayHtml;
   const settledAttr =
     typeof visual.settledSeq === 'number' ? ` data-settled-seq="${esc(visual.settledSeq)}"` : '';
+  const metricAttr = capsuleMetric === 'auto' ? '' : ` data-agy-hub-metric="${esc(capsuleMetric)}"`;
 
   const html =
     `<span class="ag-capsule${alertClass}" ` +
     `data-theme="${theme}" data-state="${esc(phase)}" data-concurrency="${concurrency}" ` +
-    `data-lock="${locked ? 'true' : 'false'}" data-todo="${todo ? 'true' : 'false'}"${settledAttr}>` +
+    `data-lock="${locked ? 'true' : 'false'}" data-todo="${todo ? 'true' : 'false'}"${settledAttr}${metricAttr}>` +
     `<svg class="ag-cap-border" width="100%" height="100%" aria-hidden="true" focusable="false">` +
     `<rect class="cap-track" x="1" y="1" width="100%" height="100%" rx="10" ry="10" />` +
     `<rect class="cap-sweep" x="1" y="1" width="100%" height="100%" rx="10" ry="10" pathLength="100" />` +

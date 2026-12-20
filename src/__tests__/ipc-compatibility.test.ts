@@ -7,6 +7,7 @@ import * as path from 'node:path';
 import * as deepseekMonitor from '../proxy/deepseekMonitor';
 import { runInNewContext } from 'node:vm';
 import { isWorkbuddyAuthLoggedIn, reconcileWorkbuddyAuthForProfile } from '../hub/workbuddyProfiles';
+import { parseProviderId } from '../hub/providers/types';
 import ts from 'typescript';
 
 const fixtureHomes: string[] = [];
@@ -116,6 +117,10 @@ function createFixture() {
       isWorkbuddyAuthLoggedIn,
       reconcileWorkbuddyAuthForProfile,
     },
+    './hub/providers/types': { parseProviderId },
+    './hub/providerDelete': { deleteProviderForHub: vi.fn() },
+    './hub/providerDiscovery': { discoverProviderModelsForHub: vi.fn() },
+    './hub/providerPricing': { refreshProviderPricingForHub: vi.fn() },
     'electron-updater': { autoUpdater: {} },
     'electron-log/main': {},
     'fs/promises': { stat, readFile, writeFile, mkdir },
@@ -197,9 +202,12 @@ describe('standalone custom model addon', () => {
       'deepseek:set-subagent-model',
       'hub:get-state',
       'hub:set-routing',
+      'hub:set-architecture',
+      'hub:set-peer-review',
       'hub:set-workbuddy',
       'hub:set-provider-setting',
       'hub:set-pinned-slots',
+      'hub:set-capsule-metric',
       'hub:refresh-quota',
       'hub:reload-config',
       'hub:abort-task',
@@ -213,11 +221,15 @@ describe('standalone custom model addon', () => {
       'hub:set-provider-priority',
       'hub:update-provider-config',
       'hub:add-provider',
+      'hub:delete-provider',
+      'hub:discover-provider-models',
+      'hub:refresh-provider-pricing',
       'hub:open-provider-login',
       'hub:install-workbuddy-cli',
       'hub:reconcile-workbuddy-credits',
       'hub:workbuddy-snapshot',
       'hub:workbuddy-action',
+      'hub:provider-checkin-action',
     ]);
     expect(fixture.exposed).toEqual({});
   });
@@ -233,6 +245,16 @@ describe('standalone custom model addon', () => {
         kind: 'api',
         baseUrl: 'https://relay.example/v1',
       }),
+    ).resolves.toMatchObject({ success: false, error: 'Hub runtime not initialized' });
+    await expect(fixture.invoke('hub:delete-provider', { providerId: 'custom_x' })).resolves.toMatchObject({
+      success: false,
+      error: 'Hub runtime not initialized',
+    });
+    await expect(
+      fixture.invoke('hub:discover-provider-models', { baseUrl: 'https://relay.example/v1' }),
+    ).resolves.toMatchObject({ success: false, error: 'Hub runtime not initialized' });
+    await expect(
+      fixture.invoke('hub:refresh-provider-pricing', { providerId: 'custom_x' }),
     ).resolves.toMatchObject({ success: false, error: 'Hub runtime not initialized' });
   });
 

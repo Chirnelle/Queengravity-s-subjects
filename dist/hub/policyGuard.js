@@ -21,7 +21,7 @@ function evaluatePolicy(state, configs, request) {
         workbuddyModels: request.workbuddyModels,
         now: request.now,
     }, state, configs);
-    const { scopeSource: _scopeSource, rejectedCode: _rejectedCode, skipped: _skipped, ...decision } = plan.decisionMeta;
+    const { scopeSource: _scopeSource, skipped: _skipped, ...decision } = plan.decisionMeta;
     return decision;
 }
 /** Kept for export compatibility; the native guard no longer emits this warning. */
@@ -39,11 +39,28 @@ function evaluateNativeSubagentPolicy(state, selector, configs) {
         cliReady: true,
     }, state, configs);
     const { scope, decisionMeta } = plan;
+    if (decisionMeta.rejectedCode === 'SOLO_MODE_ACTIVE') {
+        return {
+            allowed: false,
+            reason: decisionMeta.reason,
+            resolvedTarget: scope.target,
+            ...(decisionMeta.hint ? { hint: decisionMeta.hint } : {}),
+        };
+    }
     if (decisionMeta.rejectedCode === 'POLICY_DISABLED') {
         return {
             allowed: false,
             reason: decisionMeta.reason,
             resolvedTarget: scope.target,
+        };
+    }
+    if (decisionMeta.rejectedCode === 'LOCKED_TARGET_COOLDOWN') {
+        return {
+            allowed: false,
+            reason: decisionMeta.reason,
+            resolvedTarget: scope.target,
+            ...(decisionMeta.hint ? { hint: decisionMeta.hint } : {}),
+            ...(decisionMeta.suggestedAction ? { suggestedAction: decisionMeta.suggestedAction } : {}),
         };
     }
     const directPlan = (0, routingPlan_1.resolveRoutingPlan)({
@@ -53,6 +70,14 @@ function evaluateNativeSubagentPolicy(state, selector, configs) {
         estimatedTokens: 0,
         cliReady: true,
     }, state, configs);
+    if (directPlan.decisionMeta.rejectedCode === 'SOLO_MODE_ACTIVE') {
+        return {
+            allowed: false,
+            reason: directPlan.decisionMeta.reason,
+            resolvedTarget: directPlan.scope.target,
+            ...(directPlan.decisionMeta.hint ? { hint: directPlan.decisionMeta.hint } : {}),
+        };
+    }
     if (directPlan.decisionMeta.rejectedCode === 'POLICY_DISABLED') {
         return {
             allowed: false,

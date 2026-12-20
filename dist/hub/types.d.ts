@@ -4,10 +4,15 @@
  */
 import type { HudDegradedReason, HudVisualSignals, HudVisualTelemetry } from './hudVisualState';
 import type { ContextCompactionConfig } from './contextCompactor';
+import type { ProviderCheckinStatePublic } from './providers/types';
 export type { CapsuleVisualPhase, HudDegradedReason, HudVisualSignals, HudVisualTelemetry, } from './hudVisualState';
 export type { ContextCompactionConfig } from './contextCompactor';
 export type ThinkingLevel = 'off' | 'low' | 'medium' | 'high';
-export type ApiFormat = 'openai' | 'anthropic' | 'google';
+export type ApiFormat = 'openai' | 'anthropic' | 'google' | 'ollama' | 'auto';
+/** REQ-017 §4.2 — price metadata: canonical USD/1M + official display currency. */
+export type PriceCurrency = 'USD' | 'CNY';
+export type PriceSource = 'manual' | 'provider_api' | 'models_dev' | 'official_web' | 'builtin';
+export type ProviderSource = 'builtin' | 'custom_config' | 'custom_models';
 export type ThinkingMapping = {
     kind: 'model_switch';
     off: string;
@@ -25,8 +30,17 @@ export interface ProviderModelSpec {
     id: string;
     context_window: number;
     is_free?: boolean;
+    /** Canonical USD per 1M tokens (never display currency). */
     price_per_1m_in?: number;
     price_per_1m_out?: number;
+    /** REQ-017 §4.2 — optional additive metadata; all optional for compatibility. */
+    price_per_1m_cache_read?: number;
+    price_currency?: PriceCurrency;
+    price_raw_in?: number;
+    price_raw_out?: number;
+    price_source?: PriceSource;
+    price_source_url?: string;
+    price_updated_at?: string;
 }
 export type ProviderDriver = 'api_agent' | 'cli_subagent';
 export type QuotaDriver = 'balance_api' | 'rate_limit' | 'local_ledger' | 'oauth_credits';
@@ -52,6 +66,8 @@ export interface ProviderConfig {
     resetTimezone?: string;
     /** Contract v1 §B — optional isolated profile directory name override. */
     profileDirName?: string;
+    /** REQ-017 §1.1 — set on providers created via `+ Add Provider` (or promoted). */
+    userAdded?: boolean;
     models: ProviderModelSpec[];
 }
 export interface ProvidersConfigFile {
@@ -138,6 +154,30 @@ export interface WorkbuddyRoutingModel {
 }
 /** Maximum WorkBuddy multiplier routed through the low-cost Workhorse tier. */
 export declare const WORKBUDDY_LOW_COST_MAX_MULTIPLIER = 0.35;
+/**
+ * Canonical routing target used across persistence, planning, policy and HUD.
+ * `auto`/null/empty explicitly unlock routing; legacy `workbuddy_cli` maps to the
+ * `cheap_workhorse` tier. WorkBuddy aliases are canonicalized for matching while
+ * the legacy wildcard `workbuddy` stays intact.
+ */
+export type RoutingTargetErrorCode = 'invalid_locked_target' | 'unknown_locked_target';
+export interface RoutingTargetParseResult {
+    ok: boolean;
+    canonical: string;
+    isUnlock: boolean;
+    error?: RoutingTargetErrorCode;
+    hint?: string;
+}
+export interface RoutingTargetConfigContext {
+    providers?: ReadonlyArray<{
+        id: string;
+    }>;
+    tiers?: Record<string, unknown>;
+}
+export declare function normalizeRoutingTarget(target: string | null | undefined): string;
+export declare function parseRoutingTargetInput(input: unknown): RoutingTargetParseResult;
+/** Validate a routing target against the known provider/tier configs when available. */
+export declare function validateRoutingTargetInput(input: unknown, ctx?: RoutingTargetConfigContext): RoutingTargetParseResult;
 /**
  * Backward compatibility (Contract UI v3.3 §1.1): the standalone WorkBuddy CLI
  * tier/lock was merged into `cheap_workhorse`.
@@ -259,6 +299,144 @@ export interface WorkbuddySourceState {
     /** Optional WorkBuddy CLI permission mode override for this source. */
     permissionMode?: WorkbuddyPermissionMode;
 }
+export type CapsuleMetricId = 'auto' | 'rate' | 'quota' | 'today_tokens' | 'today_cost' | 'checkin';
+/** REQ-022 — main-agent architecture control plane (Batch 1 skeleton). */
+export type AgentArchitectureMode = 'solo' | 'demiurge' | 'orchestrator' | 'boss' | 'custom';
+export type NonSoloArchitectureMode = Exclude<AgentArchitectureMode, 'solo'>;
+export declare const AGENT_ARCHITECTURE_MODES: readonly AgentArchitectureMode[];
+export declare const DEFAULT_ARCHITECTURE_MODE: AgentArchitectureMode;
+export interface CustomArchitectureRule {
+    version: 1;
+    allowSubagents: boolean;
+    allowDagOrchestrator: boolean;
+    blindMainAgent: boolean;
+    maxSubagentTurns?: number;
+    allowedTiers?: string[];
+    customPromptSnippet?: string;
+}
+export interface ArchitectureState {
+    mode: AgentArchitectureMode;
+    previousNonSoloMode?: NonSoloArchitectureMode;
+    customRule?: CustomArchitectureRule;
+}
+export type PeerReviewerStrategy = 'different_provider' | 'higher_tier' | 'any_other_worker';
+export type PeerReviewOnExhausted = 'escalate' | 'accept_with_warn' | 'fail';
+export interface PeerReviewPolicy {
+    enabled: boolean;
+    maxRounds: 1 | 2;
+    reviewerStrategy: PeerReviewerStrategy;
+    maxReviewCostUsd: number;
+    stopOnPassOrNoDiff: boolean;
+    onExhausted: PeerReviewOnExhausted;
+}
+export declare const PEER_REVIEW_STRATEGIES: readonly PeerReviewerStrategy[];
+export declare const PEER_REVIEW_ON_EXHAUSTED: readonly PeerReviewOnExhausted[];
+export declare const MAX_CUSTOM_PROMPT_SNIPPET_LENGTH = 2000;
+export declare function normalizeAgentArchitectureMode(value: unknown): AgentArchitectureMode | null;
+export declare function normalizeNonSoloArchitectureMode(value: unknown): NonSoloArchitectureMode | null;
+export declare function createDefaultCustomArchitectureRule(): CustomArchitectureRule;
+export declare function normalizeCustomArchitectureRule(raw: unknown, base?: CustomArchitectureRule): CustomArchitectureRule;
+export declare function createDefaultArchitectureState(): ArchitectureState;
+export declare function normalizeArchitectureState(raw: unknown, base?: ArchitectureState): ArchitectureState;
+export declare function createDefaultPeerReviewPolicy(): PeerReviewPolicy;
+export declare function normalizePeerReviewPolicy(raw: unknown, base?: PeerReviewPolicy): PeerReviewPolicy;
+export type MainAgentOperatingMode = 'direct' | 'packet_only';
+export type MainAgentIdentityRole = 'main' | 'subagent' | 'standby';
+/** Unified MainAgent identity (any configured non-DeepSeek subagent may take this role). */
+export interface MainAgentIdentity {
+    role: MainAgentIdentityRole;
+    providerId: string;
+    modelId: string;
+    label?: string;
+    driver?: ProviderDriver | 'native' | 'orchestrator';
+    thinkingLevel?: ThinkingLevel;
+    sessionId?: string;
+    cwd?: string;
+    updatedAt?: number;
+}
+export interface MainAgentTaskBinding {
+    taskId: string;
+    packetId?: string;
+    title?: string;
+    status?: string;
+    providerId?: string;
+    modelId?: string;
+    sessionId?: string;
+    writeDomain?: string;
+    tool?: HubToolName;
+    tier?: string;
+    updatedAt?: number;
+}
+export interface MainAgentWriteDomainLease {
+    cwd: string;
+    lockOwner: string;
+    state: 'held' | 'frozen' | 'released';
+    previousOwner?: string;
+    transferredAt?: number;
+}
+export interface MainAgentPermissions {
+    mode: WorkbuddyPermissionMode;
+    grantedPaths: string[];
+    bypassReauthorized: boolean;
+}
+export interface MainAgentStandby {
+    identity: MainAgentIdentity;
+    dispatchableAsSubagent: boolean;
+    parkedAt: number;
+}
+export interface MainAgentHandoffSummary {
+    handoffId: string;
+    action: 'promote' | 'switch';
+    fromProviderId: string;
+    fromModelId: string;
+    toProviderId: string;
+    toModelId: string;
+    sessionId?: string;
+    openTaskIds: string[];
+    writeDomains: string[];
+    permissionMode: WorkbuddyPermissionMode;
+    soloGuardActive: boolean;
+    deepseekGuardPassed: boolean;
+    compactedTokens: number;
+    createdAt: number;
+}
+export interface MainAgentState {
+    version: 1;
+    operatingMode: MainAgentOperatingMode;
+    active: MainAgentIdentity;
+    standby?: MainAgentStandby;
+    sessionSnapshot?: SubagentCheckpoint;
+    openTasks: MainAgentTaskBinding[];
+    decisions: string[];
+    writeDomains: MainAgentWriteDomainLease[];
+    permissions: MainAgentPermissions;
+    compactedSummary: string;
+    compactedTokens: number;
+    maxReturnTokens: number;
+    handoffCount: number;
+    lastHandoffAt?: number;
+    lastHandoff?: MainAgentHandoffSummary;
+}
+export interface MainAgentCandidateView {
+    providerId: string;
+    modelId: string;
+    providerLabel: string;
+    driver: ProviderDriver;
+    available: boolean;
+    reason?: string;
+    isCurrentMain: boolean;
+}
+export interface MainAgentPublicSnapshot {
+    state: MainAgentState;
+    activeOwner: string;
+    candidates: MainAgentCandidateView[];
+    soloGuard: {
+        active: boolean;
+        architectureMode: AgentArchitectureMode;
+    };
+    contractVersion: string;
+    updatedAt: string;
+}
 export interface HubState {
     version: 1;
     updatedAt: string;
@@ -288,11 +466,18 @@ export interface HubState {
     tasks: TaskSnapshot[];
     ui: {
         pinnedSlots: string[];
+        capsuleMetric?: CapsuleMetricId;
     };
     subagentOverrides?: Record<string, SubagentOverridePolicy>;
     subagentDefaults?: Record<string, SubagentDefaultPolicy>;
     disabledProviders?: string[];
     providerPriority?: ProviderPriorityConfig;
+    /** REQ-022 — main-agent architecture (optional for legacy persisted state). */
+    architecture?: ArchitectureState;
+    /** REQ-023 — bounded peer-review policy (optional for legacy persisted state). */
+    peerReview?: PeerReviewPolicy;
+    /** REQ-015 MVP2+ — unified MainAgent identity, takeover and packet-only state (optional). */
+    mainAgent?: MainAgentState;
 }
 export interface VisibleProviderSummary {
     id: string;
@@ -309,6 +494,12 @@ export interface VisibleProviderSummary {
     workbuddySource?: 'cn' | 'intl';
     resetTimezone?: string;
     profileDirName?: string;
+    /** REQ-017 §1.1 — dual-source projection; optional for config back-compat. */
+    source?: ProviderSource;
+    /** Only `custom_config` providers may be hard-deleted. */
+    deletable?: boolean;
+    /** True for user-added (or promoted) providers in `providers.json`. */
+    userAdded?: boolean;
 }
 export interface ProviderStats {
     runTokens: number;
@@ -349,6 +540,24 @@ export interface WorkbuddySourcePublicSnapshot {
     /** Contract P0 v1 §R3.1 — five-state auth info. */
     auth?: WorkbuddyAuthInfo;
 }
+export interface WorkbuddyCheckinStatePublic {
+    sourceId: string;
+    lastBizDate: string | null;
+    status: string;
+    lastAttemptAt: number | null;
+    nextRetryAt: number | null;
+    retryCountToday: number;
+    lastErrorCode: string | null;
+    running?: boolean;
+}
+/** Sanitized provider account slot exposed on the snapshot (no credentials/paths). */
+export interface ProviderAccountPublic {
+    accountKey: string;
+    providerId: string;
+    accountId: string;
+    label: string;
+    active: boolean;
+}
 export interface HubPublicSnapshot {
     version: 1;
     /** Monotonic snapshot revision for push-driven HUD render deduplication (v28). */
@@ -380,6 +589,14 @@ export interface HubPublicSnapshot {
     /** Legacy active-source mirrors for back-compat. */
     workbuddyQuad?: unknown;
     workbuddyModels?: unknown;
+    /** Check-in scheduler status (sanitized metadata only, never tokens). */
+    workbuddyCheckinStates?: Record<string, WorkbuddyCheckinStatePublic>;
+    /** Trae/Qoder provider quota + check-in status (sanitized metadata only, never tokens). */
+    providerCheckins?: Record<string, ProviderCheckinStatePublic>;
+    /** Provider account slots grouped by providerId (sanitized metadata only). */
+    providerAccounts?: Record<string, ProviderAccountPublic[]>;
+    /** REQ-015 MVP2+ — read-only MainAgent state/candidates/guards projection. */
+    mainAgent?: MainAgentPublicSnapshot;
 }
 /** IPC channel for the lightweight live-delta channel (additive; `hub:state` stays authoritative). */
 export declare const HUB_LIVE_DELTA_CHANNEL = "hub:live-delta";
@@ -487,6 +704,9 @@ export interface PolicyDecision {
     rejectedReason?: string;
     /** Set when an explicit HUD lock overrides an exhausted free-quota stoploss. */
     warning?: string;
+    rejectedCode?: string;
+    hint?: string;
+    suggestedAction?: 'unlock_auto';
 }
 export interface HubRuntimeInfo {
     version: 1;

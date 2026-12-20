@@ -1,4 +1,37 @@
 "use strict";
+var __createBinding = (this && this.__createBinding) || (Object.create ? (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    var desc = Object.getOwnPropertyDescriptor(m, k);
+    if (!desc || ("get" in desc ? !m.__esModule : desc.writable || desc.configurable)) {
+      desc = { enumerable: true, get: function() { return m[k]; } };
+    }
+    Object.defineProperty(o, k2, desc);
+}) : (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    o[k2] = m[k];
+}));
+var __setModuleDefault = (this && this.__setModuleDefault) || (Object.create ? (function(o, v) {
+    Object.defineProperty(o, "default", { enumerable: true, value: v });
+}) : function(o, v) {
+    o["default"] = v;
+});
+var __importStar = (this && this.__importStar) || (function () {
+    var ownKeys = function(o) {
+        ownKeys = Object.getOwnPropertyNames || function (o) {
+            var ar = [];
+            for (var k in o) if (Object.prototype.hasOwnProperty.call(o, k)) ar[ar.length] = k;
+            return ar;
+        };
+        return ownKeys(o);
+    };
+    return function (mod) {
+        if (mod && mod.__esModule) return mod;
+        var result = {};
+        if (mod != null) for (var k = ownKeys(mod), i = 0; i < k.length; i++) if (k[i] !== "default") __createBinding(result, mod, k[i]);
+        __setModuleDefault(result, mod);
+        return result;
+    };
+})();
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.TaskManager = exports.TaskManagerError = void 0;
 /**
@@ -8,6 +41,8 @@ exports.TaskManager = exports.TaskManagerError = void 0;
  * Node stdlib only; no Electron imports.
  */
 const node_crypto_1 = require("node:crypto");
+const os = __importStar(require("node:os"));
+const path = __importStar(require("node:path"));
 const apiAgent_1 = require("./drivers/apiAgent");
 const cliSubagent_1 = require("./drivers/cliSubagent");
 const config_1 = require("./config");
@@ -92,12 +127,15 @@ function classifyFallbackError(error) {
         if (e.errorCategory === 'context_overflow' || /context (window|length)|too many tokens/i.test(message)) {
             return { kind: 'context', ...(retryAfterSec !== undefined ? { retryAfterSec } : {}) };
         }
-        if (/quota[_ ]?exhausted|insufficient[_ ]?(balance|quota|credits)/i.test(message)) {
+        if (e.errorCategory === 'network_error') {
+            return { kind: 'network', ...(retryAfterSec !== undefined ? { retryAfterSec } : {}) };
+        }
+        if (/quota[_ ]?exhausted|credits?\s+exhausted|quota[_\s-]?balance[_\s-]?exhausted|insufficient[_ ]?(balance|quota|credits)|额度(?:已)?用尽|余额不足/i.test(message)) {
             return { kind: 'quota_exhausted', ...(retryAfterSec !== undefined ? { retryAfterSec } : {}) };
         }
         return { kind: 'error', ...(retryAfterSec !== undefined ? { retryAfterSec } : {}) };
     }
-    if (code === 'quota_exhausted' || /quota[_ ]?exhausted|insufficient[_ ]?(balance|quota|credits)/i.test(message)) {
+    if (code === 'quota_exhausted' || /quota[_ ]?exhausted|credits?\s+exhausted|quota[_\s-]?balance[_\s-]?exhausted|insufficient[_ ]?(balance|quota|credits)|额度(?:已)?用尽|余额不足/i.test(message)) {
         return { kind: 'quota_exhausted', ...(retryAfterSec !== undefined ? { retryAfterSec } : {}) };
     }
     if (status === 429 || code === 'rate_limit' || /rate[_ ]?limit|too many requests/i.test(message)) {
@@ -111,6 +149,9 @@ function classifyFallbackError(error) {
     }
     if (code === 'context' || /context (window|length)|too many tokens/i.test(message)) {
         return { kind: 'context', ...(retryAfterSec !== undefined ? { retryAfterSec } : {}) };
+    }
+    if (/econnreset|econnrefused|etimedout|enotfound|eai_again|socket\s+hang\s+up|network\s+error|fetch\s+failed|connection\s+(?:reset|closed|refused)/i.test(message)) {
+        return { kind: 'network', ...(retryAfterSec !== undefined ? { retryAfterSec } : {}) };
     }
     if (status !== undefined && status >= 500) {
         return { kind: '503', ...(retryAfterSec !== undefined ? { retryAfterSec } : {}) };
@@ -156,6 +197,10 @@ function canonicalFallbackToken(token) {
         case 'quota':
         case 'quota-exhausted':
             return 'quota_exhausted';
+        case 'network':
+        case 'network_error':
+        case 'network-error':
+            return '503';
         case '503':
         case 'server_error':
         case 'server-error':
@@ -178,6 +223,15 @@ function shouldFallback(kind, fallbackOn) {
         return true;
     return false;
 }
+function defaultCooldownSec(kind) {
+    switch (canonicalFallbackToken(kind)) {
+        case 'quota_exhausted': return 600;
+        case '429': return 120;
+        case 'timeout': return 30;
+        case '503': return kind === 'network' ? 30 : 60;
+        default: return 60;
+    }
+}
 class TaskManager {
     constructor(options) {
         this.controllers = new Map();
@@ -187,6 +241,7 @@ class TaskManager {
         this.workbuddyModelsBySource = options.workbuddyModelsBySource;
         this.hubDir = options.hubDir;
         this.lock = options.lock ?? new workspaceLock_1.WorkspaceLock();
+        this.profileLock = options.profileLock ?? new workspaceLock_1.WorkbuddyProfileLock();
         this.resolveDeps = options.resolveDeps ?? {};
         this.cliReady = options.cliReady === true;
         this.cliBinary = options.cliBinary;
@@ -506,6 +561,15 @@ class TaskManager {
                 ...(decision.providerId ? { provider: decision.providerId } : {}),
                 ...(decision.modelId ? { model: decision.modelId } : {}),
             });
+            if (decision.rejectedCode === 'SOLO_MODE_ACTIVE') {
+                throw new TaskManagerError('SOLO_MODE_ACTIVE', decision.reason || 'Solo mode is active; subagent dispatch is forbidden.', {
+                    status: 409,
+                    details: {
+                        ...baseDetails,
+                        hint: decision.hint ?? 'Switch the Subagent Hub architecture away from Solo to dispatch subagents.',
+                    },
+                });
+            }
             if (decision.rejectedCode === 'CLI_NOT_CONFIGURED') {
                 throw new TaskManagerError('CLI_NOT_CONFIGURED', CLI_NOT_CONFIGURED, {
                     status: 409,
@@ -533,6 +597,14 @@ class TaskManager {
             ...(request.session_id ? { sessionId: request.session_id } : {}),
         });
         const controller = new AbortController();
+        const externalSignal = request.signal;
+        const onExternalAbort = () => controller.abort();
+        if (externalSignal) {
+            if (externalSignal.aborted)
+                controller.abort();
+            else
+                externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+        }
         this.controllers.set(task.taskId, controller);
         this.patchTask(task.taskId, { status: 'running' });
         this.log(task.taskId, `policy: ${decision.reason} (${decision.displayBadge})`);
@@ -711,7 +783,7 @@ class TaskManager {
                             Boolean(wbModelMeta?.freeQuota) ||
                             wbModelMeta.freeQuotaMode !== undefined
                         : sourceId === types_1.WORKBUDDY_SOURCE_CN
-                            ? cliModel === 'Hy4 flash' || cliModel === 'Deepseek-V4.1-Flash'
+                            ? cliModel === 'Hy4 flash' || cliModel === 'hy4flash-free'
                             : false;
                     const explicitWorkbuddyLock = !freshState.routing.allowAgentPickEngine ||
                         explicitLock ||
@@ -748,7 +820,33 @@ class TaskManager {
                     this.log(task.taskId, `attempt: ${sourceId}:${cliModel} (cli)`);
                     const compactionConfig = this.getEffectiveCompaction(request.compaction);
                     let attemptSessionId = request.session_id;
+                    const effectiveProfileDir = profileDir ??
+                        path.join(os.homedir(), '.workbuddy-hub', 'profiles', edition === 'intl' ? 'wb-intl' : 'wb-cn');
+                    const profileLockKey = (0, workspaceLock_1.workbuddyProfileLockKey)({
+                        edition,
+                        profileDir: effectiveProfileDir,
+                    });
+                    let profileLease;
                     try {
+                        const lease = this.profileLock.tryAcquire(profileLockKey, task.taskId, {
+                            retryAfterMs: 30000,
+                        });
+                        if (!lease.ok) {
+                            const busy = lease;
+                            this.log(task.taskId, `blocked: WORKBUDDY_PROFILE_BUSY (${sourceId}, holder=${busy.holderTaskId})`);
+                            throw new TaskManagerError('WORKBUDDY_PROFILE_BUSY', `WorkBuddy profile is busy (held by task ${busy.holderTaskId}); wait, switch edition/account, or run directly.`, {
+                                status: 409,
+                                details: buildErrorDetails({
+                                    holderTaskId: busy.holderTaskId,
+                                    retryAfterMs: busy.retryAfterMs ?? 30000,
+                                    hint: 'Wait for the active WorkBuddy task to finish, or switch WorkBuddy edition/account.',
+                                    edition,
+                                    sourceId,
+                                }),
+                            });
+                        }
+                        profileLease = lease;
+                        let progressPrev = { input: 0, output: 0, cached: 0 };
                         const cliResult = await this.runCliTask({
                             prompt: request.prompt,
                             ...(context ? { context } : {}),
@@ -769,14 +867,26 @@ class TaskManager {
                             ...(this.hubDir ? { hubDir: this.hubDir } : {}),
                             onProgress: (info) => {
                                 const t = info.totals;
-                                const cacheHit = t.cached > 0 ? t.cached : undefined;
-                                const cacheMiss = cacheHit !== undefined ? Math.max(0, t.input - cacheHit) : undefined;
+                                const cur = {
+                                    input: Math.max(0, t.input),
+                                    output: Math.max(0, t.output),
+                                    cached: Math.max(0, t.cached),
+                                };
+                                const reset = cur.input < progressPrev.input ||
+                                    cur.output < progressPrev.output ||
+                                    cur.cached < progressPrev.cached;
+                                const base = reset ? { input: 0, output: 0, cached: 0 } : progressPrev;
+                                const dInput = Math.max(0, cur.input - base.input);
+                                const dOutput = Math.max(0, cur.output - base.output);
+                                const dCached = Math.max(0, cur.cached - base.cached);
+                                const dMiss = Math.max(0, Math.max(0, cur.input - cur.cached) - Math.max(0, base.input - base.cached));
+                                progressPrev = cur;
                                 this.telemetry?.updateActivity(activityId, {
-                                    inputTokens: t.input,
-                                    outputTokens: t.output,
-                                    ...(cacheHit !== undefined ? { cacheHitTokens: cacheHit } : {}),
-                                    ...(cacheMiss !== undefined ? { cacheMissTokens: cacheMiss } : {}),
-                                    totalTokens: t.input + t.output,
+                                    ...(dInput > 0 ? { inputTokens: dInput } : {}),
+                                    ...(dOutput > 0 ? { outputTokens: dOutput } : {}),
+                                    ...(dCached > 0 ? { cacheHitTokens: dCached } : {}),
+                                    ...(dMiss > 0 ? { cacheMissTokens: dMiss } : {}),
+                                    ...(dInput + dOutput > 0 ? { totalTokens: dInput + dOutput } : {}),
                                 });
                                 if (info.sessionId) {
                                     attemptSessionId = info.sessionId;
@@ -810,6 +920,15 @@ class TaskManager {
                             lastCostUsd = cliResult.usage.costUsd;
                         }
                         const resolvedModel = cliModel || cliResult.model;
+                        try {
+                            const observedModel = cliResult.model || cliModel;
+                            if (observedModel) {
+                                this.getWorkbuddyModelsManager(sourceId)?.recordObservedModel(observedModel);
+                            }
+                        }
+                        catch {
+                            /* model observation is best-effort */
+                        }
                         if (!ledgerUsed) {
                             this.quota.recordWorkbuddyCredits(creditsUsed, cliResult.freeQuota
                                 ? {
@@ -920,6 +1039,8 @@ class TaskManager {
                         return final;
                     }
                     catch (error) {
+                        if (error instanceof TaskManagerError && error.code === 'WORKBUDDY_PROFILE_BUSY')
+                            throw error;
                         if (error instanceof cliSubagent_1.CliSubagentError) {
                             const quotaWithLedger = this.quota;
                             const errSessionId = error.sessionId || attemptSessionId || request.session_id;
@@ -1035,6 +1156,10 @@ class TaskManager {
                             else if (error.errorCategory === 'model_rate_limited') {
                                 driver.setModelCooldown(cliModel, 10 * 60000, 'model_rate_limited');
                             }
+                            else if (error.errorCategory === 'quota_exhausted' ||
+                                error.code === 'QUOTA_EXHAUSTED') {
+                                driver.setModelCooldown(cliModel, 10 * 60000, 'quota_exhausted');
+                            }
                         }
                         if (!controller.signal.aborted) {
                             const status = errorStatus(error);
@@ -1081,7 +1206,7 @@ class TaskManager {
                             throw error;
                         lastError = error;
                         const cooldownKey = nodeKey;
-                        const until = iso(this.now() + (retryAfterSec ?? 60) * 1000);
+                        const until = iso(this.now() + (retryAfterSec ?? defaultCooldownSec(kind)) * 1000);
                         this.store.setCooldown(cooldownKey, {
                             until,
                             reason: kind,
@@ -1119,6 +1244,9 @@ class TaskManager {
                             continue;
                         }
                         throw error;
+                    }
+                    finally {
+                        profileLease?.release();
                     }
                 }
                 // ---- API provider candidate branch ----
@@ -1396,6 +1524,7 @@ class TaskManager {
             });
         }
         finally {
+            externalSignal?.removeEventListener('abort', onExternalAbort);
             this.controllers.delete(task.taskId);
         }
     }

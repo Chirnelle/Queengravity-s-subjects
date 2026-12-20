@@ -335,8 +335,8 @@ function matchHubCandidateToCustomModel(customModels, provider, modelId, preferr
  * Providers in cooldown are skipped by the fallback router's candidate list.
  */
 function resolveTargetToCustomModel(target, input) {
-    const normalized = (0, types_1.normalizeLockedTarget)((target || '').trim());
-    if (!normalized)
+    const normalized = (0, types_1.normalizeRoutingTarget)((target || '').trim());
+    if (!normalized || normalized === 'auto')
         return undefined;
     if (disabledProviderForSelector(input.state, input.configs, normalized))
         return undefined;
@@ -531,13 +531,16 @@ function resolveNativeSubagentToCustomModel(input) {
         };
     };
     // 1 — Policy / CLI-source locks reject native subagents outright.
-    if (decisionMeta.rejectedCode === 'POLICY_DISABLED' ||
+    if (decisionMeta.rejectedCode === 'SOLO_MODE_ACTIVE' ||
+        decisionMeta.rejectedCode === 'POLICY_DISABLED' ||
         scope.isCliSingleLock ||
         (!plan.allowed && decisionMeta.rejectedCode === 'NO_CANDIDATES' && scope.isCliSingleLock)) {
         return {
             allowed: false,
             reason: decisionMeta.reason ||
-                `Routing locked to CLI source (${scope.target}); use delegate_heavy_subagent instead.`,
+                (decisionMeta.rejectedCode === 'SOLO_MODE_ACTIVE'
+                    ? 'Solo mode is active; subagent dispatch is forbidden.'
+                    : `Routing locked to CLI source (${scope.target}); use delegate_heavy_subagent instead.`),
             resolvedTarget: scope.target,
             source: 'policy_block',
         };

@@ -4,7 +4,7 @@
  *
  * Pure string renderer (no DOM access). Only relative imports allowed.
  */
-import { type AnalyticsMetric, type AnalyticsRange, type AnalyticsSeries, type HudMetricRange, type HudVisualTelemetry, type HubPublicSnapshot, type Stats, type SubagentConfig, type VisibleProviderSummary } from './types';
+import { type AnalyticsMetric, type AnalyticsRange, type AnalyticsSeries, type AgentArchitectureMode, type CapsuleMetricId, type HudMetricRange, type HudVisualTelemetry, type HubPublicSnapshot, type Stats, type SubagentConfig, type VisibleProviderSummary, createDefaultHudCustomRule } from './types';
 export interface ProviderCardDeps {
     stats: Stats | null;
     snapshot: HubPublicSnapshot | null;
@@ -27,7 +27,47 @@ export interface ProviderCardDeps {
         name?: string;
         baseUrl?: string;
         defaultModel?: string;
+        apiKey?: string;
     };
+    addProviderApiFormat?: string;
+    addProviderDiscoveredModels?: Array<{
+        id: string;
+        context_window?: number;
+        is_free?: boolean;
+        price_per_1m_in?: number;
+        price_per_1m_out?: number;
+        price_currency?: string;
+        price_raw_in?: number;
+        price_raw_out?: number;
+    }>;
+    addProviderSelectedModels?: string[];
+    addProviderFetching?: boolean;
+    addProviderFetchError?: string;
+    providerFetchStatus?: {
+        providerId?: string;
+        status: 'idle' | 'loading' | 'ok' | 'error';
+        message?: string;
+        count?: number;
+    } | null;
+    providerPricingStatus?: {
+        providerId?: string;
+        status: 'idle' | 'loading' | 'ok' | 'error';
+        message?: string;
+        stale?: boolean;
+    } | null;
+    providerPriceEditOpen?: boolean;
+    providerPriceEditModelId?: string;
+    providerContextMenu?: {
+        providerId: string;
+        source?: 'builtin' | 'custom_config' | 'custom_models';
+        label?: string;
+        isCli?: boolean;
+        deletable?: boolean;
+        confirmDelete?: boolean;
+        x: number;
+        y: number;
+        runningTasks?: number;
+    } | null;
     priorityModalOpen?: boolean;
 }
 export type RoutingTierId = 'free_first' | 'cheap_workhorse';
@@ -60,11 +100,44 @@ export interface MetricsCardOptions {
 }
 /** Contract UI v3.4 §3.2 — unified range-slider metrics card with integrated Open Analytics. */
 export declare function renderMetricsCard(opts: MetricsCardOptions): string;
+export interface ArchitectureOption {
+    id: AgentArchitectureMode;
+    label: string;
+    hint: string;
+}
+export declare const ARCHITECTURE_MODE_OPTIONS: ReadonlyArray<ArchitectureOption>;
+export interface ActiveArchitectureView {
+    mode: AgentArchitectureMode;
+    previousNonSoloMode?: 'demiurge' | 'orchestrator' | 'boss' | 'custom';
+    customRule: ReturnType<typeof createDefaultHudCustomRule>;
+}
+export declare function activeArchitectureState(snapshot: HubPublicSnapshot | null): ActiveArchitectureView;
+/** REQ-005 \u2014 prominent Solo shortcut: switches to Solo and one-click restores the previous non-solo mode. */
+export declare function renderSoloShortcut(snapshot: HubPublicSnapshot | null): string;
+/** REQ-022 \u2014 collapsed structured Custom architecture rule editor. */
+export declare function renderCustomArchitectureEditor(snapshot: HubPublicSnapshot | null, mode?: AgentArchitectureMode): string;
+/** REQ-023 \u2014 bounded peer-review toggle; disabled/greyed while Solo is active. */
+export declare function renderPeerReviewRow(snapshot: HubPublicSnapshot | null): string;
+/** REQ-005 / REQ-022 / REQ-023 \u2014 global architecture bar rendered at the top of every Subagent Hub view. */
+export declare function renderArchitectureBar(snapshotOrDeps: {
+    snapshot: HubPublicSnapshot | null;
+} | HubPublicSnapshot | null): string;
+/** REQ-015 MVP2+ — read-only MainAgent status strip (mode, owner, context budget, takeover candidates). */
+export declare function renderMainAgentStatus(snapshotOrDeps: {
+    snapshot: HubPublicSnapshot | null;
+} | HubPublicSnapshot | null): string;
 /** Fixed panel header: title, active/idle pill, top-right tok/s rate, routing toggle, refresh button. */
 export declare function renderOverviewHeader(deps: ProviderCardDeps): string;
 export declare function formatTokenSpeed(tps: number): string;
 /** Merge saved priority order with all visible providers (each provider once). */
 export declare function mergeProviderPriorityOrder(providers: VisibleProviderSummary[], savedOrder?: string[]): VisibleProviderSummary[];
+export declare const CAPSULE_METRIC_OPTIONS: ReadonlyArray<{
+    id: CapsuleMetricId;
+    label: string;
+}>;
+export declare function normalizeCapsuleMetric(value: unknown): CapsuleMetricId;
 /** Full Overview panel body (header is rendered separately by the popover). */
 export declare function renderOverviewPanel(deps: ProviderCardDeps): string;
+/** Right-click context menu for provider rows/headers (rendered outside the panel shell). */
+export declare function renderProviderContextMenu(deps: ProviderCardDeps): string;
 //# sourceMappingURL=overviewPanel.d.ts.map

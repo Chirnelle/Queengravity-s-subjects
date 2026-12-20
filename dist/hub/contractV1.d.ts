@@ -1,0 +1,199 @@
+import { type ContextCompactionConfig } from './contextCompactor';
+import { type HubToolName, type WorkbuddyPermissionMode, type SubagentCheckpoint } from './types';
+import type { OffloadRequest, DelegateRequest, TaskResult } from './taskManager';
+export declare const CONTRACT_VERSION = "req-015-contract-v1";
+export type ContractVersion = typeof CONTRACT_VERSION;
+export declare const FAILURE_KINDS: readonly ["app-logic", "test-logic", "env/dep", "api/network", "config/data", "unknown", "terminal"];
+export type FailureKind = (typeof FAILURE_KINDS)[number];
+export declare const ARTIFACT_KINDS: readonly ["log", "diff", "patch", "report", "snapshot"];
+export interface ArtifactRef {
+    kind: 'log' | 'diff' | 'patch' | 'report' | 'snapshot';
+    path: string;
+    sha256: string;
+    bytes: number;
+    offloaded: boolean;
+}
+export interface RetryPolicy {
+    envRetries: number;
+    codeRepairRounds: number;
+    fallbackOn: string[];
+}
+export declare const DEFAULT_RETRY_POLICY: Readonly<RetryPolicy>;
+export interface TaskPacket {
+    packetId: string;
+    title: string;
+    objective: string;
+    writeDomain: string;
+    permissionMode: WorkbuddyPermissionMode;
+    tool: HubToolName;
+    allowedPaths: string[];
+    readOnlyPaths?: string[];
+    inputRefs: ArtifactRef[];
+    acceptanceCriteria: string[];
+    retry: RetryPolicy;
+    tier?: string;
+    engine?: string;
+    sessionHint?: string;
+    maxTurns?: number;
+    budgetHint?: string;
+    contractVersion: ContractVersion;
+}
+export interface SubagentReport {
+    packetId: string;
+    taskId: string;
+    sessionId?: string;
+    status: 'completed' | 'failed' | 'needs_input';
+    summary: string;
+    changedPaths: string[];
+    diffHash: string;
+    artifacts: ArtifactRef[];
+    tokens: {
+        input: number;
+        output: number;
+        cached?: number;
+    };
+    contractVersion: ContractVersion;
+    failure?: {
+        code: string;
+        kind: FailureKind;
+        terminal: boolean;
+        retryable: boolean;
+    };
+    checkpoint?: SubagentCheckpoint;
+}
+export interface ContractIssue {
+    code: string;
+    field?: string;
+    message: string;
+}
+export declare class ContractViolationError extends Error {
+    readonly code: string;
+    readonly status: number;
+    readonly details?: Record<string, unknown>;
+    constructor(code: string, messageOrIssues: string | ContractIssue[], status?: number, details?: Record<string, unknown>);
+}
+export declare function normalizeRelativePath(p: string): string;
+export declare function isPathWithinWriteDomain(candidate: string, writeDomain: string): boolean;
+export declare function isArtifactRef(value: unknown): value is ArtifactRef;
+export declare function normalizeArtifactRef(value: ArtifactRef): ArtifactRef;
+export declare function isDeepSeekTarget(target: string | null | undefined): boolean;
+export declare function isSoloModeActive(input?: {
+    env?: NodeJS.ProcessEnv;
+    dirs?: string[];
+}): boolean;
+export declare function assertDispatchAllowed(packet: TaskPacket, ctx?: {
+    env?: NodeJS.ProcessEnv;
+    dirs?: string[];
+    lockedTarget?: string | null;
+    mainModel?: string;
+    architectureMode?: string | null;
+    soloMode?: boolean;
+}): void;
+export type ParseTaskPacketResult = {
+    ok: true;
+    packet: TaskPacket;
+} | {
+    ok: false;
+    issues: ContractIssue[];
+};
+export declare function parseTaskPacket(raw: unknown, options?: {
+    allowBypassPermissions?: boolean;
+}): ParseTaskPacketResult;
+export declare function validateTaskPacket(raw: unknown, options?: {
+    allowBypassPermissions?: boolean;
+}): TaskPacket;
+export declare function buildSubagentReportDirective(_packet?: TaskPacket): string;
+export interface DispatchEnvelope {
+    packet: TaskPacket;
+    request: OffloadRequest | DelegateRequest;
+}
+export declare function buildDispatchEnvelope(packet: TaskPacket, options?: {
+    compaction?: Partial<ContextCompactionConfig>;
+}): DispatchEnvelope;
+export declare function sanitizeContractText(text: string): string;
+export declare function shouldOffloadContractText(text: string): boolean;
+export declare function summarizeContractText(text: string, maxTokens?: number): string;
+export declare function artifactDir(hubDir: string, taskId: string, packetId: string): string;
+export declare function writeArtifact(input: {
+    hubDir: string;
+    taskId: string;
+    packetId: string;
+    filename: string;
+    kind: ArtifactRef['kind'];
+    content: string;
+}): ArtifactRef;
+export declare function resolveArtifactPath(hubDir: string, ref: ArtifactRef, writeDomain?: string): string;
+export declare function verifyArtifactRef(hubDir: string, ref: ArtifactRef): boolean;
+export declare function normalizeDiffText(diff: string): string;
+export declare function computeDiffHash(diffText: string): string;
+export declare function computeWorkspaceChangesHash(writeDomain: string, changedPaths: string[]): string;
+export declare function isChangedPathAllowed(changedPath: string, writeDomain: string, allowedPaths: string[]): boolean;
+export interface SubagentReportTrailer {
+    status?: string;
+    summary?: string;
+    changedPaths?: string[];
+    diffHash?: string;
+}
+export declare function parseSubagentReportTrailer(text: string): SubagentReportTrailer | null;
+export interface BuildSubagentReportInput {
+    packet: TaskPacket;
+    taskId: string;
+    sessionId?: string;
+    status?: SubagentReport['status'];
+    summary?: string;
+    rawText?: string;
+    changedPaths?: string[];
+    diff?: string;
+    diffHash?: string;
+    artifacts?: ArtifactRef[];
+    tokens?: {
+        input: number;
+        output: number;
+        cached?: number;
+        reasoning?: number;
+    };
+    failure?: SubagentReport['failure'];
+    checkpoint?: SubagentCheckpoint;
+    hubDir?: string;
+    offloadLog?: boolean;
+}
+export declare function buildSubagentReport(input: BuildSubagentReportInput): SubagentReport;
+export declare function buildSubagentReportFromTaskResult(packet: TaskPacket, result: TaskResult, options?: {
+    hubDir?: string;
+    checkpoint?: SubagentCheckpoint;
+}): SubagentReport;
+export declare function acceptSubagentReport(packet: TaskPacket, report: SubagentReport, options?: {
+    hubDir?: string;
+    expectedDiffHash?: string;
+}): {
+    accepted: boolean;
+    reasons: string[];
+};
+export interface ContractFailure {
+    code: string;
+    kind: FailureKind;
+    terminal: boolean;
+    retryable: boolean;
+}
+export interface ClassifyContractFailureOptions {
+    kindHint?: FailureKind;
+    code?: string;
+}
+export declare function classifyContractFailure(error: unknown, options?: ClassifyContractFailureOptions): ContractFailure;
+export interface RetryDecision {
+    action: 'retry_env' | 'retry_code' | 'circuit_break';
+    failure: ContractFailure;
+    remaining: number;
+    cooldownMs?: number;
+    cooldownUntil?: number;
+}
+export declare class ContractRetryGate {
+    envUsed: number;
+    codeRoundsUsed: number;
+    private readonly policy;
+    private readonly now;
+    constructor(policy?: Partial<RetryPolicy>, now?: () => number);
+    recordEnvFailure(error: unknown, kindHint?: FailureKind): RetryDecision;
+    recordCodeFailure(error?: unknown, kindHint?: FailureKind): RetryDecision;
+}
+//# sourceMappingURL=contractV1.d.ts.map

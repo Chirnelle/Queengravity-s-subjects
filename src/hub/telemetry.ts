@@ -66,6 +66,77 @@ export interface TelemetrySnapshot {
   tokensPerSec: number;
   providerStats?: Record<string, ProviderTelemetryStats>;
   lastSessionTopBurn?: { providerId: string; modelId: string; totalTokens: number; endedAt: number };
+  /** REQ-006 — aggregated orchestrator interaction cost metrics. */
+  orchestrator?: OrchestratorTelemetryStats;
+  /** Plan A Step 5 — bounded read-only orchestrator summary for HUD snapshots. */
+  orchestratorSummary?: OrchestratorSummary;
+}
+
+export interface OrchestratorTelemetryStats {
+  runs: number;
+  mainWakeups: number;
+  rpcRounds: number;
+  bytesReturnedToMain: number;
+  savedTokensEst: number;
+}
+
+export interface OrchestratorWorkerControl {
+  workerId: string;
+  providerId: string;
+  accountKey: string;
+  tier: string;
+  state: string;
+  maxConcurrency: number;
+  inFlight: number;
+  cooldownUntilMs?: number;
+  lastErrorCode?: string;
+  routable: boolean;
+}
+
+export interface OrchestratorTaskCounts {
+  total: number;
+  pending: number;
+  ready: number;
+  running: number;
+  done: number;
+  failed: number;
+  skipped: number;
+  canceled: number;
+  escalated: number;
+}
+
+export interface OrchestratorRunStatsSummary {
+  total: number;
+  done: number;
+  escalated: number;
+  skipped: number;
+  workerSwitches: number;
+  logicFailures: number;
+  reviewRejects: number;
+  workerFaults: number;
+  mainWakeups: number;
+  rpcRounds: number;
+  bytesReturnedToMain: number;
+  savedTokensEst: number;
+}
+
+export interface OrchestratorRunSummary {
+  runId: string;
+  status: string;
+  done: boolean;
+  createdAt: number;
+  updatedAt: number;
+  stats: OrchestratorRunStatsSummary;
+  tasks: OrchestratorTaskCounts;
+  workers: OrchestratorWorkerControl[];
+}
+
+/** Bounded HUD-safe projection: no prompts, logs, or absolute paths. */
+export interface OrchestratorSummary {
+  generatedAt: number;
+  totalRuns: number;
+  activeRuns: number;
+  runs: OrchestratorRunSummary[];
 }
 
 export interface ProviderTelemetryStats {
@@ -412,6 +483,8 @@ const DISPLAY_MS = 10_000;
 const COMPLETED_RETENTION_MS = 60_000;
 const MAX_RECENT_COMPLETED = 12;
 const TOKEN_SPEED_WINDOW_MS = 30_000;
+/** A running activity only feeds live speed while its output is this fresh. */
+const LIVE_SPEED_FRESH_MS = 5_000;
 const TOKEN_SPEED_SAMPLE_CAPACITY = 1024;
 const PROVIDER_SPEED_SAMPLE_CAPACITY = 512;
 const REQUEST_WINDOW_CAPACITY = 64;
@@ -423,6 +496,10 @@ interface InternalActivity extends SubagentActivity {
   hangingFlagged: boolean;
   /** Tokens/cache already folded into the provider accumulator. */
   lastRunTokens: number;
+  /** Output tokens already folded into the provider speed ring (output-only). */
+  lastRunOutput: number;
+  /** Timestamp of the last positive output delta (live-speed freshness gate). */
+  lastOutputAt: number;
   lastRunCacheHit: number;
   lastRunCacheMiss: number;
 }
@@ -435,6 +512,8 @@ interface ProviderTelemetryAccumulator {
   /** Scratch live aggregates rebuilt in place per snapshot (no Map churn). */
   activeCount: number;
   liveSpeed: number;
+  /** Whether a fresh running activity feeds this provider's live speed (scratch). */
+  hasFreshRunning: boolean;
 }
 
 function cloneActivity(activity: InternalActivity): SubagentActivity {
@@ -468,6 +547,8 @@ export class SubagentTelemetry {
   private readonly onUpdate?: () => void;
   private readonly onAbort?: (id: string) => boolean | void;
   private readonly onRecover?: (activity: SubagentActivity) => void;
+  private readonly extraAbortHandlers = new Set<(id: string) => boolean | void>();
+  private orchestratorSummaryProvider?: () => OrchestratorSummary | undefined;
 
   private readonly activities = new Map<string, InternalActivity>();
   /** Sliding-window request timestamps keyed by `providerId:modelId` (fixed ring). */
@@ -482,6 +563,14 @@ export class SubagentTelemetry {
   private readonly scratchCompleted: InternalActivity[] = [];
   private readonly scratchRecent: InternalActivity[] = [];
   private readonly scratchSorted: InternalActivity[] = [];
+  private readonly orchestratorStats: OrchestratorTelemetryStats = {
+    runs: 0,
+    mainWakeups: 0,
+    rpcRounds: 0,
+    bytesReturnedToMain: 0,
+    savedTokensEst: 0,
+  };
+  private hasOrchestratorStats = false;
 
   constructor(options: SubagentTelemetryOptions = {}) {
     this.now = options.now ?? (() => Date.now());
@@ -496,6 +585,27 @@ export class SubagentTelemetry {
     this.onUpdate = options.onUpdate;
     this.onAbort = options.onAbort;
     this.onRecover = options.onRecover;
+  }
+
+  /** Plan A Step 5 — allow the orchestrator service to intercept HUD Abort by runId. */
+  registerAbortHandler(handler: (id: string) => boolean | void): () => void {
+    this.extraAbortHandlers.add(handler);
+    return () => {
+      this.extraAbortHandlers.delete(handler);
+    };
+  }
+
+  /** Plan A Step 5 — expose bounded orchestrator run summaries on telemetry snapshots. */
+  registerOrchestratorSummaryProvider(
+    provider: (() => OrchestratorSummary | undefined) | undefined,
+  ): () => void {
+    const previous = this.orchestratorSummaryProvider;
+    this.orchestratorSummaryProvider = provider;
+    return () => {
+      if (this.orchestratorSummaryProvider === provider) {
+        this.orchestratorSummaryProvider = previous;
+      }
+    };
   }
 
   private notify(): void {
@@ -538,6 +648,7 @@ export class SubagentTelemetry {
         speedSamples: new TimeValueRingBuffer(PROVIDER_SPEED_SAMPLE_CAPACITY),
         activeCount: 0,
         liveSpeed: 0,
+        hasFreshRunning: false,
       };
       this.providerAccumulators.set(providerId, acc);
     }
@@ -555,8 +666,12 @@ export class SubagentTelemetry {
     const tokensDelta = activity.totalTokens - activity.lastRunTokens;
     if (tokensDelta !== 0) {
       acc.runTokens = Math.max(0, acc.runTokens + tokensDelta);
-      if (tokensDelta > 0) this.pushProviderSpeedSample(acc, tokensDelta, at);
       activity.lastRunTokens = activity.totalTokens;
+    }
+    const outDelta = activity.outputTokens - activity.lastRunOutput;
+    if (outDelta !== 0) {
+      if (outDelta > 0) this.pushProviderSpeedSample(acc, outDelta, at);
+      activity.lastRunOutput = activity.outputTokens;
     }
     const hitDelta = activity.cacheHitTokens - activity.lastRunCacheHit;
     if (hitDelta !== 0) {
@@ -596,6 +711,8 @@ export class SubagentTelemetry {
       consecutiveToolFailures: 0,
       hangingFlagged: false,
       lastRunTokens: 0,
+      lastRunOutput: 0,
+      lastOutputAt: Number.NEGATIVE_INFINITY,
       lastRunCacheHit: 0,
       lastRunCacheMiss: 0,
     };
@@ -617,7 +734,7 @@ export class SubagentTelemetry {
     const activity = this.activities.get(id);
     if (!activity) return undefined;
     const at = this.now();
-    const prevTotal = activity.totalTokens;
+    const prevOutput = activity.outputTokens;
 
     if (typeof delta.inputTokens === 'number') activity.inputTokens += delta.inputTokens;
     if (typeof delta.outputTokens === 'number') activity.outputTokens += delta.outputTokens;
@@ -643,8 +760,11 @@ export class SubagentTelemetry {
     activity.lastActivityAt = at;
     activity.hangingFlagged = false;
 
-    const addedTokens = activity.totalTokens - prevTotal;
-    if (addedTokens > 0) this.recordTokenSample(addedTokens, at);
+    const addedOutput = activity.outputTokens - prevOutput;
+    if (addedOutput > 0) {
+      this.recordTokenSample(addedOutput, at);
+      activity.lastOutputAt = at;
+    }
     this.syncProviderActivity(activity, at);
 
     if (
@@ -655,9 +775,12 @@ export class SubagentTelemetry {
       activity.tokensPerSec = delta.tokensPerSec;
     } else {
       const elapsedMs = at - activity.startedAt;
-      if (elapsedMs > 0) {
-        const produced = activity.outputTokens > 0 ? activity.outputTokens : activity.totalTokens;
-        if (produced > 0) activity.tokensPerSec = produced / (elapsedMs / 1000);
+      if (elapsedMs > 0 && Number.isFinite(elapsedMs)) {
+        const produced = activity.outputTokens;
+        if (produced > 0 && Number.isFinite(produced)) {
+          const rate = produced / (elapsedMs / 1000);
+          if (Number.isFinite(rate)) activity.tokensPerSec = rate;
+        }
       }
     }
 
@@ -765,7 +888,7 @@ export class SubagentTelemetry {
     const activity = this.activities.get(id);
     if (!activity) return undefined;
     const at = this.now();
-    const prevTotal = activity.totalTokens;
+    const prevOutput = activity.outputTokens;
 
     if (typeof outcome.inputTokens === 'number') activity.inputTokens = outcome.inputTokens;
     if (typeof outcome.outputTokens === 'number') activity.outputTokens = outcome.outputTokens;
@@ -778,8 +901,11 @@ export class SubagentTelemetry {
         activity.inputTokens + activity.outputTokens + activity.cacheHitTokens + activity.cacheMissTokens;
     }
 
-    const addedTokens = activity.totalTokens - prevTotal;
-    if (addedTokens > 0) this.recordTokenSample(addedTokens, at);
+    const addedOutput = activity.outputTokens - prevOutput;
+    if (addedOutput > 0) {
+      this.recordTokenSample(addedOutput, at);
+      activity.lastOutputAt = at;
+    }
     this.syncProviderActivity(activity, at);
 
     activity.status = outcome.status;
@@ -840,7 +966,19 @@ export class SubagentTelemetry {
 
   abortActivity(id: string): { ok: boolean; status?: string } {
     const activity = this.activities.get(id);
-    if (!activity) return { ok: false };
+    if (!activity) {
+      let handled = false;
+      for (const handler of this.extraAbortHandlers) {
+        try {
+          if (handler(id) === true) handled = true;
+        } catch {
+          /* abort handlers must not break the control path */
+        }
+      }
+      if (!handled) return { ok: false };
+      this.notify();
+      return { ok: true, status: 'aborted' };
+    }
     const at = this.now();
     activity.status = 'aborted';
     activity.endedAt = at;
@@ -849,7 +987,19 @@ export class SubagentTelemetry {
     let aborted = true;
     try {
       const result = this.onAbort?.(id);
-      if (result === false) aborted = false;
+      if (result === false) {
+        aborted = false;
+        for (const handler of this.extraAbortHandlers) {
+          try {
+            if (handler(id) === true) {
+              aborted = true;
+              break;
+            }
+          } catch {
+            /* ignore extra abort handler errors */
+          }
+        }
+      }
     } catch {
       aborted = false;
     }
@@ -899,7 +1049,7 @@ export class SubagentTelemetry {
     active.length = 0;
     completed.length = 0;
     for (const activity of this.activities.values()) {
-      if (activity.status === 'completed' || activity.status === 'failed' || activity.status === 'aborted') {
+      if (activity.status === 'completed' || activity.status === 'failed' || activity.status === 'aborted' || activity.status === 'recovered') {
         completed.push(activity);
       } else {
         active.push(activity);
@@ -941,6 +1091,49 @@ export class SubagentTelemetry {
     const activeSubagents: SubagentActivity[] = new Array(sorted.length);
     for (let i = 0; i < sorted.length; i += 1) activeSubagents[i] = cloneActivity(sorted[i]!);
 
+    // Plan A Step 5 — surface bounded orchestrator summaries through both the
+    // HTTP snapshot and hub.getPublicSnapshot() (which copies activeSubagents).
+    let orchestratorSummary: OrchestratorSummary | undefined;
+    if (this.orchestratorSummaryProvider) {
+      try {
+        const summary = this.orchestratorSummaryProvider();
+        if (summary && Array.isArray(summary.runs) && summary.runs.length > 0) {
+          orchestratorSummary = summary;
+          const existingIds = new Set(activeSubagents.map((activity) => activity.id));
+          for (const run of summary.runs) {
+            if (existingIds.has(run.runId)) continue;
+            const syntheticStatus: SubagentActivity['status'] = run.done
+              ? run.status === 'ABORTED'
+                ? 'aborted'
+                : run.status === 'ALL_DONE'
+                  ? 'completed'
+                  : 'failed'
+              : 'running';
+            const synthetic = {
+              id: run.runId,
+              source: 'orchestrator' as const,
+              providerId: 'orchestrator',
+              modelId: 'dag',
+              status: syntheticStatus,
+              startedAt: run.createdAt,
+              lastActivityAt: run.updatedAt,
+              ...(run.done ? { endedAt: run.updatedAt } : {}),
+              inputTokens: 0,
+              outputTokens: 0,
+              cacheHitTokens: 0,
+              cacheMissTokens: 0,
+              totalTokens: 0,
+              retryCount: run.stats.workerSwitches + run.stats.workerFaults,
+              orchestrator: run,
+            };
+            activeSubagents.push(synthetic as SubagentActivity);
+          }
+        }
+      } catch {
+        /* summary provider must not break telemetry snapshots */
+      }
+    }
+
     let errorAgentCount = 0;
     for (let i = 0; i < active.length; i += 1) {
       const anomaly = active[i]!.anomaly;
@@ -950,20 +1143,26 @@ export class SubagentTelemetry {
     }
 
     let liveSpeed = 0;
+    let hasFreshRunning = false;
     for (let i = 0; i < active.length; i += 1) {
-      const speed = active[i]!.tokensPerSec;
+      const activity = active[i]!;
+      if (activity.status !== 'running') continue;
+      if (!(at - activity.lastOutputAt <= LIVE_SPEED_FRESH_MS)) continue;
+      hasFreshRunning = true;
+      const speed = activity.tokensPerSec;
       if (typeof speed === 'number' && Number.isFinite(speed) && speed > 0) liveSpeed += speed;
     }
     const speedCutoff = at - TOKEN_SPEED_WINDOW_MS;
     this.tokenSpeedSamples.prune(speedCutoff);
-    let tokensPerSec = liveSpeed;
-    if (tokensPerSec <= 0 && this.tokenSpeedSamples.count > 0) {
+    let tokensPerSec = hasFreshRunning ? liveSpeed : 0;
+    if (tokensPerSec <= 0 && hasFreshRunning && this.tokenSpeedSamples.count > 0) {
       tokensPerSec = this.tokenSpeedSamples.sumValues() / (TOKEN_SPEED_WINDOW_MS / 1000);
     }
 
     for (const acc of this.providerAccumulators.values()) {
       acc.activeCount = 0;
       acc.liveSpeed = 0;
+      acc.hasFreshRunning = false;
     }
     for (let i = 0; i < active.length; i += 1) {
       const activity = active[i]!;
@@ -971,15 +1170,18 @@ export class SubagentTelemetry {
       const acc = this.providerAccumulators.get(activity.providerId);
       if (!acc) continue;
       acc.activeCount += 1;
+      if (activity.status !== 'running') continue;
+      if (!(at - activity.lastOutputAt <= LIVE_SPEED_FRESH_MS)) continue;
+      acc.hasFreshRunning = true;
       const speed = activity.tokensPerSec;
       if (typeof speed === 'number' && Number.isFinite(speed) && speed > 0) acc.liveSpeed += speed;
     }
 
     const providerStats: Record<string, ProviderTelemetryStats> = {};
     for (const [providerId, acc] of this.providerAccumulators) {
-      let providerSpeed = acc.liveSpeed;
+      let providerSpeed = acc.hasFreshRunning ? acc.liveSpeed : 0;
       acc.speedSamples.prune(speedCutoff);
-      if (providerSpeed <= 0 && acc.speedSamples.count > 0) {
+      if (providerSpeed <= 0 && acc.hasFreshRunning && acc.speedSamples.count > 0) {
         providerSpeed = acc.speedSamples.sumValues() / (TOKEN_SPEED_WINDOW_MS / 1000);
       }
       const stat: ProviderTelemetryStats = {
@@ -1000,6 +1202,22 @@ export class SubagentTelemetry {
       tokensPerSec,
       providerStats,
       ...(this.lastSessionTopBurn ? { lastSessionTopBurn: { ...this.lastSessionTopBurn } } : {}),
+      ...(this.hasOrchestratorStats ? { orchestrator: { ...this.orchestratorStats } } : {}),
+      ...(orchestratorSummary ? { orchestratorSummary } : {}),
     };
+  }
+
+  /** REQ-006 — record the bounded per-run orchestrator telemetry counters. */
+  recordOrchestratorRun(
+    stats: Partial<Pick<OrchestratorTelemetryStats, 'mainWakeups' | 'rpcRounds' | 'bytesReturnedToMain' | 'savedTokensEst'>> = {},
+  ): void {
+    this.hasOrchestratorStats = true;
+    this.orchestratorStats.runs += 1;
+    for (const key of ['mainWakeups', 'rpcRounds', 'bytesReturnedToMain', 'savedTokensEst'] as const) {
+      const value = stats[key];
+      if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+        this.orchestratorStats[key] += value;
+      }
+    }
   }
 }

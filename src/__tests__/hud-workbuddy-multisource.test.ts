@@ -1546,17 +1546,10 @@ describe('Contract v1 §F — floatingHub multiprofile switching, actions and IS
     clickDom(h.dom, popover.querySelector('[data-agy-hub-control="wb-checkin-claim"]'));
     await flush();
     expect(h.invoked).toContainEqual({
-      channel: 'hub:open-provider-login',
-      args: [{ providerId: WORKBUDDY_SOURCE_CN, sourceId: WORKBUDDY_SOURCE_CN, edition: 'cn' }],
+      channel: 'hub:workbuddy-action',
+      args: ['checkin-claim', { source: 'hud', sourceId: WORKBUDDY_SOURCE_CN }],
     });
-    expect(
-      h.invoked.some(
-        (call) =>
-          call.channel === 'hub:workbuddy-action' &&
-          Array.isArray(call.args) &&
-          call.args[0] === 'checkin-claim',
-      ),
-    ).toBe(false);
+    expect(h.invoked.some((call) => call.channel === 'hub:open-provider-login')).toBe(false);
 
     // Open model dropdown → select model, unlock free quota, edit multiplier, refresh.
     clickDom(h.dom, popover.querySelector('[data-agy-hub-control="wb-picker-toggle"]'));

@@ -32,6 +32,7 @@ export interface WorkbuddyModelsStore {
     syncSource: 'preset' | 'local_cache' | 'cli';
     baseModels: WorkbuddyModelMeta[];
     overrides: Record<string, WorkbuddyModelOverride>;
+    stale?: boolean;
 }
 export interface MergedWorkbuddyModel extends WorkbuddyModelMeta {
     staleFreeBadge?: boolean;
@@ -51,6 +52,7 @@ export interface WorkbuddyModelsSnapshot {
     models: MergedWorkbuddyModel[];
     freeQuota?: WorkbuddyFreeQuota;
     freeQuotas?: Record<string, FreeModelDailyQuota>;
+    stale?: boolean;
 }
 export interface WorkbuddyModelsProbeResult {
     models: WorkbuddyModelMeta[];
@@ -74,6 +76,10 @@ export interface WorkbuddyModelsManagerOptions {
     snapshotDir?: string;
     /** Isolated profile directory (read-only fallback when no snapshot/hub source is used). */
     profileDir?: string;
+    /** Optional live probe (CLI help/model catalog); falls back to local cache/observed/preset. */
+    probeFn?: WorkbuddyModelsProbeFn;
+    /** Optional account key; isolates persisted models cache file with a hashed suffix. */
+    accountKey?: string;
 }
 export type WorkbuddyModelsProbeFn = () => Promise<WorkbuddyModelsProbeResult | null> | WorkbuddyModelsProbeResult | null;
 export interface MultiplierDriftResult {
@@ -133,6 +139,7 @@ export declare class WorkbuddyModelsManager {
     private resetTimezone;
     private store;
     private freeQuota;
+    private observedModels;
     constructor(hubDir: string, now?: () => number, freeQuotaProbe?: () => WorkbuddyFreeQuota, options?: WorkbuddyModelsManagerOptions);
     getSourceId(): WorkbuddySourceId | undefined;
     getResetTimezone(): string;
@@ -151,6 +158,8 @@ export declare class WorkbuddyModelsManager {
      * Event-driven read-only sync. Updates `baseModels` + `lastSyncedAt` + `syncSource`
      * WITHOUT touching user `overrides`.
      */
+    recordObservedModel(modelId: string, fetchedAt?: string): void;
+    private normalizeProbedResult;
     refresh(probeFn?: WorkbuddyModelsProbeFn): Promise<WorkbuddyModelsSnapshot>;
     selectModel(modelId: string): WorkbuddyModelsSnapshot;
     setOverride(modelId: string, patch: WorkbuddyModelOverride): WorkbuddyModelsSnapshot;

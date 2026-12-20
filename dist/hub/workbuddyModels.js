@@ -44,6 +44,7 @@ exports.mergeModels = mergeModels;
  * WorkBuddy v2 Model Registry, Override Merging & Multiplier Drift Guard
  * (Contract WorkBuddy v2 §1.2).
  */
+const node_crypto_1 = require("node:crypto");
 const fs = __importStar(require("node:fs"));
 const os = __importStar(require("node:os"));
 const path = __importStar(require("node:path"));
@@ -384,8 +385,7 @@ exports.DEFAULT_WORKBUDDY_MODELS = [
     {
         id: 'Deepseek-V4.1-Flash',
         label: 'Deepseek-V4.1-Flash',
-        multiplier: 0,
-        badge: 'free_now',
+        multiplier: 1,
         iconKey: 'deepseek',
         source: 'preset',
     },
@@ -452,7 +452,7 @@ const WORKBUDDY_CLI_MODEL_MAP_CN = {
 };
 const WORKBUDDY_CLI_MODEL_MAP_INTL = {
     'deepseek-v4.1-flash': 'deepseek-v4.1-flash',
-    'hy4flash': 'hy3',
+    'hy4flash': 'hy4flash-free',
     hy4: 'hy4-preview',
     fast: 'fast-model',
     max: 'primary-model',
@@ -530,6 +530,12 @@ function mergeModels(baseModels, overrides, nowMs = Date.now()) {
             if (ov.custom)
                 merged.isCustom = true;
         }
+        if (base.id.toLowerCase() === 'deepseek-v4.1-flash') {
+            if (ov?.multiplier === undefined)
+                merged.multiplier = 1;
+            if (ov?.badge === undefined)
+                merged.badge = null;
+        }
         if (isStaleFreeBadge(merged, nowMs)) {
             merged.staleFreeBadge = true;
         }
@@ -573,7 +579,8 @@ function isValidStore(value) {
         Array.isArray(obj.baseModels) &&
         typeof obj.overrides === 'object' &&
         obj.overrides !== null &&
-        !Array.isArray(obj.overrides));
+        !Array.isArray(obj.overrides) &&
+        (obj.stale === undefined || typeof obj.stale === 'boolean'));
 }
 /**
  * Read-only local cache probe (buffer copy only; never writes to official client dirs).
@@ -673,12 +680,25 @@ function probeLocalReadOnlyCache(nowMs, options = {}) {
 }
 class WorkbuddyModelsManager {
     constructor(hubDir, now = Date.now, freeQuotaProbe, options = {}) {
+        this.observedModels = [];
         this.hubDir = hubDir;
         this.now = now;
         this.options = options ?? {};
         this.sourceId = (0, workbuddyProfiles_1.normalizeWorkbuddySourceId)(this.options.sourceId) ?? undefined;
         const legacyFile = path.join(hubDir, 'workbuddy-models.json');
-        if (this.sourceId) {
+        const rawAccountKey = typeof this.options.accountKey === 'string' ? this.options.accountKey.trim() : '';
+        if (rawAccountKey) {
+            const accountHash = (0, node_crypto_1.createHash)('sha256').update(rawAccountKey).digest('hex').slice(0, 12);
+            const sourceSlug = this.sourceId === workbuddyProfiles_1.WORKBUDDY_SOURCE_INTL
+                ? 'intl'
+                : this.sourceId === workbuddyProfiles_1.WORKBUDDY_SOURCE_CN
+                    ? 'cn'
+                    : 'default';
+            this.file = this.sourceId
+                ? path.join(hubDir, `workbuddy-${sourceSlug}-${accountHash}-models.json`)
+                : path.join(hubDir, `workbuddy-${accountHash}-models.json`);
+        }
+        else if (this.sourceId) {
             const sourceFile = (0, workbuddyProfiles_1.workbuddySourceJsonPath)(hubDir, this.sourceId, 'models');
             if (this.sourceId === workbuddyProfiles_1.WORKBUDDY_SOURCE_CN) {
                 copyLegacyJsonIfMissing(legacyFile, sourceFile);
@@ -828,6 +848,7 @@ class WorkbuddyModelsManager {
             selectedModelId: this.store.selectedModelId,
             ...(this.store.lastSyncedAt ? { lastSyncedAt: this.store.lastSyncedAt } : {}),
             syncSource: this.store.syncSource,
+            stale: this.store.stale === true,
             models,
             freeQuota: { ...this.freeQuota },
             ...(Object.keys(freeQuotas).length > 0 ? { freeQuotas } : {}),
@@ -840,29 +861,116 @@ class WorkbuddyModelsManager {
      * Event-driven read-only sync. Updates `baseModels` + `lastSyncedAt` + `syncSource`
      * WITHOUT touching user `overrides`.
      */
+    recordObservedModel(modelId, fetchedAt) {
+        const id = typeof modelId === 'string' ? modelId.trim() : '';
+        if (!id)
+            return;
+        const stamp = typeof fetchedAt === 'string' && fetchedAt.trim()
+            ? fetchedAt.trim()
+            : new Date(this.now()).toISOString();
+        const existing = this.observedModels.findIndex((entry) => entry.id.toLowerCase() === id.toLowerCase());
+        if (existing >= 0)
+            this.observedModels.splice(existing, 1);
+        this.observedModels.push({ id, fetchedAt: stamp });
+        if (this.observedModels.length > 32) {
+            this.observedModels.splice(0, this.observedModels.length - 32);
+        }
+    }
+    normalizeProbedResult(probed) {
+        if (!probed || !Array.isArray(probed.models))
+            return null;
+        const models = probed.models
+            .filter((m) => Boolean(m && typeof m.id === 'string' && m.id.trim()))
+            .map((m) => {
+            const id = m.id.trim();
+            return {
+                ...m,
+                id,
+                label: typeof m.label === 'string' && m.label.trim() ? m.label.trim() : id,
+                multiplier: typeof m.multiplier === 'number' && Number.isFinite(m.multiplier) && m.multiplier >= 0
+                    ? m.multiplier
+                    : 1,
+            };
+        });
+        if (!models.length)
+            return null;
+        const source = probed.source === 'preset' || probed.source === 'local_cache' || probed.source === 'cli'
+            ? probed.source
+            : 'cli';
+        return { ...probed, models, source };
+    }
     async refresh(probeFn) {
         const nowMs = this.now();
         const nowIso = new Date(nowMs).toISOString();
+        const liveProbe = probeFn ?? this.options.probeFn;
         let probed = null;
-        try {
-            probed = probeFn ? await probeFn() : probeLocalReadOnlyCache(nowMs, this.cacheProbeOptions());
+        if (liveProbe) {
+            try {
+                probed = this.normalizeProbedResult(await liveProbe());
+            }
+            catch {
+                probed = null;
+            }
         }
-        catch {
-            probed = null;
+        if (!probed) {
+            try {
+                probed = this.normalizeProbedResult(probeLocalReadOnlyCache(nowMs, this.cacheProbeOptions()));
+            }
+            catch {
+                probed = null;
+            }
         }
-        if (probed && Array.isArray(probed.models) && probed.models.length > 0) {
-            this.store.baseModels = probed.models.map((m) => ({
+        if (!probed && this.observedModels.length > 0) {
+            const latest = this.observedModels[this.observedModels.length - 1];
+            probed = {
+                models: this.observedModels.map((entry) => ({
+                    id: entry.id,
+                    label: entry.id,
+                    multiplier: 1,
+                    source: 'cli',
+                    fetchedAt: entry.fetchedAt,
+                })),
+                source: 'cli',
+                fetchedAt: latest.fetchedAt,
+                rawSnapshot: { modelIds: this.observedModels.map((entry) => entry.id) },
+            };
+        }
+        if (probed) {
+            const models = probed.models.map((m) => ({
                 ...m,
                 source: m.source ?? probed.source,
                 fetchedAt: m.fetchedAt ?? probed.fetchedAt ?? nowIso,
             }));
+            const keys = new Set();
+            for (const model of models) {
+                keys.add(model.id.toLowerCase());
+                const resolved = resolveWorkbuddyCliModelId(model.id, this.sourceId);
+                if (resolved)
+                    keys.add(resolved.toLowerCase());
+            }
+            for (const def of exports.DEFAULT_WORKBUDDY_MODELS) {
+                const idKey = def.id.toLowerCase();
+                const cliKey = resolveWorkbuddyCliModelId(def.id, this.sourceId).toLowerCase();
+                if (keys.has(idKey) || (cliKey && keys.has(cliKey)))
+                    continue;
+                keys.add(idKey);
+                if (cliKey)
+                    keys.add(cliKey);
+                models.push({ ...def, source: 'preset' });
+            }
+            this.store.baseModels = models;
             this.store.syncSource = probed.source;
             this.store.lastSyncedAt = probed.fetchedAt ?? nowIso;
+            this.store.stale = false;
         }
         else {
-            this.store.baseModels = cloneDefaultModels();
-            this.store.syncSource = 'preset';
-            this.store.lastSyncedAt = nowIso;
+            if (!Array.isArray(this.store.baseModels) || this.store.baseModels.length === 0) {
+                this.store.baseModels = cloneDefaultModels();
+                this.store.syncSource = 'preset';
+            }
+            if (!this.store.lastSyncedAt)
+                this.store.lastSyncedAt = nowIso;
+            this.store.stale = true;
         }
         this.persist();
         if (probed && probed.freeQuota) {
@@ -877,7 +985,7 @@ class WorkbuddyModelsManager {
                 if (snapshot !== undefined && snapshot !== null) {
                     this.options.onCatalogServerQuota(snapshot, nowMs);
                 }
-                if (!probeFn) {
+                if (!liveProbe) {
                     const localSnapshot = this.probeFreeQuotaSnapshotForScope();
                     if (localSnapshot !== undefined) {
                         this.options.onCatalogServerQuota(localSnapshot, nowMs);

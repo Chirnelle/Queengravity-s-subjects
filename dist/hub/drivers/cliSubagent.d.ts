@@ -6,6 +6,7 @@
  */
 import * as cp from 'node:child_process';
 import * as fs from 'node:fs';
+import { type WorkbuddyModelMeta, type WorkbuddyModelsProbeResult } from '../workbuddyModels';
 import { type SanitizedFieldEntry, type ServerFreeQuotaExtraction } from '../workbuddyFreeQuota';
 import { type WorkbuddyEdition, type WorkbuddyFreeQuota, type WorkbuddyPermissionMode, type WorkbuddySourceId } from '../types';
 import { type ContextCompactionConfig, type FoldToolOutputOptions } from '../contextCompactor';
@@ -88,7 +89,7 @@ export interface CliUsageTotals {
     costUsd: number;
 }
 export type CliStructuredErrorKind = 'quota_exhausted' | 'auth' | 'rate_limit' | 'cli_error';
-export type CliErrorCategory = 'account_restricted' | 'auth_expired' | 'pro_required' | 'model_rate_limited' | 'context_overflow' | 'max_turns' | 'permission_required' | 'quota_exhausted' | 'cli_error';
+export type CliErrorCategory = 'account_restricted' | 'auth_expired' | 'pro_required' | 'model_rate_limited' | 'context_overflow' | 'max_turns' | 'permission_required' | 'quota_exhausted' | 'network_error' | 'cli_error';
 /** Detect CLI max-turns exhaustion across structured errors, stderr, and messages. */
 export declare function isMaxTurnsErrorText(text: string | undefined): boolean;
 /** Detect non-interactive approval/permission failures that must fail fast. */
@@ -253,6 +254,7 @@ export declare function runCliSubagentTask(options: CliSubagentTaskOptions): Pro
 export type WorkbuddyLoginEdition = WorkbuddyEdition;
 export declare const WORKBUDDY_EDITION_TO_ENV: Record<WorkbuddyLoginEdition, string>;
 export declare const WORKBUDDY_SILENT_LOGIN_FALLBACK_URLS: Record<WorkbuddyLoginEdition, string>;
+export declare function defaultWorkbuddyProfileDir(sourceId: WorkbuddySourceId): string;
 export interface WorkbuddySilentLoginOptions {
     /** Override resolved CLI binary (for tests or pre-resolved binary). */
     binary?: ResolvedCliBinary;
@@ -350,4 +352,30 @@ export declare function extractAcpAuthUrl(params: unknown): string | undefined;
  * success markers remain supported for mocked/older CLIs without ACP JSON-RPC.
  */
 export declare function launchWorkbuddySilentLogin(edition?: WorkbuddyLoginEdition | string, options?: WorkbuddySilentLoginOptions): WorkbuddySilentLoginResult;
+export interface WorkbuddyCliModelProbeBinary {
+    available: boolean;
+    command?: string;
+    entryJs?: string;
+    nodePath?: string;
+}
+export interface WorkbuddyCliModelsProbeOptions {
+    binary?: WorkbuddyCliModelProbeBinary;
+    resolveBinary?: () => WorkbuddyCliModelProbeBinary | undefined;
+    env?: NodeJS.ProcessEnv;
+    sourceId?: string;
+    timeoutMs?: number;
+    now?: () => number;
+    spawnImpl?: typeof cp.spawn;
+}
+/**
+ * Pure parser for WorkBuddy CLI `--help` model choices. Returns [] when absent
+ * or unparseable; never throws.
+ */
+export declare function parseWorkbuddyCliModelsFromHelp(helpText: string, sourceId?: string, fetchedAt?: string): WorkbuddyModelMeta[];
+/**
+ * Read-only WorkBuddy CLI model probe: runs `--help` in an isolated temp env
+ * (edition-scoped), extracts model slugs and returns sanitized metadata.
+ * Returns null on any failure; never throws or logs raw help/env.
+ */
+export declare function probeWorkbuddyCliModels(opts?: WorkbuddyCliModelsProbeOptions): Promise<WorkbuddyModelsProbeResult | null>;
 //# sourceMappingURL=cliSubagent.d.ts.map

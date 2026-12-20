@@ -7,10 +7,11 @@
  * have to resolve at runtime).
  */
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.PROVIDER_LOGIN_IDS = exports.PRESET_DOCK_PROVIDER_IDS = exports.HUB_CHANNELS = exports.HUD_STYLE_ID = exports.HUD_POPOVER_ID = exports.HUD_BADGE_ID = exports.EFFORTS = exports.SETTLED_MIN_RUN_MS = exports.SETTLED_DURATION_MS = exports.WAITING_THRESHOLD_MS = exports.CAPSULE_VISUAL_PHASES = exports.WORKBUDDY_SOURCE_IDS = exports.WORKBUDDY_SOURCE_INTL = exports.WORKBUDDY_SOURCE_CN = exports.WORKBUDDY_EDITIONS = void 0;
+exports.PROVIDER_LOGIN_IDS = exports.PRESET_DOCK_PROVIDER_IDS = exports.HUB_CHANNELS = exports.HUD_STYLE_ID = exports.HUD_POPOVER_ID = exports.HUD_BADGE_ID = exports.EFFORTS = exports.SETTLED_MIN_RUN_MS = exports.SETTLED_DURATION_MS = exports.WAITING_THRESHOLD_MS = exports.CAPSULE_VISUAL_PHASES = exports.DEFAULT_ARCHITECTURE_MODE = exports.AGENT_ARCHITECTURE_MODES = exports.CHECKIN_PROVIDER_IDS = exports.WORKBUDDY_SOURCE_IDS = exports.WORKBUDDY_SOURCE_INTL = exports.WORKBUDDY_SOURCE_CN = exports.WORKBUDDY_EDITIONS = void 0;
 exports.normalizeWorkbuddyEdition = normalizeWorkbuddyEdition;
 exports.normalizeHudWorkbuddySourceId = normalizeHudWorkbuddySourceId;
 exports.isWorkbuddyProviderId = isWorkbuddyProviderId;
+exports.isProviderCheckinId = isProviderCheckinId;
 exports.sourceIdForHudWorkbuddy = sourceIdForHudWorkbuddy;
 exports.editionForHudWorkbuddySource = editionForHudWorkbuddySource;
 exports.labelForHudWorkbuddySource = labelForHudWorkbuddySource;
@@ -23,8 +24,17 @@ exports.hudProviderLookupKeys = hudProviderLookupKeys;
 exports.hudLookupProviderEntry = hudLookupProviderEntry;
 exports.normalizeHudResetTimezone = normalizeHudResetTimezone;
 exports.formatHudWorkbuddyResetTime = formatHudWorkbuddyResetTime;
+exports.isAgentArchitectureMode = isAgentArchitectureMode;
+exports.normalizeHudArchitectureMode = normalizeHudArchitectureMode;
+exports.createDefaultHudCustomRule = createDefaultHudCustomRule;
+exports.normalizeHudCustomRule = normalizeHudCustomRule;
+exports.createDefaultHudPeerReviewPolicy = createDefaultHudPeerReviewPolicy;
+exports.normalizeHudPeerReviewPolicy = normalizeHudPeerReviewPolicy;
 exports.isCapsuleVisualPhase = isCapsuleVisualPhase;
 exports.clampVisualCount = clampVisualCount;
+exports.isOrchestratorRunSummary = isOrchestratorRunSummary;
+exports.resolveOrchestratorSummary = resolveOrchestratorSummary;
+exports.withResolvedOrchestratorSummary = withResolvedOrchestratorSummary;
 exports.fallbackVisualState = fallbackVisualState;
 exports.resolveVisualState = resolveVisualState;
 exports.hubIpcChannel = hubIpcChannel;
@@ -98,6 +108,13 @@ function isWorkbuddyProviderId(value) {
         raw === 'workbuddy_cli' ||
         raw === 'workbuddy-cn' ||
         raw === 'workbuddy-intl');
+}
+/** REQ-018 part A — built-in check-in provider ids (Trae / Qoder, CN + Global). */
+exports.CHECKIN_PROVIDER_IDS = ['trae-cn', 'trae-global', 'qoder-cn', 'qoder-global'];
+function isProviderCheckinId(value) {
+    if (typeof value !== 'string')
+        return false;
+    return exports.CHECKIN_PROVIDER_IDS.includes(value.trim().toLowerCase());
 }
 function sourceIdForHudWorkbuddy(value) {
     return normalizeHudWorkbuddySourceId(value) ?? exports.WORKBUDDY_SOURCE_CN;
@@ -288,6 +305,88 @@ function formatHudWorkbuddyResetTime(resetAt, resetTimezone, fallbackTimezone = 
         return '00:00';
     }
 }
+exports.AGENT_ARCHITECTURE_MODES = [
+    'solo',
+    'demiurge',
+    'orchestrator',
+    'boss',
+    'custom',
+];
+exports.DEFAULT_ARCHITECTURE_MODE = 'demiurge';
+function isAgentArchitectureMode(value) {
+    return typeof value === 'string' && exports.AGENT_ARCHITECTURE_MODES.includes(value);
+}
+function normalizeHudArchitectureMode(value) {
+    return isAgentArchitectureMode(value) ? value : exports.DEFAULT_ARCHITECTURE_MODE;
+}
+function createDefaultHudCustomRule() {
+    return { version: 1, allowSubagents: true, allowDagOrchestrator: true, blindMainAgent: false };
+}
+function normalizeHudCustomRule(raw, base = createDefaultHudCustomRule()) {
+    const obj = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+    const out = {
+        version: 1,
+        allowSubagents: typeof obj.allowSubagents === 'boolean' ? obj.allowSubagents : base.allowSubagents,
+        allowDagOrchestrator: typeof obj.allowDagOrchestrator === 'boolean' ? obj.allowDagOrchestrator : base.allowDagOrchestrator,
+        blindMainAgent: typeof obj.blindMainAgent === 'boolean' ? obj.blindMainAgent : base.blindMainAgent,
+    };
+    if (typeof obj.maxSubagentTurns === 'number' && Number.isFinite(obj.maxSubagentTurns)) {
+        out.maxSubagentTurns = Math.min(100, Math.max(1, Math.round(obj.maxSubagentTurns)));
+    }
+    else if (base.maxSubagentTurns !== undefined) {
+        out.maxSubagentTurns = base.maxSubagentTurns;
+    }
+    if (Array.isArray(obj.allowedTiers)) {
+        const tiers = Array.from(new Set(obj.allowedTiers.filter((entry) => typeof entry === 'string').map((entry) => entry.trim()).filter(Boolean))).slice(0, 16);
+        if (tiers.length > 0)
+            out.allowedTiers = tiers;
+    }
+    else if (base.allowedTiers && base.allowedTiers.length > 0) {
+        out.allowedTiers = [...base.allowedTiers];
+    }
+    if (typeof obj.customPromptSnippet === 'string') {
+        const snippet = obj.customPromptSnippet.trim().slice(0, 2000);
+        if (snippet)
+            out.customPromptSnippet = snippet;
+    }
+    else if (typeof base.customPromptSnippet === 'string' && base.customPromptSnippet) {
+        out.customPromptSnippet = base.customPromptSnippet;
+    }
+    return out;
+}
+function createDefaultHudPeerReviewPolicy() {
+    return {
+        enabled: false,
+        maxRounds: 1,
+        reviewerStrategy: 'different_provider',
+        maxReviewCostUsd: 0.1,
+        stopOnPassOrNoDiff: true,
+        onExhausted: 'escalate',
+    };
+}
+function normalizeHudPeerReviewPolicy(raw) {
+    const base = createDefaultHudPeerReviewPolicy();
+    const obj = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+    const rawRounds = typeof obj.maxRounds === 'number' && Number.isFinite(obj.maxRounds) ? obj.maxRounds : base.maxRounds;
+    const maxRounds = Math.min(2, Math.max(1, Math.round(rawRounds))) === 2 ? 2 : 1;
+    const rawCost = typeof obj.maxReviewCostUsd === 'number' && Number.isFinite(obj.maxReviewCostUsd)
+        ? obj.maxReviewCostUsd
+        : base.maxReviewCostUsd;
+    return {
+        enabled: typeof obj.enabled === 'boolean' ? obj.enabled : base.enabled,
+        maxRounds,
+        reviewerStrategy: obj.reviewerStrategy === 'different_provider' ||
+            obj.reviewerStrategy === 'higher_tier' ||
+            obj.reviewerStrategy === 'any_other_worker'
+            ? obj.reviewerStrategy
+            : base.reviewerStrategy,
+        maxReviewCostUsd: Math.max(0, Math.min(1000, rawCost)),
+        stopOnPassOrNoDiff: typeof obj.stopOnPassOrNoDiff === 'boolean' ? obj.stopOnPassOrNoDiff : base.stopOnPassOrNoDiff,
+        onExhausted: obj.onExhausted === 'escalate' || obj.onExhausted === 'accept_with_warn' || obj.onExhausted === 'fail'
+            ? obj.onExhausted
+            : base.onExhausted,
+    };
+}
 exports.CAPSULE_VISUAL_PHASES = [
     'idle',
     'running',
@@ -309,6 +408,61 @@ function clampVisualCount(value) {
     if (!Number.isFinite(num) || num <= 0)
         return 0;
     return Math.min(4, Math.floor(num));
+}
+function isOrchestratorRunSummary(value) {
+    if (!value || typeof value !== 'object' || Array.isArray(value))
+        return false;
+    const run = value;
+    return (typeof run.runId === 'string' &&
+        run.runId.length > 0 &&
+        typeof run.status === 'string' &&
+        typeof run.done === 'boolean' &&
+        typeof run.createdAt === 'number' &&
+        typeof run.updatedAt === 'number' &&
+        Boolean(run.stats) &&
+        typeof run.stats === 'object' &&
+        Boolean(run.tasks) &&
+        typeof run.tasks === 'object' &&
+        Array.isArray(run.workers));
+}
+function resolveOrchestratorSummary(snapshot) {
+    if (!snapshot)
+        return undefined;
+    if (snapshot.orchestratorSummary && Array.isArray(snapshot.orchestratorSummary.runs)) {
+        return snapshot.orchestratorSummary;
+    }
+    const derived = new Map();
+    for (const activity of snapshot.activeSubagents || []) {
+        if (activity.source !== 'orchestrator')
+            continue;
+        const run = activity.orchestrator;
+        if (!isOrchestratorRunSummary(run))
+            continue;
+        derived.set(run.runId, run);
+    }
+    if (derived.size === 0)
+        return undefined;
+    const runs = Array.from(derived.values()).sort((a, b) => {
+        if (a.done !== b.done)
+            return a.done ? 1 : -1;
+        return b.updatedAt - a.updatedAt;
+    });
+    return {
+        generatedAt: runs.reduce((max, run) => Math.max(max, run.updatedAt), 0),
+        totalRuns: runs.length,
+        activeRuns: runs.filter((run) => !run.done).length,
+        runs,
+    };
+}
+function withResolvedOrchestratorSummary(snapshot) {
+    if (!snapshot)
+        return null;
+    const resolved = resolveOrchestratorSummary(snapshot);
+    if (!resolved)
+        return snapshot;
+    if (snapshot.orchestratorSummary === resolved)
+        return snapshot;
+    return { ...snapshot, orchestratorSummary: resolved };
 }
 const HUD_LOW_BALANCE_CNY = 10;
 const HUD_LOW_BALANCE_USD = 1;
@@ -775,6 +929,7 @@ exports.HUB_CHANNELS = {
     setWorkbuddy: 'hub:set-workbuddy',
     setProviderSetting: 'hub:set-provider-setting',
     setPinnedSlots: 'hub:set-pinned-slots',
+    setCapsuleMetric: 'hub:set-capsule-metric',
     refreshQuota: 'hub:refresh-quota',
     reloadConfig: 'hub:reload-config',
     abortTask: 'hub:abort-task',
@@ -789,8 +944,12 @@ exports.HUB_CHANNELS = {
     installWorkbuddyCli: 'hub:install-workbuddy-cli',
     workbuddySnapshot: 'hub:workbuddy-snapshot',
     workbuddyAction: 'hub:workbuddy-action',
+    providerCheckinAction: 'hub:provider-checkin-action',
     updateProviderConfig: 'hub:update-provider-config',
     addProvider: 'hub:add-provider',
+    deleteProvider: 'hub:delete-provider',
+    discoverProviderModels: 'hub:discover-provider-models',
+    refreshProviderPricing: 'hub:refresh-provider-pricing',
 };
 function hubIpcChannel(name) {
     return `hub:${name}`;

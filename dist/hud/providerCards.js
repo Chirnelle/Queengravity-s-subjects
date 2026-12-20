@@ -9,7 +9,7 @@
  * Only relative imports are allowed (HUD bundler constraint).
  */
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.WORKBUDDY_LOGIN_OPTIONS = exports.renderSourceDock = exports.renderRoutingStrip = exports.renderOverviewHeader = exports.renderOverviewPanel = void 0;
+exports.WORKBUDDY_LOGIN_OPTIONS = exports.renderSourceDock = exports.renderArchitectureBar = exports.renderRoutingStrip = exports.renderOverviewHeader = exports.renderOverviewPanel = void 0;
 exports.renderSourceRail = renderSourceRail;
 exports.renderRouting = renderRouting;
 exports.getWorkbuddyEditionLabel = getWorkbuddyEditionLabel;
@@ -24,10 +24,13 @@ const types_1 = require("./types");
 const sourceDock_1 = require("./sourceDock");
 const overviewPanel_1 = require("./overviewPanel");
 const taskDrawer_1 = require("./taskDrawer");
+const pricingFormat_1 = require("./pricingFormat");
+const providerCheckinCards_1 = require("./providerCheckinCards");
 var overviewPanel_2 = require("./overviewPanel");
 Object.defineProperty(exports, "renderOverviewPanel", { enumerable: true, get: function () { return overviewPanel_2.renderOverviewPanel; } });
 Object.defineProperty(exports, "renderOverviewHeader", { enumerable: true, get: function () { return overviewPanel_2.renderOverviewHeader; } });
 Object.defineProperty(exports, "renderRoutingStrip", { enumerable: true, get: function () { return overviewPanel_2.renderRoutingStrip; } });
+Object.defineProperty(exports, "renderArchitectureBar", { enumerable: true, get: function () { return overviewPanel_2.renderArchitectureBar; } });
 var sourceDock_2 = require("./sourceDock");
 Object.defineProperty(exports, "renderSourceDock", { enumerable: true, get: function () { return sourceDock_2.renderSourceDock; } });
 function dockStatusFor(provider, snapshot) {
@@ -404,6 +407,7 @@ function resolveWorkbuddySourceView(deps, providerIdOverride) {
         cliMissing,
         cliReady: !cliMissing,
         quotaSource,
+        checkinState: snapshot?.workbuddyCheckinStates?.[sourceId],
     };
 }
 /** Contract v1 §F — top-level CN/INTL switch rendered above WorkBuddy panel header. */
@@ -484,6 +488,7 @@ function renderProviderHeader(deps, provider) {
     const icons = iconMap(deps);
     const cat = categoryOf(provider);
     const kind = providerKind(provider);
+    const isCheckin = (0, types_1.isProviderCheckinId)(provider.id);
     const isWorkbuddy = (0, types_1.isWorkbuddyProviderId)(provider.id);
     const pinned = new Set(deps.snapshot?.state?.ui?.pinnedSlots || []);
     const isPinned = isWorkbuddy
@@ -495,6 +500,15 @@ function renderProviderHeader(deps, provider) {
     const showBack = !(0, types_1.isPresetDockProvider)(provider.id);
     const title = isWorkbuddy ? 'WorkBuddy' : provider.label || provider.id;
     const rate = (0, overviewPanel_1.formatTokenSpeed)(providerMetrics(deps, provider).tokensPerSec);
+    const providerSource = provider.source || ((0, types_1.isPresetDockProvider)(provider.id) || isWorkbuddy ? 'builtin' : 'custom_config');
+    const providerDeletable = provider.deletable ?? providerSource === 'custom_config';
+    const fetchStatus = deps.providerFetchStatus?.providerId === provider.id ? deps.providerFetchStatus : null;
+    const fetchBtn = kind === 'cli'
+        ? ''
+        : `<button type="button" class="agy-hub-btn agy-hub-btn--sm" data-agy-hub-control="provider-fetch-models" data-agy-hub-value="${(0, types_1.esc)(provider.id)}" title="Discover models from provider API">Fetch Models</button>` +
+            (fetchStatus
+                ? `<span class="agy-hub-provider-status${fetchStatus.status === 'error' ? ' agy-hub-provider-status--error' : fetchStatus.status === 'ok' ? ' agy-hub-provider-status--ok' : ''}">${(0, types_1.esc)(fetchStatus.status === 'loading' ? 'Fetching...' : fetchStatus.message || '')}</span>`
+                : '');
     const back = showBack
         ? `<button type="button" class="agy-hub-icon-btn agy-hub-back-btn" ` +
             `data-agy-hub-control="select-provider" data-agy-hub-value="overview" ` +
@@ -512,7 +526,7 @@ function renderProviderHeader(deps, provider) {
                 ` data-agy-hub-provider-id="${provider.id}"`;
     }
     const loginLabel = isWorkbuddy && wbLoggedIn ? 'Switch Account \u2197' : 'Login \u2197';
-    const loginBtn = kind === 'cli'
+    const loginBtn = kind === 'cli' && !isCheckin
         ? `<button type="button" class="agy-hub-btn agy-hub-btn--sm" ` +
             `data-agy-hub-control="open-login" data-agy-hub-value="${(0, types_1.esc)(provider.id)}"${loginEditionAttr} ` +
             `title="Open official login page" aria-label="Login">${loginLabel}</button>`
@@ -521,16 +535,18 @@ function renderProviderHeader(deps, provider) {
         `data-agy-hub-control="toggle-provider-disabled" data-agy-hub-value="${(0, types_1.esc)(provider.id)}" ` +
         `title="${disabled ? 'Enable provider' : 'Disable provider'}" ` +
         `aria-label="${disabled ? 'Enable provider' : 'Disable provider'}">${disabled ? 'Disabled' : 'Disable'}</button>`;
-    const activeBtn = `<button type="button" class="agy-hub-btn agy-hub-btn--sm${active ? ' agy-hub-active' : ''}" ` +
-        `data-agy-hub-control="set-active-subagent" data-agy-hub-value="${(0, types_1.esc)(provider.id)}" ` +
-        `title="Set Active" aria-label="Set Active">Set Active</button>`;
+    const activeBtn = isCheckin
+        ? ''
+        : `<button type="button" class="agy-hub-btn agy-hub-btn--sm${active ? ' agy-hub-active' : ''}" ` +
+            `data-agy-hub-control="set-active-subagent" data-agy-hub-value="${(0, types_1.esc)(provider.id)}" ` +
+            `title="Set Active" aria-label="Set Active">Set Active</button>`;
     const pinBtn = `<button type="button" class="agy-hub-pin-btn${isPinned ? ' agy-hub-active' : ''}" ` +
         `data-agy-hub-control="pin" data-agy-hub-value="${(0, types_1.esc)(provider.id)}" ` +
         `title="${isPinned ? 'Unpin' : 'Pin'}" aria-label="${isPinned ? 'Unpin' : 'Pin'}">\u2605</button>`;
     // Contract UI v3.6 §2 — sticky header: provider name immediately right of icon
     // inside the top row; type/subtitle row and actions follow below, with the
     // live tok/s rate pinned top-right.
-    return (`<header class="agy-hub-panel-head agy-hub-provider-head">` +
+    return (`<header class="agy-hub-panel-head agy-hub-provider-head" data-agy-hub-provider-id="${(0, types_1.esc)(provider.id)}" data-agy-hub-source="${(0, types_1.esc)(providerSource)}" data-agy-hub-provider-label="${(0, types_1.esc)(title)}" data-agy-hub-driver="${(0, types_1.esc)(provider.driver || '')}" data-agy-hub-deletable="${providerDeletable ? 'true' : 'false'}">` +
         `<div class="agy-hub-provider-head-row">` +
         back +
         (0, sourceDock_1.renderIconSlot)(provider.id, title, icons, provider.endpoint, 'agy-hub-icon-slot--sm') +
@@ -546,6 +562,7 @@ function renderProviderHeader(deps, provider) {
         `</div>` +
         `<div class="agy-hub-provider-head-actions">` +
         loginBtn +
+        fetchBtn +
         disableBtn +
         activeBtn +
         `</div>` +
@@ -556,8 +573,8 @@ function renderModelSelect(provider, selectedModel, control) {
     const opts = models
         .map((m) => {
         const sel = m.id === selectedModel ? ' selected' : '';
-        const free = m.is_free ? ' (free)' : '';
-        return `<option value="${(0, types_1.esc)(m.id)}"${sel}>${(0, types_1.esc)(m.id)}${(0, types_1.esc)(free)}</option>`;
+        const price = (0, pricingFormat_1.formatModelPriceShort)(m);
+        return `<option value="${(0, types_1.esc)(m.id)}"${sel}>${(0, types_1.esc)(m.id)}${(0, types_1.esc)(price)}</option>`;
     })
         .join('');
     return (`<select class="agy-hub-select" data-agy-hub-control="${(0, types_1.esc)(control)}" ` +
@@ -859,14 +876,14 @@ function renderDeepseekCard(deps) {
         `<div class="agy-hub-card agy-hub-ctrl-card">` +
         `<div class="agy-hub-card-title">Model &amp; Thinking</div>` +
         `<div class="agy-hub-ctrl-grid">` +
+        (showOrchestrator
+            ? `<label class="agy-hub-ctrl-field agy-hub-ctrl-field--full"><span class="agy-hub-ctrl-label">Main Agent Effort</span>` +
+                `<select class="agy-hub-select" data-agy-ds-control="orchestrator-effort">${effortOpts(deps.stats?.orchestratorEffort)}</select></label>`
+            : '') +
         `<label class="agy-hub-ctrl-field"><span class="agy-hub-ctrl-label">Subagent Model</span>` +
         `<select class="agy-hub-select" data-agy-ds-control="subagent-model">${modelOpts}</select></label>` +
         `<label class="agy-hub-ctrl-field"><span class="agy-hub-ctrl-label">Subagent Effort</span>` +
         `<select class="agy-hub-select" data-agy-ds-control="subagent-effort">${effortOpts(deps.stats?.subagentEffort)}</select></label>` +
-        (showOrchestrator
-            ? `<label class="agy-hub-ctrl-field"><span class="agy-hub-ctrl-label">Orchestrator Effort</span>` +
-                `<select class="agy-hub-select" data-agy-ds-control="orchestrator-effort">${effortOpts(deps.stats?.orchestratorEffort)}</select></label>`
-            : '') +
         `</div>` +
         `</div>` +
         renderBalanceHero(deps, provider) +
@@ -1020,11 +1037,61 @@ function renderWorkbuddyQuadBar(view) {
     const dismissedToday = Boolean(checkinMeta?.localDismissedDate &&
         quad?.todayUsage?.date &&
         checkinMeta.localDismissedDate === quad.todayUsage.date);
-    const checkinHtml = `<span class="agy-hub-wb-quad-val">\u4eca\u65e5\u672a\u7b7e\u5230</span>` +
-        `<span class="agy-hub-wb-quad-actions">` +
-        `<button type="button" class="agy-hub-btn agy-hub-btn--xs" data-agy-hub-control="wb-checkin-claim"${sourceAttrs}>\u6253\u5f00\u5ba2\u6237\u7aef\u7b7e\u5230</button>` +
-        `<button type="button" class="agy-hub-btn agy-hub-btn--xs" data-agy-hub-control="wb-checkin-dismiss"${sourceAttrs}${dismissedToday ? ' disabled aria-disabled="true"' : ''}>\u4eca\u65e5\u4e0d\u518d\u63d0\u9192</button>` +
-        `</span>`;
+    const checkinHtml = (() => {
+        const checkinState = view.checkinState;
+        if (!checkinState) {
+            return (`<span class="agy-hub-wb-quad-val">\u4eca\u65e5\u672a\u7b7e\u5230</span>` +
+                `<span class="agy-hub-wb-quad-actions">` +
+                `<button type="button" class="agy-hub-btn agy-hub-btn--xs" data-agy-hub-control="wb-checkin-claim"${sourceAttrs}>\u6253\u5f00\u5ba2\u6237\u7aef\u7b7e\u5230</button>` +
+                `<button type="button" class="agy-hub-btn agy-hub-btn--xs" data-agy-hub-control="wb-checkin-dismiss"${sourceAttrs}${dismissedToday ? ' disabled aria-disabled="true"' : ''}>\u4eca\u65e5\u4e0d\u518d\u63d0\u9192</button>` +
+                `</span>`);
+        }
+        let todayKey = '';
+        try {
+            todayKey = new Intl.DateTimeFormat('en-CA', {
+                timeZone: view.edition === 'intl' ? 'UTC' : 'Asia/Shanghai',
+                year: 'numeric',
+                month: '2-digit',
+                day: '2-digit',
+            }).format(new Date());
+        }
+        catch {
+            todayKey = new Date().toISOString().slice(0, 10);
+        }
+        const fresh = checkinState.lastBizDate === todayKey;
+        let val = '\u4eca\u65e5\u672a\u7b7e\u5230';
+        let label = '\u7acb\u5373\u7b7e\u5230';
+        let disabled = false;
+        if (checkinState.running) {
+            val = '\u7b7e\u5230\u4e2d\u2026';
+            label = '\u7b7e\u5230\u4e2d';
+            disabled = true;
+        }
+        else if (fresh && (checkinState.status === 'signed' || checkinState.status === 'already_signed')) {
+            val = '\u4eca\u65e5\u5df2\u7b7e\u5230';
+            label = '\u5df2\u7b7e\u5230';
+            disabled = true;
+        }
+        else if (checkinState.status === 'auth_required') {
+            val = '\u9700\u91cd\u65b0\u767b\u5f55';
+            label = '\u6253\u5f00\u5ba2\u6237\u7aef\u7b7e\u5230';
+        }
+        else if (checkinState.status === 'retry_waiting') {
+            val = '\u7b7e\u5230\u91cd\u8bd5\u4e2d';
+        }
+        else if (checkinState.status === 'unsupported') {
+            val = '\u5f53\u524d\u7248\u672c\u4e0d\u652f\u6301';
+        }
+        else if (checkinState.status === 'fatal') {
+            val = '\u7b7e\u5230\u5931\u8d25';
+            label = '\u91cd\u8bd5\u7b7e\u5230';
+        }
+        return (`<span class="agy-hub-wb-quad-val" data-agy-wb-checkin-status="${(0, types_1.esc)(checkinState.status)}">${val}</span>` +
+            `<span class="agy-hub-wb-quad-actions">` +
+            `<button type="button" class="agy-hub-btn agy-hub-btn--xs" data-agy-hub-control="wb-checkin-claim"${sourceAttrs}${disabled ? ' disabled aria-disabled="true"' : ''}>${label}</button>` +
+            `<button type="button" class="agy-hub-btn agy-hub-btn--xs" data-agy-hub-control="wb-checkin-dismiss"${sourceAttrs}${dismissedToday ? ' disabled aria-disabled="true"' : ''}>\u4eca\u65e5\u4e0d\u518d\u63d0\u9192</button>` +
+            `</span>`);
+    })();
     const credentialHealth = view.credentialHealth ?? quad?.credentialHealth;
     const healthStatus = credentialHealth?.status ?? 'unknown';
     const authState = resolveWorkbuddyAuthState(view.auth, view.loggedIn);
@@ -1214,6 +1281,8 @@ function renderWorkbuddyFreeQuotaSubRow(model, quota, view) {
 function renderWorkbuddyModelPicker(deps, view, fallbackSelected) {
     const icons = iconMap(deps);
     const modelsSnap = view.modelsSnap;
+    const modelSyncSource = modelsSnap?.syncSource ?? 'preset';
+    const modelIsStale = modelsSnap?.stale === true;
     const models = modelsSnap?.models ?? [];
     const selectedId = modelsSnap?.selectedModelId || fallbackSelected || view.selectedModel || models[0]?.id || '';
     const selectedModel = models.find((m) => m.id === selectedId) ?? models[0];
@@ -1268,7 +1337,10 @@ function renderWorkbuddyModelPicker(deps, view, fallbackSelected) {
         triggerContent +
         `<span class="agy-hub-wb-caret">${open ? '\u25b4' : '\u25be'}</span>` +
         `</button>` +
-        `<button type="button" class="agy-hub-btn agy-hub-btn--sm" data-agy-hub-control="wb-models-refresh" title="Refresh WorkBuddy models"${sourceAttrs}>\u21bb Refresh</button>` +
+        (modelIsStale
+            ? `<span class="agy-hub-wb-models-stale" data-wb-models-stale="true" title="Model list may be out of date">Stale</span>`
+            : '') +
+        `<button type="button" class="agy-hub-btn agy-hub-btn--sm" data-agy-hub-control="wb-models-refresh" data-source="${(0, types_1.esc)(modelSyncSource)}" data-stale="${modelIsStale ? 'true' : 'false'}" title="Refresh WorkBuddy models"${sourceAttrs}>\u21bb Refresh</button>` +
         `</div>` +
         (open && rows
             ? `<div class="agy-hub-wb-dropdown agy-hub-wb-dropdown--open" role="listbox">${rows}</div>`
@@ -1326,6 +1398,13 @@ function renderCapabilityCard(deps, taskDrawerHtml) {
     }
     if (!provider) {
         return `<div class="agy-hub-card"><div class="agy-hub-empty">Provider not found</div></div>`;
+    }
+    if ((0, types_1.isProviderCheckinId)(provider.id)) {
+        return (renderProviderHeader(deps, provider) +
+            `<div class="agy-hub-panel-body">` +
+            renderDisabledBanner(deps, provider.id) +
+            (0, providerCheckinCards_1.renderProviderCheckinCard)(provider.id, deps.snapshot, deps.now) +
+            `</div>`);
     }
     const isWorkbuddy = isWbSelection || (0, types_1.isWorkbuddyProviderId)(provider.id);
     const wbView = isWorkbuddy
@@ -1439,6 +1518,7 @@ function renderCapabilityCard(deps, taskDrawerHtml) {
         wbLoginStatusBanner +
         renderDisabledBanner(deps, provider.id) +
         (isWorkbuddy ? '' : renderControlCard(deps, provider)) +
+        (isWorkbuddy ? '' : renderProviderPricingCard(deps, provider)) +
         wbExtras +
         (isWorkbuddy ? `<div class="agy-hub-wb-ui-row">${renderWorkbuddyUiLink()}</div>` : '') +
         (isWorkbuddy ? '' : renderBalanceHero(deps, provider)) +
@@ -1447,6 +1527,48 @@ function renderCapabilityCard(deps, taskDrawerHtml) {
         renderConnectionCard(deps, provider) +
         `</div>` +
         (isWorkbuddy ? renderWorkbuddyLoginModal(deps, wbView ?? undefined) : ''));
+}
+/** Selected-model pricing summary + manual price editor (non-CLI providers). */
+function renderProviderPricingCard(deps, provider) {
+    const models = provider.models || [];
+    const settings = deps.snapshot?.state?.providerSettings?.[provider.id] || {};
+    const selectedId = settings.selectedModel || models[0]?.id || '';
+    const model = models.find((m) => m.id === selectedId) || models[0];
+    const status = deps.providerPricingStatus?.providerId === provider.id ? deps.providerPricingStatus : null;
+    const editing = deps.providerPriceEditOpen === true && deps.providerPriceEditModelId === (model?.id || selectedId);
+    const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? (0, pricingFormat_1.formatPriceNumber)(v) : '—');
+    const cur = model?.price_currency || 'USD';
+    const sym = cur === 'CNY' ? '¥' : '$';
+    const inV = cur === 'CNY' && typeof model?.price_raw_in === 'number' ? model.price_raw_in : model?.price_per_1m_in;
+    const outV = cur === 'CNY' && typeof model?.price_raw_out === 'number' ? model.price_raw_out : model?.price_per_1m_out;
+    const line = !model ? 'No model configured' : model.is_free ? 'Free' : `In ${sym}${num(inV)} · Out ${sym}${num(outV)} · Cache ${sym}${num(model.price_per_1m_cache_read)}`;
+    const statusHtml = status && status.status !== 'idle'
+        ? `<div class="agy-hub-provider-status${status.status === 'error' ? ' agy-hub-provider-status--error' : status.status === 'ok' ? ' agy-hub-provider-status--ok' : ''}">${(0, types_1.esc)(status.status === 'loading' ? 'Refreshing pricing...' : (status.message || ''))}${status.stale ? ' (stale)' : ''}</div>`
+        : '';
+    const actions = `<div class="agy-hub-price-actions">` +
+        `<button type="button" class="agy-hub-btn agy-hub-btn--sm" data-agy-hub-control="provider-refresh-pricing" data-agy-hub-value="${(0, types_1.esc)(provider.id)}">${status?.status === 'loading' ? 'Refreshing...' : 'Refresh Pricing'}</button>` +
+        `<button type="button" class="agy-hub-btn agy-hub-btn--sm" data-agy-hub-control="provider-edit-price" data-agy-hub-value="${(0, types_1.esc)(provider.id)}">Edit Price</button>` +
+        `</div>`;
+    const editForm = editing
+        ? `<div class="agy-hub-price-edit">` +
+            `<div class="agy-hub-ctrl-grid">` +
+            `<label class="agy-hub-ctrl-field"><span class="agy-hub-ctrl-label">Input (USD/1M)</span><input class="agy-hub-input" type="number" step="any" min="0" data-agy-hub-input="price-edit-in" value="${(0, types_1.esc)(typeof model?.price_per_1m_in === 'number' ? String(model.price_per_1m_in) : '')}" /></label>` +
+            `<label class="agy-hub-ctrl-field"><span class="agy-hub-ctrl-label">Output (USD/1M)</span><input class="agy-hub-input" type="number" step="any" min="0" data-agy-hub-input="price-edit-out" value="${(0, types_1.esc)(typeof model?.price_per_1m_out === 'number' ? String(model.price_per_1m_out) : '')}" /></label>` +
+            `<label class="agy-hub-ctrl-field"><span class="agy-hub-ctrl-label">Cache Read (USD/1M)</span><input class="agy-hub-input" type="number" step="any" min="0" data-agy-hub-input="price-edit-cache" value="${(0, types_1.esc)(typeof model?.price_per_1m_cache_read === 'number' ? String(model.price_per_1m_cache_read) : '')}" /></label>` +
+            `</div>` +
+            `<div class="agy-hub-price-actions">` +
+            `<button type="button" class="agy-hub-btn agy-hub-btn--sm agy-hub-btn--primary" data-agy-hub-control="provider-save-price" data-agy-hub-value="${(0, types_1.esc)(provider.id)}">Save Price</button>` +
+            `<button type="button" class="agy-hub-btn agy-hub-btn--sm" data-agy-hub-control="provider-cancel-price" data-agy-hub-value="${(0, types_1.esc)(provider.id)}">Cancel</button>` +
+            `<button type="button" class="agy-hub-btn agy-hub-btn--sm" data-agy-hub-control="provider-clear-price" data-agy-hub-value="${(0, types_1.esc)(provider.id)}">Clear Manual</button>` +
+            `</div></div>` : '';
+    const updated = model?.price_updated_at ? model.price_updated_at.replace('T', ' ').slice(0, 16) : '';
+    return (`<div class="agy-hub-card agy-hub-pricing-card" data-agy-pricing-provider="${(0, types_1.esc)(provider.id)}" data-agy-pricing-model="${(0, types_1.esc)(model?.id || '')}">` +
+        `<div class="agy-hub-card-title">Model Pricing</div>` +
+        `<div class="agy-hub-price-model">${(0, types_1.esc)(model?.id || 'No model')}</div>` +
+        `<div class="agy-hub-price-line">${(0, types_1.esc)(line)}</div>` +
+        `<div class="agy-hub-price-meta"><span class="agy-hub-price-source">${(0, types_1.esc)(model ? (0, pricingFormat_1.priceSourceLabel)(model.price_source) : 'No price')}</span>${updated ? `<span class="agy-hub-price-updated">${(0, types_1.esc)('Updated ' + updated)}</span>` : ''}</div>` +
+        statusHtml + actions + editForm +
+        `</div>`);
 }
 /** Provider list rows (Overview) with cooldown-aware status. */
 function renderProviderList(deps) {
@@ -1499,7 +1621,10 @@ function renderProviderList(deps) {
         const dotClass = !p.configured ? 'agy-hub-dot--idle' : cooling ? 'agy-hub-dot--cooldown agy-hub-cooldown' : 'agy-hub-dot--ok';
         const compaction = (0, taskDrawer_1.providerCompactionSummary)(deps.snapshot, p.id);
         const compactionBadge = compaction ? (0, taskDrawer_1.renderCompactionBadge)(compaction) : '';
-        return (`<div class="agy-hub-prov-row${active ? ' agy-hub-prov-row--active' : ''}${cooling ? ' agy-hub-cooldown' : ''}"${unifiedWorkbuddy ? ' data-agy-hub-wb-unified="true"' : ''}>` +
+        const rowSource = p.source || ((0, types_1.isPresetDockProvider)(p.id) || (0, types_1.isHudWorkbuddyAlias)(p.id) ? 'builtin' : 'custom_config');
+        const menuId = unifiedWorkbuddy ? valueId : p.id;
+        const rowDeletable = p.deletable ?? rowSource === 'custom_config';
+        return (`<div class="agy-hub-prov-row${active ? ' agy-hub-prov-row--active' : ''}${cooling ? ' agy-hub-cooldown' : ''}" data-agy-hub-provider-id="${(0, types_1.esc)(menuId)}" data-agy-hub-source="${(0, types_1.esc)(rowSource)}" data-agy-hub-provider-label="${(0, types_1.esc)(label)}" data-agy-hub-driver="${(0, types_1.esc)(p.driver || '')}" data-agy-hub-deletable="${rowDeletable ? 'true' : 'false'}"${unifiedWorkbuddy ? ' data-agy-hub-wb-unified="true"' : ''}>` +
             `<button type="button" class="agy-hub-prov-main" data-agy-hub-control="select-provider" data-agy-hub-value="${(0, types_1.esc)(valueId)}">` +
             (0, sourceDock_1.renderIconSlot)(p.id, label, icons, p.endpoint, 'agy-hub-icon-slot--sm') +
             `<span class="agy-hub-prov-name">${(0, types_1.esc)(label)}</span>` +
@@ -1522,16 +1647,18 @@ function renderProviderList(deps) {
  * their own header + body via `renderDeepseekCard` / `renderCapabilityCard`.
  */
 function renderHubPanel(deps, taskDrawerHtml) {
+    const architectureBar = (0, overviewPanel_1.renderArchitectureBar)(deps);
     const selected = deps.selectedProviderId || 'overview';
     if (selected === 'overview') {
-        return ((0, overviewPanel_1.renderOverviewHeader)(deps) +
+        return (architectureBar +
+            (0, overviewPanel_1.renderOverviewHeader)(deps) +
             `<div class="agy-hub-panel-body">` +
             (0, overviewPanel_1.renderOverviewPanel)(deps) +
             `</div>`);
     }
     if (selected === 'deepseek') {
-        return renderDeepseekCard(deps);
+        return architectureBar + renderDeepseekCard(deps);
     }
-    return renderCapabilityCard(deps, taskDrawerHtml);
+    return architectureBar + renderCapabilityCard(deps, taskDrawerHtml);
 }
 //# sourceMappingURL=providerCards.js.map

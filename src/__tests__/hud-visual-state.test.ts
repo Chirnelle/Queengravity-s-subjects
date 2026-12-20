@@ -1183,8 +1183,11 @@ describe('Hub runtime/HTTP/SSE visualState wiring', () => {
     }
   });
 
-  it('includes hub/contextCompactor.js and hub/hudVisualState.js in REQUIRED_BUILD_FILES (76 entries)', () => {
+  it('includes hub/contextCompactor.js and hub/hudVisualState.js in REQUIRED_BUILD_FILES (100 entries)', () => {
     expect(REQUIRED_BUILD_FILES).toContain('hub/contextCompactor.js');
+    expect(REQUIRED_BUILD_FILES).toContain('hub/contractV1.js');
+    expect(REQUIRED_BUILD_FILES).toContain('hub/orchestrator/adapters.js');
+    expect(REQUIRED_BUILD_FILES).toContain('hub/orchestrator/types.js');
     expect(REQUIRED_BUILD_FILES).toContain('hub/hudVisualState.js');
     expect(REQUIRED_BUILD_FILES).toContain('hub/workbuddyFreeQuota.js');
     expect(REQUIRED_BUILD_FILES).toContain('hub/timezone.js');
@@ -1192,6 +1195,10 @@ describe('Hub runtime/HTTP/SSE visualState wiring', () => {
     expect(REQUIRED_BUILD_FILES).toContain('hub/workbuddyAuthService.js');
     expect(REQUIRED_BUILD_FILES).toContain('hub/quota/workbuddyJsonlLedger.js');
     expect(REQUIRED_BUILD_FILES).toContain('hub/routingPlan.js');
-    expect(REQUIRED_BUILD_FILES.length).toBe(76);
+    expect(REQUIRED_BUILD_FILES).toContain('hub/providers/trae.js');
+    expect(REQUIRED_BUILD_FILES).toContain('hub/providers/qoder.js');
+    expect(REQUIRED_BUILD_FILES).toContain('hub/providers/providerCheckinScheduler.js');
+    expect(REQUIRED_BUILD_FILES).toContain('hub/providers/accounts.js');
+    expect(REQUIRED_BUILD_FILES.length).toBe(100);
   });
 });

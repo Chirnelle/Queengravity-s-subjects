@@ -13,17 +13,29 @@ import type { HubAnalyticsStore } from './analytics';
 import type { SubagentTelemetry } from './telemetry';
 import type { HubPublicSnapshot } from './types';
 import { type HudVisualSignals, type HudVisualStateTracker } from './hudVisualState';
+import type { WorkbuddyCheckinScheduler } from './workbuddyCheckinScheduler';
+import type { ProviderCheckinScheduler } from './providers/providerCheckinScheduler';
+import { type ProviderRegistry } from './providers/types';
+import type { PricingCatalog } from './pricingCatalog';
 import { type WorkbuddySourceId } from './workbuddyProfiles';
 import { type ContextCompactionConfig } from './contextCompactor';
+import type { OrchestratorService } from './orchestrator/adapters';
+import type { WorkbuddyProfileLock } from './workspaceLock';
 export interface HubRoutesOptions {
     store: HubStateStore;
+    env?: NodeJS.ProcessEnv;
     tasks: TaskManager;
     quota: QuotaManager;
     workbuddyModels?: WorkbuddyModelsManager;
     workbuddyModelsBySource?: Partial<Record<WorkbuddySourceId, WorkbuddyModelsManager>>;
     workbuddyAuth?: WorkbuddyAuthService;
+    checkinScheduler?: WorkbuddyCheckinScheduler;
+    providerCheckinScheduler?: ProviderCheckinScheduler;
+    providerRegistry?: ProviderRegistry;
     openExternal?: (url: string) => Promise<boolean> | boolean;
     hubDir?: string;
+    orchestrator?: OrchestratorService;
+    profileLock?: WorkbuddyProfileLock;
     cliReady?: boolean;
     token: string;
     instance: string;
@@ -35,6 +47,13 @@ export interface HubRoutesOptions {
     getHudSignals?: (snapshot: HubPublicSnapshot, nowMs: number) => HudVisualSignals;
     getCompactionConfig?: () => ContextCompactionConfig;
     compaction?: ContextCompactionConfig;
+    providerAccounts?: import('./providers/accounts').ProviderAccountStore;
+    allowDeepseekWorker?: boolean;
+    accountKeysByProvider?: Record<string, string[]>;
+    broadcastState?: () => void;
+    pricingCatalog?: PricingCatalog;
+    providerDiscoveryDeps?: import('./providerDiscovery').ProviderDiscoveryDeps;
+    providerPricingDeps?: import('./providerPricing').ProviderPricingDeps;
     now?: () => number;
 }
 /**

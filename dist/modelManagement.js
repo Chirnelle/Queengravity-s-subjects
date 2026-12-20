@@ -48,6 +48,7 @@ const googleOnboarding_1 = require("./googleOnboarding");
 const generationProbe_1 = require("./generationProbe");
 const schemaValidator_1 = require("./schemaValidator");
 const googleAccounts_1 = require("./googleAccounts");
+const modelDiscovery_1 = require("./shared/modelDiscovery");
 function checkedUrl(value) {
     const url = new URL(value);
     if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password)
@@ -229,6 +230,69 @@ function parseModels(data, provider) {
         seen.add(item.id);
         return true;
     });
+}
+/**
+ * Catalogs with bespoke URL shapes, pagination or filtering that are locked by
+ * existing add-model tests. They stay on the legacy transport; every other
+ * provider is delegated to the shared discovery engine.
+ */
+const LEGACY_DISCOVERY_PROVIDERS = new Set([
+    'workers-ai',
+    'dashscope',
+    'fireworks',
+    'together',
+    'openrouter',
+    'custom',
+    'opencode',
+    'zen',
+    'opencode-go',
+]);
+/** Local backends may use http and, per 2026-12-19 decision 4, LAN private IPs. */
+const LOCAL_DISCOVERY_PROVIDERS = new Set([
+    'ollama', 'lmstudio', 'llamacpp', 'vllm', 'localai', 'tabby', 'textgen', 'litellm', 'aphrodite',
+]);
+function sharedDiscoveryStatus(result) {
+    if (typeof result.error?.status === 'number')
+        return result.error.status;
+    for (let index = result.warnings.length - 1; index >= 0; index--) {
+        const match = /HTTP (\d{3})/.exec(result.warnings[index]);
+        if (match)
+            return Number(match[1]);
+    }
+    return undefined;
+}
+/** Thin adapter: generic providers reuse the shared engine (SSRF/redirect/8MB/redaction). */
+async function discoverViaShared(model, format) {
+    const local = LOCAL_DISCOVERY_PROVIDERS.has(model.provider);
+    const result = await (0, modelDiscovery_1.discoverModels)({
+        baseUrl: model.apiUrl,
+        apiFormat: model.provider === 'ollama' ? 'ollama' : format,
+        apiKey: model.apiKey,
+        providerHint: model.provider,
+        kind: local ? 'local' : 'api',
+        ...(local ? { allowLan: true } : {}),
+        ...(model.customHeaders ? { customHeaders: model.customHeaders } : {}),
+        ...(model.allowUnauthorized ? { allowUnauthorized: true } : {}),
+        // Keep the add-model/10s preload timeout; the shared engine enforces its own 30s page budget.
+        timeoutMs: 10000,
+    });
+    if (!result.ok) {
+        const status = sharedDiscoveryStatus(result);
+        const message = status !== undefined ? statusError(status) : result.error?.message || 'Provider request failed';
+        throw Object.assign(new Error(message), status === undefined ? {} : { status });
+    }
+    return {
+        success: true,
+        status: 200,
+        models: result.models.map((found) => ({
+            id: found.id,
+            displayName: found.displayName ?? found.id,
+            ...(found.contextWindow ? { contextWindow: found.contextWindow } : {}),
+            ...(found.maxOutputTokens ? { maxOutputTokens: found.maxOutputTokens } : {}),
+            ...(found.supportsVision !== undefined ? { supportsVision: found.supportsVision } : {}),
+            ...(found.supportsThinking !== undefined ? { supportsThinking: found.supportsThinking } : {}),
+        })),
+    };
 }
 function createModelManager(directory, codec, openExternal, overrides = {}) {
     const dependencies = {
@@ -438,6 +502,8 @@ function createModelManager(directory, codec, openExternal, overrides = {}) {
         const model = resolveProbe(input);
         const workersAi = !!(0, providers_1.workersAiAccountPath)(model.apiUrl, model.provider);
         const format = (0, providers_1.resolveApiFormat)(model.provider, model.apiFormat);
+        if (!workersAi && !LEGACY_DISCOVERY_PROVIDERS.has(model.provider))
+            return discoverViaShared(model, format);
         if (workersAi && format !== 'openai')
             throw new Error('Cloudflare Workers AI requires the OpenAI compatible API format');
         const authenticationHeaders = Object.fromEntries(Object.entries(model.customHeaders || {}).map(([key, value]) => [

@@ -376,7 +376,7 @@ describe('rankCandidates', () => {
     ]);
   });
 
-  it('free_then_cheap breaks ties by cost, priority, chainIndex, then nodeKey', () => {
+  it('free_then_cheap ranks by bucket, provider priority, cost, chainIndex, then nodeKey', () => {
     const state = makeState({
       providerPriority: { enabled: true, order: ['provider-a', 'provider-b'] },
     });
@@ -422,10 +422,10 @@ describe('rankCandidates', () => {
     expect(keys(rankCandidates(nodes, 'free_then_cheap', state))).toEqual([
       'free-a',
       'free-b',
-      'cheap-cheap',
       'tie-a',
-      'tie-b',
       'cheap-costly',
+      'cheap-cheap',
+      'tie-b',
     ]);
 
     const sameRankNodes = [

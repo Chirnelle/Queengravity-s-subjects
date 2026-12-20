@@ -20,7 +20,7 @@ import {
   type WorkbuddyRoutingModelsInput,
 } from './costRouter';
 import { resolveRoutingPlan, type RoutingScopeSource } from './routingPlan';
-import { isProviderDisabled, normalizeLockedTarget, type HubState, type ProviderConfig, type ProvidersConfigFile, type TiersConfigFile } from './types';
+import { isProviderDisabled, normalizeRoutingTarget, type HubState, type ProviderConfig, type ProvidersConfigFile, type TiersConfigFile } from './types';
 import { isWorkbuddyProviderId, normalizeWorkbuddySourceId } from './workbuddyProfiles';
 
 export interface NativeSubagentResolveInput {
@@ -397,8 +397,8 @@ export function resolveTargetToCustomModel(
     'state' | 'configs' | 'customModels' | 'preferredDeepseek' | 'nowMs' | 'workbuddyModels'
   >,
 ): CustomModel | undefined {
-  const normalized = normalizeLockedTarget((target || '').trim());
-  if (!normalized) return undefined;
+  const normalized = normalizeRoutingTarget((target || '').trim());
+  if (!normalized || normalized === 'auto') return undefined;
 
   if (disabledProviderForSelector(input.state, input.configs, normalized)) return undefined;
 
@@ -611,15 +611,17 @@ export function resolveNativeSubagentToCustomModel(
 
   // 1 — Policy / CLI-source locks reject native subagents outright.
   if (
+    decisionMeta.rejectedCode === 'SOLO_MODE_ACTIVE' ||
     decisionMeta.rejectedCode === 'POLICY_DISABLED' ||
     scope.isCliSingleLock ||
     (!plan.allowed && decisionMeta.rejectedCode === 'NO_CANDIDATES' && scope.isCliSingleLock)
   ) {
     return {
       allowed: false,
-      reason:
-        decisionMeta.reason ||
-        `Routing locked to CLI source (${scope.target}); use delegate_heavy_subagent instead.`,
+      reason: decisionMeta.reason ||
+        (decisionMeta.rejectedCode === 'SOLO_MODE_ACTIVE'
+          ? 'Solo mode is active; subagent dispatch is forbidden.'
+          : `Routing locked to CLI source (${scope.target}); use delegate_heavy_subagent instead.`),
       resolvedTarget: scope.target,
       source: 'policy_block',
     };

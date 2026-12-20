@@ -152,6 +152,10 @@ declare module 'electron' {
     stop(id: number): void;
   };
 
+  export const powerMonitor: {
+    on(event: string, listener: (...args: any[]) => void): void;
+  };
+
   export const shell: {
     openExternal(url: string, options?: Record<string, unknown>): Promise<void>;
     showItemInFolder(fullPath: string): void;

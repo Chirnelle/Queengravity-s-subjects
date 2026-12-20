@@ -38,6 +38,7 @@ import {
   type ResolvedCliBinary,
 } from '../hub/drivers/cliSubagent';
 import { isWorkbuddyAuthLoggedIn, reconcileWorkbuddyAuthForProfile } from '../hub/workbuddyProfiles';
+import { parseProviderId } from '../hub/providers/types';
 import { renderCapabilityCard } from '../hud/providerCards';
 import { createFloatingHub } from '../hud/floatingHub';
 import type { HubPublicSnapshot, WorkbuddyV2Snapshot } from '../hud/types';
@@ -477,6 +478,10 @@ function loadCustomIpc(opts: { cliBin?: ResolvedCliBinary; hub?: any } = {}) {
       isWorkbuddyAuthLoggedIn,
       reconcileWorkbuddyAuthForProfile,
     },
+    './hub/providers/types': { parseProviderId },
+    './hub/providerDelete': { deleteProviderForHub: vi.fn() },
+    './hub/providerDiscovery': { discoverProviderModelsForHub: vi.fn() },
+    './hub/providerPricing': { refreshProviderPricingForHub: vi.fn() },
     './proxy/deepseekMonitor': {
       getDeepseekStats: () => ({ balance: null }),
       getReasoningEffort: () => ({}),

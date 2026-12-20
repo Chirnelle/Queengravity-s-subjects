@@ -1,0 +1,49 @@
+export interface PriceTagModel {
+  id?: string;
+  is_free?: boolean;
+  price_per_1m_in?: number;
+  price_per_1m_out?: number;
+  price_per_1m_cache_read?: number;
+  price_currency?: string;
+  price_raw_in?: number;
+  price_raw_out?: number;
+  price_source?: string;
+}
+
+export function formatPriceNumber(value: number | undefined): string {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return '';
+  if (value === 0) return '0';
+  if (Number.isInteger(value)) return String(value);
+  return String(Number(value.toFixed(4)));
+}
+
+export function priceSourceLabel(source: string | undefined): string {
+  switch (source) {
+    case 'manual': return 'Manual';
+    case 'provider_api':
+    case 'api': return 'API';
+    case 'models_dev': return 'models.dev';
+    case 'official_web':
+    case 'official_html':
+    case 'official': return 'Official';
+    case 'builtin': return 'Builtin';
+    default: return 'No price';
+  }
+}
+
+export function formatModelPriceShort(model: PriceTagModel): string {
+  if (model.is_free) return ' (free)';
+  const hasIn = typeof model.price_per_1m_in === 'number' && Number.isFinite(model.price_per_1m_in);
+  const hasOut = typeof model.price_per_1m_out === 'number' && Number.isFinite(model.price_per_1m_out);
+  if (!hasIn && !hasOut) return ' (no price)';
+  if (
+    model.price_currency === 'CNY' &&
+    typeof model.price_raw_in === 'number' &&
+    typeof model.price_raw_out === 'number'
+  ) {
+    return ` (¥${formatPriceNumber(model.price_raw_in)}/¥${formatPriceNumber(model.price_raw_out)})`;
+  }
+  const inTxt = hasIn ? formatPriceNumber(model.price_per_1m_in) : '-';
+  const outTxt = hasOut ? formatPriceNumber(model.price_per_1m_out) : '-';
+  return ` ($${inTxt}/$${outTxt})`;
+}

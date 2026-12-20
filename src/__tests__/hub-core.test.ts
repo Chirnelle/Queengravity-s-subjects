@@ -281,7 +281,16 @@ describe('hub/config — contract v1 §3', () => {
       provider('beta', { api_key_ref: 'env:BETA_KEY' }),
     ]);
     const visible = getVisibleProviders(cfg, { env: { ALPHA_KEY: 'sk-a' } });
-    expect(visible.map((v) => v.id)).toEqual(['alpha']);
+    expect(visible.map((v) => v.id)).toEqual([
+      'alpha',
+      'trae-cn',
+      'trae-global',
+      'qoder-cn',
+      'qoder-global',
+    ]);
+    const checkin = visible.find((v) => v.id === 'trae-cn');
+    expect(checkin?.source).toBe('builtin');
+    expect(checkin?.deletable).toBe(false);
     expect(visible[0].configured).toBe(true);
   });
 

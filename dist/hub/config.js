@@ -33,7 +33,7 @@ var __importStar = (this && this.__importStar) || (function () {
     };
 })();
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.HubConfigError = exports.normalizeCompactionConfig = exports.createDefaultCompactionConfig = void 0;
+exports.BUILTIN_PROVIDER_IDS = exports.HubConfigError = exports.normalizeCompactionConfig = exports.createDefaultCompactionConfig = void 0;
 exports.setSafeStorageProvider = setSafeStorageProvider;
 exports.isSafeStorageAvailable = isSafeStorageAvailable;
 exports.encryptApiKey = encryptApiKey;
@@ -43,9 +43,11 @@ exports.createDefaultTiersConfig = createDefaultTiersConfig;
 exports.ensureHubConfigFiles = ensureHubConfigFiles;
 exports.loadHubConfigs = loadHubConfigs;
 exports.resolveProviderApiKey = resolveProviderApiKey;
+exports.isBuiltinProviderId = isBuiltinProviderId;
 exports.getVisibleProviders = getVisibleProviders;
 exports.updateProviderConfigInFile = updateProviderConfigInFile;
 exports.addProviderToConfigFile = addProviderToConfigFile;
+exports.deleteProviderFromConfigFile = deleteProviderFromConfigFile;
 exports.watchHubConfigs = watchHubConfigs;
 /**
  * Hub configuration: default providers/tiers, loading, API-key resolution,
@@ -321,6 +323,106 @@ function readJson(file) {
         return undefined;
     }
 }
+// ───────────────────────────── REQ-017 §4.2 helpers ─────────────────────────────
+function isHttpUrl(value) {
+    try {
+        const parsed = new URL(value.trim());
+        return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+    }
+    catch {
+        return false;
+    }
+}
+function isApiFormat(value) {
+    return (value === 'openai' ||
+        value === 'anthropic' ||
+        value === 'google' ||
+        value === 'ollama' ||
+        value === 'auto');
+}
+/** Extract + validate all pricing metadata (canonical USD/1M + optional display fields). */
+function priceFieldsFrom(src) {
+    const out = {};
+    const nonNeg = (v) => typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : undefined;
+    if (typeof src.is_free === 'boolean')
+        out.is_free = src.is_free;
+    const priceIn = nonNeg(src.price_per_1m_in);
+    if (priceIn !== undefined)
+        out.price_per_1m_in = priceIn;
+    const priceOut = nonNeg(src.price_per_1m_out);
+    if (priceOut !== undefined)
+        out.price_per_1m_out = priceOut;
+    const cacheRead = nonNeg(src.price_per_1m_cache_read);
+    if (cacheRead !== undefined)
+        out.price_per_1m_cache_read = cacheRead;
+    if (src.price_currency === 'USD' || src.price_currency === 'CNY')
+        out.price_currency = src.price_currency;
+    const rawIn = nonNeg(src.price_raw_in);
+    if (rawIn !== undefined)
+        out.price_raw_in = rawIn;
+    const rawOut = nonNeg(src.price_raw_out);
+    if (rawOut !== undefined)
+        out.price_raw_out = rawOut;
+    if (src.price_source === 'manual' ||
+        src.price_source === 'provider_api' ||
+        src.price_source === 'models_dev' ||
+        src.price_source === 'official_web' ||
+        src.price_source === 'builtin') {
+        out.price_source = src.price_source;
+    }
+    if (typeof src.price_source_url === 'string' && isHttpUrl(src.price_source_url)) {
+        out.price_source_url = src.price_source_url.trim();
+    }
+    if (typeof src.price_updated_at === 'string' && src.price_updated_at.trim()) {
+        out.price_updated_at = src.price_updated_at.trim();
+    }
+    return out;
+}
+function normalizeModelSpec(m) {
+    return {
+        id: String(m.id),
+        context_window: typeof m.context_window === 'number' && m.context_window > 0 ? m.context_window : 32768,
+        ...priceFieldsFrom(m),
+    };
+}
+/** REQ-017 §4.2 — apply a validated pricing patch to the first model. */
+function applyPricingPatch(models, patch) {
+    if (!patch || typeof patch !== 'object' || !models.length)
+        return models;
+    const clean = priceFieldsFrom(patch);
+    if (!Object.keys(clean).length)
+        return models;
+    return models.map((m, index) => (index === 0 ? { ...m, ...clean } : m));
+}
+/** REQ-017 §3.4 — merge discovered models while preserving manual price overrides. */
+function mergeProviderModels(existing, incoming, mode) {
+    if (mode === 'replace' || !existing.length)
+        return incoming;
+    const byId = new Map();
+    for (const m of existing)
+        byId.set(m.id, m);
+    for (const m of incoming) {
+        const prev = byId.get(m.id);
+        if (!prev) {
+            byId.set(m.id, m);
+            continue;
+        }
+        let merged = m;
+        if (prev.price_source === 'manual') {
+            const preserved = {};
+            for (const key of Object.keys(prev)) {
+                if (key.startsWith('price_') || key === 'is_free') {
+                    const value = prev[key];
+                    if (value !== undefined)
+                        preserved[key] = value;
+                }
+            }
+            merged = { ...m, ...preserved };
+        }
+        byId.set(m.id, merged);
+    }
+    return [...byId.values()];
+}
 function normalizeProviderEntry(p) {
     const id = String(p.id);
     const driver = p.driver === 'cli_subagent' ? 'cli_subagent' : 'api_agent';
@@ -334,13 +436,7 @@ function normalizeProviderEntry(p) {
         ? p.models
             .filter((m) => !!m && typeof m === 'object')
             .filter((m) => typeof m.id === 'string' && m.id)
-            .map((m) => ({
-            id: String(m.id),
-            context_window: typeof m.context_window === 'number' && m.context_window > 0 ? m.context_window : 32768,
-            ...(typeof m.is_free === 'boolean' ? { is_free: m.is_free } : {}),
-            ...(typeof m.price_per_1m_in === 'number' ? { price_per_1m_in: m.price_per_1m_in } : {}),
-            ...(typeof m.price_per_1m_out === 'number' ? { price_per_1m_out: m.price_per_1m_out } : {}),
-        }))
+            .map(normalizeModelSpec)
         : [];
     let workbuddySource;
     if (typeof p.workbuddySource === 'string' && p.workbuddySource.trim()) {
@@ -378,9 +474,7 @@ function normalizeProviderEntry(p) {
         ...(typeof p.label === 'string' ? { label: p.label } : {}),
         driver,
         quota_driver: quotaDriver,
-        ...(p.api_format === 'openai' || p.api_format === 'anthropic' || p.api_format === 'google'
-            ? { api_format: p.api_format }
-            : {}),
+        ...(isApiFormat(p.api_format) ? { api_format: p.api_format } : {}),
         ...(typeof p.base_url === 'string' ? { base_url: p.base_url } : {}),
         ...(typeof p.api_key_ref === 'string' ? { api_key_ref: p.api_key_ref } : {}),
         ...(typeof p.apiKey === 'string' && p.apiKey.trim() ? { apiKey: p.apiKey.trim() } : {}),
@@ -399,6 +493,7 @@ function normalizeProviderEntry(p) {
         ...(workbuddySource ? { workbuddySource } : {}),
         ...(resetTimezone ? { resetTimezone } : {}),
         ...(profileDirName ? { profileDirName } : {}),
+        ...(typeof p.userAdded === 'boolean' ? { userAdded: p.userAdded } : {}),
         models,
     };
 }
@@ -719,6 +814,37 @@ function thinkingKinds(mapping) {
         return 'none';
     return mapping.kind;
 }
+/**
+ * REQ-017 §1.1 / §2.3 — built-in provider ids protected from hard deletion.
+ * Only `custom_config` providers (user-created in providers.json) are deletable.
+ */
+exports.BUILTIN_PROVIDER_IDS = new Set([
+    workbuddyProfiles_1.WORKBUDDY_SOURCE_CN,
+    workbuddyProfiles_1.WORKBUDDY_SOURCE_INTL,
+    'workbuddy',
+    'workbuddy_cli',
+    'deepseek',
+    'openrouter_free',
+    'google_gemini',
+    'zhipu',
+    'dashscope',
+    'minimax',
+    'trae-cn',
+    'trae-global',
+    'qoder-cn',
+    'qoder-global',
+]);
+/** Canonicalize WorkBuddy aliases before a built-in protection check. */
+function canonicalProtectedProviderId(providerId) {
+    const id = providerId.trim().toLowerCase();
+    return id === 'workbuddy' || id === 'workbuddy_cli' || id === 'workbuddy:active'
+        ? workbuddyProfiles_1.WORKBUDDY_SOURCE_CN
+        : id;
+}
+/** REQ-017 §1.1 — true when `providerId` is a protected built-in provider. */
+function isBuiltinProviderId(providerId) {
+    return exports.BUILTIN_PROVIDER_IDS.has(canonicalProtectedProviderId(providerId));
+}
 /** Contract v2 §4 — category tagging for the default provider set. */
 const DEFAULT_PROVIDER_CATEGORIES = {
     deepseek: 'official',
@@ -729,6 +855,10 @@ const DEFAULT_PROVIDER_CATEGORIES = {
     workbuddy: 'cli',
     'workbuddy-cn': 'cli',
     'workbuddy-intl': 'cli',
+    'trae-cn': 'cli',
+    'trae-global': 'cli',
+    'qoder-cn': 'cli',
+    'qoder-global': 'cli',
     openrouter_free: 'relay',
 };
 /** Contract v2 §4 — local provider ids that need no API key. */
@@ -792,6 +922,10 @@ function getVisibleProviders(config, deps = {}) {
         const category = categoryForProvider(provider);
         const isLocal = category === 'local';
         const explicitlyConfigured = provider.category !== undefined;
+        // REQ-017 §1.1 — dual-source projection: built-ins are read-only, only
+        // `custom_config` entries are hard-deletable; legacy non-builtin ids stay deletable.
+        const builtin = isBuiltinProviderId(provider.id);
+        const source = builtin ? 'builtin' : 'custom_config';
         const key = resolveProviderApiKey(provider, deps);
         const hasApiKey = Boolean(key);
         const common = {
@@ -803,6 +937,9 @@ function getVisibleProviders(config, deps = {}) {
             thinkingKinds: thinkingKinds(provider.thinking_mapping),
             category,
             hasApiKey,
+            source,
+            deletable: !builtin,
+            ...(builtin ? {} : { userAdded: provider.userAdded === true }),
             ...(provider.base_url ? { endpoint: provider.base_url, baseUrl: provider.base_url } : {}),
             ...(provider.workbuddySource ? { workbuddySource: provider.workbuddySource } : {}),
             ...(provider.resetTimezone ? { resetTimezone: provider.resetTimezone } : {}),
@@ -823,6 +960,33 @@ function getVisibleProviders(config, deps = {}) {
             ...common,
             configured: hasApiKey || isLocal,
         });
+    }
+    // REQ-018 part A — synthetic built-in check-in providers (Trae / Qoder).
+    // These stay out of routing config (providers.json) and are projection-only:
+    // read-only CLI entries that obtain quota via the provider_checkin driver.
+    const CHECKIN_BUILTINS = [
+        { id: 'trae-cn', label: 'Trae CN' },
+        { id: 'trae-global', label: 'Trae Global' },
+        { id: 'qoder-cn', label: 'Qoder CN' },
+        { id: 'qoder-global', label: 'Qoder Global' },
+    ];
+    for (const builtin of CHECKIN_BUILTINS) {
+        if (coveredIds.has(builtin.id))
+            continue;
+        result.push({
+            id: builtin.id,
+            label: builtin.label,
+            driver: 'cli_subagent',
+            quota_driver: 'provider_checkin',
+            configured: true,
+            models: [],
+            thinkingKinds: 'none',
+            category: 'cli',
+            hasApiKey: false,
+            source: 'builtin',
+            deletable: false,
+        });
+        coveredIds.add(builtin.id);
     }
     // Contract v2 §4 — scan enabled custom models for local providers & custom relays.
     let customModels = [];
@@ -868,6 +1032,9 @@ function getVisibleProviders(config, deps = {}) {
             thinkingKinds: 'none',
             category: group.category,
             hasApiKey: group.hasApiKey,
+            /** REQ-017 §1.1 — custom_models pseudo-provider: read-only, never hard-deletable. */
+            source: 'custom_models',
+            deletable: false,
             ...(group.endpoint ? { endpoint: group.endpoint, baseUrl: group.endpoint } : {}),
         });
     }
@@ -937,8 +1104,11 @@ function updateProviderConfigInFile(hubDir, providerId, patch) {
     }
     const hasApiKey = patch.apiKey !== undefined;
     const hasBaseUrl = patch.baseUrl !== undefined;
-    if (!hasApiKey && !hasBaseUrl) {
-        throw new HubConfigError('patch_required', 'apiKey or baseUrl is required', 400);
+    const hasApiFormat = patch.apiFormat !== undefined;
+    const hasModels = Array.isArray(patch.models);
+    const hasPricing = patch.pricing !== undefined;
+    if (!hasApiKey && !hasBaseUrl && !hasApiFormat && !hasModels && !hasPricing) {
+        throw new HubConfigError('patch_required', 'apiKey, baseUrl, apiFormat, models or pricing is required', 400);
     }
     const { providersPath } = ensureHubConfigFiles(hubDir);
     const { value: config } = normalizeProviders(readJson(providersPath));
@@ -975,6 +1145,22 @@ function updateProviderConfigInFile(hubDir, providerId, patch) {
     }
     if (hasBaseUrl) {
         provider.base_url = normalizeBaseUrl(patch.baseUrl);
+    }
+    if (hasApiFormat) {
+        if (!isApiFormat(patch.apiFormat)) {
+            throw new HubConfigError('invalid_api_format', "apiFormat must be 'openai' | 'anthropic' | 'google' | 'ollama' | 'auto'", 400);
+        }
+        provider.api_format = patch.apiFormat;
+    }
+    if (hasModels) {
+        const incoming = (patch.models ?? [])
+            .filter((m) => !!m && typeof m === 'object' && typeof m.id === 'string' && !!m.id)
+            .map((m) => normalizeModelSpec(m));
+        const priced = applyPricingPatch(incoming, patch.pricing);
+        provider.models = mergeProviderModels(provider.models, priced, patch.mergeMode === 'replace' ? 'replace' : 'merge_preserve_manual');
+    }
+    else if (hasPricing) {
+        provider.models = applyPricingPatch(provider.models, patch.pricing);
     }
     const cleanProvider = isSafeStorageAvailable() ? migrateProviderApiKey(provider).provider : provider;
     const nextConfig = {
@@ -1028,12 +1214,20 @@ function addProviderToConfigFile(hubDir, input) {
     const modelId = typeof input.defaultModel === 'string' && input.defaultModel.trim()
         ? input.defaultModel.trim()
         : 'default';
+    const normalizedInputModels = Array.isArray(input.models)
+        ? input.models
+            .filter((m) => !!m && typeof m === 'object' && typeof m.id === 'string' && !!m.id)
+            .map((m) => normalizeModelSpec(m))
+        : [];
+    const models = normalizedInputModels.length
+        ? normalizedInputModels
+        : [model(modelId, 32768)];
     const provider = {
         id,
         label,
         driver: 'api_agent',
         quota_driver: input.kind === 'local' ? 'local_ledger' : 'rate_limit',
-        api_format: 'openai',
+        api_format: isApiFormat(input.apiFormat) ? input.apiFormat : 'openai',
         base_url: baseUrl,
         ...(encryptedKey
             ? { apiKeyEnc: encryptedKey }
@@ -1041,7 +1235,8 @@ function addProviderToConfigFile(hubDir, input) {
                 ? { api_key_ref: `inline:${keyTrimmed}` }
                 : {}),
         category: input.kind === 'local' ? 'local' : 'relay',
-        models: [model(modelId, 32768)],
+        userAdded: true,
+        models: applyPricingPatch(models, input.pricing),
     };
     const cleanProvider = isSafeStorageAvailable() ? migrateProviderApiKey(provider).provider : provider;
     const nextConfig = {
@@ -1050,6 +1245,45 @@ function addProviderToConfigFile(hubDir, input) {
     };
     writeJsonAtomic(providersPath, nextConfig);
     return { providers: nextConfig, provider: cleanProvider };
+}
+/**
+ * REQ-017 §1.1 / §2.3 — hard-delete a user-created provider from `providers.json`.
+ * Built-in / protected ids and `custom_models` pseudo-providers are rejected; the
+ * remaining entries and all credential fields are preserved and written atomically.
+ */
+function deleteProviderFromConfigFile(hubDir, providerId, opts = {}) {
+    const rawId = typeof providerId === 'string' ? providerId.trim() : '';
+    if (!rawId)
+        throw new HubConfigError('provider_id_required', 'providerId is required', 400);
+    if (rawId.length > 200 || /[\u0000-\u001f\u007f]/.test(rawId)) {
+        throw new HubConfigError('invalid_provider_id', 'Invalid providerId', 400);
+    }
+    if (opts?.source === 'custom_models') {
+        throw new HubConfigError('custom_models_readonly', 'custom_models providers are read-only; disable in Hub or promote to a Hub provider instead', 403);
+    }
+    const id = rawId === 'workbuddy' || rawId === 'workbuddy_cli' || rawId === 'workbuddy:active'
+        ? workbuddyProfiles_1.WORKBUDDY_SOURCE_CN
+        : rawId;
+    if (opts?.source === 'builtin' || isBuiltinProviderId(id)) {
+        throw new HubConfigError('builtin_provider_protected', `Built-in provider cannot be deleted: ${id}`, 403);
+    }
+    const { providersPath } = ensureHubConfigFiles(hubDir);
+    const { value: config } = normalizeProviders(readJson(providersPath));
+    const index = config.providers.findIndex((p) => p.id === id);
+    if (index < 0) {
+        throw new HubConfigError('provider_not_found', `Provider not found: ${id}`, 404);
+    }
+    if (isBuiltinProviderId(config.providers[index].id)) {
+        throw new HubConfigError('builtin_provider_protected', `Built-in provider cannot be deleted: ${id}`, 403);
+    }
+    const found = config.providers[index];
+    const provider = isSafeStorageAvailable() ? migrateProviderApiKey(found).provider : found;
+    const nextConfig = {
+        version: 1,
+        providers: sanitizeProvidersForWrite(config.providers.filter((_, idx) => idx !== index)),
+    };
+    writeJsonAtomic(providersPath, nextConfig);
+    return { providers: nextConfig, provider };
 }
 // ───────────────────────────── Watching ─────────────────────────────
 function watchHubConfigs(hubDir, onReload, debounceMs = 250) {

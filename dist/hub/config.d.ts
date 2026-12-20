@@ -1,4 +1,4 @@
-import type { ProviderConfig, ProvidersConfigFile, TiersConfigFile, VisibleProviderSummary } from './types';
+import type { ApiFormat, ProviderConfig, ProviderModelSpec, ProvidersConfigFile, ProviderSource, TiersConfigFile, VisibleProviderSummary } from './types';
 import { type ContextCompactionConfig } from './contextCompactor';
 export { createDefaultCompactionConfig, normalizeCompactionConfig } from './contextCompactor';
 export interface CustomModelLike {
@@ -15,6 +15,13 @@ export interface ResolveDeps {
 export interface UpdateProviderConfigInput {
     apiKey?: string;
     baseUrl?: string;
+    /** REQ-017 §3.4 — API format; additive, defaults to preserved value. */
+    apiFormat?: ApiFormat;
+    /** REQ-017 §3.4 — fetched model list; overrides a single default model. */
+    models?: ProviderModelSpec[];
+    mergeMode?: 'replace' | 'merge_preserve_manual';
+    /** REQ-017 §4.2 — pricing patch applied to the first model (or all when no models). */
+    pricing?: Partial<ProviderModelSpec>;
 }
 export interface AddProviderInput {
     id?: string;
@@ -23,6 +30,12 @@ export interface AddProviderInput {
     baseUrl: string;
     apiKey?: string;
     defaultModel?: string;
+    /** REQ-017 §3.4 — no longer hardcoded to `openai`. */
+    apiFormat?: ApiFormat;
+    /** REQ-017 §3.4 — when non-empty, replaces the single default model. */
+    models?: ProviderModelSpec[];
+    /** REQ-017 §4.2 — pricing patch applied to the default / first model. */
+    pricing?: Partial<ProviderModelSpec>;
 }
 export declare class HubConfigError extends Error {
     readonly code: string;
@@ -58,6 +71,13 @@ export declare function loadHubConfigs(hubDir: string): {
  * and `custom_model:<exactName>`. Fail-closed: returns undefined when missing/disabled.
  */
 export declare function resolveProviderApiKey(provider: ProviderConfig, deps?: ResolveDeps): string | undefined;
+/**
+ * REQ-017 §1.1 / §2.3 — built-in provider ids protected from hard deletion.
+ * Only `custom_config` providers (user-created in providers.json) are deletable.
+ */
+export declare const BUILTIN_PROVIDER_IDS: ReadonlySet<string>;
+/** REQ-017 §1.1 — true when `providerId` is a protected built-in provider. */
+export declare function isBuiltinProviderId(providerId: string): boolean;
 export declare function getVisibleProviders(config: ProvidersConfigFile, deps?: ResolveDeps & {
     cliReady?: boolean;
 }): VisibleProviderSummary[];
@@ -66,6 +86,25 @@ export declare function updateProviderConfigInFile(hubDir: string, providerId: s
     provider: ProviderConfig;
 };
 export declare function addProviderToConfigFile(hubDir: string, input: AddProviderInput): {
+    providers: ProvidersConfigFile;
+    provider: ProviderConfig;
+};
+/**
+ * REQ-017 §2.3 / §2.4 — options for a provider hard-delete.
+ * `source` is the projection from `VisibleProviderSummary` so read-only sources
+ * can be rejected explicitly; `force` is accepted for API symmetry with the
+ * state layer (running-task guard lives there, never overrides these guards).
+ */
+export interface DeleteProviderOptions {
+    source?: ProviderSource;
+    force?: boolean;
+}
+/**
+ * REQ-017 §1.1 / §2.3 — hard-delete a user-created provider from `providers.json`.
+ * Built-in / protected ids and `custom_models` pseudo-providers are rejected; the
+ * remaining entries and all credential fields are preserved and written atomically.
+ */
+export declare function deleteProviderFromConfigFile(hubDir: string, providerId: string, opts?: DeleteProviderOptions): {
     providers: ProvidersConfigFile;
     provider: ProviderConfig;
 };

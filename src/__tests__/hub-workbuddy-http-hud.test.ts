@@ -131,7 +131,8 @@ describe('WorkBuddy v2 HTTP routes & runtime wiring', () => {
     // 6. POST /_hub/workbuddy/checkin/mark & /claim
     const claimSkipped = await hubFetch(runtime.port, runtime.token, 'POST', '/_hub/workbuddy/checkin/claim', {});
     expect(claimSkipped.status).toBe(200);
-    expect(claimSkipped.json.result.skipped).toBe(true);
+    expect(claimSkipped.json.ok).toBe(false);
+    expect(claimSkipped.json.result.outcome).toBe('auth_required');
 
     const marked = await hubFetch(runtime.port, runtime.token, 'POST', '/_hub/workbuddy/checkin/mark', {
       source: 'test',

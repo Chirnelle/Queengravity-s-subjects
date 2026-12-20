@@ -1,3 +1,41 @@
 # Keep executable/imported scripts compatible with Unix shells and Vite's hashbang parser.
 *.mjs text eol=lf
 *.sh text eol=lf
+
+# export-ignore rules added by trace_runtime.py
+tests/ export-ignore
+test/ export-ignore
+__tests__/ export-ignore
+spec/ export-ignore
+specs/ export-ignore
+fixtures/ export-ignore
+docs/ export-ignore
+doc/ export-ignore
+design/ export-ignore
+examples/ export-ignore
+plans/ export-ignore
+planning/ export-ignore
+scratch/ export-ignore
+tmp/ export-ignore
+temp/ export-ignore
+logs/ export-ignore
+log/ export-ignore
+dumps/ export-ignore
+.agent/ export-ignore
+.agents/ export-ignore
+.claude/ export-ignore
+.gemini/ export-ignore
+.github/ export-ignore
+.vscode/ export-ignore
+.idea/ export-ignore
+.vs/ export-ignore
+.venv/ export-ignore
+venv/ export-ignore
+node_modules/ export-ignore
+__pycache__/ export-ignore
+*.log export-ignore
+.env export-ignore
+.env.* export-ignore
+*plan*.md export-ignore
+*todo*.md export-ignore
+*scratch*.md export-ignore

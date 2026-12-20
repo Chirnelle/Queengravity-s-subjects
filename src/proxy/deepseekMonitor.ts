@@ -90,6 +90,7 @@ interface PersistedStats {
   version: 1 | 2;
   efforts?: { orchestrator?: string | null; subagent?: string | null };
   subagentModel?: string | null;
+  orchestrator?: OrchestratorState;
   day: string;
   today: Totals;
   session: Totals;
@@ -298,6 +299,7 @@ function persisted(): PersistedStats {
     recent,
     efforts: { orchestrator: orchestratorEffort, subagent: subagentEffort },
     subagentModel,
+    orchestrator: { ...orchestrator },
   };
 }
 
@@ -332,6 +334,11 @@ function loadPersisted(): void {
       orchestratorEffort = stringValue(efforts.orchestrator);
       subagentEffort = stringValue(efforts.subagent);
       subagentModel = stringValue(parsed.subagentModel);
+      const storedOrchestrator = asObject(parsed.orchestrator);
+      orchestrator = {
+        model: stringValue(storedOrchestrator.model),
+        isDeepseek: storedOrchestrator.isDeepseek === true,
+      };
     }
     if (Array.isArray(parsed.recent)) {
       recent = parsed.recent
@@ -642,7 +649,9 @@ export function setSubagentModel(name: string | null): void {
 export function noteOrchestrator(model: string, deepseek: boolean): void {
   const label = String(model || '').slice(0, 160);
   if (!label) return;
+  if (orchestrator.model === label && orchestrator.isDeepseek === deepseek) return;
   orchestrator = { model: label, isDeepseek: deepseek };
+  persist();
 }
 
 export function getDeepseekStats(): DeepseekStats {

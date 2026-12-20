@@ -60,6 +60,71 @@ export interface TelemetrySnapshot {
         totalTokens: number;
         endedAt: number;
     };
+    /** REQ-006 — aggregated orchestrator interaction cost metrics. */
+    orchestrator?: OrchestratorTelemetryStats;
+    /** Plan A Step 5 — bounded read-only orchestrator summary for HUD snapshots. */
+    orchestratorSummary?: OrchestratorSummary;
+}
+export interface OrchestratorTelemetryStats {
+    runs: number;
+    mainWakeups: number;
+    rpcRounds: number;
+    bytesReturnedToMain: number;
+    savedTokensEst: number;
+}
+export interface OrchestratorWorkerControl {
+    workerId: string;
+    providerId: string;
+    accountKey: string;
+    tier: string;
+    state: string;
+    maxConcurrency: number;
+    inFlight: number;
+    cooldownUntilMs?: number;
+    lastErrorCode?: string;
+    routable: boolean;
+}
+export interface OrchestratorTaskCounts {
+    total: number;
+    pending: number;
+    ready: number;
+    running: number;
+    done: number;
+    failed: number;
+    skipped: number;
+    canceled: number;
+    escalated: number;
+}
+export interface OrchestratorRunStatsSummary {
+    total: number;
+    done: number;
+    escalated: number;
+    skipped: number;
+    workerSwitches: number;
+    logicFailures: number;
+    reviewRejects: number;
+    workerFaults: number;
+    mainWakeups: number;
+    rpcRounds: number;
+    bytesReturnedToMain: number;
+    savedTokensEst: number;
+}
+export interface OrchestratorRunSummary {
+    runId: string;
+    status: string;
+    done: boolean;
+    createdAt: number;
+    updatedAt: number;
+    stats: OrchestratorRunStatsSummary;
+    tasks: OrchestratorTaskCounts;
+    workers: OrchestratorWorkerControl[];
+}
+/** Bounded HUD-safe projection: no prompts, logs, or absolute paths. */
+export interface OrchestratorSummary {
+    generatedAt: number;
+    totalRuns: number;
+    activeRuns: number;
+    runs: OrchestratorRunSummary[];
 }
 export interface ProviderTelemetryStats {
     runTokens: number;
@@ -131,6 +196,8 @@ export declare class SubagentTelemetry {
     private readonly onUpdate?;
     private readonly onAbort?;
     private readonly onRecover?;
+    private readonly extraAbortHandlers;
+    private orchestratorSummaryProvider?;
     private readonly activities;
     /** Sliding-window request timestamps keyed by `providerId:modelId` (fixed ring). */
     private readonly requestWindows;
@@ -144,7 +211,13 @@ export declare class SubagentTelemetry {
     private readonly scratchCompleted;
     private readonly scratchRecent;
     private readonly scratchSorted;
+    private readonly orchestratorStats;
+    private hasOrchestratorStats;
     constructor(options?: SubagentTelemetryOptions);
+    /** Plan A Step 5 — allow the orchestrator service to intercept HUD Abort by runId. */
+    registerAbortHandler(handler: (id: string) => boolean | void): () => void;
+    /** Plan A Step 5 — expose bounded orchestrator run summaries on telemetry snapshots. */
+    registerOrchestratorSummaryProvider(provider: (() => OrchestratorSummary | undefined) | undefined): () => void;
     private notify;
     private windowKey;
     private trackRequest;
@@ -168,5 +241,7 @@ export declare class SubagentTelemetry {
         status?: string;
     };
     getSnapshot(now?: number): TelemetrySnapshot;
+    /** REQ-006 — record the bounded per-run orchestrator telemetry counters. */
+    recordOrchestratorRun(stats?: Partial<Pick<OrchestratorTelemetryStats, 'mainWakeups' | 'rpcRounds' | 'bytesReturnedToMain' | 'savedTokensEst'>>): void;
 }
 //# sourceMappingURL=telemetry.d.ts.map

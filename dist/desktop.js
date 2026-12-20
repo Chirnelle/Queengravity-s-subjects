@@ -216,6 +216,24 @@ function install(getLanguageServerPort) {
         },
     });
     (0, customIpc_1.registerCustomModelHandlers)(() => (0, index_1.getHubRuntime)());
+    // After OS sleep/wake, let networking settle then catch up missed check-ins.
+    try {
+        electron_1.powerMonitor?.on('resume', () => {
+            const timer = setTimeout(() => {
+                try {
+                    void (0, index_1.getHubRuntime)()?.checkinScheduler?.tick();
+                    void (0, index_1.getHubRuntime)()?.providerCheckinScheduler?.tick();
+                }
+                catch {
+                    /* best-effort wake catch-up */
+                }
+            }, 10000);
+            timer.unref?.();
+        });
+    }
+    catch {
+        /* powerMonitor unavailable in headless/test environments */
+    }
     // Registered before the vendor's ready callback, without replacing its startup,
     // updater, WSL integration, certificate policy, or window configuration.
     void electron_1.app.whenReady().then(() => {

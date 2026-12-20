@@ -660,7 +660,7 @@ describe('resolveWorkbuddyCliModelId — WorkBuddy CLI model slug translation', 
 
   it('maps INTL display names to supported INTL CLI IDs', () => {
     expect(resolveWorkbuddyCliModelId('Deepseek-V4.1-Flash', 'workbuddy-intl')).toBe('deepseek-v4.1-flash');
-    expect(resolveWorkbuddyCliModelId('Hy4 flash', 'workbuddy-intl')).toBe('hy3');
+    expect(resolveWorkbuddyCliModelId('Hy4 flash', 'workbuddy-intl')).toBe('hy4flash-free');
     expect(resolveWorkbuddyCliModelId('Hy4', 'intl')).toBe('hy4-preview');
     expect(resolveWorkbuddyCliModelId('Fast', 'workbuddy-intl')).toBe('fast-model');
     expect(resolveWorkbuddyCliModelId('Max', 'workbuddy-intl')).toBe('primary-model');
@@ -704,7 +704,7 @@ describe('resolveWorkbuddyCliModelId — WorkBuddy CLI model slug translation', 
               type: 'assistant',
               session_id: 'wb-slug-1',
               request_id: 'r-slug',
-              model: sourceId === 'workbuddy-cn' ? 'hy4flash-free' : 'hy3',
+              model: 'hy4flash-free',
               text: 'ok',
               usage: { input_tokens: 10, output_tokens: 5, credits_used: 0 },
             }) + '\n',
@@ -747,7 +747,7 @@ describe('resolveWorkbuddyCliModelId — WorkBuddy CLI model slug translation', 
     expect(cn.result.text).toBe('mapped-ok');
 
     const intl = await run('Hy4 flash', 'workbuddy-intl');
-    expect(intl.modelArg).toBe('hy3');
+    expect(intl.modelArg).toBe('hy4flash-free');
     expect(intl.result.model).toBe('Hy4 flash');
   });
 });

@@ -12,7 +12,7 @@ import { renderTaskDrawer } from './taskDrawer';
 import { sampleAntigravityTheme, applySampledTheme } from './themeSampler';
 import { MAX_DOCK_PRESETS, resolveKeystoneVisual, type DockStatus } from './sourceDock';
 import { createLiveMotion, type LiveMotionController } from './liveMotion';
-import { formatTokenSpeed } from './overviewPanel';
+import { formatTokenSpeed, renderProviderContextMenu } from './overviewPanel';
 import {
   HUD_ANALYTICS_POPOVER_ID,
   HUD_ANALYTICS_Z_INDEX,
@@ -54,6 +54,7 @@ import {
   normalizeWorkbuddyEdition,
   resolveHudActiveWorkbuddySource,
   resolveVisualState,
+  withResolvedOrchestratorSummary,
   SETTLED_DURATION_MS,
   SETTLED_MIN_RUN_MS,
   shortName,
@@ -365,7 +366,17 @@ export function createFloatingHub(deps: FloatingHubDeps): FloatingHub {
   let wbLoginPendingEditionBySource: Partial<Record<WorkbuddySourceId, WorkbuddyEdition>> = {};
   let addProviderOpen = false;
   let addProviderKind: 'api' | 'local' = 'api';
-  let addProviderDraft: { name?: string; baseUrl?: string; defaultModel?: string } = {};
+  let addProviderDraft: { name?: string; baseUrl?: string; defaultModel?: string; apiKey?: string } = {};
+  let addProviderApiFormat = 'auto';
+  let addProviderDiscoveredModels: Array<{ id: string; context_window?: number; is_free?: boolean; price_per_1m_in?: number; price_per_1m_out?: number; price_per_1m_cache_read?: number; price_currency?: string; price_raw_in?: number; price_raw_out?: number; price_source?: string; price_updated_at?: string }> = [];
+  let addProviderSelectedModels: string[] = [];
+  let addProviderFetching = false;
+  let addProviderFetchError = '';
+  let providerFetchStatus: { providerId?: string; status: 'idle' | 'loading' | 'ok' | 'error'; message?: string; count?: number } | null = null;
+  let providerPricingStatus: { providerId?: string; status: 'idle' | 'loading' | 'ok' | 'error'; message?: string; stale?: boolean } | null = null;
+  let providerPriceEditOpen = false;
+  let providerPriceEditModelId = '';
+  let providerContextMenu: { providerId: string; source?: 'builtin' | 'custom_config' | 'custom_models'; label?: string; isCli?: boolean; deletable?: boolean; confirmDelete?: boolean; x: number; y: number; runningTasks?: number } | null = null;
   let priorityModalOpen = false;
 
   function activeWorkbuddySourceId(): WorkbuddySourceId {
@@ -554,20 +565,51 @@ export function createFloatingHub(deps: FloatingHubDeps): FloatingHub {
     return z;
   };
 
+  const hudClamp = (value: number, min: number, max: number): number =>
+    Math.max(min, Math.min(max, value));
+
+  const hudViewportMetrics = (): {
+    vw: number;
+    vh: number;
+    scale: number;
+    margin: number;
+    gap: number;
+    popoverGap: number;
+  } => {
+    const vw = Math.max(0, Math.round(win.innerWidth || 0));
+    const vh = Math.max(0, Math.round(win.innerHeight || 0));
+    const scale = hudClamp(Math.min(vw, vh) / 1080, 0.75, 1.5);
+    const margin = Math.round(hudClamp(12 * scale, 8, 24));
+    const gap = Math.round(hudClamp(6 * scale, 4, 12));
+    const popoverGap = Math.round(hudClamp(10 * scale, 6, 18));
+    return { vw, vh, scale, margin, gap, popoverGap };
+  };
+
+  const setBadgePlacement = (placement: 'right' | 'left'): void => {
+    if (!badge) return;
+    if (badge.getAttribute('data-agy-anchor') !== placement) {
+      badge.setAttribute('data-agy-anchor', placement);
+    }
+  };
+
   const positionBadge = (): 'right' | 'left' => {
     positionBadgeCalls++;
     if (!badge) return 'right';
+    const { vw, vh, scale, margin, gap } = hudViewportMetrics();
     const composer = getComposer(nowFn());
-    const vw = win.innerWidth;
-    const vh = win.innerHeight;
     if (composer) {
       if (badge.classList.contains('agy-ds-wait')) badge.classList.remove('agy-ds-wait');
-      const w = badge.offsetWidth || 120;
-      const h = badge.offsetHeight || 26;
+      const w = Math.max(0, badge.offsetWidth || Math.round(120 * scale));
+      const h = Math.max(0, badge.offsetHeight || Math.round(26 * scale));
       const rect = composer.getBoundingClientRect();
-      const gap = 6;
-      const right = Math.max(12, Math.min(vw - rect.right + (3.75 + 1 / 3) * h, vw - w - 12));
-      const top = Math.max(12, Math.min(rect.bottom + gap - h / 6, vh - h - 12));
+      const maxRight = Math.max(margin, vw - w - margin);
+      const right = hudClamp(vw - rect.right + (3.75 + 1 / 3) * h, margin, maxRight);
+      const maxTop = Math.max(margin, vh - h - margin);
+      const desiredTop = rect.bottom + gap - h / 6;
+      const aboveTop = rect.top - gap - h;
+      let top = desiredTop;
+      if (desiredTop + h > vh - margin && aboveTop >= margin) top = aboveTop;
+      top = hudClamp(top, margin, maxTop);
       const layer = Math.max(1, composerLayer(composer) + 1);
       if (badge.style.zIndex !== String(layer)) badge.style.zIndex = String(layer);
       if (popover && popover.style.zIndex !== String(layer + 1)) {
@@ -582,15 +624,17 @@ export function createFloatingHub(deps: FloatingHubDeps): FloatingHub {
       if (badge.style.bottom !== 'auto') badge.style.bottom = 'auto';
       if (badge.style.right !== `${right}px`) badge.style.right = `${right}px`;
       if (badge.style.top !== `${top}px`) badge.style.top = `${top}px`;
+      setBadgePlacement('right');
       return 'right';
     }
     if (firstSeen && nowFn() - firstSeen > 6000 && badge.classList.contains('agy-ds-wait')) {
       badge.classList.remove('agy-ds-wait');
     }
-    if (badge.style.left !== '12px') badge.style.left = '12px';
-    if (badge.style.bottom !== '12px') badge.style.bottom = '12px';
+    if (badge.style.left !== '') badge.style.left = '';
+    if (badge.style.bottom !== '') badge.style.bottom = '';
     if (badge.style.right !== 'auto') badge.style.right = 'auto';
     if (badge.style.top !== 'auto') badge.style.top = 'auto';
+    setBadgePlacement('left');
     if (analyticsPopover) {
       const badgeZ = parseInt(badge.style.zIndex || '', 10) || 0;
       const popoverZ = popover ? parseInt(popover.style.zIndex || '', 10) || 0 : 0;
@@ -602,26 +646,44 @@ export function createFloatingHub(deps: FloatingHubDeps): FloatingHub {
 
   const positionPopover = (): void => {
     if (!popover || !badge) return;
-    const anchor = positionBadge();
+    const placement = positionBadge();
     const rect = badge.getBoundingClientRect();
-    const vw = win.innerWidth;
-    const vh = win.innerHeight;
-    const width = popover.offsetWidth || 482;
-    const gap = 10;
-    const bottom = Math.max(12, Math.min(vh - rect.top + gap, vh - 12));
-    if (popover.style.top !== 'auto') popover.style.top = 'auto';
-    const bottomPx = `${bottom}px`;
-    if (popover.style.bottom !== bottomPx) popover.style.bottom = bottomPx;
-    if (anchor === 'right') {
-      const right = Math.max(12, Math.min(vw - rect.right, vw - width - 12));
+    const { vw, vh, scale, margin, popoverGap } = hudViewportMetrics();
+    const width = Math.min(
+      popover.offsetWidth || Math.round(482 * scale),
+      Math.max(0, vw - margin * 2),
+    );
+    const height = Math.min(
+      popover.offsetHeight || Math.round(500 * scale),
+      Math.max(0, vh - margin * 2),
+    );
+    if (placement === 'right') {
+      const maxRight = Math.max(margin, vw - width - margin);
+      const right = hudClamp(vw - rect.right, margin, maxRight);
       if (popover.style.left !== 'auto') popover.style.left = 'auto';
       const rightPx = `${right}px`;
       if (popover.style.right !== rightPx) popover.style.right = rightPx;
     } else {
-      const left = Math.max(12, Math.min(rect.left, vw - width - 12));
+      const maxLeft = Math.max(margin, vw - width - margin);
+      const left = hudClamp(rect.left, margin, maxLeft);
+      if (popover.style.right !== 'auto') popover.style.right = 'auto';
       const leftPx = `${left}px`;
       if (popover.style.left !== leftPx) popover.style.left = leftPx;
-      if (popover.style.right !== 'auto') popover.style.right = 'auto';
+    }
+
+    const aboveTop = rect.top - popoverGap - height;
+    if (aboveTop >= margin) {
+      const bottom = Math.max(margin, Math.min(vh - rect.top + popoverGap, vh - margin));
+      if (popover.style.top !== 'auto') popover.style.top = 'auto';
+      const bottomPx = `${bottom}px`;
+      if (popover.style.bottom !== bottomPx) popover.style.bottom = bottomPx;
+    } else {
+      const belowTop = rect.bottom + popoverGap;
+      const maxTop = Math.max(margin, vh - height - margin);
+      const top = hudClamp(belowTop, margin, maxTop);
+      if (popover.style.bottom !== 'auto') popover.style.bottom = 'auto';
+      const topPx = `${top}px`;
+      if (popover.style.top !== topPx) popover.style.top = topPx;
     }
     if (statsExpanded) {
       positionAnalyticsPopover(analyticsPopover, popover, vw, vh);
@@ -1379,7 +1441,9 @@ export function createFloatingHub(deps: FloatingHubDeps): FloatingHub {
       `|an:${analyticsRange},${analyticsMetric},${analyticsLoading ? 1 : 0}` +
       `|wb:${wbModelDropdownOpen ? 1 : 0},${wbEditingModelId ?? ''},${wbLoginModalOpen ? 1 : 0},${wbLoginStatus ?? ''},${wbLoginStatusKind ?? ''}` +
       `|wbs:${activeWorkbuddySourceId()},${hashUnknown(wbLoginStatusBySource)}` +
-      `|ad:${addProviderOpen ? 1 : 0},${addProviderKind},${hashUnknown(addProviderDraft)}|pm:${priorityModalOpen ? 1 : 0}`;
+      `|ad:${addProviderOpen ? 1 : 0},${addProviderKind},${addProviderApiFormat},${addProviderFetching ? 1 : 0},${addProviderFetchError},${hashUnknown(addProviderDraft)},${hashUnknown(addProviderDiscoveredModels)},${hashUnknown(addProviderSelectedModels)}` +
+      `|pf:${hashUnknown(providerFetchStatus)}|pp:${hashUnknown(providerPricingStatus)}|pe:${providerPriceEditOpen ? 1 : 0},${providerPriceEditModelId}` +
+      `|cm:${hashUnknown(providerContextMenu)}|pm:${priorityModalOpen ? 1 : 0}`;
     if (workbuddySnapshot) sig += `|wbv:${hashUnknown(workbuddySnapshot)}`;
     if (Object.keys(workbuddySnapshots).length > 0) sig += `|wbsnaps:${hashUnknown(workbuddySnapshots)}`;
     if (stats) {
@@ -1393,6 +1457,9 @@ export function createFloatingHub(deps: FloatingHubDeps): FloatingHub {
     sig += `|cli:${snap.cliReady ? 1 : 0}`;
     const routing = snap.state?.routing;
     sig += `|rt:${routing?.allowAgentPickEngine ? 1 : 0},${routing?.lockedTarget ?? ''}`;
+    const architecture = snap.state?.architecture;
+    sig += `|arch:${architecture?.mode ?? ''},${architecture?.previousNonSoloMode ?? ''},${hashUnknown(architecture?.customRule)}`;
+    sig += `|pr:${hashUnknown(snap.state?.peerReview)}`;
     if (snap.state?.providerSettings) sig += `|ps:${hashUnknown(snap.state.providerSettings)}`;
     if (wb) {
       sig += `|wbc:${wb.enabled ? 1 : 0},${wb.edition ?? ''},${wb.loggedIn ? 1 : 0},${wb.selectedModel ?? ''},${wb.allowAutoModelSwitch ? 1 : 0},${wb.autoSwitchScope ?? ''},${(wb.allowedAutoModels ?? []).join(',')},${wb.maxTurns ?? 0},${wb.creditFuseLimit ?? 0},${wb.quotaSource ?? ''}`;
@@ -2309,6 +2376,16 @@ export function createFloatingHub(deps: FloatingHubDeps): FloatingHub {
       addProviderOpen,
       addProviderKind,
       addProviderDraft,
+      addProviderApiFormat,
+      addProviderDiscoveredModels,
+      addProviderSelectedModels,
+      addProviderFetching,
+      addProviderFetchError,
+      providerFetchStatus,
+      providerPricingStatus,
+      providerPriceEditOpen,
+      providerPriceEditModelId,
+      providerContextMenu,
       priorityModalOpen,
     };
     let freshDockHtml = '';
@@ -2389,6 +2466,19 @@ export function createFloatingHub(deps: FloatingHubDeps): FloatingHub {
     const nextBody = popover.querySelector<HTMLElement>('.agy-hub-panel-body');
     if (nextBody && nextBody.scrollTop !== prevScrollTop) nextBody.scrollTop = prevScrollTop;
     if (domChanged) void iconHydrator.hydrate(popover);
+    const menuHtml = renderProviderContextMenu(cardDeps);
+    const existingMenuLayer = popover.querySelector<HTMLElement>('.agy-hub-menu-layer');
+    if (!menuHtml) {
+      if (existingMenuLayer) existingMenuLayer.remove();
+    } else if (existingMenuLayer) {
+      if (existingMenuLayer.innerHTML !== menuHtml) existingMenuLayer.innerHTML = menuHtml;
+    } else {
+      const menuLayer = doc.createElement('div');
+      menuLayer.className = 'agy-hub-menu-layer';
+      menuLayer.innerHTML = menuHtml;
+      popover.appendChild(menuLayer);
+      domChanged = true;
+    }
     mountedShell = popover.querySelector<HTMLElement>('.agy-hub-shell');
     cachePopoverLeaves();
     lastPopoverStructureSig = sig;
@@ -3057,6 +3147,13 @@ export function createFloatingHub(deps: FloatingHubDeps): FloatingHub {
       // Duck-type `closest` instead of `instanceof HTMLElement` — the bundle
       // runs in a vm sandbox whose realm differs from the jsdom window realm.
       const raw = event.target as any;
+      if (
+        providerContextMenu &&
+        !(raw && typeof raw.closest === 'function' && raw.closest('.agy-hub-context-menu'))
+      ) {
+        providerContextMenu = null;
+        renderPopover();
+      }
       const target: HTMLElement | null =
         raw && typeof raw.closest === 'function' ? raw.closest('[data-agy-hub-control]') : null;
       if (!target || target.tagName === 'SELECT' || target.tagName === 'INPUT') return;
@@ -3064,6 +3161,66 @@ export function createFloatingHub(deps: FloatingHubDeps): FloatingHub {
       const control = target.dataset.agyHubControl!;
       const value = target.dataset.agyHubValue ?? '';
       dispatchHubControl(control, value, value, target.dataset?.agyHubSourceId);
+    });
+
+    popover.addEventListener('contextmenu', (event) => {
+      const raw = event.target as any;
+      const row =
+        raw && typeof raw.closest === 'function'
+          ? raw.closest(
+              '.agy-hub-prov-row[data-agy-hub-provider-id], .agy-hub-provider-head[data-agy-hub-provider-id]',
+            )
+          : null;
+      if (!row) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const ds = row.dataset || {};
+      const rect = popover.getBoundingClientRect ? popover.getBoundingClientRect() : null;
+      const width = popover.clientWidth || (rect && rect.width) || 360;
+      const height = popover.clientHeight || (rect && rect.height) || 600;
+      let x = typeof event.clientX === 'number' ? event.clientX : 24;
+      let y = typeof event.clientY === 'number' ? event.clientY : 24;
+      if (rect && rect.width > 0 && rect.height > 0) {
+        x -= rect.left;
+        y -= rect.top;
+      }
+      providerContextMenu = {
+        providerId: ds.agyHubProviderId || '',
+        source: ds.agyHubSource || 'custom_config',
+        label: ds.agyHubProviderLabel || ds.agyHubProviderId || '',
+        isCli: ds.agyHubDriver === 'cli_subagent',
+        deletable: ds.agyHubDeletable === 'true',
+        confirmDelete: false,
+        x: Math.max(8, Math.min(x, Math.max(8, width - 220))),
+        y: Math.max(8, Math.min(y, Math.max(8, height - 280))),
+      };
+      renderPopover();
+    });
+
+    popover.addEventListener('input', (event) => {
+      const raw = event.target as any;
+      if (!raw || raw.dataset?.agyHubInput !== 'add-provider-model-search') return;
+      const q = String(raw.value || '').trim().toLowerCase();
+      const options = popover.querySelectorAll<HTMLElement>('.agy-hub-model-option');
+      options.forEach((opt) => {
+        const mid = (opt.dataset.modelId || '').toLowerCase();
+        opt.style.display = !q || mid.includes(q) ? '' : 'none';
+      });
+    });
+
+    doc.addEventListener('click', (event) => {
+      if (!providerContextMenu) return;
+      const raw = event.target as any;
+      if (raw && typeof raw.closest === 'function' && raw.closest('.agy-hub-context-menu')) return;
+      providerContextMenu = null;
+      renderPopover();
+    });
+
+    doc.addEventListener('keydown', (event) => {
+      if (event.key !== 'Escape' && event.key !== 'Esc') return;
+      if (!providerContextMenu) return;
+      providerContextMenu = null;
+      renderPopover();
     });
 
     analyticsPopover.addEventListener('click', (event) => {
@@ -3590,11 +3747,62 @@ export function createFloatingHub(deps: FloatingHubDeps): FloatingHub {
     if (nameEl) addProviderDraft = { ...addProviderDraft, name: nameEl.value };
     if (baseEl) addProviderDraft = { ...addProviderDraft, baseUrl: baseEl.value };
     if (modelEl) addProviderDraft = { ...addProviderDraft, defaultModel: modelEl.value };
+    const apiKeyEl = popover?.querySelector<HTMLInputElement>('[data-agy-hub-input="add-provider-api-key"]');
+    if (apiKeyEl) addProviderDraft = { ...addProviderDraft, apiKey: apiKeyEl.value };
   }
 
   function blurPopoverFocus(): void {
     const active = doc.activeElement as HTMLElement | null;
     if (active && popover?.contains(active) && typeof active.blur === 'function') active.blur();
+  }
+
+  async function fetchProviderModelsForCard(pid: string): Promise<void> {
+    providerFetchStatus = { providerId: pid, status: 'loading', message: 'Fetching...' };
+    renderPopover();
+    try {
+      const res = await ipc.invoke(hubIpcChannel('discover-provider-models'), { providerId: pid });
+      const models = res && Array.isArray(res.models) ? res.models : [];
+      if (res && res.ok !== false && models.length > 0) {
+        const upd = await ipc.invoke(hubIpcChannel('update-provider-config'), {
+          providerId: pid,
+          models,
+          mergeMode: 'merge_preserve_manual',
+        });
+        providerFetchStatus = upd && upd.success !== false
+          ? { providerId: pid, status: 'ok', message: `Updated ${models.length} models`, count: models.length }
+          : { providerId: pid, status: 'error', message: (upd && upd.error) || 'Model update failed' };
+      } else {
+        const errMsg = res && res.error && typeof res.error === 'object' ? res.error.message : res && res.error;
+        providerFetchStatus = { providerId: pid, status: 'error', message: errMsg || 'No models found' };
+      }
+    } catch (err) {
+      providerFetchStatus = { providerId: pid, status: 'error', message: err instanceof Error ? err.message : String(err || 'Fetch failed') };
+    }
+    renderPopover();
+    void pullHubState(true);
+  }
+
+  async function refreshProviderPricingForCard(pid: string): Promise<void> {
+    providerPricingStatus = { providerId: pid, status: 'loading', message: 'Refreshing pricing...' };
+    renderPopover();
+    try {
+      const res = await ipc.invoke(hubIpcChannel('refresh-provider-pricing'), { providerId: pid, force: true });
+      if (res && res.ok !== false) {
+        providerPricingStatus = {
+          providerId: pid,
+          status: 'ok',
+          message: `Pricing refreshed (${res.updatedModels ?? 0} updated)`,
+          stale: res.stale === true,
+        };
+      } else {
+        const errMsg = res && res.error && typeof res.error === 'object' ? res.error.message : res && res.error;
+        providerPricingStatus = { providerId: pid, status: 'error', message: errMsg || 'Pricing refresh failed' };
+      }
+    } catch (err) {
+      providerPricingStatus = { providerId: pid, status: 'error', message: err instanceof Error ? err.message : String(err || 'Pricing refresh failed') };
+    }
+    renderPopover();
+    void pullHubState(true);
   }
 
   async function onHubControl(
@@ -3625,6 +3833,61 @@ export function createFloatingHub(deps: FloatingHubDeps): FloatingHub {
           renderPopover();
           return;
         }
+        case 'toggle-solo': {
+          const currentMode = String(snapshot?.state?.architecture?.mode ?? 'demiurge').trim().toLowerCase();
+          if (currentMode === 'solo') {
+            await ipc.invoke(hubIpcChannel('set-architecture'), { restorePrevious: true });
+          } else {
+            await ipc.invoke(hubIpcChannel('set-architecture'), { mode: 'solo' });
+          }
+          break;
+        }
+        case 'architecture-mode': {
+          const mode = String(value ?? '').trim().toLowerCase();
+          if (!['solo', 'demiurge', 'orchestrator', 'boss', 'custom'].includes(mode)) break;
+          await ipc.invoke(hubIpcChannel('set-architecture'), { mode });
+          break;
+        }
+        case 'arch-custom-save': {
+          const readField = (name: string): string => {
+            const el = popover?.querySelector<HTMLInputElement | HTMLTextAreaElement>(
+              `[data-agy-hub-input="${name}"]`,
+            );
+            return el ? el.value : '';
+          };
+          const readCheck = (name: string): boolean => {
+            const el = popover?.querySelector<HTMLInputElement>(`[data-agy-hub-input="${name}"]`);
+            return el ? el.checked === true : false;
+          };
+          const turnsRaw = readField('arch-max-turns').trim();
+          const turns = turnsRaw ? Number(turnsRaw) : NaN;
+          const tiersRaw = readField('arch-allowed-tiers').trim();
+          const allowedTiers = tiersRaw
+            ? tiersRaw
+                .split(',')
+                .map((entry) => entry.trim())
+                .filter(Boolean)
+            : [];
+          const customRule: Record<string, unknown> = {
+            version: 1,
+            allowSubagents: readCheck('arch-allow-subagents'),
+            allowDagOrchestrator: readCheck('arch-allow-dag'),
+            blindMainAgent: readCheck('arch-blind-main'),
+            maxSubagentTurns: Number.isFinite(turns) && turns > 0 ? turns : null,
+            allowedTiers,
+            customPromptSnippet: readField('arch-prompt-snippet'),
+          };
+          await ipc.invoke(hubIpcChannel('set-architecture'), { mode: 'custom', customRule });
+          break;
+        }
+        case 'peer-review-toggle': {
+          const archMode = String(snapshot?.state?.architecture?.mode ?? 'demiurge').trim().toLowerCase();
+          if (archMode === 'solo') break;
+          const currentEnabled = snapshot?.state?.peerReview?.enabled === true;
+          const nextEnabled = value === '1' ? true : value === '0' ? false : !currentEnabled;
+          await ipc.invoke(hubIpcChannel('set-peer-review'), { enabled: nextEnabled });
+          break;
+        }
         case 'routing':
         case 'routing-mode': {
           const currentTarget = String(snapshot?.state?.routing?.lockedTarget ?? '').trim();
@@ -3636,7 +3899,7 @@ export function createFloatingHub(deps: FloatingHubDeps): FloatingHub {
           const currentIsSpecificTarget = Boolean(currentTarget) && normalizedTarget !== 'auto' && !currentIsTier;
           let patch: { allowAgentPickEngine: boolean; lockedTarget?: string };
           if (value === 'auto') {
-            patch = { allowAgentPickEngine: true };
+            patch = { allowAgentPickEngine: true, lockedTarget: 'auto' };
           } else if (currentIsSpecificTarget) {
             patch = { allowAgentPickEngine: false, lockedTarget: currentTarget };
           } else if (currentIsTier) {
@@ -3648,6 +3911,10 @@ export function createFloatingHub(deps: FloatingHubDeps): FloatingHub {
             patch = { allowAgentPickEngine: false, lockedTarget: 'free_first' };
           }
           await ipc.invoke(hubIpcChannel('set-routing'), patch);
+          break;
+        }
+        case 'routing-unlock': {
+          await ipc.invoke(hubIpcChannel('set-routing'), { allowAgentPickEngine: true, lockedTarget: 'auto' });
           break;
         }
         case 'tier': {
@@ -3662,11 +3929,32 @@ export function createFloatingHub(deps: FloatingHubDeps): FloatingHub {
           await ipc.invoke(hubIpcChannel('set-routing'), { allowAgentPickEngine: false, lockedTarget });
           break;
         }
+        case 'capsule-metric': {
+          const metric = String(value ?? '').trim().toLowerCase();
+          if (
+            metric !== 'auto' &&
+            metric !== 'rate' &&
+            metric !== 'quota' &&
+            metric !== 'today_tokens' &&
+            metric !== 'today_cost' &&
+            metric !== 'checkin'
+          ) {
+            break;
+          }
+          await ipc.invoke(hubIpcChannel('set-capsule-metric'), metric);
+          break;
+        }
         case 'toggle-add-provider': {
           addProviderOpen = !addProviderOpen;
+          providerContextMenu = null;
           if (addProviderOpen) {
             addProviderDraft = {};
             addProviderKind = 'api';
+            addProviderApiFormat = 'auto';
+            addProviderDiscoveredModels = [];
+            addProviderSelectedModels = [];
+            addProviderFetching = false;
+            addProviderFetchError = '';
           }
           blurPopoverFocus();
           renderPopover();
@@ -3724,7 +4012,79 @@ export function createFloatingHub(deps: FloatingHubDeps): FloatingHub {
         case 'add-provider-kind': {
           captureAddProviderDraft();
           addProviderKind = value === 'local' ? 'local' : 'api';
+          addProviderFetchError = '';
           blurPopoverFocus();
+          renderPopover();
+          return;
+        }
+        case 'add-provider-api-format': {
+          captureAddProviderDraft();
+          addProviderApiFormat = value || 'auto';
+          blurPopoverFocus();
+          renderPopover();
+          return;
+        }
+        case 'add-provider-toggle-model': {
+          captureAddProviderDraft();
+          const mid = value;
+          if (!mid) return;
+          const set = new Set(addProviderSelectedModels);
+          if (set.has(mid)) set.delete(mid);
+          else set.add(mid);
+          addProviderSelectedModels = Array.from(set);
+          if (
+            addProviderSelectedModels.length > 0 &&
+            (!addProviderDraft.defaultModel || !addProviderSelectedModels.includes(addProviderDraft.defaultModel))
+          ) {
+            addProviderDraft = { ...addProviderDraft, defaultModel: addProviderSelectedModels[0] };
+          }
+          blurPopoverFocus();
+          renderPopover();
+          return;
+        }
+        case 'add-provider-fetch-models': {
+          captureAddProviderDraft();
+          const baseUrl = readPopoverInput('[data-agy-hub-input="add-provider-base-url"]');
+          const apiKey = readPopoverInput('[data-agy-hub-input="add-provider-api-key"]');
+          const name = readPopoverInput('[data-agy-hub-input="add-provider-name"]');
+          if (!baseUrl) {
+            addProviderFetchError = 'Base URL is required';
+            renderPopover();
+            return;
+          }
+          addProviderFetching = true;
+          addProviderFetchError = '';
+          blurPopoverFocus();
+          renderPopover();
+          try {
+            const res = await ipc.invoke(hubIpcChannel('discover-provider-models'), {
+              baseUrl,
+              apiFormat: addProviderApiFormat || 'auto',
+              ...(addProviderKind === 'api' && apiKey ? { apiKey } : {}),
+              kind: addProviderKind,
+              ...(addProviderKind === 'local' ? { allowLan: true } : {}),
+              ...(name ? { providerHint: name } : {}),
+            });
+            addProviderFetching = false;
+            if (res && res.ok !== false && Array.isArray(res.models) && res.models.length > 0) {
+              addProviderDiscoveredModels = res.models;
+              const valid = new Set(res.models.map((m: { id: string }) => m.id));
+              const kept = addProviderSelectedModels.filter((mid) => valid.has(mid));
+              if (kept.length === 0) {
+                const firstId = res.models[0].id as string;
+                kept.push(firstId);
+                if (!addProviderDraft.defaultModel) addProviderDraft = { ...addProviderDraft, defaultModel: firstId };
+              }
+              addProviderSelectedModels = kept;
+            } else {
+              addProviderDiscoveredModels = [];
+              const errMsg = res && res.error && typeof res.error === 'object' ? res.error.message : res && res.error;
+              addProviderFetchError = errMsg || 'No models found';
+            }
+          } catch (err) {
+            addProviderFetching = false;
+            addProviderFetchError = err instanceof Error ? err.message : String(err || 'Failed to fetch models');
+          }
           renderPopover();
           return;
         }
@@ -3733,6 +4093,12 @@ export function createFloatingHub(deps: FloatingHubDeps): FloatingHub {
           const baseUrl = readPopoverInput('[data-agy-hub-input="add-provider-base-url"]');
           const apiKey = readPopoverInput('[data-agy-hub-input="add-provider-api-key"]');
           const defaultModel = readPopoverInput('[data-agy-hub-input="add-provider-default-model"]');
+          const models = addProviderDiscoveredModels
+            .filter((m) => addProviderSelectedModels.includes(m.id))
+            .map((m) => ({ ...m }));
+          if (defaultModel && models.length > 0 && !models.some((m) => m.id === defaultModel)) {
+            models.unshift({ id: defaultModel, context_window: 32768 });
+          }
           if (!label || !baseUrl) return;
           const payload: Record<string, unknown> = {
             label,
@@ -3740,12 +4106,19 @@ export function createFloatingHub(deps: FloatingHubDeps): FloatingHub {
             baseUrl,
             ...(addProviderKind === 'api' && apiKey ? { apiKey } : {}),
             ...(defaultModel ? { defaultModel } : {}),
+            ...(addProviderApiFormat && addProviderApiFormat !== 'auto' ? { apiFormat: addProviderApiFormat } : {}),
+            ...(models.length > 0 ? { models } : {}),
           };
           const res = await ipc.invoke(hubIpcChannel('add-provider'), payload);
           if (!res || res.success !== false) {
             addProviderOpen = false;
             addProviderDraft = {};
             addProviderKind = 'api';
+            addProviderApiFormat = 'auto';
+            addProviderDiscoveredModels = [];
+            addProviderSelectedModels = [];
+            addProviderFetching = false;
+            addProviderFetchError = '';
           }
           blurPopoverFocus();
           break;
@@ -3852,6 +4225,104 @@ export function createFloatingHub(deps: FloatingHubDeps): FloatingHub {
         case 'provider-model':
           await ipc.invoke(hubIpcChannel('set-provider-setting'), id, { selectedModel: value || undefined });
           break;
+        case 'provider-fetch-models':
+          providerContextMenu = null;
+          await fetchProviderModelsForCard(id);
+          return;
+        case 'provider-refresh-pricing':
+          providerContextMenu = null;
+          await refreshProviderPricingForCard(id);
+          return;
+        case 'provider-edit-price': {
+          const pid = id;
+          const p = snapshot?.providers?.find((x) => x.id === pid || hudProviderIdsMatch(x.id, pid));
+          const settings = snapshot?.state?.providerSettings?.[pid] || {};
+          providerPriceEditOpen = true;
+          providerPriceEditModelId = settings.selectedModel || p?.models?.[0]?.id || '';
+          providerContextMenu = null;
+          blurPopoverFocus();
+          renderPopover();
+          return;
+        }
+        case 'provider-cancel-price':
+          providerPriceEditOpen = false;
+          providerPriceEditModelId = '';
+          renderPopover();
+          return;
+        case 'provider-save-price': {
+          const pid = id;
+          const p = snapshot?.providers?.find((x) => x.id === pid || hudProviderIdsMatch(x.id, pid));
+          const models = (p?.models || []).map((m) => ({ ...m }));
+          const targetId = providerPriceEditModelId || snapshot?.state?.providerSettings?.[pid]?.selectedModel || models[0]?.id || '';
+          const numVal = (sel: string): number | undefined => {
+            const raw = readPopoverInput(sel);
+            const n = raw === '' ? NaN : Number(raw);
+            return Number.isFinite(n) && n >= 0 ? n : undefined;
+          };
+          const inP = numVal('[data-agy-hub-input="price-edit-in"]');
+          const outP = numVal('[data-agy-hub-input="price-edit-out"]');
+          const cacheP = numVal('[data-agy-hub-input="price-edit-cache"]');
+          const idx = models.findIndex((m) => m.id === targetId);
+          let res: any = { success: false, error: 'Model not found' };
+          if (idx >= 0) {
+            const next: Record<string, unknown> = {
+              ...models[idx],
+              ...(inP !== undefined ? { price_per_1m_in: inP } : {}),
+              ...(outP !== undefined ? { price_per_1m_out: outP } : {}),
+              ...(cacheP !== undefined ? { price_per_1m_cache_read: cacheP } : {}),
+              price_source: 'manual',
+              price_currency: 'USD',
+              is_free: false,
+              price_updated_at: new Date().toISOString(),
+            };
+            delete next.price_raw_in;
+            delete next.price_raw_out;
+            models[idx] = next as unknown as (typeof models)[number];
+            res = await ipc.invoke(hubIpcChannel('update-provider-config'), { providerId: pid, models, mergeMode: 'replace' });
+          }
+          if (res && res.success !== false) {
+            providerPriceEditOpen = false;
+            providerPriceEditModelId = '';
+            providerPricingStatus = { providerId: pid, status: 'ok', message: 'Manual price saved' };
+          } else {
+            providerPricingStatus = { providerId: pid, status: 'error', message: (res && res.error) || 'Save price failed' };
+          }
+          renderPopover();
+          void pullHubState(true);
+          return;
+        }
+        case 'provider-clear-price': {
+          const pid = id;
+          const p = snapshot?.providers?.find((x) => x.id === pid || hudProviderIdsMatch(x.id, pid));
+          const models = (p?.models || []).map((m) => ({ ...m }));
+          const targetId = providerPriceEditModelId || snapshot?.state?.providerSettings?.[pid]?.selectedModel || models[0]?.id || '';
+          const idx = targetId === '' ? 0 : models.findIndex((m) => m.id === targetId);
+          let res: any = { success: false, error: 'Model not found' };
+          if (idx >= 0 && idx < models.length) {
+            const next: Record<string, unknown> = { ...models[idx] };
+            delete next.price_per_1m_in;
+            delete next.price_per_1m_out;
+            delete next.price_per_1m_cache_read;
+            delete next.price_raw_in;
+            delete next.price_raw_out;
+            delete next.price_source;
+            delete next.price_source_url;
+            delete next.price_updated_at;
+            delete next.is_free;
+            models[idx] = next as unknown as (typeof models)[number];
+            res = await ipc.invoke(hubIpcChannel('update-provider-config'), { providerId: pid, models, mergeMode: 'replace' });
+          }
+          if (res && res.success !== false) {
+            providerPriceEditOpen = false;
+            providerPriceEditModelId = '';
+            providerPricingStatus = { providerId: pid, status: 'ok', message: 'Manual price cleared' };
+          } else {
+            providerPricingStatus = { providerId: pid, status: 'error', message: (res && res.error) || 'Clear price failed' };
+          }
+          renderPopover();
+          void pullHubState(true);
+          return;
+        }
         case 'provider-thinking':
           await ipc.invoke(hubIpcChannel('set-provider-setting'), id, { thinkingLevel: value });
           break;
@@ -4020,13 +4491,63 @@ export function createFloatingHub(deps: FloatingHubDeps): FloatingHub {
           renderPopover();
           return;
         }
+        case 'provider-checkin-claim': {
+          const providerId = id || value;
+          if (!providerId) return;
+          try {
+            await ipc.invoke(hubIpcChannel('provider-checkin-action'), 'claim', { providerId });
+            void pullHubState();
+          } catch {
+            /* IPC errors are reflected through hub state */
+          }
+          renderPopover();
+          return;
+        }
+        case 'provider-checkin-refresh': {
+          const providerId = id || value;
+          if (!providerId) return;
+          try {
+            await ipc.invoke(hubIpcChannel('provider-checkin-action'), 'refresh-quota', { providerId });
+            void pullHubState();
+          } catch {
+            /* quota refresh is best-effort */
+          }
+          renderPopover();
+          return;
+        }
+        case 'provider-account-switch': {
+          const accountKey = id || value;
+          if (!accountKey) return;
+          try {
+            await ipc.invoke(hubIpcChannel('provider-checkin-action'), 'switch-account', { accountKey });
+            void pullHubState();
+          } catch {
+            /* account switch errors are reflected through hub state */
+          }
+          renderPopover();
+          return;
+        }
         case 'wb-checkin-claim': {
           const src = wbSourceFor();
-          if (wbIncludeSource(src)) {
-            await launchWorkbuddySourceLogin(src);
-          } else {
-            await ipc.invoke(hubIpcChannel('open-provider-login'), 'workbuddy');
+          const payload = wbIncludeSource(src)
+            ? { source: 'hud', sourceId: src }
+            : { source: 'hud' };
+          const res = (await ipc.invoke(
+            hubIpcChannel('workbuddy-action'),
+            'checkin-claim',
+            payload,
+          )) as any;
+          const outcome = res?.result?.outcome ?? res?.outcome;
+          if (outcome === 'auth_required') {
+            if (wbIncludeSource(src)) {
+              await launchWorkbuddySourceLogin(src);
+            } else {
+              await ipc.invoke(hubIpcChannel('open-provider-login'), 'workbuddy');
+            }
+            return;
           }
+          applyWorkbuddyV2Snapshot(src, res);
+          renderPopover();
           return;
         }
         case 'wb-health-reset': {
@@ -4057,6 +4578,14 @@ export function createFloatingHub(deps: FloatingHubDeps): FloatingHub {
         case 'abort-activity':
           await ipc.invoke(hubIpcChannel('abort-activity'), id);
           break;
+        case 'abort-orchestrator': {
+          const safeRunId = typeof id === 'string' ? id.trim() : '';
+          if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(safeRunId) || safeRunId.includes('..')) {
+            return;
+          }
+          await ipc.invoke(hubIpcChannel('abort-activity'), safeRunId);
+          break;
+        }
         case 'recover-activity':
           await ipc.invoke(hubIpcChannel('recover-activity'), id);
           break;
@@ -4149,6 +4678,153 @@ export function createFloatingHub(deps: FloatingHubDeps): FloatingHub {
           await launchWorkbuddySourceLogin(targetSource);
           return;
         }
+        case 'provider-menu-delete': {
+          const menu = providerContextMenu;
+          if (!menu) return;
+          const pid = menu.providerId;
+          const tasks = snapshot?.state?.tasks || [];
+          const runningTasks = tasks.filter(
+            (t) =>
+              (t.status === 'running' || t.status === 'queued') &&
+              typeof t.provider === 'string' &&
+              (t.provider === pid || t.provider.startsWith(pid + ':')),
+          ).length;
+          providerContextMenu = { ...menu, confirmDelete: true, runningTasks };
+          renderPopover();
+          return;
+        }
+        case 'provider-menu-cancel-delete': {
+          const menu = providerContextMenu;
+          if (!menu) return;
+          providerContextMenu = { ...menu, confirmDelete: false };
+          renderPopover();
+          return;
+        }
+        case 'provider-menu-confirm-delete': {
+          const menu = providerContextMenu;
+          const pid = menu?.providerId || id;
+          const source = menu?.source;
+          const tasks = snapshot?.state?.tasks || [];
+          const running =
+            menu?.runningTasks ??
+            tasks.filter(
+              (t) =>
+                (t.status === 'running' || t.status === 'queued') &&
+                typeof t.provider === 'string' &&
+                (t.provider === pid || t.provider.startsWith(pid + ':')),
+            ).length;
+          providerContextMenu = null;
+          try {
+            const res = await ipc.invoke(hubIpcChannel('delete-provider'), {
+              providerId: pid,
+              ...(source ? { source } : {}),
+              ...(running > 0 ? { force: true } : {}),
+            });
+            if (res && res.success !== false) {
+              if (selectedProviderId === pid || hudProviderIdsMatch(selectedProviderId, pid)) {
+                selectedProviderId = 'overview';
+              }
+              providerFetchStatus = null;
+              providerPricingStatus = null;
+              providerPriceEditOpen = false;
+              providerPriceEditModelId = '';
+            }
+          } catch (err) {
+            providerFetchStatus = {
+              providerId: pid,
+              status: 'error',
+              message: err instanceof Error ? err.message : String(err || 'Delete failed'),
+            };
+          }
+          renderPopover();
+          void pullHubState(true);
+          return;
+        }
+        case 'provider-menu-reset': {
+          const pid = providerContextMenu?.providerId || id;
+          providerContextMenu = null;
+          try {
+            await ipc.invoke(hubIpcChannel('set-provider-disabled'), pid, false);
+            await ipc.invoke(hubIpcChannel('set-provider-setting'), pid, {
+              selectedModel: undefined,
+              thinkingLevel: 'off',
+            });
+            providerFetchStatus = { providerId: pid, status: 'ok', message: 'Provider reset to defaults' };
+          } catch (err) {
+            providerFetchStatus = {
+              providerId: pid,
+              status: 'error',
+              message: err instanceof Error ? err.message : String(err || 'Reset failed'),
+            };
+          }
+          providerPricingStatus = null;
+          providerPriceEditOpen = false;
+          providerPriceEditModelId = '';
+          renderPopover();
+          void pullHubState(true);
+          return;
+        }
+        case 'provider-menu-promote': {
+          const pid = providerContextMenu?.providerId || id;
+          providerContextMenu = null;
+          const p = snapshot?.providers?.find((x) => x.id === pid || hudProviderIdsMatch(x.id, pid));
+          if (!p) return;
+          if (!p.baseUrl) {
+            providerFetchStatus = { providerId: pid, status: 'error', message: 'No baseUrl configured for this custom model provider' };
+            renderPopover();
+            return;
+          }
+          try {
+            const models = (p.models || []).map((m) => ({ ...m }));
+            const res = await ipc.invoke(hubIpcChannel('add-provider'), {
+              label: p.label || pid,
+              kind: p.category === 'local' ? 'local' : 'api',
+              baseUrl: p.baseUrl,
+              apiFormat: 'auto',
+              defaultModel: models[0]?.id || 'default',
+              ...(models.length > 0 ? { models } : {}),
+            });
+            if (res && res.success !== false) {
+              providerFetchStatus = { providerId: pid, status: 'ok', message: 'Promoted to Hub provider' };
+            } else {
+              providerFetchStatus = { providerId: pid, status: 'error', message: (res && res.error) || 'Promote failed' };
+            }
+          } catch (err) {
+            providerFetchStatus = {
+              providerId: pid,
+              status: 'error',
+              message: err instanceof Error ? err.message : String(err || 'Promote failed'),
+            };
+          }
+          renderPopover();
+          void pullHubState(true);
+          return;
+        }
+        case 'provider-menu-close':
+          providerContextMenu = null;
+          renderPopover();
+          return;
+        case 'provider-menu-fetch-models': {
+          const pid = providerContextMenu?.providerId || id;
+          providerContextMenu = null;
+          await fetchProviderModelsForCard(pid);
+          return;
+        }
+        case 'provider-menu-refresh-pricing': {
+          const pid = providerContextMenu?.providerId || id;
+          providerContextMenu = null;
+          await refreshProviderPricingForCard(pid);
+          return;
+        }
+        case 'provider-menu-toggle-disabled': {
+          const pid = providerContextMenu?.providerId || id;
+          const currentlyDisabled = (snapshot?.state?.disabledProviders ?? []).includes(pid);
+          providerContextMenu = null;
+          await ipc.invoke(hubIpcChannel('set-provider-disabled'), pid, !currentlyDisabled);
+          renderPopover();
+          void pullHubState(true);
+          return;
+        }
         case 'toggle-provider-disabled': {
           const currentlyDisabled = (snapshot?.state?.disabledProviders ?? []).includes(id);
           await ipc.invoke(hubIpcChannel('set-provider-disabled'), id, !currentlyDisabled);
@@ -4232,13 +4908,14 @@ export function createFloatingHub(deps: FloatingHubDeps): FloatingHub {
   }
 
   function applySnapshot(next: HubPublicSnapshot | null, background = false): void {
-    const nextRev = snapshotRevisionOf(next);
+    const resolvedNext = withResolvedOrchestratorSummary(next);
+    const nextRev = snapshotRevisionOf(resolvedNext);
     const currentRev = snapshotRevisionOf(snapshot);
-    if (next && next.state && nextRev !== null && currentRev !== null && nextRev < currentRev) {
+    if (resolvedNext && resolvedNext.state && nextRev !== null && currentRev !== null && nextRev < currentRev) {
       // Drop out-of-order stale revisions.
       return;
     }
-    snapshot = next && next.state ? next : null;
+    snapshot = resolvedNext && resolvedNext.state ? resolvedNext : null;
     invalidateSnapshotDerivedCaches();
     if (snapshot) {
       lastHubStateAt = nowFn();

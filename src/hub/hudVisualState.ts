@@ -14,6 +14,7 @@ import type {
   SubagentActivity,
   SubagentAnomaly,
 } from './types';
+import { normalizeRoutingTarget } from './types';
 
 export type CapsuleVisualPhase =
   | 'idle'
@@ -991,7 +992,7 @@ function extractVisualFacts(
     if (typeof routing.allowAgentPickEngine === 'boolean') {
       routingLocked = routing.allowAgentPickEngine === false;
     } else if (typeof routing.lockedTarget === 'string') {
-      routingLocked = routing.lockedTarget !== '' && routing.lockedTarget !== 'auto';
+      routingLocked = normalizeRoutingTarget(routing.lockedTarget) !== 'auto';
     }
   }
 

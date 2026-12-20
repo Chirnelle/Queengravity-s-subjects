@@ -51,7 +51,6 @@ export function evaluatePolicy(state: HubState, configs: Configs, request: Polic
   );
   const {
     scopeSource: _scopeSource,
-    rejectedCode: _rejectedCode,
     skipped: _skipped,
     ...decision
   } = plan.decisionMeta;
@@ -73,7 +72,14 @@ export function evaluateNativeSubagentPolicy(
   state: HubState,
   selector: string,
   configs?: Configs,
-): { allowed: boolean; reason?: string; resolvedTarget?: string; warning?: string } {
+): {
+  allowed: boolean;
+  reason?: string;
+  resolvedTarget?: string;
+  warning?: string;
+  hint?: string;
+  suggestedAction?: 'unlock_auto';
+} {
   const plan = resolveRoutingPlan(
     {
       channel: 'native_subagent',
@@ -86,11 +92,29 @@ export function evaluateNativeSubagentPolicy(
   );
   const { scope, decisionMeta } = plan;
 
+  if (decisionMeta.rejectedCode === 'SOLO_MODE_ACTIVE') {
+    return {
+      allowed: false,
+      reason: decisionMeta.reason,
+      resolvedTarget: scope.target,
+      ...(decisionMeta.hint ? { hint: decisionMeta.hint } : {}),
+    };
+  }
+
   if (decisionMeta.rejectedCode === 'POLICY_DISABLED') {
     return {
       allowed: false,
       reason: decisionMeta.reason,
       resolvedTarget: scope.target,
+    };
+  }
+  if (decisionMeta.rejectedCode === 'LOCKED_TARGET_COOLDOWN') {
+    return {
+      allowed: false,
+      reason: decisionMeta.reason,
+      resolvedTarget: scope.target,
+      ...(decisionMeta.hint ? { hint: decisionMeta.hint } : {}),
+      ...(decisionMeta.suggestedAction ? { suggestedAction: decisionMeta.suggestedAction } : {}),
     };
   }
   const directPlan = resolveRoutingPlan(
@@ -104,6 +128,14 @@ export function evaluateNativeSubagentPolicy(
     state,
     configs,
   );
+  if (directPlan.decisionMeta.rejectedCode === 'SOLO_MODE_ACTIVE') {
+    return {
+      allowed: false,
+      reason: directPlan.decisionMeta.reason,
+      resolvedTarget: directPlan.scope.target,
+      ...(directPlan.decisionMeta.hint ? { hint: directPlan.decisionMeta.hint } : {}),
+    };
+  }
   if (directPlan.decisionMeta.rejectedCode === 'POLICY_DISABLED') {
     return {
       allowed: false,

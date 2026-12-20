@@ -9,6 +9,7 @@ import { HubStateStore, removeRuntimeFile, writeRuntimeFile } from './stateStore
 import { QuotaManager } from './quota/index';
 import { projectPublicWorkbuddyQuad } from './quota/oauthCredits';
 import { TaskManager } from './taskManager';
+import { WorkbuddyProfileLock } from './workspaceLock';
 import { handleHubRequest } from './httpRoutes';
 import {
   createHudVisualStateTracker,
@@ -31,9 +32,28 @@ import {
   applyDeepseekStatsFallback,
   buildProviderStats,
 } from './telemetry';
-import { WorkbuddyModelsManager } from './workbuddyModels';
-import { resolveCliBinary, type ResolvedCliBinary } from './drivers/cliSubagent';
+import { WorkbuddyModelsManager, type WorkbuddyModelsProbeFn } from './workbuddyModels';
+import { probeWorkbuddyCliModels, resolveCliBinary, type ResolvedCliBinary } from './drivers/cliSubagent';
 import { createWorkbuddyAuthService, type WorkbuddyAuthService } from './workbuddyAuthService';
+import { WorkbuddyCheckinScheduler } from './workbuddyCheckinScheduler';
+import type { CheckinFetch } from './workbuddyCheckin';
+import { ProviderCheckinScheduler } from './providers/providerCheckinScheduler';
+import { ProviderAccountStore } from './providers/accounts';
+import {
+  ProviderRegistry,
+  SCHEDULED_PROVIDER_IDS,
+  providerCapabilities,
+  providerFamilyOf,
+  providerLabel,
+  providerRegionOf,
+  type CredentialAdapter,
+  type ProviderFetch,
+  type ProviderId,
+  type QuotaCheckinDriver,
+} from './providers/types';
+import { createTraeCredentialAdapter, createTraeDriver } from './providers/trae';
+import { createQoderCredentialAdapter, createQoderDriver } from './providers/qoder';
+import { createWorkbuddyCredentialAdapter, createWorkbuddyDriver } from './providers/workbuddy';
 import {
   WORKBUDDY_SOURCE_CN,
   WORKBUDDY_SOURCE_INTL,
@@ -104,7 +124,13 @@ export interface HubRuntimeOptions {
     requests?: number;
   }) => void;
   workbuddyAuth?: WorkbuddyAuthService;
+  checkinFetch?: CheckinFetch;
+  providerCheckinFetch?: ProviderFetch;
+  providerCheckinAdapters?: Partial<Record<ProviderId, CredentialAdapter>>;
+  providerCheckinDrivers?: Partial<Record<ProviderId, QuotaCheckinDriver>>;
   openExternal?: (url: string) => Promise<boolean> | boolean;
+  /** Optional WorkBuddy model probe injection; returning undefined disables default CLI probe. */
+  workbuddyModelsProbe?: (sourceId: WorkbuddySourceId) => WorkbuddyModelsProbeFn | undefined;
 }
 
 /**
@@ -152,6 +178,10 @@ export interface HubRuntime {
   readonly telemetry: SubagentTelemetry;
   readonly workbuddyModels: WorkbuddyModelsManager;
   readonly workbuddyAuth: WorkbuddyAuthService;
+  readonly checkinScheduler?: WorkbuddyCheckinScheduler;
+  readonly providerRegistry?: ProviderRegistry;
+  readonly providerCheckinScheduler?: ProviderCheckinScheduler;
+  readonly providerAccounts?: ProviderAccountStore;
   readonly hubDir: string;
   readonly workbuddyModelsBySource: Record<WorkbuddySourceId, WorkbuddyModelsManager>;
   readonly server: http.Server;
@@ -980,10 +1010,23 @@ export async function createHubRuntime(options: HubRuntimeOptions): Promise<HubR
       sourceState?.resetTimezone ?? provider?.resetTimezone,
       fallbackTimezone,
     );
+    let probeFn: WorkbuddyModelsProbeFn | undefined;
+    if (options.workbuddyModelsProbe !== undefined) {
+      probeFn = options.workbuddyModelsProbe(sourceId);
+    } else if (options.cliReady === undefined && detectedCli?.available) {
+      const binary = detectedCli;
+      probeFn = () =>
+        probeWorkbuddyCliModels({
+          binary,
+          sourceId,
+          env: options.env,
+        });
+    }
     return new WorkbuddyModelsManager(hubDir, Date.now, undefined, {
       sourceId,
       resetTimezone,
       profileDir: getWorkbuddyProfileDir(hubDir, sourceId),
+      ...(probeFn ? { probeFn } : {}),
       getFreeQuotas: (nowMs) => quota.getOAuthCredits(sourceId).getFreeQuotas(nowMs),
       onCatalogServerQuota: (snapshot, nowMs) => {
         try {
@@ -1013,6 +1056,60 @@ export async function createHubRuntime(options: HubRuntimeOptions): Promise<HubR
         : {}),
       onBroadcast: () => scheduleBroadcast(),
     });
+  const checkinScheduler = new WorkbuddyCheckinScheduler({
+    hubDir,
+    sourceIds: WORKBUDDY_SOURCE_IDS,
+    ...(options.checkinFetch ? { fetchFn: options.checkinFetch } : {}),
+    onSettled: (sourceId, result) => {
+      if (result.ok) {
+        try {
+          quota.getOAuthCredits(sourceId).dismissCheckinToday();
+        } catch {
+          /* local check-in marker is best-effort */
+        }
+      }
+      try {
+        emitImmediateState();
+      } catch {
+        /* state broadcast is best-effort */
+      }
+    },
+  });
+  const providerCheckinEnv = options.env ?? process.env;
+  const providerRegistry = new ProviderRegistry()
+    .registerCredentialAdapter(createWorkbuddyCredentialAdapter('cn', { hubDir }))
+    .registerCredentialAdapter(createWorkbuddyCredentialAdapter('global', { hubDir }))
+    .registerCredentialAdapter(createTraeCredentialAdapter('cn', { env: providerCheckinEnv }))
+    .registerCredentialAdapter(createTraeCredentialAdapter('global', { env: providerCheckinEnv }))
+    .registerCredentialAdapter(createQoderCredentialAdapter('cn', { env: providerCheckinEnv }))
+    .registerCredentialAdapter(createQoderCredentialAdapter('global', { env: providerCheckinEnv }))
+    .registerDriver(createWorkbuddyDriver('cn'))
+    .registerDriver(createWorkbuddyDriver('global'))
+    .registerDriver(createTraeDriver('cn'))
+    .registerDriver(createTraeDriver('global'))
+    .registerDriver(createQoderDriver('cn', { env: providerCheckinEnv }))
+    .registerDriver(createQoderDriver('global', { env: providerCheckinEnv }));
+  for (const adapter of Object.values(options.providerCheckinAdapters ?? {})) {
+    if (adapter) providerRegistry.registerCredentialAdapter(adapter);
+  }
+  for (const driver of Object.values(options.providerCheckinDrivers ?? {})) {
+    if (driver) providerRegistry.registerDriver(driver);
+  }
+  const providerAccountStore = new ProviderAccountStore({ hubDir });
+  const providerCheckinScheduler = new ProviderCheckinScheduler({
+    hubDir,
+    registry: providerRegistry,
+    providerIds: SCHEDULED_PROVIDER_IDS,
+    accountStore: providerAccountStore,
+    ...(options.providerCheckinFetch ? { fetchFn: options.providerCheckinFetch } : {}),
+    onSettled: () => {
+      try {
+        emitImmediateState();
+      } catch {
+        /* state broadcast is best-effort */
+      }
+    },
+  });
   const visualTracker = createHudVisualStateTracker();
   let lastFallbackAtMs: number | undefined;
   let lastWarningAtMs: number | undefined;
@@ -1137,6 +1234,7 @@ export async function createHubRuntime(options: HubRuntimeOptions): Promise<HubR
     }
     return signals;
   };
+  const workbuddyProfileLock = new WorkbuddyProfileLock();
   const tasks = new TaskManager({
     store,
     quota,
@@ -1145,6 +1243,7 @@ export async function createHubRuntime(options: HubRuntimeOptions): Promise<HubR
     hubDir,
     telemetry,
     analytics,
+    profileLock: workbuddyProfileLock,
     ...(options.onDeepseekUsage ? { onDeepseekUsage: options.onDeepseekUsage } : {}),
     ...(options.loadCustomModels ? { resolveDeps } : {}),
     cliReady,
@@ -1175,6 +1274,30 @@ export async function createHubRuntime(options: HubRuntimeOptions): Promise<HubR
    * Handle a `POST /_hub/telemetry/report` payload from external workers
    * (e.g. ds_job.py). Feeds telemetry, analytics, and deepseek usage.
    */
+  const lookupModelPricing = (providerId: string, modelId: string) => {
+    try {
+      const cfg = store.getConfigs();
+      const providers = cfg?.providers?.providers || [];
+      const provider =
+        providers.find((p) => p.id === providerId) ||
+        providers.find((p) => p.id === providerId.split(':')[0]);
+      const model =
+        provider?.models?.find((m) => m.id === modelId) ||
+        provider?.models?.find((m) => modelId.endsWith(':' + m.id)) ||
+        provider?.models?.[0];
+      if (!model) return undefined;
+      return {
+        ...(model.is_free !== undefined ? { is_free: model.is_free } : {}),
+        ...(model.price_per_1m_in !== undefined ? { price_per_1m_in: model.price_per_1m_in } : {}),
+        ...(model.price_per_1m_out !== undefined ? { price_per_1m_out: model.price_per_1m_out } : {}),
+        ...(model.price_per_1m_cache_read !== undefined ? { price_per_1m_cache_read: model.price_per_1m_cache_read } : {}),
+        ...(model.price_currency !== undefined ? { price_currency: model.price_currency } : {}),
+      };
+    } catch {
+      return undefined;
+    }
+  };
+
   const onTelemetryReport = (payload: Record<string, unknown>): void => {
     const id = typeof payload.id === 'string' ? payload.id : '';
     if (!id) return;
@@ -1236,8 +1359,10 @@ export async function createHubRuntime(options: HubRuntimeOptions): Promise<HubR
         ...(totalTokens !== undefined ? { totalTokens } : {}),
       });
 
+      const modelPricing = lookupModelPricing(providerId, modelId);
       analytics.record({
         providerId,
+        ...(modelPricing ? { modelPricing } : {}),
         ...(cacheHitTokens !== undefined ? { inputCacheHit: cacheHitTokens } : {}),
         ...(cacheMissTokens !== undefined ? { inputCacheMiss: cacheMissTokens } : {}),
         ...(inputTokens !== undefined ? { inputTokens } : {}),
@@ -1277,9 +1402,15 @@ export async function createHubRuntime(options: HubRuntimeOptions): Promise<HubR
       store,
       tasks,
       quota,
+      profileLock: workbuddyProfileLock,
       workbuddyModels,
       workbuddyModelsBySource,
       workbuddyAuth,
+      checkinScheduler,
+      providerCheckinScheduler,
+      providerAccounts: providerAccountStore,
+      broadcastState: () => emitImmediateState(),
+      providerRegistry,
       ...(options.openExternal ? { openExternal: options.openExternal } : {}),
       hubDir,
       cliReady,
@@ -1291,6 +1422,7 @@ export async function createHubRuntime(options: HubRuntimeOptions): Promise<HubR
       visualTracker,
       getHudSignals: buildHudSignals,
       getCompactionConfig: () => store.getCompactionConfig(),
+      ...(options.env ? { env: options.env } : {}),
       ...(options.getDeepseekStats ? { getDeepseekStats: options.getDeepseekStats } : {}),
     });
 
@@ -1330,6 +1462,10 @@ export async function createHubRuntime(options: HubRuntimeOptions): Promise<HubR
     telemetry,
     workbuddyModels,
     workbuddyAuth,
+    checkinScheduler,
+    providerRegistry,
+    providerCheckinScheduler,
+    providerAccounts: providerAccountStore,
     hubDir,
     workbuddyModelsBySource,
     server,
@@ -1567,6 +1703,67 @@ export async function createHubRuntime(options: HubRuntimeOptions): Promise<HubR
       }
       base.workbuddySources = enrichedSources;
       base.workbuddyActiveSource = activeSource;
+      const checkinStates: NonNullable<HubPublicSnapshot['workbuddyCheckinStates']> = {};
+      for (const rec of checkinScheduler.getRecords()) {
+        checkinStates[rec.sourceId] = {
+          sourceId: rec.sourceId,
+          lastBizDate: rec.lastBizDate,
+          status: rec.status,
+          lastAttemptAt: rec.lastAttemptAt,
+          nextRetryAt: rec.nextRetryAt,
+          retryCountToday: rec.retryCountToday,
+          lastErrorCode: rec.lastErrorCode,
+          running: checkinScheduler.isRunning(rec.sourceId),
+        };
+      }
+      base.workbuddyCheckinStates = checkinStates;
+      const providerCheckins: NonNullable<HubPublicSnapshot['providerCheckins']> = {};
+      for (const rec of providerCheckinScheduler.getRecords()) {
+        const driver = providerRegistry.getDriver(rec.providerId);
+        const adapter = providerRegistry.getCredentialAdapter(rec.providerId);
+        let loggedIn = false;
+        try {
+          const mtime = adapter?.getCredentialMtimeMs();
+          loggedIn = typeof mtime === 'number' && Number.isFinite(mtime);
+        } catch {
+          loggedIn = false;
+        }
+        const capabilities = driver?.capabilities ?? providerCapabilities(rec.providerId);
+        providerCheckins[rec.providerId] = {
+          providerId: rec.providerId,
+          accountKey: rec.accountKey,
+          provider: providerFamilyOf(rec.providerId),
+          region: providerRegionOf(rec.providerId),
+          label: providerLabel(rec.providerId),
+          loggedIn,
+          routable: capabilities.routable,
+          capabilities,
+          lastBizDate: rec.lastBizDate,
+          status: rec.status,
+          lastAttemptAt: rec.lastAttemptAt,
+          nextRetryAt: rec.nextRetryAt,
+          retryCountToday: rec.retryCountToday,
+          lastErrorCode: rec.lastErrorCode,
+          running: providerCheckinScheduler.isRunning(rec.providerId),
+          quota: rec.quota ? { ...rec.quota } : null,
+        };
+      }
+      base.providerCheckins = providerCheckins;
+
+      const providerAccountsProjection: NonNullable<HubPublicSnapshot['providerAccounts']> = {};
+      for (const account of providerAccountStore.listAccounts()) {
+        const group = providerAccountsProjection[account.providerId] ??
+          (providerAccountsProjection[account.providerId] = []);
+        const activeKey = providerAccountStore.getActiveAccount(account.providerId)?.accountKey;
+        group.push({
+          accountKey: account.accountKey,
+          providerId: account.providerId,
+          accountId: account.accountId,
+          label: account.label,
+          active: account.accountKey === activeKey,
+        });
+      }
+      base.providerAccounts = providerAccountsProjection;
       const workbuddyQuad =
         quadsBySource[activeSource] ?? quadsBySource[WORKBUDDY_SOURCE_CN];
       const workbuddyModelsSnapshot =
@@ -1737,8 +1934,10 @@ export async function createHubRuntime(options: HubRuntimeOptions): Promise<HubR
               (creditsSpent ?? 0) > 0 ||
               (window5hUnits ?? 0) > 0;
             if (total > 0 || event.requests || hasSpend) {
+              const modelPricing = lookupModelPricing(providerId, modelId);
               analytics.record({
                 providerId,
+                ...(modelPricing ? { modelPricing } : {}),
                 ...(typeof event.inputTokens === 'number' ? { inputTokens: event.inputTokens } : {}),
                 ...(typeof event.outputTokens === 'number' ? { outputTokens: event.outputTokens } : {}),
                 ...(typeof cacheHitTokens === 'number' ? { inputCacheHit: cacheHitTokens } : {}),
@@ -1826,6 +2025,8 @@ export async function createHubRuntime(options: HubRuntimeOptions): Promise<HubR
     },
     async stop(): Promise<void> {
       hubStopped = true;
+      checkinScheduler.stop();
+      providerCheckinScheduler.stop();
       if (hangingTimer) {
         clearInterval(hangingTimer);
         hangingTimer = null;
@@ -1871,6 +2072,8 @@ export async function createHubRuntime(options: HubRuntimeOptions): Promise<HubR
     });
     runtime.bindRuntimePort(boundPort);
   }
+  checkinScheduler.start();
+  providerCheckinScheduler.start();
 
   return runtime;
 }

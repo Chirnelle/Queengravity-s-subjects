@@ -19,7 +19,14 @@ import { pathToFileURL } from 'node:url';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
-import { buildHubInstructions, buildHubTools, formatHubRoutingStatus } from './hub-mcp-schema.mjs';
+import {
+  HUB_ORCHESTRATOR_TOOL_NAMES,
+  HUB_TOOL_NAMES,
+  buildHubInstructions,
+  buildHubToolsForProfile,
+  formatHubRoutingStatus,
+  normalizeToolProfile,
+} from './hub-mcp-schema.mjs';
 
 const MAX_RUNTIME_BYTES = 8192;
 const MAX_STATE_BYTES = 4 * 1024 * 1024;
@@ -32,6 +39,12 @@ const MAX_PROMPT_BYTES = 65536;
 const TOKEN = /^[a-f0-9]{64}$/;
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const WORKBUDDY_PERMISSION_MODES = ['acceptEdits', 'bypassPermissions', 'default', 'plan', 'dontAsk', 'auto'];
+const TOOL_PROFILES = ['legacy', 'orchestrator', 'all'];
+const ORCHESTRATOR_POLL_MS = 25000;
+const ORCHESTRATOR_HEARTBEAT_MS = 10000;
+const MAX_ORCHESTRATOR_TEXT = 10000;
+const MAX_ORCHESTRATOR_BODY_BYTES = 512 * 1024;
+const ORCHESTRATOR_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
 class HubError extends Error {
   constructor(message, details = {}) {
@@ -88,11 +101,27 @@ function normalizeHubErrorPayload(parsed, token) {
 }
 
 export function parseHubOptions(args) {
-  const options = { dataDirectory: path.join(os.homedir(), '.gemini', 'antigravity') };
+  const usage =
+    'Usage: node scripts/hub-mcp-server.mjs [--data-dir DIRECTORY] [--profile legacy|orchestrator|all]';
+  const options = {
+    dataDirectory: path.join(os.homedir(), '.gemini', 'antigravity'),
+  };
   for (let i = 0; i < args.length; i++) {
-    if (args[i] !== '--data-dir' || !args[i + 1] || args[i + 1].startsWith('--'))
-      throw fail('Usage: node scripts/hub-mcp-server.mjs [--data-dir DIRECTORY]');
-    options.dataDirectory = path.resolve(args[++i]);
+    if (args[i] === '--data-dir') {
+      if (!args[i + 1] || args[i + 1].startsWith('--')) throw fail(usage);
+      options.dataDirectory = path.resolve(args[++i]);
+      continue;
+    }
+    if (args[i] === '--profile') {
+      const value = args[i + 1];
+      if (typeof value !== 'string' || value.startsWith('--')) throw fail(usage);
+      const normalized = value.trim().toLowerCase();
+      if (!TOOL_PROFILES.includes(normalized)) throw fail(usage);
+      options.profile = normalized;
+      i++;
+      continue;
+    }
+    throw fail(usage);
   }
   return options;
 }
@@ -217,9 +246,16 @@ function validateArguments(name, args) {
       throw fail('Provide the exact task_id returned by a previous hub call.');
     return;
   }
-  const allowed = ['prompt', 'context', 'files', 'tier', 'engine', 'thinking_level', 'cwd', 'workbuddy_model', 'session_id', 'permission_mode'];
+  const allowed = ['prompt', 'packet', 'context', 'files', 'tier', 'engine', 'thinking_level', 'cwd', 'workbuddy_model', 'session_id', 'permission_mode'];
   if (Object.keys(args).some((key) => !allowed.includes(key))) throw fail('Unsupported tool argument. Credentials and URLs cannot be supplied.');
-  if (typeof args.prompt !== 'string' || !args.prompt.trim()) throw fail('Provide a non-empty prompt.');
+  const hasPrompt = args.prompt !== undefined;
+  const hasPacket = args.packet !== undefined;
+  if (!hasPrompt && !hasPacket) throw fail('Provide a non-empty prompt or packet.');
+  if (hasPrompt && (typeof args.prompt !== 'string' || !args.prompt.trim())) throw fail('Provide a non-empty prompt.');
+  if (hasPacket && (args.packet === null || typeof args.packet !== 'object' || Array.isArray(args.packet)))
+    throw fail('packet must be a plain object.');
+  if (hasPacket && Buffer.byteLength(JSON.stringify(args.packet), 'utf8') > MAX_PROMPT_BYTES)
+    throw fail('packet must not exceed 65536 UTF-8 bytes.');
   if (args.context !== undefined && typeof args.context !== 'string') throw fail('context must be a string.');
   if (args.files !== undefined && (!Array.isArray(args.files) || args.files.some((file) => typeof file !== 'string')))
     throw fail('files must be an array of absolute path strings.');
@@ -228,8 +264,362 @@ function validateArguments(name, args) {
   }
   if (args.permission_mode !== undefined && !WORKBUDDY_PERMISSION_MODES.includes(args.permission_mode))
     throw fail(`permission_mode must be one of ${WORKBUDDY_PERMISSION_MODES.join(', ')}.`);
-  if (Buffer.byteLength(args.prompt, 'utf8') + Buffer.byteLength(args.context || '', 'utf8') > MAX_PROMPT_BYTES)
+  if (Buffer.byteLength(args.prompt || '', 'utf8') + Buffer.byteLength(args.context || '', 'utf8') > MAX_PROMPT_BYTES)
     throw fail('Prompt and context together must not exceed 65536 UTF-8 bytes.');
+}
+
+function isPlainObject(value) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function buildOrchestratorRunBody(args) {
+  const body = {};
+  if (args.dag !== undefined) body.dag = args.dag;
+  else {
+    body.goal = args.goal;
+    body.tasks = args.tasks;
+  }
+  if (args.maxParallel !== undefined) body.maxParallel = args.maxParallel;
+  if (args.maxWaitMs !== undefined) body.maxWaitMs = args.maxWaitMs;
+  return body;
+}
+
+function validateCheckpointArgument(checkpoint) {
+  if (!isPlainObject(checkpoint)) throw fail('checkpoint must be a plain object.');
+  const allowed = ['run_id', 'task_id', 'messages', 'handoff', 'handoff_text', 'append'];
+  if (Object.keys(checkpoint).some((key) => !allowed.includes(key)))
+    throw fail('Unsupported checkpoint argument.');
+  if (checkpoint.run_id !== undefined) validateOrchestratorId(checkpoint.run_id, 'checkpoint.run_id');
+  validateOrchestratorId(checkpoint.task_id, 'checkpoint.task_id');
+  if (checkpoint.messages !== undefined && !Array.isArray(checkpoint.messages))
+    throw fail('checkpoint.messages must be an array.');
+  if (checkpoint.handoff !== undefined && !isPlainObject(checkpoint.handoff))
+    throw fail('checkpoint.handoff must be a plain object.');
+  if (checkpoint.handoff_text !== undefined && typeof checkpoint.handoff_text !== 'string')
+    throw fail('checkpoint.handoff_text must be a string.');
+  if (checkpoint.append !== undefined && typeof checkpoint.append !== 'boolean')
+    throw fail('checkpoint.append must be a boolean.');
+  if (
+    checkpoint.messages === undefined &&
+    checkpoint.handoff === undefined &&
+    checkpoint.handoff_text === undefined
+  ) {
+    throw fail('checkpoint requires messages, handoff, or handoff_text.');
+  }
+  const body = buildCheckpointHttpBody(checkpoint);
+  if (Buffer.byteLength(JSON.stringify(body), 'utf8') > MAX_ORCHESTRATOR_BODY_BYTES)
+    throw fail('Checkpoint payload must not exceed 524288 UTF-8 bytes.');
+}
+
+function buildCheckpointHttpBody(checkpoint) {
+  const body = {};
+  if (checkpoint.messages !== undefined) body.messages = checkpoint.messages;
+  if (checkpoint.handoff !== undefined) body.handoff = checkpoint.handoff;
+  if (checkpoint.handoff_text !== undefined) body.handoffText = checkpoint.handoff_text;
+  if (checkpoint.append !== undefined) body.append = checkpoint.append;
+  return body;
+}
+
+function buildServerHubTools(profile, snapshot) {
+  const tools = buildHubToolsForProfile(profile, snapshot);
+  if (!Array.isArray(tools)) return tools;
+  return tools.map((tool) => {
+    if (!tool || typeof tool !== 'object') return tool;
+    if (tool.name === 'read_manifest') {
+      const inputSchema = isPlainObject(tool.inputSchema) ? tool.inputSchema : {};
+      const properties = isPlainObject(inputSchema.properties) ? inputSchema.properties : {};
+      return {
+        ...tool,
+        inputSchema: {
+          ...inputSchema,
+          properties: {
+            ...properties,
+            include_checkpoint: {
+              type: 'boolean',
+              description:
+                'Return persisted checkpoint messages and handoff for the task instead of the task manifest.',
+            },
+          },
+        },
+      };
+    }
+    if (tool.name === 'submit_and_wait') {
+      const inputSchema = isPlainObject(tool.inputSchema) ? tool.inputSchema : {};
+      const properties = isPlainObject(inputSchema.properties) ? inputSchema.properties : {};
+      return {
+        ...tool,
+        inputSchema: {
+          ...inputSchema,
+          properties: {
+            ...properties,
+            resume_run_id: {
+              type: 'string',
+              description:
+                'Resume an existing persisted orchestrator run id from its checkpoint instead of creating a new run.',
+            },
+            checkpoint: {
+              type: 'object',
+              description:
+                'Save checkpoint messages and/or handoff for a task before resuming/running, or alone when no run spec is supplied.',
+              properties: {
+                run_id: { type: 'string' },
+                task_id: { type: 'string' },
+                messages: { type: 'array', items: { type: 'object' } },
+                handoff: {
+                  type: 'object',
+                  properties: {
+                    done: { type: 'string' },
+                    blocker: { type: 'string' },
+                    next: { type: 'string' },
+                  },
+                },
+                handoff_text: { type: 'string' },
+                append: { type: 'boolean' },
+              },
+              required: ['task_id'],
+            },
+          },
+          anyOf: [
+            { required: ['dag'] },
+            { required: ['goal', 'tasks'] },
+            { required: ['resume_run_id'] },
+            { required: ['checkpoint'] },
+          ],
+        },
+      };
+    }
+    return tool;
+  });
+}
+
+function validateOrchestratorId(value, field) {
+  if (typeof value !== 'string' || !ORCHESTRATOR_ID.test(value) || value.includes('..'))
+    throw fail(`Provide a valid ${field}.`);
+}
+
+function validateOrchestratorArguments(name, args) {
+  if (!isPlainObject(args)) throw fail('Tool arguments must be an object.');
+  if (name === 'get_worker_capabilities') {
+    if (Object.keys(args).length > 0) throw fail('Unsupported tool argument.');
+    return;
+  }
+  if (name === 'read_manifest') {
+    const allowed = ['run_id', 'task_id', 'include_checkpoint'];
+    if (Object.keys(args).some((key) => !allowed.includes(key))) throw fail('Unsupported tool argument.');
+    validateOrchestratorId(args.run_id, 'run_id');
+    validateOrchestratorId(args.task_id, 'task_id');
+    if (args.include_checkpoint !== undefined && typeof args.include_checkpoint !== 'boolean')
+      throw fail('include_checkpoint must be a boolean.');
+    return;
+  }
+  if (name === 'submit_and_wait') {
+    const allowed = [
+      'dag',
+      'goal',
+      'tasks',
+      'maxParallel',
+      'maxWaitMs',
+      'timeout_ms',
+      'resume_run_id',
+      'checkpoint',
+    ];
+    if (Object.keys(args).some((key) => !allowed.includes(key))) throw fail('Unsupported tool argument.');
+    const hasDag = args.dag !== undefined;
+    const hasGoalOrTasks = args.goal !== undefined || args.tasks !== undefined;
+    const hasResume = args.resume_run_id !== undefined;
+    if (hasDag && hasGoalOrTasks) throw fail('Provide either dag or goal+tasks, not both.');
+    if (hasResume) {
+      validateOrchestratorId(args.resume_run_id, 'resume_run_id');
+      if (hasDag || hasGoalOrTasks) throw fail('Provide either resume_run_id or a new run spec, not both.');
+    }
+    if (args.checkpoint !== undefined) validateCheckpointArgument(args.checkpoint);
+    if (
+      args.checkpoint !== undefined &&
+      args.resume_run_id !== undefined &&
+      args.checkpoint.run_id !== undefined &&
+      args.checkpoint.run_id !== args.resume_run_id
+    ) {
+      throw fail('checkpoint.run_id must match resume_run_id.');
+    }
+    const hasRunSpec = hasDag || hasGoalOrTasks;
+    if (!hasRunSpec && !hasResume && args.checkpoint === undefined)
+      throw fail('Provide a non-empty goal and tasks, or a dag object.');
+    if (hasRunSpec) {
+      if (hasDag) {
+        if (!isPlainObject(args.dag)) throw fail('dag must be a plain object.');
+      } else {
+        if (typeof args.goal !== 'string' || !args.goal.trim())
+          throw fail('Provide a non-empty goal and tasks, or a dag object.');
+        if (!Array.isArray(args.tasks)) throw fail('tasks must be an array.');
+        if (args.tasks.some((task) => !isPlainObject(task))) throw fail('Each task must be a plain object.');
+      }
+    }
+    if (
+      args.maxParallel !== undefined &&
+      (!Number.isInteger(args.maxParallel) || args.maxParallel < 1 || args.maxParallel > 64)
+    )
+      throw fail('maxParallel must be an integer between 1 and 64.');
+    if (
+      args.maxWaitMs !== undefined &&
+      (!Number.isInteger(args.maxWaitMs) || args.maxWaitMs < 0)
+    )
+      throw fail('maxWaitMs must be a non-negative integer.');
+    if (
+      args.timeout_ms !== undefined &&
+      (!Number.isInteger(args.timeout_ms) || args.timeout_ms < 0 || args.timeout_ms > REQUEST_TIMEOUT_MS)
+    )
+      throw fail(`timeout_ms must be an integer between 0 and ${REQUEST_TIMEOUT_MS}.`);
+    if (hasRunSpec) {
+      const body = buildOrchestratorRunBody(args);
+      if (Buffer.byteLength(JSON.stringify(body), 'utf8') > MAX_ORCHESTRATOR_BODY_BYTES)
+        throw fail('Orchestrator DAG payload must not exceed 524288 UTF-8 bytes.');
+    }
+    if (args.checkpoint !== undefined && !args.resume_run_id && !args.checkpoint.run_id) {
+      throw fail('checkpoint requires checkpoint.run_id or resume_run_id.');
+    }
+    return;
+  }
+  throw fail('Unknown hub tool.');
+}
+
+function capOrchestratorText(text) {
+  const value = typeof text === 'string' ? text : String(text ?? '');
+  return value.length <= MAX_ORCHESTRATOR_TEXT ? value : `${value.slice(0, MAX_ORCHESTRATOR_TEXT - 1)}…`;
+}
+
+function orchestratorSignal(timeoutMs, extraSignal) {
+  const signals = [AbortSignal.timeout(Math.max(1, timeoutMs))];
+  if (extraSignal) signals.push(extraSignal);
+  return AbortSignal.any(signals);
+}
+
+async function sendProgress(extra, progress, message) {
+  const progressToken = extra?._meta?.progressToken;
+  if (progressToken === undefined || progressToken === null) return;
+  if (typeof extra?.sendNotification !== 'function') return;
+  try {
+    await extra.sendNotification({
+      method: 'notifications/progress',
+      params: { progressToken, progress, message },
+    });
+  } catch {
+    /* progress is best-effort */
+  }
+}
+
+async function handleOrchestratorTool(name, args, extra, options, timeoutMs) {
+  const runtime = readRuntime(options.dataDirectory);
+  if (name === 'get_worker_capabilities') {
+    const signal = orchestratorSignal(Math.min(timeoutMs, REQUEST_TIMEOUT_MS), extra?.signal);
+    const result = await requestJson(runtime, '/_hub/orchestrator/capabilities', { signal, limit: 65536 });
+    return textResult(capOrchestratorText(JSON.stringify(sanitizeHubValue(result, runtime.token))));
+  }
+  if (name === 'read_manifest') {
+    const signal = orchestratorSignal(Math.min(timeoutMs, REQUEST_TIMEOUT_MS), extra?.signal);
+    const base = `/_hub/orchestrator/runs/${encodeURIComponent(args.run_id)}`;
+    const route = args.include_checkpoint
+      ? `${base}/checkpoints/${encodeURIComponent(args.task_id)}`
+      : `${base}/manifests/${encodeURIComponent(args.task_id)}`;
+    const result = await requestJson(runtime, route, { signal, limit: 65536 });
+    return textResult(capOrchestratorText(JSON.stringify(sanitizeHubValue(result, runtime.token))));
+  }
+
+  const requestedBudget = args.timeout_ms !== undefined ? args.timeout_ms : Math.min(timeoutMs, REQUEST_TIMEOUT_MS);
+  const budgetMs = Math.max(0, Math.min(requestedBudget, REQUEST_TIMEOUT_MS));
+  const deadline = Date.now() + budgetMs;
+  const overallSignal = orchestratorSignal(budgetMs, extra?.signal);
+  const hasRunSpec = args.dag !== undefined || args.goal !== undefined || args.tasks !== undefined;
+  const hasResume = typeof args.resume_run_id === 'string' && args.resume_run_id.length > 0;
+  if (args.checkpoint !== undefined) {
+    const checkpointRunId = args.checkpoint.run_id || args.resume_run_id;
+    const checkpointTaskId = args.checkpoint.task_id;
+    const checkpointSignal = orchestratorSignal(Math.min(timeoutMs, REQUEST_TIMEOUT_MS), extra?.signal);
+    const saved = await requestJson(
+      runtime,
+      `/_hub/orchestrator/runs/${encodeURIComponent(checkpointRunId)}/checkpoints/${encodeURIComponent(checkpointTaskId)}`,
+      { signal: checkpointSignal, body: buildCheckpointHttpBody(args.checkpoint), limit: 65536 },
+    );
+    if (!hasRunSpec && !hasResume) {
+      return textResult(capOrchestratorText(JSON.stringify(sanitizeHubValue(saved, runtime.token))));
+    }
+  }
+  let created;
+  if (hasResume) {
+    created = await requestJson(
+      runtime,
+      `/_hub/orchestrator/runs/${encodeURIComponent(args.resume_run_id)}/resume`,
+      { signal: overallSignal, body: {}, limit: 65536 },
+    );
+    if (created && typeof created === 'object' && typeof created.runId !== 'string') {
+      created = { ...created, runId: args.resume_run_id };
+    }
+  } else {
+    created = await requestJson(runtime, '/_hub/orchestrator/runs', {
+      signal: overallSignal,
+      body: buildOrchestratorRunBody(args),
+      limit: 65536,
+    });
+  }
+  const runId = created?.runId;
+  if (typeof runId !== 'string' || !runId) throw fail('Hub returned no orchestrator run id.');
+
+  let waitResult = null;
+  let sinceSeq = 0;
+  let progress = 1;
+  await sendProgress(extra, progress, `orchestrator run ${runId} submitted`);
+  while (true) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    const waitMs = Math.max(1, Math.min(ORCHESTRATOR_POLL_MS, remaining));
+    let heartbeat;
+    try {
+      const query = new URLSearchParams({ sinceSeq: String(sinceSeq), timeoutMs: String(waitMs) });
+      heartbeat = setInterval(() => {
+        progress += 1;
+        void sendProgress(extra, progress, `orchestrator run ${runId}: waiting`);
+      }, ORCHESTRATOR_HEARTBEAT_MS);
+      heartbeat.unref?.();
+      waitResult = await requestJson(
+        runtime,
+        `/_hub/orchestrator/runs/${encodeURIComponent(runId)}/wait?${query.toString()}`,
+        { signal: overallSignal, limit: 65536 },
+      );
+    } catch (error) {
+      if (!extra?.signal?.aborted && overallSignal.aborted) break;
+      throw error;
+    } finally {
+      if (heartbeat) clearInterval(heartbeat);
+    }
+    const nextSeq = Number.isInteger(waitResult?.nextSinceSeq)
+      ? waitResult.nextSinceSeq
+      : Number.isInteger(waitResult?.seq)
+        ? waitResult.seq
+        : sinceSeq;
+    if (nextSeq > sinceSeq) sinceSeq = nextSeq;
+    progress += 1;
+    const outcome = waitResult?.outcome ?? waitResult?.status ?? 'RUNNING';
+    await sendProgress(extra, progress, `orchestrator run ${runId}: ${outcome}`);
+    if (waitResult?.done === true) break;
+    if (typeof waitResult?.status === 'string' && waitResult.status !== 'RUNNING') break;
+    if (typeof waitResult?.outcome === 'string' && waitResult.outcome !== 'RUNNING') break;
+    if (Date.now() >= deadline) break;
+  }
+
+  const finalResult = waitResult ?? {
+    ok: true,
+    runId,
+    status: created?.status ?? 'RUNNING',
+    outcome: created?.status ?? 'RUNNING',
+    done: typeof created?.status === 'string' && created.status !== 'RUNNING',
+    seq: 0,
+    nextSinceSeq: 0,
+    sinceSeq: 0,
+    timedOut: true,
+    events: [],
+    manifests: [],
+    escalations: [],
+  };
+  return textResult(capOrchestratorText(JSON.stringify(sanitizeHubValue(finalResult, runtime.token))));
 }
 
 function toolText(value, snapshot = null) {
@@ -237,6 +627,12 @@ function toolText(value, snapshot = null) {
   const parts = [value.text];
   if (typeof value?.metaLine === 'string' && value.metaLine.trim() && !value.text.includes(value.metaLine.trim())) {
     parts.push(value.metaLine.trim());
+  }
+  if (value?.report && typeof value.report === 'object' && !Array.isArray(value.report)) {
+    parts.push(`[SubagentReport] ${JSON.stringify(value.report)}`);
+  }
+  if (value?.contract && typeof value.contract === 'object' && !Array.isArray(value.contract)) {
+    parts.push(`[Hub Contract] ${JSON.stringify(value.contract)}`);
   }
   parts.push(formatHubRoutingStatus(snapshot, value));
   return textResult(parts.join('\n'));
@@ -338,9 +734,16 @@ export function startEventWatcher(server, options, { onDirty } = {}) {
 }
 
 export function createHubServer(options, { timeoutMs = REQUEST_TIMEOUT_MS } = {}) {
+  const profile = normalizeToolProfile(options?.profile);
+  const allowedTools =
+    profile === 'orchestrator'
+      ? [...HUB_ORCHESTRATOR_TOOL_NAMES]
+      : profile === 'all'
+        ? [...HUB_TOOL_NAMES, ...HUB_ORCHESTRATOR_TOOL_NAMES]
+        : [...HUB_TOOL_NAMES];
   const server = new Server({ name: 'antigravity-subagent-hub', version: '1.0.0' }, {
     capabilities: { tools: { listChanged: true } },
-    instructions: buildHubInstructions(null),
+    instructions: buildHubInstructions(null, profile),
   });
 
   server.setRequestHandler(ListToolsRequestSchema, async () => {
@@ -348,15 +751,18 @@ export function createHubServer(options, { timeoutMs = REQUEST_TIMEOUT_MS } = {}
     try {
       snapshot = (await fetchSnapshot(options, AbortSignal.timeout(5000))).snapshot;
     } catch { snapshot = null; } // Graceful offline fallback: advertise the unlocked schema.
-    return { tools: buildHubTools(snapshot) };
+    return { tools: buildServerHubTools(profile, snapshot) };
   });
 
   server.setRequestHandler(CallToolRequestSchema, async ({ params }, extra) => {
     let snapshot = null;
     try {
-      if (!['offload_fast_task', 'delegate_heavy_subagent', 'abort_subagent'].includes(params.name))
-        throw fail('Unknown hub tool.');
+      if (!allowedTools.includes(params.name)) throw fail('Unknown hub tool.');
       const args = params.arguments || {};
+      if (HUB_ORCHESTRATOR_TOOL_NAMES.includes(params.name)) {
+        validateOrchestratorArguments(params.name, args);
+        return await handleOrchestratorTool(params.name, args, extra, options, timeoutMs);
+      }
       validateArguments(params.name, args);
       const signals = [AbortSignal.timeout(Math.min(timeoutMs, REQUEST_TIMEOUT_MS))];
       if (extra?.signal) signals.push(extra.signal);
@@ -373,7 +779,11 @@ export function createHubServer(options, { timeoutMs = REQUEST_TIMEOUT_MS } = {}
       const body = { ...args };
       return toolText(await requestJson(runtime, route, { signal, body }), snapshot);
     } catch (error) {
-      return textResult(structuredErrorText(error, snapshot), true);
+      const text = structuredErrorText(error, snapshot);
+      return textResult(
+        HUB_ORCHESTRATOR_TOOL_NAMES.includes(params?.name) ? capOrchestratorText(text) : text,
+        true,
+      );
     }
   });
 

@@ -8,6 +8,7 @@ import type {
   HudVisualTelemetry,
 } from './hudVisualState';
 import type { ContextCompactionConfig } from './contextCompactor';
+import type { ProviderCheckinStatePublic } from './providers/types';
 export type {
   CapsuleVisualPhase,
   HudDegradedReason,
@@ -18,7 +19,12 @@ export type { ContextCompactionConfig } from './contextCompactor';
 
 export type ThinkingLevel = 'off' | 'low' | 'medium' | 'high';
 
-export type ApiFormat = 'openai' | 'anthropic' | 'google';
+export type ApiFormat = 'openai' | 'anthropic' | 'google' | 'ollama' | 'auto';
+
+/** REQ-017 §4.2 — price metadata: canonical USD/1M + official display currency. */
+export type PriceCurrency = 'USD' | 'CNY';
+export type PriceSource = 'manual' | 'provider_api' | 'models_dev' | 'official_web' | 'builtin';
+export type ProviderSource = 'builtin' | 'custom_config' | 'custom_models';
 
 export type ThinkingMapping =
   | { kind: 'model_switch'; off: string; low?: string; medium?: string; high: string }
@@ -29,8 +35,17 @@ export interface ProviderModelSpec {
   id: string;
   context_window: number;
   is_free?: boolean;
+  /** Canonical USD per 1M tokens (never display currency). */
   price_per_1m_in?: number;
   price_per_1m_out?: number;
+  /** REQ-017 §4.2 — optional additive metadata; all optional for compatibility. */
+  price_per_1m_cache_read?: number;
+  price_currency?: PriceCurrency;
+  price_raw_in?: number;
+  price_raw_out?: number;
+  price_source?: PriceSource;
+  price_source_url?: string;
+  price_updated_at?: string;
 }
 
 export type ProviderDriver = 'api_agent' | 'cli_subagent';
@@ -58,6 +73,8 @@ export interface ProviderConfig {
   resetTimezone?: string;
   /** Contract v1 §B — optional isolated profile directory name override. */
   profileDirName?: string;
+  /** REQ-017 §1.1 — set on providers created via `+ Add Provider` (or promoted). */
+  userAdded?: boolean;
   models: ProviderModelSpec[];
 }
 
@@ -173,13 +190,147 @@ export interface WorkbuddyRoutingModel {
 export const WORKBUDDY_LOW_COST_MAX_MULTIPLIER = 0.35;
 
 /**
+ * Canonical routing target used across persistence, planning, policy and HUD.
+ * `auto`/null/empty explicitly unlock routing; legacy `workbuddy_cli` maps to the
+ * `cheap_workhorse` tier. WorkBuddy aliases are canonicalized for matching while
+ * the legacy wildcard `workbuddy` stays intact.
+ */
+export type RoutingTargetErrorCode = 'invalid_locked_target' | 'unknown_locked_target';
+
+export interface RoutingTargetParseResult {
+  ok: boolean;
+  canonical: string;
+  isUnlock: boolean;
+  error?: RoutingTargetErrorCode;
+  hint?: string;
+}
+
+export interface RoutingTargetConfigContext {
+  providers?: ReadonlyArray<{ id: string }>;
+  tiers?: Record<string, unknown>;
+}
+
+const INVALID_ROUTING_TARGET_HINT =
+  'Use null, "auto", or an empty string to unlock routing; otherwise pick a tier (free_first | cheap_workhorse), a WorkBuddy selector (workbuddy | workbuddy-cn | workbuddy-intl), or a provider/provider:model target.';
+
+export function normalizeRoutingTarget(target: string | null | undefined): string {
+  if (target === null || target === undefined) return 'auto';
+  if (typeof target !== 'string') return 'auto';
+  const raw = target.trim();
+  if (!raw) return 'auto';
+  const lower = raw.toLowerCase();
+  if (lower === 'auto' || lower === 'unlock' || lower === 'none') return 'auto';
+  if (lower === 'workbuddy_cli') return 'cheap_workhorse';
+  if (lower === 'tier:free_first') return 'free_first';
+  if (lower === 'tier:cheap_workhorse') return 'cheap_workhorse';
+  if (lower === 'tier:free_then_cheap') return 'free_then_cheap';
+  if (lower === 'free_first' || lower === 'cheap_workhorse' || lower === 'free_then_cheap')
+    return lower;
+  if (lower === 'wb-cn' || lower === 'workbuddy_cn' || lower === 'workbuddy:cn') return 'workbuddy-cn';
+  if (lower === 'wb-intl' || lower === 'workbuddy_intl' || lower === 'workbuddy:intl')
+    return 'workbuddy-intl';
+  if (lower === 'ds') return 'deepseek';
+  if (lower.startsWith('ds:')) return `deepseek:${raw.slice(3)}`;
+  return raw;
+}
+
+export function parseRoutingTargetInput(input: unknown): RoutingTargetParseResult {
+  if (input === null || input === undefined) {
+    return { ok: true, canonical: 'auto', isUnlock: true };
+  }
+  if (typeof input !== 'string') {
+    return {
+      ok: false,
+      canonical: '',
+      isUnlock: false,
+      error: 'invalid_locked_target',
+      hint: 'lockedTarget must be a string or null (null, "", and "auto" unlock routing).',
+    };
+  }
+  const raw = input.trim();
+  if (!raw) return { ok: true, canonical: 'auto', isUnlock: true };
+  if (raw.length > 200 || /[\u0000-\u001f\u007f]/.test(raw)) {
+    return {
+      ok: false,
+      canonical: '',
+      isUnlock: false,
+      error: 'invalid_locked_target',
+      hint: INVALID_ROUTING_TARGET_HINT,
+    };
+  }
+  const canonical = normalizeRoutingTarget(raw);
+  if (canonical === 'auto') return { ok: true, canonical: 'auto', isUnlock: true };
+  if (raw.startsWith(':') || raw.endsWith(':') || raw.includes('::')) {
+    return {
+      ok: false,
+      canonical: '',
+      isUnlock: false,
+      error: 'invalid_locked_target',
+      hint: INVALID_ROUTING_TARGET_HINT,
+    };
+  }
+  return { ok: true, canonical, isUnlock: false };
+}
+
+/** Validate a routing target against the known provider/tier configs when available. */
+export function validateRoutingTargetInput(
+  input: unknown,
+  ctx?: RoutingTargetConfigContext,
+): RoutingTargetParseResult {
+  const parsed = parseRoutingTargetInput(input);
+  if (!parsed.ok || parsed.isUnlock || !ctx) return parsed;
+  const canonical = parsed.canonical;
+  const lower = canonical.toLowerCase();
+  if (
+    lower === 'free_first' ||
+    lower === 'cheap_workhorse' ||
+    lower === 'free_then_cheap' ||
+    lower === 'workbuddy_or_workhorse'
+  ) {
+    return parsed;
+  }
+  const tierId = lower.startsWith('tier:') ? canonical.slice('tier:'.length).trim() : canonical;
+  if (tierId && ctx.tiers && Object.prototype.hasOwnProperty.call(ctx.tiers, tierId)) {
+    return parsed;
+  }
+  const colon = canonical.indexOf(':');
+  const prefix = (colon > 0 ? canonical.slice(0, colon) : canonical).trim();
+  const prefixLower = prefix.toLowerCase();
+  const knownWorkbuddy =
+    prefixLower === 'workbuddy' ||
+    prefixLower === 'workbuddy-cn' ||
+    prefixLower === 'workbuddy-intl' ||
+    prefixLower === 'workbuddy_cn' ||
+    prefixLower === 'workbuddy_intl' ||
+    prefixLower === 'wb-cn' ||
+    prefixLower === 'wb-intl' ||
+    prefixLower === 'cn' ||
+    prefixLower === 'intl' ||
+    prefixLower === 'deepseek' ||
+    prefixLower === 'ds';
+  if (knownWorkbuddy) return parsed;
+  if (canonical.startsWith('models/')) return parsed;
+  if (ctx.providers && ctx.providers.length > 0) {
+    if (ctx.providers.some((p) => p.id === prefix)) return parsed;
+    return {
+      ok: false,
+      canonical: '',
+      isUnlock: false,
+      error: 'unknown_locked_target',
+      hint: `Unknown routing target "${canonical}". ${INVALID_ROUTING_TARGET_HINT}`,
+    };
+  }
+  return parsed;
+}
+
+/**
  * Backward compatibility (Contract UI v3.3 §1.1): the standalone WorkBuddy CLI
  * tier/lock was merged into `cheap_workhorse`.
  */
 export function normalizeLockedTarget(target: string): string {
-  return typeof target === 'string' && target.trim() === 'workbuddy_cli'
-    ? 'cheap_workhorse'
-    : target;
+  if (typeof target !== 'string') return target;
+  const parsed = parseRoutingTargetInput(target);
+  return parsed.ok ? parsed.canonical : target.trim();
 }
 
 export interface ProviderQuotaSnapshot {
@@ -312,6 +463,238 @@ export interface WorkbuddySourceState {
   permissionMode?: WorkbuddyPermissionMode;
 }
 
+export type CapsuleMetricId = 'auto' | 'rate' | 'quota' | 'today_tokens' | 'today_cost' | 'checkin';
+
+/** REQ-022 — main-agent architecture control plane (Batch 1 skeleton). */
+export type AgentArchitectureMode = 'solo' | 'demiurge' | 'orchestrator' | 'boss' | 'custom';
+export type NonSoloArchitectureMode = Exclude<AgentArchitectureMode, 'solo'>;
+export const AGENT_ARCHITECTURE_MODES: readonly AgentArchitectureMode[] = [
+  'solo',
+  'demiurge',
+  'orchestrator',
+  'boss',
+  'custom',
+];
+export const DEFAULT_ARCHITECTURE_MODE: AgentArchitectureMode = 'demiurge';
+
+export interface CustomArchitectureRule {
+  version: 1;
+  allowSubagents: boolean;
+  allowDagOrchestrator: boolean;
+  blindMainAgent: boolean;
+  maxSubagentTurns?: number;
+  allowedTiers?: string[];
+  customPromptSnippet?: string;
+}
+
+export interface ArchitectureState {
+  mode: AgentArchitectureMode;
+  previousNonSoloMode?: NonSoloArchitectureMode;
+  customRule?: CustomArchitectureRule;
+}
+
+export type PeerReviewerStrategy = 'different_provider' | 'higher_tier' | 'any_other_worker';
+export type PeerReviewOnExhausted = 'escalate' | 'accept_with_warn' | 'fail';
+
+export interface PeerReviewPolicy {
+  enabled: boolean;
+  maxRounds: 1 | 2;
+  reviewerStrategy: PeerReviewerStrategy;
+  maxReviewCostUsd: number;
+  stopOnPassOrNoDiff: boolean;
+  onExhausted: PeerReviewOnExhausted;
+}
+
+export const PEER_REVIEW_STRATEGIES: readonly PeerReviewerStrategy[] = [
+  'different_provider',
+  'higher_tier',
+  'any_other_worker',
+];
+export const PEER_REVIEW_ON_EXHAUSTED: readonly PeerReviewOnExhausted[] = [
+  'escalate',
+  'accept_with_warn',
+  'fail',
+];
+export const MAX_CUSTOM_PROMPT_SNIPPET_LENGTH = 2000;
+
+export function normalizeAgentArchitectureMode(value: unknown): AgentArchitectureMode | null {
+  if (typeof value !== 'string') return null;
+  const normalized = value.trim().toLowerCase();
+  return (AGENT_ARCHITECTURE_MODES as readonly string[]).includes(normalized)
+    ? (normalized as AgentArchitectureMode)
+    : null;
+}
+
+export function normalizeNonSoloArchitectureMode(value: unknown): NonSoloArchitectureMode | null {
+  const mode = normalizeAgentArchitectureMode(value);
+  return mode && mode !== 'solo' ? mode : null;
+}
+
+export function createDefaultCustomArchitectureRule(): CustomArchitectureRule {
+  return { version: 1, allowSubagents: true, allowDagOrchestrator: true, blindMainAgent: false };
+}
+
+export function normalizeCustomArchitectureRule(
+  raw: unknown,
+  base: CustomArchitectureRule = createDefaultCustomArchitectureRule(),
+): CustomArchitectureRule {
+  const obj = raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
+  const out: CustomArchitectureRule = {
+    version: 1,
+    allowSubagents: typeof obj.allowSubagents === 'boolean' ? obj.allowSubagents : base.allowSubagents,
+    allowDagOrchestrator:
+      typeof obj.allowDagOrchestrator === 'boolean' ? obj.allowDagOrchestrator : base.allowDagOrchestrator,
+    blindMainAgent: typeof obj.blindMainAgent === 'boolean' ? obj.blindMainAgent : base.blindMainAgent,
+  };
+  if (obj.maxSubagentTurns === null) {
+    /* explicit clear */
+  } else if (obj.maxSubagentTurns !== undefined) {
+    if (typeof obj.maxSubagentTurns === 'number' && Number.isFinite(obj.maxSubagentTurns)) {
+      out.maxSubagentTurns = Math.min(100, Math.max(1, Math.round(obj.maxSubagentTurns)));
+    } else if (base.maxSubagentTurns !== undefined) {
+      out.maxSubagentTurns = base.maxSubagentTurns;
+    }
+  } else if (base.maxSubagentTurns !== undefined) {
+    out.maxSubagentTurns = base.maxSubagentTurns;
+  }
+  if (Array.isArray(obj.allowedTiers)) {
+    const tiers = Array.from(
+      new Set(
+        obj.allowedTiers
+          .filter((entry): entry is string => typeof entry === 'string')
+          .map((entry) => entry.trim().slice(0, 64))
+          .filter(Boolean),
+      ),
+    ).slice(0, 16);
+    if (tiers.length > 0) out.allowedTiers = tiers;
+  } else if (obj.allowedTiers === null || obj.allowedTiers === '') {
+    /* explicit clear */
+  } else if (base.allowedTiers && base.allowedTiers.length > 0) {
+    out.allowedTiers = [...base.allowedTiers];
+  }
+  if (typeof obj.customPromptSnippet === 'string') {
+    const snippet = obj.customPromptSnippet.trim().slice(0, MAX_CUSTOM_PROMPT_SNIPPET_LENGTH);
+    if (snippet) out.customPromptSnippet = snippet;
+  } else if (obj.customPromptSnippet === null) {
+    /* explicit clear */
+  } else if (typeof base.customPromptSnippet === 'string' && base.customPromptSnippet) {
+    out.customPromptSnippet = base.customPromptSnippet;
+  }
+  return out;
+}
+
+export function createDefaultArchitectureState(): ArchitectureState {
+  return { mode: DEFAULT_ARCHITECTURE_MODE };
+}
+
+export function normalizeArchitectureState(raw: unknown, base?: ArchitectureState): ArchitectureState {
+  const fallback = base ?? createDefaultArchitectureState();
+  const obj = raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
+  const mode = normalizeAgentArchitectureMode(obj.mode) ?? fallback.mode;
+  const out: ArchitectureState = { mode };
+  if (mode === 'solo') {
+    out.previousNonSoloMode =
+      normalizeNonSoloArchitectureMode(obj.previousNonSoloMode) ??
+      (fallback.previousNonSoloMode
+        ? (fallback.previousNonSoloMode as NonSoloArchitectureMode)
+        : 'demiurge');
+  }
+  const baseRule = fallback.customRule ?? (mode === 'custom' ? createDefaultCustomArchitectureRule() : undefined);
+  if (raw && typeof raw === 'object' && !Array.isArray(raw) && Object.prototype.hasOwnProperty.call(obj, 'customRule')) {
+    if (obj.customRule !== undefined && obj.customRule !== null) {
+      out.customRule = normalizeCustomArchitectureRule(obj.customRule, baseRule);
+    }
+  } else if (baseRule) {
+    out.customRule = normalizeCustomArchitectureRule(baseRule, baseRule);
+  }
+  if (mode === 'custom' && !out.customRule) out.customRule = createDefaultCustomArchitectureRule();
+  return out;
+}
+
+export function createDefaultPeerReviewPolicy(): PeerReviewPolicy {
+  return {
+    enabled: false,
+    maxRounds: 1,
+    reviewerStrategy: 'different_provider',
+    maxReviewCostUsd: 0.1,
+    stopOnPassOrNoDiff: true,
+    onExhausted: 'escalate',
+  };
+}
+
+export function normalizePeerReviewPolicy(
+  raw: unknown,
+  base: PeerReviewPolicy = createDefaultPeerReviewPolicy(),
+): PeerReviewPolicy {
+  const obj = raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
+  const rawRounds = typeof obj.maxRounds === 'number' && Number.isFinite(obj.maxRounds) ? obj.maxRounds : base.maxRounds;
+  const maxRounds: 1 | 2 = Math.min(2, Math.max(1, Math.round(rawRounds))) === 2 ? 2 : 1;
+  const rawCost =
+    typeof obj.maxReviewCostUsd === 'number' && Number.isFinite(obj.maxReviewCostUsd)
+      ? obj.maxReviewCostUsd
+      : base.maxReviewCostUsd;
+  const maxReviewCostUsd = Math.max(0, Math.min(1000, rawCost));
+  const strategy =
+    typeof obj.reviewerStrategy === 'string' &&
+    (PEER_REVIEW_STRATEGIES as readonly string[]).includes(obj.reviewerStrategy)
+      ? (obj.reviewerStrategy as PeerReviewerStrategy)
+      : base.reviewerStrategy;
+  const onExhausted =
+    typeof obj.onExhausted === 'string' &&
+    (PEER_REVIEW_ON_EXHAUSTED as readonly string[]).includes(obj.onExhausted)
+      ? (obj.onExhausted as PeerReviewOnExhausted)
+      : base.onExhausted;
+  return {
+    enabled: typeof obj.enabled === 'boolean' ? obj.enabled : base.enabled,
+    maxRounds,
+    reviewerStrategy: strategy,
+    maxReviewCostUsd,
+    stopOnPassOrNoDiff:
+      typeof obj.stopOnPassOrNoDiff === 'boolean' ? obj.stopOnPassOrNoDiff : base.stopOnPassOrNoDiff,
+    onExhausted,
+  };
+}
+
+export type MainAgentOperatingMode = 'direct' | 'packet_only';
+export type MainAgentIdentityRole = 'main' | 'subagent' | 'standby';
+/** Unified MainAgent identity (any configured non-DeepSeek subagent may take this role). */
+export interface MainAgentIdentity {
+  role: MainAgentIdentityRole; providerId: string; modelId: string; label?: string;
+  driver?: ProviderDriver | 'native' | 'orchestrator'; thinkingLevel?: ThinkingLevel;
+  sessionId?: string; cwd?: string; updatedAt?: number;
+}
+export interface MainAgentTaskBinding {
+  taskId: string; packetId?: string; title?: string; status?: string; providerId?: string; modelId?: string;
+  sessionId?: string; writeDomain?: string; tool?: HubToolName; tier?: string; updatedAt?: number;
+}
+export interface MainAgentWriteDomainLease {
+  cwd: string; lockOwner: string; state: 'held' | 'frozen' | 'released'; previousOwner?: string; transferredAt?: number;
+}
+export interface MainAgentPermissions { mode: WorkbuddyPermissionMode; grantedPaths: string[]; bypassReauthorized: boolean }
+export interface MainAgentStandby { identity: MainAgentIdentity; dispatchableAsSubagent: boolean; parkedAt: number }
+export interface MainAgentHandoffSummary {
+  handoffId: string; action: 'promote' | 'switch'; fromProviderId: string; fromModelId: string;
+  toProviderId: string; toModelId: string; sessionId?: string; openTaskIds: string[]; writeDomains: string[];
+  permissionMode: WorkbuddyPermissionMode; soloGuardActive: boolean; deepseekGuardPassed: boolean;
+  compactedTokens: number; createdAt: number;
+}
+export interface MainAgentState {
+  version: 1; operatingMode: MainAgentOperatingMode; active: MainAgentIdentity; standby?: MainAgentStandby;
+  sessionSnapshot?: SubagentCheckpoint; openTasks: MainAgentTaskBinding[]; decisions: string[];
+  writeDomains: MainAgentWriteDomainLease[]; permissions: MainAgentPermissions;
+  compactedSummary: string; compactedTokens: number; maxReturnTokens: number; handoffCount: number;
+  lastHandoffAt?: number; lastHandoff?: MainAgentHandoffSummary;
+}
+export interface MainAgentCandidateView {
+  providerId: string; modelId: string; providerLabel: string; driver: ProviderDriver;
+  available: boolean; reason?: string; isCurrentMain: boolean;
+}
+export interface MainAgentPublicSnapshot {
+  state: MainAgentState; activeOwner: string; candidates: MainAgentCandidateView[];
+  soloGuard: { active: boolean; architectureMode: AgentArchitectureMode };
+  contractVersion: string; updatedAt: string;
+}
+
 export interface HubState {
   version: 1;
   updatedAt: string;
@@ -334,11 +717,17 @@ export interface HubState {
   cooldowns: Record<string, CooldownEntry>;
   quotas: Record<string, ProviderQuotaSnapshot>;
   tasks: TaskSnapshot[];
-  ui: { pinnedSlots: string[] };
+  ui: { pinnedSlots: string[]; capsuleMetric?: CapsuleMetricId };
   subagentOverrides?: Record<string, SubagentOverridePolicy>;
   subagentDefaults?: Record<string, SubagentDefaultPolicy>;
   disabledProviders?: string[];
   providerPriority?: ProviderPriorityConfig;
+  /** REQ-022 — main-agent architecture (optional for legacy persisted state). */
+  architecture?: ArchitectureState;
+  /** REQ-023 — bounded peer-review policy (optional for legacy persisted state). */
+  peerReview?: PeerReviewPolicy;
+  /** REQ-015 MVP2+ — unified MainAgent identity, takeover and packet-only state (optional). */
+  mainAgent?: MainAgentState;
 }
 
 export interface VisibleProviderSummary {
@@ -356,6 +745,12 @@ export interface VisibleProviderSummary {
   workbuddySource?: 'cn' | 'intl';
   resetTimezone?: string;
   profileDirName?: string;
+  /** REQ-017 §1.1 — dual-source projection; optional for config back-compat. */
+  source?: ProviderSource;
+  /** Only `custom_config` providers may be hard-deleted. */
+  deletable?: boolean;
+  /** True for user-added (or promoted) providers in `providers.json`. */
+  userAdded?: boolean;
 }
 
 export interface ProviderStats {
@@ -403,6 +798,26 @@ export interface WorkbuddySourcePublicSnapshot {
   auth?: WorkbuddyAuthInfo;
 }
 
+export interface WorkbuddyCheckinStatePublic {
+  sourceId: string;
+  lastBizDate: string | null;
+  status: string;
+  lastAttemptAt: number | null;
+  nextRetryAt: number | null;
+  retryCountToday: number;
+  lastErrorCode: string | null;
+  running?: boolean;
+}
+
+/** Sanitized provider account slot exposed on the snapshot (no credentials/paths). */
+export interface ProviderAccountPublic {
+  accountKey: string;
+  providerId: string;
+  accountId: string;
+  label: string;
+  active: boolean;
+}
+
 export interface HubPublicSnapshot {
   version: 1;
   /** Monotonic snapshot revision for push-driven HUD render deduplication (v28). */
@@ -429,6 +844,14 @@ export interface HubPublicSnapshot {
   /** Legacy active-source mirrors for back-compat. */
   workbuddyQuad?: unknown;
   workbuddyModels?: unknown;
+  /** Check-in scheduler status (sanitized metadata only, never tokens). */
+  workbuddyCheckinStates?: Record<string, WorkbuddyCheckinStatePublic>;
+  /** Trae/Qoder provider quota + check-in status (sanitized metadata only, never tokens). */
+  providerCheckins?: Record<string, ProviderCheckinStatePublic>;
+  /** Provider account slots grouped by providerId (sanitized metadata only). */
+  providerAccounts?: Record<string, ProviderAccountPublic[]>;
+  /** REQ-015 MVP2+ — read-only MainAgent state/candidates/guards projection. */
+  mainAgent?: MainAgentPublicSnapshot;
 }
 
 /** IPC channel for the lightweight live-delta channel (additive; `hub:state` stays authoritative). */
@@ -544,6 +967,9 @@ export interface PolicyDecision {
   rejectedReason?: string;
   /** Set when an explicit HUD lock overrides an exhausted free-quota stoploss. */
   warning?: string;
+  rejectedCode?: string;
+  hint?: string;
+  suggestedAction?: 'unlock_auto';
 }
 
 export interface HubRuntimeInfo {

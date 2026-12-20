@@ -580,11 +580,22 @@ describe('§2.4 Subagent Hub GPU polar-synced rainbow bloom', () => {
     expect(glowRainbowRule).toContain('will-change:transform');
 
     const ringRule = cssRule(HUD_BASE_CSS, '.orb-rainbow-ring');
-    expect(ringRule).toContain('background:var(--orb-rainbow)');
-    expect(ringRule).toContain('animation:orb-spin-cw 4s linear infinite');
-    expect(ringRule).toContain('will-change:transform');
+    expect(ringRule).toContain('padding:1.5px');
+    expect(ringRule).toContain('mask:linear-gradient(#000 0 0) content-box');
+    expect(ringRule).toContain('mask-composite:exclude');
+    expect(ringRule).toContain('overflow:hidden');
     expect(ringRule).toContain('z-index:1');
     expect(ringRule).toContain('pointer-events:none');
+
+    const ringBeforeRule = cssRule(HUD_BASE_CSS, '.orb-rainbow-ring::before');
+    expect(ringBeforeRule).toContain('width:600px;height:600px');
+    expect(ringBeforeRule).toContain(
+      'background:conic-gradient(from 0deg, #4285F4, #EA4335, #FBBC05, #34A853, #4285F4)',
+    );
+    expect(ringBeforeRule).toContain('will-change:transform');
+    expect(HUD_BASE_CSS).toContain(
+      '.agy-hub-keystone[data-running="true"]:not([data-anomaly]) .orb-rainbow-ring::before{animation:ag-cap-rainbow-spin 3s linear infinite;}',
+    );
 
     const coreRule = cssRule(HUD_BASE_CSS, '.orb-core');
     expect(coreRule).toContain('inset:2px');
@@ -725,7 +736,10 @@ describe('§2.5 Restore Locked | Agent Auto toggle in Overview header', () => {
     expect(autoBtn).toBeTruthy();
     autoBtn.click();
     await flush();
-    expect(ipc.invoke).toHaveBeenCalledWith('hub:set-routing', { allowAgentPickEngine: true });
+    expect(ipc.invoke).toHaveBeenCalledWith('hub:set-routing', {
+      allowAgentPickEngine: true,
+      lockedTarget: 'auto',
+    });
 
     hub.destroy();
     dom.window.close();
@@ -802,6 +816,117 @@ describe('§2.5 Restore Locked | Agent Auto toggle in Overview header', () => {
     expect(ipc.invoke).toHaveBeenCalledWith('hub:set-routing', {
       allowAgentPickEngine: false,
       lockedTarget: 'cheap_workhorse',
+    });
+
+    hub.destroy();
+    dom.window.close();
+  });
+
+  it('offers a one-click Unlock control for a locked provider target', async () => {
+    const { dom, hub, ipc, flush } = makeHub({
+      'hub:get-state': () => {
+        const snap = makeSnapshot();
+        snap.state.routing = { allowAgentPickEngine: false, lockedTarget: 'workbuddy-intl' };
+        return snap;
+      },
+      'hub:set-routing': () => ({ success: true }),
+    });
+    await flush();
+
+    const popover = dom.window.document.getElementById('agy-deepseek-popover')!;
+    popover
+      .querySelector<HTMLElement>(
+        'button.agy-hub-keystone[data-agy-hub-control="select-provider"][data-agy-hub-value="overview"]',
+      )!
+      .click();
+    await flush();
+    const unlockBtn = popover.querySelector<HTMLElement>('[data-agy-hub-control="routing-unlock"]');
+    expect(unlockBtn).toBeTruthy();
+    unlockBtn!.click();
+    await flush();
+    expect(ipc.invoke).toHaveBeenCalledWith('hub:set-routing', {
+      allowAgentPickEngine: true,
+      lockedTarget: 'auto',
+    });
+
+    hub.destroy();
+    dom.window.close();
+  });
+
+  it('dispatches provider check-in and quota refresh actions from provider cards', async () => {
+    const { dom, hub, ipc, flush } = makeHub({
+      'hub:get-state': () =>
+        makeSnapshot({
+          providers: [
+            ...makeSnapshot().providers,
+            makeProvider({
+              id: 'trae-cn',
+              label: 'Trae CN',
+              driver: 'cli_subagent',
+              quota_driver: 'oauth_credits',
+              category: 'cli',
+              thinkingKinds: 'none',
+              hasApiKey: false,
+            }),
+          ],
+          providerCheckins: {
+            'trae-cn': {
+              providerId: 'trae-cn',
+              accountKey: 'trae:cn:default',
+              provider: 'trae',
+              region: 'cn',
+              label: 'Trae CN',
+              loggedIn: true,
+              routable: false,
+              capabilities: { supportsQuota: true, supportsCheckin: true, routable: false, engineKind: 'none' },
+              lastBizDate: '2026-12-18',
+              status: 'signed',
+              lastAttemptAt: 1,
+              nextRetryAt: null,
+              retryCountToday: 0,
+              lastErrorCode: null,
+              running: false,
+              quota: { remaining: 50, total: 100, planName: 'Pro' },
+            },
+          },
+        }),
+      'hub:provider-checkin-action': () => ({ ok: true }),
+    });
+    await flush();
+
+    const popover = dom.window.document.getElementById('agy-deepseek-popover')!;
+    popover
+      .querySelector<HTMLElement>(
+        'button.agy-hub-keystone[data-agy-hub-control="select-provider"][data-agy-hub-value="overview"]',
+      )!
+      .click();
+    await flush();
+
+    popover
+      .querySelector<HTMLElement>(
+        '[data-agy-hub-control="select-provider"][data-agy-hub-value="trae-cn"]',
+      )!
+      .click();
+    await flush();
+
+    const claimBtn = popover.querySelector<HTMLElement>(
+      '[data-agy-hub-control="provider-checkin-claim"][data-agy-hub-value="trae-cn"]',
+    );
+    expect(claimBtn).toBeTruthy();
+    claimBtn!.click();
+    await flush();
+    expect(ipc.invoke).toHaveBeenCalledWith('hub:provider-checkin-action', 'claim', {
+      providerId: 'trae-cn',
+    });
+
+    const refreshBtn = popover.querySelector<HTMLElement>(
+      '[data-agy-hub-control="provider-checkin-refresh"][data-agy-hub-value="trae-cn"]',
+    );
+    expect(refreshBtn).toBeTruthy();
+    refreshBtn!.click();
+    await flush();
+    expect(ipc.invoke).toHaveBeenCalledWith('hub:provider-checkin-action', 'refresh-quota', {
+      providerId: 'trae-cn',
     });
 
     hub.destroy();

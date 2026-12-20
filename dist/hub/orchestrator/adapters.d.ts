@@ -1,0 +1,212 @@
+import type { HubStateStore } from '../stateStore';
+import type { TaskManager, TaskResult } from '../taskManager';
+import type { PeerReviewPolicy } from '../types';
+import type { OrchestratorSummary } from '../telemetry';
+import { WorkbuddyProfileLock } from '../workspaceLock';
+import { type DagSpec, type DagTaskNode, type EscalationItem, type HandoffFields, type HandoffParseResult, type OrchestratorCheckpointMessage, type OrchestratorStore, type RunEvent, type RunOutcome, type RunStats, type TaskManifest, type WorkerExecutor, type WorkerSlot, type WorkerTier } from './types';
+export interface OrchestratorTaskBridge {
+    runOffload(request: Record<string, unknown>): Promise<TaskResult>;
+    runDelegate(request: Record<string, unknown>): Promise<TaskResult>;
+}
+export interface CreateWorkerExecutorOptions {
+    tasks: OrchestratorTaskBridge | TaskManager;
+    onRawOutput?: (runId: string, taskId: string, rawText: string, summary: string) => void;
+}
+export declare function createTaskManagerWorkerExecutor(options: CreateWorkerExecutorOptions): WorkerExecutor;
+export interface OrchestratorProviderAccountLike {
+    accountKey: string;
+    providerId: string;
+    accountId?: string;
+    label?: string;
+}
+export interface OrchestratorProviderAccountSource {
+    listAccounts(): OrchestratorProviderAccountLike[];
+}
+export interface BuildWorkerSlotsOptions {
+    store: HubStateStore;
+    hubDir?: string;
+    profileLock?: WorkbuddyProfileLock;
+    cliReady?: boolean;
+    now?: number;
+    defaultMaxConcurrency?: number;
+    providerAccounts?: OrchestratorProviderAccountSource;
+    allowDeepseekWorker?: boolean;
+    accountKeysByProvider?: Record<string, string[]>;
+}
+/**
+ * Derive tiered worker slots from the live routing plan, preserving free_first
+ * ordering and user provider priority. Trae/Qoder non-routable providers are
+ * naturally excluded by the routing gate.
+ *
+ * Plan A Step 5 multi-source extensions:
+ *  - WorkBuddy CN/INTL map to `wb-cn:<account>` / `wb-intl:<account>` slots
+ *    with per-profile concurrency 1.
+ *  - API providers with multiple keys/accounts expand to independent slots.
+ *  - Local Ollama/LocalAI slots always cap at maxConcurrency=1 (VRAM safety).
+ *  - DeepSeek is opt-in only (default forbidden as a subagent provider).
+ */
+export declare function buildOrchestratorWorkerSlots(options: BuildWorkerSlotsOptions): WorkerSlot[];
+export interface OrchestratorServiceError extends Error {
+    code: string;
+    status?: number;
+    details?: Record<string, unknown>;
+}
+export interface OrchestratorWaitResponse {
+    ok: true;
+    runId: string;
+    status: RunOutcome;
+    outcome: RunOutcome;
+    done: boolean;
+    seq: number;
+    nextSinceSeq: number;
+    sinceSeq: number;
+    timedOut: boolean;
+    events: RunEvent[];
+    stats: RunStats;
+    manifests: TaskManifest[];
+    escalations: EscalationItem[];
+    overflowUri?: string;
+}
+export interface OrchestratorRunCreated {
+    ok: true;
+    runId: string;
+    status: RunOutcome;
+    workers: number;
+}
+export interface OrchestratorWaitOptions {
+    sinceSeq?: number;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+}
+export interface OrchestratorNonRoutableWorker {
+    workerId: string;
+    providerId: string;
+    accountKey: string;
+    label?: string;
+    routable: false;
+    reason: string;
+}
+export interface OrchestratorCapabilities {
+    ok: true;
+    architecture: {
+        mode: string;
+        blocked: boolean;
+        reason?: string;
+    };
+    peerReview: PeerReviewPolicy | null;
+    routing: {
+        allowAgentPickEngine: boolean;
+        lockedTarget: string;
+        providerPriority?: {
+            enabled: boolean;
+            order: string[];
+        };
+    };
+    workers: WorkerSlot[];
+    /** Trae/Qoder metadata stays non-routable and appears only in capabilities. */
+    nonRoutableWorkers: OrchestratorNonRoutableWorker[];
+    tiers: Record<WorkerTier, number>;
+    workerCount: number;
+}
+export interface CreateOrchestratorRunInput {
+    dag?: DagSpec;
+    goal?: string;
+    tasks?: DagTaskNode[];
+    maxParallel?: number;
+    maxWaitMs?: number;
+    runId?: string;
+}
+export interface OrchestratorCheckpointSaveInput {
+    messages?: unknown[];
+    append?: boolean;
+    handoff?: Partial<HandoffFields>;
+    handoffText?: string;
+}
+export interface OrchestratorCheckpointView {
+    ok: true;
+    runId: string;
+    taskId: string;
+    handoff: HandoffFields | null;
+    handoffText: string | null;
+    handoffIssues: HandoffParseResult['issues'];
+    messages: OrchestratorCheckpointMessage[];
+}
+export interface CreateOrchestratorServiceOptions {
+    store: HubStateStore;
+    tasks: OrchestratorTaskBridge | TaskManager;
+    hubDir?: string;
+    profileLock?: WorkbuddyProfileLock;
+    fileStore?: OrchestratorStore;
+    workerSlots?: WorkerSlot[] | (() => WorkerSlot[]);
+    executor?: WorkerExecutor;
+    cliReady?: boolean;
+    now?: () => number;
+    longPollMaxMs?: number;
+    longPollDefaultMs?: number;
+    maxParallel?: number;
+    maxWaitMs?: number;
+    providerAccounts?: OrchestratorProviderAccountSource;
+    allowDeepseekWorker?: boolean;
+    accountKeysByProvider?: Record<string, string[]>;
+    telemetry?: {
+        recordOrchestratorRun(stats: Partial<RunStats>): void;
+        registerAbortHandler?(handler: (runId: string) => boolean | void): () => void;
+        registerOrchestratorSummaryProvider?(provider: () => OrchestratorSummary | undefined): () => void;
+    };
+}
+export declare class OrchestratorService {
+    private readonly hubStore;
+    private readonly tasks;
+    private readonly hubDir?;
+    private readonly profileLock?;
+    private readonly backingStore;
+    private readonly store;
+    private readonly now;
+    private readonly cliReady?;
+    private readonly longPollMaxMs;
+    private readonly longPollDefaultMs;
+    private readonly maxParallel?;
+    private readonly maxWaitMs?;
+    private readonly workerSlotsOption?;
+    private readonly executorOption?;
+    private readonly providerAccounts?;
+    private readonly allowDeepseekWorker?;
+    private readonly accountKeysByProvider?;
+    private readonly telemetry?;
+    private readonly runs;
+    constructor(options: CreateOrchestratorServiceOptions);
+    private notifyWaiters;
+    private waitForChange;
+    private assertArchitectureAllowsDispatch;
+    private currentWorkerSlots;
+    private checkpointStore;
+    private requireRunTask;
+    createRun(input: CreateOrchestratorRunInput): Promise<OrchestratorRunCreated>;
+    resumeRun(runId: string): Promise<OrchestratorRunCreated & {
+        resumed: true;
+    }>;
+    readCheckpoint(runId: string, taskId: string): OrchestratorCheckpointView;
+    saveCheckpoint(runId: string, taskId: string, input: OrchestratorCheckpointSaveInput): OrchestratorCheckpointView;
+    private manifestsForRecord;
+    private buildWaitResponse;
+    waitForRun(runId: string, options?: OrchestratorWaitOptions): Promise<OrchestratorWaitResponse>;
+    private handleControlAbort;
+    abortRun(runId: string): Promise<{
+        ok: true;
+        runId: string;
+        status: string;
+        outcome: string;
+    }>;
+    private nonRoutableWorkerMetadata;
+    /** Plan A Step 5 — bounded read-only summary for HUD/telemetry snapshots. */
+    getSummary(): OrchestratorSummary;
+    getCapabilities(): OrchestratorCapabilities;
+    readManifest(runId: string, taskId: string): {
+        ok: true;
+        runId: string;
+        taskId: string;
+        manifest: TaskManifest;
+    };
+}
+export declare function createOrchestratorService(options: CreateOrchestratorServiceOptions): OrchestratorService;
+//# sourceMappingURL=adapters.d.ts.map

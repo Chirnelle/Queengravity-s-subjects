@@ -27,6 +27,60 @@ export interface SubagentCheckpoint {
     cwd?: string;
     savedAt: number;
 }
+export interface OrchestratorWorkerControl {
+    workerId: string;
+    providerId: string;
+    accountKey: string;
+    tier: string;
+    state: string;
+    maxConcurrency: number;
+    inFlight: number;
+    cooldownUntilMs?: number;
+    lastErrorCode?: string;
+    routable: boolean;
+}
+export interface OrchestratorTaskCounts {
+    total: number;
+    pending: number;
+    ready: number;
+    running: number;
+    done: number;
+    failed: number;
+    skipped: number;
+    canceled: number;
+    escalated: number;
+}
+export interface OrchestratorRunStatsSummary {
+    total: number;
+    done: number;
+    escalated: number;
+    skipped: number;
+    workerSwitches: number;
+    logicFailures: number;
+    reviewRejects: number;
+    workerFaults: number;
+    mainWakeups: number;
+    rpcRounds: number;
+    bytesReturnedToMain: number;
+    savedTokensEst: number;
+}
+export interface OrchestratorRunSummary {
+    runId: string;
+    status: string;
+    done: boolean;
+    createdAt: number;
+    updatedAt: number;
+    stats: OrchestratorRunStatsSummary;
+    tasks: OrchestratorTaskCounts;
+    workers: OrchestratorWorkerControl[];
+}
+/** Bounded HUD-safe projection: no prompts, logs, or absolute paths. */
+export interface OrchestratorSummary {
+    generatedAt: number;
+    totalRuns: number;
+    activeRuns: number;
+    runs: OrchestratorRunSummary[];
+}
 export interface SubagentActivity {
     id: string;
     source: 'native_subagent' | 'hub_mcp' | 'orchestrator';
@@ -46,6 +100,8 @@ export interface SubagentActivity {
     retryCount: number;
     anomaly?: SubagentAnomaly;
     checkpoint?: SubagentCheckpoint;
+    /** Plan A Step 5 — synthetic orchestrator run projection (telemetry bridge). */
+    orchestrator?: OrchestratorRunSummary;
 }
 export type AnalyticsRange = 'hour' | 'week' | 'month' | 'year';
 export type AnalyticsMetric = 'tokens' | 'speed' | 'requests';
@@ -138,6 +194,13 @@ export interface ProviderModelSpec {
     is_free?: boolean;
     price_per_1m_in?: number;
     price_per_1m_out?: number;
+    price_per_1m_cache_read?: number;
+    price_currency?: 'USD' | 'CNY' | string;
+    price_raw_in?: number;
+    price_raw_out?: number;
+    price_source?: 'manual' | 'provider_api' | 'models_dev' | 'official_web' | 'official_html' | 'builtin' | string;
+    price_source_url?: string;
+    price_updated_at?: string;
 }
 export interface VisibleProviderSummary {
     id: string;
@@ -154,6 +217,9 @@ export interface VisibleProviderSummary {
     workbuddySource?: 'cn' | 'intl';
     resetTimezone?: string;
     profileDirName?: string;
+    source?: 'builtin' | 'custom_config' | 'custom_models';
+    deletable?: boolean;
+    userAdded?: boolean;
 }
 export type WorkbuddyFreeQuotaSource = 'local_cache' | 'cli' | 'reconcile' | 'unavailable';
 export declare const WORKBUDDY_EDITIONS: readonly ["cn", "intl", "cloudhosted", "selfhosted", "iOA"];
@@ -167,6 +233,9 @@ export declare function normalizeWorkbuddyEdition(value: unknown): WorkbuddyEdit
 /** Contract v1 §B/§F — resolve any HUD WorkBuddy source label/id to its canonical source id. */
 export declare function normalizeHudWorkbuddySourceId(value: unknown): WorkbuddySourceId | null;
 export declare function isWorkbuddyProviderId(value: unknown): boolean;
+/** REQ-018 part A — built-in check-in provider ids (Trae / Qoder, CN + Global). */
+export declare const CHECKIN_PROVIDER_IDS: readonly ["trae-cn", "trae-global", "qoder-cn", "qoder-global"];
+export declare function isProviderCheckinId(value: unknown): boolean;
 export declare function sourceIdForHudWorkbuddy(value: unknown): WorkbuddySourceId;
 export declare function editionForHudWorkbuddySource(value: unknown): 'cn' | 'intl';
 export declare function labelForHudWorkbuddySource(value: unknown): string;
@@ -449,6 +518,42 @@ export interface WorkbuddySourceState {
     credentialHealth?: WorkbuddyCredentialHealth;
     resetTimezone?: string;
 }
+export type CapsuleMetricId = 'auto' | 'rate' | 'quota' | 'today_tokens' | 'today_cost' | 'checkin';
+/** REQ-022 — main-agent architecture control plane (HUD mirror). */
+export type AgentArchitectureMode = 'solo' | 'demiurge' | 'orchestrator' | 'boss' | 'custom';
+export type NonSoloArchitectureMode = Exclude<AgentArchitectureMode, 'solo'>;
+export declare const AGENT_ARCHITECTURE_MODES: readonly AgentArchitectureMode[];
+export declare const DEFAULT_ARCHITECTURE_MODE: AgentArchitectureMode;
+export interface CustomArchitectureRule {
+    version: 1;
+    allowSubagents: boolean;
+    allowDagOrchestrator: boolean;
+    blindMainAgent: boolean;
+    maxSubagentTurns?: number;
+    allowedTiers?: string[];
+    customPromptSnippet?: string;
+}
+export interface ArchitectureState {
+    mode: AgentArchitectureMode;
+    previousNonSoloMode?: NonSoloArchitectureMode;
+    customRule?: CustomArchitectureRule;
+}
+export type PeerReviewerStrategy = 'different_provider' | 'higher_tier' | 'any_other_worker';
+export type PeerReviewOnExhausted = 'escalate' | 'accept_with_warn' | 'fail';
+export interface PeerReviewPolicy {
+    enabled: boolean;
+    maxRounds: 1 | 2;
+    reviewerStrategy: PeerReviewerStrategy;
+    maxReviewCostUsd: number;
+    stopOnPassOrNoDiff: boolean;
+    onExhausted: PeerReviewOnExhausted;
+}
+export declare function isAgentArchitectureMode(value: unknown): value is AgentArchitectureMode;
+export declare function normalizeHudArchitectureMode(value: unknown): AgentArchitectureMode;
+export declare function createDefaultHudCustomRule(): CustomArchitectureRule;
+export declare function normalizeHudCustomRule(raw: unknown, base?: CustomArchitectureRule): CustomArchitectureRule;
+export declare function createDefaultHudPeerReviewPolicy(): PeerReviewPolicy;
+export declare function normalizeHudPeerReviewPolicy(raw: unknown): PeerReviewPolicy;
 export interface HubState {
     version: 1;
     updatedAt: string;
@@ -478,11 +583,16 @@ export interface HubState {
     tasks: TaskSnapshot[];
     ui: {
         pinnedSlots: string[];
+        capsuleMetric?: CapsuleMetricId;
     };
     subagentOverrides?: Record<string, SubagentOverridePolicy>;
     subagentDefaults?: Record<string, SubagentDefaultPolicy>;
     disabledProviders?: string[];
     providerPriority?: ProviderPriorityConfig;
+    /** REQ-022 — main-agent architecture (optional for legacy persisted state). */
+    architecture?: ArchitectureState;
+    /** REQ-023 — bounded peer-review policy (optional for legacy persisted state). */
+    peerReview?: PeerReviewPolicy;
 }
 export type CapsuleVisualPhase = 'idle' | 'running' | 'parallel' | 'waiting' | 'degraded' | 'anomaly_low' | 'anomaly_high' | 'settled';
 export interface HudVisualTelemetry {
@@ -534,6 +644,55 @@ export interface WorkbuddySourcePublicSnapshot {
     /** Contract P0 v1 §R3.1 — five-state auth info. */
     auth?: WorkbuddyAuthInfo;
 }
+export interface WorkbuddyCheckinStatePublic {
+    sourceId: string;
+    lastBizDate: string | null;
+    status: string;
+    lastAttemptAt: number | null;
+    nextRetryAt: number | null;
+    retryCountToday: number;
+    lastErrorCode: string | null;
+    running?: boolean;
+}
+export interface ProviderCheckinQuotaPublic {
+    remaining: number;
+    total: number;
+    used?: number;
+    planName?: string;
+    updatedAt?: number;
+}
+export interface ProviderCheckinCapabilitiesPublic {
+    supportsQuota: boolean;
+    supportsCheckin: boolean;
+    routable: boolean;
+    engineKind?: 'cli' | 'none';
+}
+export interface ProviderCheckinStatePublic {
+    providerId: string;
+    accountKey: string;
+    provider: string;
+    region: string;
+    label: string;
+    loggedIn: boolean;
+    routable: boolean;
+    capabilities: ProviderCheckinCapabilitiesPublic;
+    lastBizDate: string | null;
+    status: string;
+    lastAttemptAt: number | null;
+    nextRetryAt: number | null;
+    retryCountToday: number;
+    lastErrorCode: string | null;
+    running: boolean;
+    quota: ProviderCheckinQuotaPublic | null;
+}
+/** Sanitized provider account slot (mirrors hub/types.ts; no credentials/paths). */
+export interface ProviderAccountPublic {
+    accountKey: string;
+    providerId: string;
+    accountId: string;
+    label: string;
+    active: boolean;
+}
 export interface HubPublicSnapshot {
     version: 1;
     state: HubState;
@@ -564,7 +723,18 @@ export interface HubPublicSnapshot {
     /** Legacy active-source mirrors for back-compat. */
     workbuddyQuad?: unknown;
     workbuddyModels?: unknown;
+    /** Check-in scheduler status (sanitized metadata only, never tokens). */
+    workbuddyCheckinStates?: Record<string, WorkbuddyCheckinStatePublic>;
+    /** Trae/Qoder provider quota + check-in status (sanitized metadata only, never tokens). */
+    providerCheckins?: Record<string, ProviderCheckinStatePublic>;
+    /** Provider account slots grouped by providerId (sanitized metadata only). */
+    providerAccounts?: Record<string, ProviderAccountPublic[]>;
+    /** Plan A Step 5 — bounded read-only Orchestrator summary. */
+    orchestratorSummary?: OrchestratorSummary;
 }
+export declare function isOrchestratorRunSummary(value: unknown): value is OrchestratorRunSummary;
+export declare function resolveOrchestratorSummary(snapshot: HubPublicSnapshot | null | undefined): OrchestratorSummary | undefined;
+export declare function withResolvedOrchestratorSummary(snapshot: HubPublicSnapshot | null): HubPublicSnapshot | null;
 /**
  * Safe fallback when a legacy hub snapshot omits `visualState`.
  * Mirrors the §3 priority chain so older snapshots still render a sensible state.
@@ -609,6 +779,7 @@ export interface WorkbuddyModelsSnapshot {
     selectedModelId: string;
     lastSyncedAt?: string;
     syncSource: 'preset' | 'local_cache' | 'cli';
+    stale?: boolean;
     models: MergedWorkbuddyModel[];
     freeQuota?: WorkbuddyFreeQuota;
     freeQuotas?: Record<string, FreeModelDailyQuota>;
@@ -682,6 +853,7 @@ export declare const HUB_CHANNELS: {
     readonly setWorkbuddy: "hub:set-workbuddy";
     readonly setProviderSetting: "hub:set-provider-setting";
     readonly setPinnedSlots: "hub:set-pinned-slots";
+    readonly setCapsuleMetric: "hub:set-capsule-metric";
     readonly refreshQuota: "hub:refresh-quota";
     readonly reloadConfig: "hub:reload-config";
     readonly abortTask: "hub:abort-task";
@@ -696,11 +868,15 @@ export declare const HUB_CHANNELS: {
     readonly installWorkbuddyCli: "hub:install-workbuddy-cli";
     readonly workbuddySnapshot: "hub:workbuddy-snapshot";
     readonly workbuddyAction: "hub:workbuddy-action";
+    readonly providerCheckinAction: "hub:provider-checkin-action";
     readonly updateProviderConfig: "hub:update-provider-config";
     readonly addProvider: "hub:add-provider";
+    readonly deleteProvider: "hub:delete-provider";
+    readonly discoverProviderModels: "hub:discover-provider-models";
+    readonly refreshProviderPricing: "hub:refresh-provider-pricing";
 };
 /** Every `hub:*` invoke action understood by the HUD. */
-export type HubIpcAction = 'get-state' | 'set-routing' | 'set-workbuddy' | 'set-provider-setting' | 'set-pinned-slots' | 'refresh-quota' | 'reload-config' | 'abort-task' | 'get-analytics' | 'abort-activity' | 'recover-activity' | 'set-active-subagent' | 'set-subagent-override' | 'set-provider-priority' | 'get-icon' | 'reconcile-workbuddy-credits' | 'set-provider-disabled' | 'open-provider-login' | 'install-workbuddy-cli' | 'workbuddy-snapshot' | 'workbuddy-action' | 'update-provider-config' | 'add-provider';
+export type HubIpcAction = 'get-state' | 'set-routing' | 'set-architecture' | 'set-peer-review' | 'set-workbuddy' | 'set-provider-setting' | 'set-pinned-slots' | 'set-capsule-metric' | 'refresh-quota' | 'reload-config' | 'abort-task' | 'get-analytics' | 'abort-activity' | 'recover-activity' | 'set-active-subagent' | 'set-subagent-override' | 'set-provider-priority' | 'get-icon' | 'reconcile-workbuddy-credits' | 'set-provider-disabled' | 'open-provider-login' | 'install-workbuddy-cli' | 'workbuddy-snapshot' | 'workbuddy-action' | 'provider-checkin-action' | 'update-provider-config' | 'add-provider' | 'delete-provider' | 'discover-provider-models' | 'refresh-provider-pricing';
 export declare function hubIpcChannel(name: HubIpcAction): string;
 export declare function esc(value: unknown): string;
 export declare function formatTokens(value: number): string;

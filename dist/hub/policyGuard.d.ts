@@ -34,6 +34,8 @@ export declare function evaluateNativeSubagentPolicy(state: HubState, selector: 
     reason?: string;
     resolvedTarget?: string;
     warning?: string;
+    hint?: string;
+    suggestedAction?: 'unlock_auto';
 };
 export {};
 //# sourceMappingURL=policyGuard.d.ts.map

@@ -10,6 +10,7 @@
  */
 
 export const HUB_TOOL_NAMES = ['offload_fast_task', 'delegate_heavy_subagent', 'abort_subagent'];
+export const HUB_ORCHESTRATOR_TOOL_NAMES = ['submit_and_wait', 'get_worker_capabilities', 'read_manifest'];
 
 const THINKING_LEVELS = ['off', 'low', 'medium', 'high'];
 const WORKBUDDY_PERMISSION_MODES = ['acceptEdits', 'bypassPermissions', 'default', 'plan', 'dontAsk', 'auto'];
@@ -37,6 +38,10 @@ function baseProperties() {
   return {
     prompt: stringProperty('Self-contained task description for the subagent.', { minLength: 1, maxLength: 65536 }),
     context: stringProperty('Optional explicit text context to send with the task.', { maxLength: 65536 }),
+    packet: {
+      type: 'object',
+      description: 'Optional REQ-015 Contract v1 TaskPacket (req-015-contract-v1). When provided the hub validates writeDomain/allowedPaths/permissionMode, enforces Solo/DeepSeek guards, derives prompt/files/cwd and returns a structured SubagentReport.',
+    },
     files: {
       type: 'array',
       description: 'Optional absolute file paths the subagent may read.',
@@ -78,7 +83,7 @@ function offloadTool() {
   return {
     name: 'offload_fast_task',
     description: OFFLOAD_DESCRIPTION,
-    inputSchema: { type: 'object', properties, required: ['prompt'], additionalProperties: false },
+    inputSchema: { type: 'object', properties, anyOf: [{ required: ['prompt'] }, { required: ['packet'] }], additionalProperties: false },
   };
 }
 
@@ -87,7 +92,7 @@ function delegateTool() {
   return {
     name: 'delegate_heavy_subagent',
     description: DELEGATE_DESCRIPTION,
-    inputSchema: { type: 'object', properties, required: ['prompt'], additionalProperties: false },
+    inputSchema: { type: 'object', properties, anyOf: [{ required: ['prompt'] }, { required: ['packet'] }], additionalProperties: false },
   };
 }
 
@@ -130,7 +135,11 @@ function collectWorkbuddySourceStates(snapshot) {
 export function formatHubRoutingStatus(snapshot, result = null) {
   const routing = snapshot?.state?.routing;
   const locked = Boolean(routing && routing.allowAgentPickEngine === false);
-  const lockedTarget = typeof routing?.lockedTarget === 'string' ? routing.lockedTarget.trim() : '';
+  const lockedTargetRaw = typeof routing?.lockedTarget === 'string' ? routing.lockedTarget.trim() : '';
+  const lockedTarget =
+    lockedTargetRaw && !['auto', 'unlock', 'none'].includes(lockedTargetRaw.toLowerCase())
+      ? lockedTargetRaw
+      : '';
   const provider = typeof result?.provider === 'string' ? result.provider.trim() : '';
   const model = typeof result?.model === 'string' ? result.model.trim() : '';
   const workbuddySources = collectWorkbuddySourceStates(snapshot);
@@ -156,9 +165,86 @@ export function buildHubTools(_snapshot) {
   return [offloadTool(), delegateTool(), abortTool()];
 }
 
+function submitAndWaitTool() {
+  return {
+    name: 'submit_and_wait',
+    description:
+      'Submit a DAG of isolated worker tasks to the orchestrator hub and long-poll (25s chunks with MCP progress heartbeats) until completion, escalation, abort, or timeout. ' +
+      'Returns a bounded <=10,000-char JSON wait result with manifests, escalations and REQ-006 stats (mainWakeups, rpcRounds, bytesReturnedToMain, savedTokensEst).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        dag: {
+          type: 'object',
+          description: 'Orchestrator DagSpec object: { goal, tasks: DagTaskNode[], maxParallel?, maxWaitMs?, runId? }.',
+        },
+        goal: stringProperty('Short goal when building the DAG from tasks instead of passing dag.', { maxLength: 4000 }),
+        tasks: {
+          type: 'array',
+          description: 'DAG task nodes (taskId, title, objective, dependsOn, tier, mode, writeDomain, allowedPaths, inputUris, outputUri, acceptanceCriteria).',
+          items: { type: 'object' },
+        },
+        maxParallel: { type: 'integer', description: 'Maximum concurrently running tasks.', minimum: 1, maximum: 64 },
+        maxWaitMs: { type: 'integer', description: 'Optional server-side run wait budget in milliseconds.', minimum: 0 },
+        timeout_ms: {
+          type: 'integer',
+          description: 'Client-side overall long-poll budget in milliseconds (default 600000, max 600000).',
+          minimum: 0,
+          maximum: 600000,
+        },
+      },
+      anyOf: [{ required: ['dag'] }, { required: ['goal', 'tasks'] }],
+      additionalProperties: false,
+    },
+  };
+}
+
+function getWorkerCapabilitiesTool() {
+  return {
+    name: 'get_worker_capabilities',
+    description: 'Inspect orchestrator worker slots, tier counts, cooldowns, architecture mode, peer-review policy and live routing priority (free_first / provider priority).',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  };
+}
+
+function readManifestTool() {
+  return {
+    name: 'read_manifest',
+    description: 'Read one bounded task manifest (<=1024 bytes) from an orchestrator run blackboard.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        run_id: stringProperty('Exact orchestrator run id.', { minLength: 1, maxLength: 128 }),
+        task_id: stringProperty('Exact DAG task id.', { minLength: 1, maxLength: 128 }),
+      },
+      required: ['run_id', 'task_id'],
+      additionalProperties: false,
+    },
+  };
+}
+
+/** Fresh orchestrator-profile descriptors (legacy three tools stay unchanged). */
+export function buildOrchestratorTools(_snapshot) {
+  return [submitAndWaitTool(), getWorkerCapabilitiesTool(), readManifestTool()];
+}
+
+export function normalizeToolProfile(profile) {
+  const raw = typeof profile === 'string' ? profile.trim().toLowerCase() : '';
+  if (raw === 'orchestrator' || raw === 'all' || raw === 'legacy') return raw;
+  return 'legacy';
+}
+
+export function buildHubToolsForProfile(profile, snapshot) {
+  const resolved = normalizeToolProfile(profile);
+  if (resolved === 'orchestrator') return buildOrchestratorTools(snapshot);
+  if (resolved === 'all') return [...buildHubTools(snapshot), ...buildOrchestratorTools(snapshot)];
+  return buildHubTools(snapshot);
+}
+
 /** Concise static routing guide injected as MCP server instructions. */
-export function buildHubInstructions(_snapshot) {
-  return [
+export function buildHubInstructions(_snapshot, profile = 'legacy') {
+  const resolved = normalizeToolProfile(profile);
+  const legacy = [
     'Unified subagent hub. Two entry points:',
     '- offload_fast_task: short, cheap, read-mostly work (summarise, extract, translate, draft).',
     '- delegate_heavy_subagent: large multi-step reasoning or review that would fill the main context.',
@@ -170,4 +256,17 @@ export function buildHubInstructions(_snapshot) {
     '- Every result ends with a [subagent_meta: ...] footer carrying task_id, session_id, provider, model and spent.',
     '- Routing arguments (engine, tier, workbuddy_model) are always accepted; the hub ignores them when user routing is locked or WorkBuddy auto model switching is off, and reports the live scope in a trailing [Hub Routing: ...] line.',
   ].join('\n');
+  if (resolved === 'legacy') return legacy;
+  const orchestrator = [
+    'Orchestrator hub profile. Entry points:',
+    '- submit_and_wait: submit a DAG of isolated worker tasks and long-poll until completion/escalation/abort/timeout (bounded <=10,000 chars).',
+    '- get_worker_capabilities: inspect worker slots, tier pools, architecture/peer-review state and routing priority.',
+    '- read_manifest: read a single bounded task manifest from a run blackboard.',
+    'Rules:',
+    '- Prefer submit_and_wait for multi-task work; worker contexts are isolated and only compact manifests return to the main agent.',
+    '- Do not poll in a loop; submit_and_wait performs 25s long-polls with progress heartbeats internally.',
+    '- Respect writeDomain/allowedPaths on every task and review escalations before retrying.',
+    '- Solo architecture blocks all dispatch with HTTP 409 SOLO_MODE_ACTIVE.',
+  ].join('\n');
+  return resolved === 'all' ? `${legacy}\n\n${orchestrator}` : orchestrator;
 }

@@ -432,7 +432,7 @@ describe('Contract UI v3.9 §3 & §4 — Satin Convex Dock & Muted Dark Red Ring
       '#agy-deepseek-popover[data-agy-theme="dark"] .agy-hub-dock-btn .agy-hub-icon-img,#agy-deepseek-popover[data-agy-theme="dark"] .agy-hub-keystone .hub-glyph img,#agy-deepseek-popover[data-agy-theme="dark"] .agy-hub-icon-img,#agy-hub-analytics-popover[data-agy-theme="dark"] .agy-hub-icon-img{filter:brightness(0.80) saturate(0.92);}',
     );
     expect(HUD_BASE_CSS).toContain(
-      '.orb-rainbow-ring{position:absolute;inset:0;border-radius:50%;pointer-events:none;z-index:1;background:var(--orb-rainbow);',
+      '.orb-rainbow-ring{position:absolute;inset:0;border-radius:50%;padding:1.5px;pointer-events:none;z-index:1;overflow:hidden;-webkit-mask:linear-gradient(#000 0 0) content-box',
     );
     expect(HUD_BASE_CSS).toContain(
       '.orb-glow-bloom{position:absolute;inset:-7px;border-radius:50%;pointer-events:none;z-index:0;opacity:0;transition:opacity 240ms ease;will-change:opacity;}',

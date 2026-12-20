@@ -4,12 +4,22 @@ exports.renderWorkbuddyLocalUiHtml = renderWorkbuddyLocalUiHtml;
 exports.handleHubRequest = handleHubRequest;
 const node_crypto_1 = require("node:crypto");
 const telemetry_1 = require("./telemetry");
+const types_1 = require("./types");
 const hudVisualState_1 = require("./hudVisualState");
 const workbuddyFreeQuota_1 = require("./workbuddyFreeQuota");
 const oauthCredits_1 = require("./quota/oauthCredits");
+const workbuddyCheckin_1 = require("./workbuddyCheckin");
+const types_2 = require("./providers/types");
+const providerDelete_1 = require("./providerDelete");
+const providerDiscovery_1 = require("./providerDiscovery");
+const providerPricing_1 = require("./providerPricing");
 const workbuddyProfiles_1 = require("./workbuddyProfiles");
 const timezone_1 = require("./timezone");
 const contextCompactor_1 = require("./contextCompactor");
+const contractV1_1 = require("./contractV1");
+const stateStore_1 = require("./stateStore");
+const accounts_1 = require("./providers/accounts");
+const adapters_1 = require("./orchestrator/adapters");
 const MAX_BODY_BYTES = 512 * 1024;
 const HEARTBEAT_MS = 25000;
 const MAX_SSE_BUFFERED_BYTES = 262144;
@@ -39,6 +49,65 @@ function sendHtml(res, status, html) {
         'content-security-policy': "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'",
     });
     res.end(html);
+}
+const ORCHESTRATOR_STATUS_BY_CODE = {
+    SOLO_MODE_ACTIVE: 409,
+    ARCHITECTURE_MODE_BLOCKED: 409,
+    ORCH_RUN_EXISTS: 409,
+    ORCH_RUN_NOT_ACTIVE: 409,
+    ORCH_RUN_NOT_FOUND: 404,
+    ORCH_TASK_NOT_FOUND: 404,
+    ORCH_TIER_POOL_EXHAUSTED: 422,
+    TIER_POOL_EXHAUSTED: 422,
+};
+function orchestratorHttpStatus(error) {
+    const status = error?.status;
+    if (typeof status === 'number' && status >= 400 && status < 600)
+        return status;
+    const code = error?.code;
+    if (typeof code === 'string') {
+        if (ORCHESTRATOR_STATUS_BY_CODE[code])
+            return ORCHESTRATOR_STATUS_BY_CODE[code];
+        if (code.startsWith('ORCH_'))
+            return 400;
+    }
+    return 500;
+}
+function sendOrchestratorRouteError(res, error) {
+    const message = error instanceof Error ? error.message : 'internal_error';
+    const code = error?.code;
+    const rawDetails = error?.details;
+    const details = rawDetails && typeof rawDetails === 'object' && !Array.isArray(rawDetails)
+        ? rawDetails
+        : {};
+    sendJson(res, orchestratorHttpStatus(error), {
+        ...details,
+        ok: false,
+        error: message,
+        ...(typeof code === 'string' && code ? { code } : {}),
+    });
+}
+const lazyOrchestratorServices = new WeakMap();
+function getOrchestratorService(options) {
+    if (options.orchestrator)
+        return options.orchestrator;
+    let service = lazyOrchestratorServices.get(options);
+    if (!service) {
+        service = (0, adapters_1.createOrchestratorService)({
+            store: options.store,
+            tasks: options.tasks,
+            hubDir: options.hubDir,
+            profileLock: options.profileLock,
+            cliReady: options.cliReady,
+            now: options.now,
+            telemetry: options.telemetry,
+            ...(options.providerAccounts ? { providerAccounts: options.providerAccounts } : {}),
+            ...(options.allowDeepseekWorker === true ? { allowDeepseekWorker: true } : {}),
+            ...(options.accountKeysByProvider ? { accountKeysByProvider: options.accountKeysByProvider } : {}),
+        });
+        lazyOrchestratorServices.set(options, service);
+    }
+    return service;
 }
 function isSameOriginLoopback(origin, host) {
     if (!origin || typeof host !== 'string')
@@ -595,6 +664,22 @@ function enrichSnapshot(snapshot, options, tracker) {
             /* WorkBuddy models snapshot is best-effort */
         }
     }
+    if (options.checkinScheduler) {
+        const checkinStates = {};
+        for (const rec of options.checkinScheduler.getRecords()) {
+            checkinStates[rec.sourceId] = {
+                sourceId: rec.sourceId,
+                lastBizDate: rec.lastBizDate,
+                status: rec.status,
+                lastAttemptAt: rec.lastAttemptAt,
+                nextRetryAt: rec.nextRetryAt,
+                retryCountToday: rec.retryCountToday,
+                lastErrorCode: rec.lastErrorCode,
+                running: options.checkinScheduler.isRunning(rec.sourceId),
+            };
+        }
+        enriched = { ...enriched, workbuddyCheckinStates: checkinStates };
+    }
     const hudSignals = options.getHudSignals ? options.getHudSignals(enriched, at) : undefined;
     const visualInput = {
         ...enriched,
@@ -609,11 +694,25 @@ function enrichSnapshot(snapshot, options, tracker) {
         ? activeTracker.update(visualInput, at)
         : (0, hudVisualState_1.deriveHudVisualTelemetry)(visualInput, at);
     const compaction = enriched.compaction ?? resolveCompactionConfig(options);
+    let orchestratorSummary = telemetrySnapshot?.orchestratorSummary;
+    try {
+        const orchestratorService = options.orchestrator ?? lazyOrchestratorServices.get(options);
+        if (orchestratorService && typeof orchestratorService.getSummary === 'function') {
+            const candidate = orchestratorService.getSummary();
+            if (candidate && candidate.totalRuns > 0 && Array.isArray(candidate.runs) && candidate.runs.length > 0) {
+                orchestratorSummary = candidate;
+            }
+        }
+    }
+    catch {
+        /* orchestrator summary must not break snapshots */
+    }
     return {
         ...enriched,
         compaction,
         ...(workbuddyQuad ? { workbuddyQuad } : {}),
         ...(workbuddyModelsSnapshot ? { workbuddyModels: workbuddyModelsSnapshot } : {}),
+        ...(orchestratorSummary ? { orchestratorSummary } : {}),
         visualState,
     };
 }
@@ -659,6 +758,10 @@ function handleHubRequest(req, res, options) {
     if (method === 'GET' && pathname === '/_hub/state') {
         const snapshot = options.store.getPublicSnapshot(options.getDeepseekStats?.());
         sendJson(res, 200, (0, contextCompactor_1.sanitizeZeroBodyPayload)(enrichSnapshot(snapshot, options)));
+        return true;
+    }
+    if (method === 'GET' && (pathname === '/_hub/main-agent' || pathname === '/_hub/main-agent/status')) {
+        sendJson(res, 200, { ok: true, mainAgent: options.store.getMainAgentView() });
         return true;
     }
     if (method === 'GET' && pathname === '/_hub/compaction') {
@@ -730,11 +833,143 @@ function handleHubRequest(req, res, options) {
         });
         return true;
     }
+    if (method === 'GET' && pathname === '/_hub/workbuddy/checkin/status') {
+        const scheduler = options.checkinScheduler;
+        const records = scheduler
+            ? scheduler.getRecords().map((rec) => ({
+                ...rec,
+                running: scheduler.isRunning(rec.sourceId),
+            }))
+            : [];
+        sendJson(res, 200, { ok: true, records });
+        return true;
+    }
+    if (method === 'GET' && pathname === '/_hub/providers/checkin/status') {
+        const scheduler = options.providerCheckinScheduler;
+        const records = scheduler
+            ? scheduler.getRecords().map((rec) => ({
+                ...rec,
+                running: scheduler.isRunning(rec.providerId),
+            }))
+            : [];
+        sendJson(res, 200, { ok: true, records });
+        return true;
+    }
+    if (method === 'GET' && pathname === '/_hub/providers/accounts') {
+        const store = options.providerAccounts;
+        if (!store) {
+            sendJson(res, 503, { ok: false, error: 'provider_accounts_unavailable' });
+            return true;
+        }
+        const accounts = store.listAccounts().map((account) => (0, accounts_1.toProviderAccountPublic)(account, store.getActiveAccount(account.providerId)?.accountKey));
+        const activeByProvider = {};
+        for (const account of accounts) {
+            if (account.active)
+                activeByProvider[account.providerId] = account.accountKey;
+        }
+        sendJson(res, 200, { ok: true, accounts, activeByProvider });
+        return true;
+    }
     if (method === 'GET' && pathname === '/_hub/workbuddy/free-quota/inspect-fields') {
         const { sourceId } = resolveWorkbuddyRequestSource(options, undefined, url);
         const driver = pickWorkbuddyDriver(options, sourceId);
         const inspection = driver?.getFreeQuotaFieldInspection?.() ?? {};
         sendJson(res, 200, { ok: true, ...workbuddySourceMeta(sourceId), ...inspection });
+        return true;
+    }
+    if (method === 'GET' && pathname === '/_hub/orchestrator/capabilities') {
+        try {
+            sendJson(res, 200, getOrchestratorService(options).getCapabilities());
+        }
+        catch (error) {
+            sendOrchestratorRouteError(res, error);
+        }
+        return true;
+    }
+    const orchManifestMatch = method === 'GET' ? /^\/_hub\/orchestrator\/runs\/([^/]+)\/manifests\/([^/]+)$/.exec(pathname) : null;
+    if (orchManifestMatch) {
+        try {
+            let runId;
+            let taskId;
+            try {
+                runId = decodeURIComponent(orchManifestMatch[1]);
+                taskId = decodeURIComponent(orchManifestMatch[2]);
+            }
+            catch {
+                sendJson(res, 400, { ok: false, error: 'invalid_path_id' });
+                return true;
+            }
+            sendJson(res, 200, getOrchestratorService(options).readManifest(runId, taskId));
+        }
+        catch (error) {
+            sendOrchestratorRouteError(res, error);
+        }
+        return true;
+    }
+    const orchCheckpointMatch = method === 'GET'
+        ? /^\/_hub\/orchestrator\/runs\/([^/]+)\/checkpoints\/([^/]+)$/.exec(pathname)
+        : null;
+    if (orchCheckpointMatch) {
+        try {
+            let runId;
+            let taskId;
+            try {
+                runId = decodeURIComponent(orchCheckpointMatch[1]);
+                taskId = decodeURIComponent(orchCheckpointMatch[2]);
+            }
+            catch {
+                sendJson(res, 400, { ok: false, error: 'invalid_path_id' });
+                return true;
+            }
+            sendJson(res, 200, getOrchestratorService(options).readCheckpoint(runId, taskId));
+        }
+        catch (error) {
+            sendOrchestratorRouteError(res, error);
+        }
+        return true;
+    }
+    const orchWaitMatch = method === 'GET' ? /^\/_hub\/orchestrator\/runs\/([^/]+)\/wait$/.exec(pathname) : null;
+    if (orchWaitMatch) {
+        const controller = new AbortController();
+        res.on('close', () => {
+            if (!res.writableEnded)
+                controller.abort();
+        });
+        void (async () => {
+            try {
+                let runId;
+                try {
+                    runId = decodeURIComponent(orchWaitMatch[1]);
+                }
+                catch {
+                    sendJson(res, 400, { ok: false, error: 'invalid_run_id' });
+                    return;
+                }
+                const sinceRaw = url.searchParams.get('sinceSeq');
+                const timeoutRaw = url.searchParams.get('timeoutMs');
+                const sinceSeq = sinceRaw !== null && sinceRaw !== '' ? Number(sinceRaw) : undefined;
+                if (sinceRaw !== null && sinceRaw !== '' && (typeof sinceSeq !== 'number' || !Number.isFinite(sinceSeq) || sinceSeq < 0)) {
+                    sendJson(res, 400, { ok: false, error: 'invalid_sinceSeq' });
+                    return;
+                }
+                const timeoutMs = timeoutRaw !== null && timeoutRaw !== '' ? Number(timeoutRaw) : undefined;
+                if (timeoutRaw !== null && timeoutRaw !== '' && (typeof timeoutMs !== 'number' || !Number.isFinite(timeoutMs) || timeoutMs < 0)) {
+                    sendJson(res, 400, { ok: false, error: 'invalid_timeoutMs' });
+                    return;
+                }
+                const response = await getOrchestratorService(options).waitForRun(runId, {
+                    ...(sinceSeq !== undefined ? { sinceSeq } : {}),
+                    ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+                    signal: controller.signal,
+                });
+                sendJson(res, 200, response);
+            }
+            catch (error) {
+                if (controller.signal.aborted)
+                    return;
+                sendOrchestratorRouteError(res, error);
+            }
+        })();
         return true;
     }
     if (method === 'GET' && pathname === '/_hub/events') {
@@ -851,6 +1086,224 @@ function handleHubRequest(req, res, options) {
         void (async () => {
             try {
                 const body = await readBody(req, controller.signal);
+                if (pathname === '/_hub/orchestrator/runs') {
+                    const created = await getOrchestratorService(options).createRun(body);
+                    sendJson(res, 200, created);
+                    return;
+                }
+                const orchAbortMatch = /^\/_hub\/orchestrator\/runs\/([^/]+)\/abort$/.exec(pathname);
+                if (orchAbortMatch) {
+                    let runId;
+                    try {
+                        runId = decodeURIComponent(orchAbortMatch[1]);
+                    }
+                    catch {
+                        sendJson(res, 400, { ok: false, error: 'invalid_run_id' });
+                        return;
+                    }
+                    const result = await getOrchestratorService(options).abortRun(runId);
+                    sendJson(res, 200, result);
+                    return;
+                }
+                const orchCheckpointSaveMatch = /^\/_hub\/orchestrator\/runs\/([^/]+)\/checkpoints\/([^/]+)$/.exec(pathname);
+                if (orchCheckpointSaveMatch) {
+                    let runId;
+                    let taskId;
+                    try {
+                        runId = decodeURIComponent(orchCheckpointSaveMatch[1]);
+                        taskId = decodeURIComponent(orchCheckpointSaveMatch[2]);
+                    }
+                    catch {
+                        sendJson(res, 400, { ok: false, error: 'invalid_path_id' });
+                        return;
+                    }
+                    const result = getOrchestratorService(options).saveCheckpoint(runId, taskId, body);
+                    sendJson(res, 200, result);
+                    return;
+                }
+                const orchResumeMatch = /^\/_hub\/orchestrator\/runs\/([^/]+)\/resume$/.exec(pathname);
+                if (orchResumeMatch) {
+                    let runId;
+                    try {
+                        runId = decodeURIComponent(orchResumeMatch[1]);
+                    }
+                    catch {
+                        sendJson(res, 400, { ok: false, error: 'invalid_run_id' });
+                        return;
+                    }
+                    const result = await getOrchestratorService(options).resumeRun(runId);
+                    sendJson(res, 200, result);
+                    return;
+                }
+                if (pathname === '/_hub/providers/accounts') {
+                    const store = options.providerAccounts;
+                    if (!store) {
+                        sendJson(res, 503, { ok: false, error: 'provider_accounts_unavailable' });
+                        return;
+                    }
+                    const actionName = typeof body.action === 'string' ? body.action.trim().toLowerCase() : '';
+                    const buildKey = (providerId, accountId) => {
+                        const pid = (0, types_2.parseProviderId)(providerId);
+                        if (!pid)
+                            return null;
+                        const family = pid.startsWith('qoder') ? 'qoder' : 'trae';
+                        const region = pid.endsWith('-cn') ? 'cn' : 'global';
+                        return `${family}:${region}:${accountId}`;
+                    };
+                    const broadcast = () => {
+                        try {
+                            options.broadcastState?.();
+                        }
+                        catch {
+                            /* best-effort */
+                        }
+                    };
+                    try {
+                        if (actionName === 'add') {
+                            const providerId = (0, types_2.parseProviderId)(body.providerId ?? body.provider);
+                            if (!providerId) {
+                                sendJson(res, 400, { ok: false, error: 'invalid_provider' });
+                                return;
+                            }
+                            const accountId = body.accountId;
+                            if (typeof accountId !== 'string' || !accountId.trim()) {
+                                sendJson(res, 400, { ok: false, error: 'invalid_account_id' });
+                                return;
+                            }
+                            const account = store.addAccount({
+                                providerId,
+                                accountId,
+                                ...(typeof body.label === 'string' ? { label: body.label } : {}),
+                            });
+                            broadcast();
+                            sendJson(res, 200, {
+                                ok: true,
+                                account: (0, accounts_1.toProviderAccountPublic)(account, store.getActiveAccount(providerId)?.accountKey),
+                            });
+                            return;
+                        }
+                        if (actionName === 'activate') {
+                            let providerId = (0, types_2.parseProviderId)(body.providerId ?? body.provider);
+                            let accountId = typeof body.accountId === 'string' ? body.accountId : undefined;
+                            const fromKey = (0, accounts_1.parseProviderAccountKey)(body.accountKey);
+                            if (!providerId && fromKey)
+                                providerId = (0, types_2.parseProviderId)(fromKey.providerId);
+                            if (!accountId && fromKey)
+                                accountId = fromKey.accountId;
+                            if (!providerId || !accountId) {
+                                sendJson(res, 400, { ok: false, error: 'invalid_account' });
+                                return;
+                            }
+                            const account = store.setActive(providerId, accountId);
+                            broadcast();
+                            sendJson(res, 200, {
+                                ok: true,
+                                account: (0, accounts_1.toProviderAccountPublic)(account, store.getActiveAccount(providerId)?.accountKey),
+                            });
+                            return;
+                        }
+                        if (actionName === 'remove') {
+                            let accountKey = typeof body.accountKey === 'string' ? body.accountKey : undefined;
+                            if (!accountKey) {
+                                const providerId = (0, types_2.parseProviderId)(body.providerId ?? body.provider);
+                                if (providerId && typeof body.accountId === 'string') {
+                                    accountKey = buildKey(providerId, body.accountId) ?? undefined;
+                                }
+                            }
+                            if (!accountKey) {
+                                sendJson(res, 400, { ok: false, error: 'invalid_account' });
+                                return;
+                            }
+                            store.removeAccount(accountKey);
+                            broadcast();
+                            sendJson(res, 200, { ok: true });
+                            return;
+                        }
+                        if (actionName === 'launch-info') {
+                            const key = typeof body.accountKey === 'string' ? body.accountKey.trim() : '';
+                            if (!key) {
+                                sendJson(res, 400, { ok: false, error: 'invalid_account' });
+                                return;
+                            }
+                            const launch = store.getLaunchDescriptor(key);
+                            if (!launch) {
+                                sendJson(res, 404, { ok: false, error: 'ACCOUNT_NOT_FOUND' });
+                                return;
+                            }
+                            sendJson(res, 200, { ok: true, launch });
+                            return;
+                        }
+                        sendJson(res, 400, { ok: false, error: 'unknown_action' });
+                        return;
+                    }
+                    catch (error) {
+                        if (error instanceof accounts_1.ProviderAccountError) {
+                            const status = error.code === 'ACCOUNT_NOT_FOUND' ? 404 : 400;
+                            sendJson(res, status, { ok: false, error: error.code, message: error.message });
+                            return;
+                        }
+                        throw error;
+                    }
+                }
+                const providerCheckinRoute = /^\/_hub\/providers\/checkin\/(claim|trigger)$/.test(pathname);
+                const providerQuotaRoute = pathname === '/_hub/providers/quota/refresh';
+                if (providerCheckinRoute || providerQuotaRoute) {
+                    const rawId = [
+                        body.providerId,
+                        body.provider,
+                        body.accountKey,
+                        url.searchParams.get('providerId'),
+                        url.searchParams.get('provider'),
+                    ].find((candidate) => candidate !== undefined &&
+                        candidate !== null &&
+                        (typeof candidate !== 'string' || candidate.trim() !== ''));
+                    const providerId = (0, types_2.parseProviderId)(rawId);
+                    const invalidHint = 'Use trae-cn, trae-global, qoder-cn, or qoder-global.';
+                    if (!providerId) {
+                        sendJson(res, 400, { ok: false, error: 'invalid_provider', hint: invalidHint });
+                        return;
+                    }
+                    const scheduler = options.providerCheckinScheduler;
+                    if (!scheduler) {
+                        sendJson(res, 503, { ok: false, error: 'provider_checkin_unavailable' });
+                        return;
+                    }
+                    if (!scheduler.getRecords().some((rec) => rec.providerId === providerId)) {
+                        sendJson(res, 400, { ok: false, error: 'invalid_provider', hint: invalidHint });
+                        return;
+                    }
+                    if (providerCheckinRoute) {
+                        try {
+                            const result = await scheduler.trigger(providerId);
+                            const record = scheduler.getRecords().find((rec) => rec.providerId === providerId);
+                            sendJson(res, 200, {
+                                ok: result.ok,
+                                providerId,
+                                result,
+                                ...(record
+                                    ? { record: { ...record, running: scheduler.isRunning(providerId) } }
+                                    : {}),
+                            });
+                        }
+                        catch {
+                            sendJson(res, 500, { ok: false, error: 'provider_checkin_failed' });
+                        }
+                        return;
+                    }
+                    try {
+                        const refreshed = await scheduler.refreshQuota(providerId);
+                        sendJson(res, 200, {
+                            ok: refreshed.ok,
+                            providerId,
+                            ...(refreshed.quota ? { quota: refreshed.quota } : {}),
+                            ...(refreshed.code ? { code: refreshed.code } : {}),
+                        });
+                    }
+                    catch {
+                        sendJson(res, 500, { ok: false, error: 'provider_quota_failed' });
+                    }
+                    return;
+                }
                 const wbAuthMatch = /^\/_hub\/workbuddy(?:\/([^/]+))?\/(login|logout|verify)$/.exec(pathname);
                 if (wbAuthMatch) {
                     const action = wbAuthMatch[2];
@@ -963,11 +1416,106 @@ function handleHubRequest(req, res, options) {
                     sendJson(res, 200, { ok: true });
                     return;
                 }
-                if (pathname === '/_hub/offload') {
+                if (pathname === '/_hub/offload' || pathname === '/_hub/delegate') {
+                    const isOffload = pathname === '/_hub/offload';
+                    const packetRaw = body.packet;
+                    const packetObj = packetRaw !== null && typeof packetRaw === 'object' && !Array.isArray(packetRaw)
+                        ? packetRaw
+                        : undefined;
+                    const soloDirs = [str(body.cwd), str(packetObj?.writeDomain)].filter(Boolean);
+                    const architectureMode = options.store.getState().architecture?.mode;
+                    if (architectureMode === 'solo' || (0, contractV1_1.isSoloModeActive)({ env: options.env ?? process.env, dirs: soloDirs })) {
+                        sendJson(res, 409, {
+                            ok: false,
+                            error: 'SOLO_MODE_ACTIVE',
+                            code: 'SOLO_MODE_ACTIVE',
+                            hint: architectureMode === 'solo'
+                                ? 'Solo mode is active in Subagent Hub; switch architecture away from Solo to dispatch subagents.'
+                                : 'Solo mode is active; the main agent must implement directly without dispatching subagents.',
+                        });
+                        return;
+                    }
+                    const mainAgentView = options.store.getMainAgentView();
+                    const packetOnly = mainAgentView.state.operatingMode === 'packet_only';
+                    if (packetOnly && packetRaw === undefined) {
+                        sendJson(res, 400, {
+                            ok: false, error: 'MAIN_AGENT_PACKET_REQUIRED', code: 'MAIN_AGENT_PACKET_REQUIRED',
+                            hint: 'MainAgent is in packet_only mode; provide a Contract v1 packet for dispatch.',
+                        });
+                        return;
+                    }
+                    if (packetRaw !== undefined) {
+                        const packet = (0, contractV1_1.validateTaskPacket)(packetRaw);
+                        const requiredTool = isOffload ? 'offload_fast_task' : 'delegate_heavy_subagent';
+                        if (packet.tool !== requiredTool) {
+                            throw new contractV1_1.ContractViolationError('TOOL_ROUTE_MISMATCH', `${pathname} requires packet.tool === "${requiredTool}" (got "${packet.tool}")`, 400);
+                        }
+                        (0, stateStore_1.assertMainAgentPacketDispatchAllowed)(packet, {
+                            env: options.env ?? process.env, lockedTarget: options.store.getState().routing?.lockedTarget,
+                            architectureMode, mainAgentState: mainAgentView.state,
+                        });
+                        const envelope = (0, contractV1_1.buildDispatchEnvelope)(packet, {
+                            compaction: options.getCompactionConfig?.(),
+                        });
+                        const reportOpts = options.hubDir ? { hubDir: options.hubDir } : {};
+                        try {
+                            const result = isOffload
+                                ? await options.tasks.runOffload(envelope.request)
+                                : await options.tasks.runDelegate(envelope.request);
+                            const report = (0, contractV1_1.buildSubagentReportFromTaskResult)(packet, result, reportOpts);
+                            const acceptance = (0, contractV1_1.acceptSubagentReport)(packet, report, reportOpts);
+                            if (packetOnly) {
+                                const compact = (0, stateStore_1.buildMainAgentCompactReturn)({
+                                    report, acceptance, maxTokens: mainAgentView.state.maxReturnTokens,
+                                    ...(typeof result.text === 'string' ? { rawText: result.text } : {}),
+                                });
+                                sendJson(res, 200, {
+                                    ok: true, taskId: result.taskId, ...(result.sessionId ? { sessionId: result.sessionId } : {}),
+                                    provider: result.provider, model: result.model, spent: result.spent, tokens: result.tokens,
+                                    ...(result.metaLine ? { metaLine: result.metaLine } : {}), text: compact.summary,
+                                    contract: { version: contractV1_1.CONTRACT_VERSION, accepted: acceptance.accepted, reasons: acceptance.reasons },
+                                    mainAgent: compact,
+                                });
+                                return;
+                            }
+                            sendJson(res, 200, {
+                                ok: true, ...result, report,
+                                contract: { version: contractV1_1.CONTRACT_VERSION, accepted: acceptance.accepted, reasons: acceptance.reasons },
+                            });
+                            return;
+                        }
+                        catch (error) {
+                            const failure = (0, contractV1_1.classifyContractFailure)(error);
+                            const message = error instanceof Error ? error.message : String(error);
+                            const errObj = error !== null && typeof error === 'object'
+                                ? error
+                                : {};
+                            const failureReport = (0, contractV1_1.buildSubagentReport)({
+                                packet,
+                                taskId: str(errObj.taskId) || str(errObj.task_id),
+                                status: 'failed',
+                                summary: message,
+                                failure,
+                                ...reportOpts,
+                            });
+                            const errStatus = typeof errObj.status === 'number' && errObj.status >= 400 && errObj.status < 500
+                                ? errObj.status
+                                : 500;
+                            sendJson(res, errStatus, {
+                                ok: false,
+                                error: message,
+                                code: str(errObj.code) || failure.code,
+                                report: failureReport,
+                                contract: { version: contractV1_1.CONTRACT_VERSION, accepted: false, reasons: [failure.kind] },
+                            });
+                            return;
+                        }
+                    }
+                    // Legacy path (no contract packet): exact original mapping.
                     const prompt = str(body.prompt);
                     if (!prompt)
                         return sendJson(res, 400, { ok: false, error: 'prompt_required' });
-                    const result = await options.tasks.runOffload({
+                    const request = {
                         prompt,
                         ...(str(body.context) ? { context: str(body.context) } : {}),
                         ...(strArray(body.files) ? { files: strArray(body.files) } : {}),
@@ -979,27 +1527,10 @@ function handleHubRequest(req, res, options) {
                         ...(typeof body.permission_mode === 'string' ? { permission_mode: body.permission_mode } : {}),
                         ...(str(body.cwd) ? { cwd: str(body.cwd) } : {}),
                         ...(Array.isArray(body.messages) ? { messages: body.messages } : {}),
-                    });
-                    sendJson(res, 200, { ok: true, ...result });
-                    return;
-                }
-                if (pathname === '/_hub/delegate') {
-                    const prompt = str(body.prompt);
-                    if (!prompt)
-                        return sendJson(res, 400, { ok: false, error: 'prompt_required' });
-                    const result = await options.tasks.runDelegate({
-                        prompt,
-                        ...(str(body.context) ? { context: str(body.context) } : {}),
-                        ...(strArray(body.files) ? { files: strArray(body.files) } : {}),
-                        ...(str(body.engine) ? { engine: str(body.engine) } : {}),
-                        ...(str(body.tier) ? { tier: str(body.tier) } : {}),
-                        ...(str(body.workbuddy_model) ? { workbuddy_model: str(body.workbuddy_model) } : {}),
-                        ...(str(body.session_id) ? { session_id: str(body.session_id) } : {}),
-                        ...(str(body.thinking_level) ? { thinking_level: body.thinking_level } : {}),
-                        ...(typeof body.permission_mode === 'string' ? { permission_mode: body.permission_mode } : {}),
-                        ...(str(body.cwd) ? { cwd: str(body.cwd) } : {}),
-                        ...(Array.isArray(body.messages) ? { messages: body.messages } : {}),
-                    });
+                    };
+                    const result = isOffload
+                        ? await options.tasks.runOffload(request)
+                        : await options.tasks.runDelegate(request);
                     sendJson(res, 200, { ok: true, ...result });
                     return;
                 }
@@ -1034,7 +1565,27 @@ function handleHubRequest(req, res, options) {
                         }
                         patch.baseUrl = body.baseUrl;
                     }
-                    if (patch.apiKey === undefined && patch.baseUrl === undefined) {
+                    if (body.apiFormat !== undefined) {
+                        if (typeof body.apiFormat !== 'string')
+                            return sendJson(res, 400, { ok: false, error: 'invalid_api_format' });
+                        patch.apiFormat = body.apiFormat;
+                    }
+                    if (body.models !== undefined) {
+                        if (!Array.isArray(body.models))
+                            return sendJson(res, 400, { ok: false, error: 'invalid_models' });
+                        patch.models = body.models;
+                    }
+                    if (body.mergeMode !== undefined) {
+                        if (body.mergeMode !== 'replace' && body.mergeMode !== 'merge_preserve_manual')
+                            return sendJson(res, 400, { ok: false, error: 'invalid_merge_mode' });
+                        patch.mergeMode = body.mergeMode;
+                    }
+                    if (body.pricing !== undefined) {
+                        if (typeof body.pricing !== 'object' || body.pricing === null || Array.isArray(body.pricing))
+                            return sendJson(res, 400, { ok: false, error: 'invalid_pricing' });
+                        patch.pricing = body.pricing;
+                    }
+                    if (Object.keys(patch).length === 0) {
                         return sendJson(res, 400, { ok: false, error: 'patch_required' });
                     }
                     const snapshot = options.store.updateProviderConfig(providerId, patch);
@@ -1049,6 +1600,9 @@ function handleHubRequest(req, res, options) {
                         ...(body.id !== undefined ? { id: body.id } : {}),
                         ...(body.apiKey !== undefined ? { apiKey: body.apiKey } : {}),
                         ...(body.defaultModel !== undefined ? { defaultModel: body.defaultModel } : {}),
+                        ...(typeof body.apiFormat === 'string' ? { apiFormat: body.apiFormat } : {}),
+                        ...(Array.isArray(body.models) ? { models: body.models } : {}),
+                        ...(typeof body.pricing === 'object' && body.pricing !== null && !Array.isArray(body.pricing) ? { pricing: body.pricing } : {}),
                     };
                     const snapshot = options.store.addProvider(input);
                     sendJson(res, 200, { ok: true, snapshot: enrichSnapshot(snapshot, options) });
@@ -1072,6 +1626,50 @@ function handleHubRequest(req, res, options) {
                     });
                     return;
                 }
+                if (pathname === '/_hub/provider/delete') {
+                    const rawId = str(body.providerId) ?? str(body.id) ?? str(body.sourceId) ?? str(body.source);
+                    if (!rawId)
+                        return sendJson(res, 400, { ok: false, error: 'provider_id_required' });
+                    const source = body.source === 'builtin' || body.source === 'custom_config' || body.source === 'custom_models' ? body.source : undefined;
+                    const result = (0, providerDelete_1.deleteProviderForHub)({ store: options.store, tasks: options.tasks, providerId: rawId, force: body.force === true, ...(source ? { source } : {}) });
+                    options.broadcastState?.();
+                    sendJson(res, 200, { ok: true, providerId: result.providerId, abortedTaskIds: result.abortedTaskIds, snapshot: enrichSnapshot(result.snapshot, options) });
+                    return;
+                }
+                if (pathname === '/_hub/provider/discover-models') {
+                    const params = { kind: body.kind === 'local' ? 'local' : 'api', allowLan: body.allowLan === true };
+                    const rawId = str(body.providerId) ?? str(body.id) ?? str(body.sourceId) ?? str(body.source);
+                    if (rawId)
+                        params.providerId = rawId;
+                    if (str(body.baseUrl))
+                        params.baseUrl = str(body.baseUrl);
+                    if (str(body.apiFormat))
+                        params.apiFormat = str(body.apiFormat);
+                    if (str(body.apiKey))
+                        params.apiKey = str(body.apiKey);
+                    const hint = str(body.providerHint) ?? str(body.provider);
+                    if (hint)
+                        params.providerHint = hint;
+                    const result = await (0, providerDiscovery_1.discoverProviderModelsForHub)({ store: options.store, ...params }, { ...(options.env ? { env: options.env } : {}), ...(options.providerDiscoveryDeps ?? {}) });
+                    if (!result.ok) {
+                        const status = result.error?.code === 'blocked_target' ? 403 : (typeof result.error?.status === 'number' && result.error.status >= 400 && result.error.status < 500 ? result.error.status : 400);
+                        return sendJson(res, status, { ok: false, error: result.error?.code ?? 'discovery_failed', code: result.error?.code ?? 'discovery_failed', message: result.error?.message ?? 'Model discovery failed', ...(result.warnings.length ? { warnings: result.warnings } : {}) });
+                    }
+                    sendJson(res, 200, { ...result });
+                    return;
+                }
+                if (pathname === '/_hub/provider/refresh-pricing') {
+                    if (!options.hubDir)
+                        return sendJson(res, 503, { ok: false, error: 'hub_dir_unavailable' });
+                    const rawId = str(body.providerId) ?? str(body.id) ?? str(body.sourceId) ?? str(body.source);
+                    if (!rawId)
+                        return sendJson(res, 400, { ok: false, error: 'provider_id_required' });
+                    const result = await (0, providerPricing_1.refreshProviderPricingForHub)({ store: options.store, hubDir: options.hubDir, providerId: rawId, force: body.force !== false }, { ...(options.env ? { env: options.env } : {}), ...(options.providerPricingDeps ?? {}), ...(options.pricingCatalog ? { pricingCatalog: options.pricingCatalog } : {}) });
+                    if (result.updatedModels > 0)
+                        options.broadcastState?.();
+                    sendJson(res, 200, { ...result, snapshot: enrichSnapshot(result.snapshot, options) });
+                    return;
+                }
                 if (pathname === '/_hub/quota/refresh') {
                     await options.quota.refreshAll();
                     sendJson(res, 200, { ok: true });
@@ -1084,7 +1682,15 @@ function handleHubRequest(req, res, options) {
                         return sendJson(res, 503, { ok: false, error: 'workbuddy_models_unavailable' });
                     }
                     const snapshot = await modelsManager.refresh();
-                    sendJson(res, 200, { ok: true, ...workbuddySourceMeta(sourceId), snapshot });
+                    sendJson(res, 200, {
+                        ok: true,
+                        ...workbuddySourceMeta(sourceId),
+                        source: snapshot.syncSource,
+                        lastSyncedAt: snapshot.lastSyncedAt,
+                        stale: snapshot.stale === true,
+                        models: snapshot.models,
+                        snapshot,
+                    });
                     return;
                 }
                 if (pathname === '/_hub/workbuddy/models/select') {
@@ -1153,6 +1759,22 @@ function handleHubRequest(req, res, options) {
                     const driver = pickWorkbuddyDriver(options, sourceId);
                     if (!driver)
                         return sendJson(res, 503, { ok: false, error: 'workbuddy_quota_unavailable' });
+                    if (!str(body.endpoint) && (options.checkinScheduler || options.hubDir)) {
+                        const checkinResult = options.checkinScheduler
+                            ? await options.checkinScheduler.trigger(sourceId)
+                            : await (0, workbuddyCheckin_1.checkinWorkbuddySource)(options.hubDir, sourceId);
+                        const checkin = checkinResult.ok && checkinResult.outcome !== 'unsupported'
+                            ? driver.dismissCheckinToday()
+                            : undefined;
+                        sendJson(res, 200, {
+                            ok: checkinResult.ok,
+                            ...workbuddySourceMeta(sourceId),
+                            result: checkinResult,
+                            ...(checkin ? { checkin } : {}),
+                            quad: driver.getQuadState(),
+                        });
+                        return;
+                    }
                     const result = await driver.claimViaApi(undefined, {
                         ...(str(body.endpoint) ? { endpoint: str(body.endpoint) } : {}),
                         ...(str(body.token) ? { token: str(body.token) } : {}),
@@ -1274,21 +1896,233 @@ function handleHubRequest(req, res, options) {
                     const patch = {};
                     if (body.allowAgentPickEngine !== undefined) {
                         if (typeof body.allowAgentPickEngine !== 'boolean') {
-                            return sendJson(res, 400, { ok: false, error: 'invalid_allow_agent_pick_engine' });
+                            return sendJson(res, 400, {
+                                ok: false,
+                                error: 'invalid_allow_agent_pick_engine',
+                                hint: 'allowAgentPickEngine must be a boolean.',
+                            });
                         }
                         patch.allowAgentPickEngine = body.allowAgentPickEngine;
                     }
                     if (body.lockedTarget !== undefined) {
-                        if (typeof body.lockedTarget !== 'string' || !body.lockedTarget.trim()) {
-                            return sendJson(res, 400, { ok: false, error: 'invalid_locked_target' });
+                        const parsed = (0, types_1.validateRoutingTargetInput)(body.lockedTarget);
+                        if (!parsed.ok) {
+                            return sendJson(res, 400, {
+                                ok: false,
+                                error: parsed.error ?? 'invalid_locked_target',
+                                ...(parsed.hint ? { hint: parsed.hint } : {}),
+                            });
                         }
-                        patch.lockedTarget = body.lockedTarget.trim();
+                        patch.lockedTarget = parsed.canonical;
                     }
                     if (patch.allowAgentPickEngine === undefined && patch.lockedTarget === undefined) {
-                        return sendJson(res, 400, { ok: false, error: 'routing_fields_required' });
+                        return sendJson(res, 400, {
+                            ok: false,
+                            error: 'routing_fields_required',
+                            hint: 'Provide allowAgentPickEngine and/or lockedTarget (null, "", or "auto" to unlock).',
+                        });
                     }
-                    const state = options.store.setRouting(patch);
-                    sendJson(res, 200, { ok: true, routing: state.routing, state });
+                    try {
+                        const state = options.store.setRouting(patch);
+                        sendJson(res, 200, { ok: true, routing: state.routing, state });
+                    }
+                    catch (error) {
+                        const routeError = error;
+                        sendJson(res, 400, {
+                            ok: false,
+                            error: routeError.code ?? 'invalid_locked_target',
+                            ...(routeError.hint ? { hint: routeError.hint } : {}),
+                            ...(routeError.message ? { message: routeError.message } : {}),
+                        });
+                    }
+                    return;
+                }
+                if (pathname === '/_hub/architecture') {
+                    if (body.restorePrevious !== undefined && typeof body.restorePrevious !== 'boolean') {
+                        return sendJson(res, 400, {
+                            ok: false,
+                            error: 'invalid_restore_previous',
+                            hint: 'restorePrevious must be a boolean.',
+                        });
+                    }
+                    const restorePrevious = body.restorePrevious === true;
+                    const hasMode = body.mode !== undefined && body.mode !== null && String(body.mode).trim() !== '';
+                    const hasCustomRule = body.customRule !== undefined;
+                    if (!restorePrevious && !hasMode && !hasCustomRule) {
+                        return sendJson(res, 400, {
+                            ok: false,
+                            error: 'mode_required',
+                            hint: 'Provide mode (solo|demiurge|orchestrator|boss|custom), restorePrevious: true, or customRule.',
+                        });
+                    }
+                    if (hasCustomRule && (body.customRule === null || typeof body.customRule !== 'object' || Array.isArray(body.customRule))) {
+                        return sendJson(res, 400, {
+                            ok: false,
+                            error: 'invalid_custom_rule',
+                            hint: 'customRule must be an object.',
+                        });
+                    }
+                    try {
+                        let state;
+                        if (!hasMode && !restorePrevious && hasCustomRule) {
+                            state = options.store.setCustomArchitectureRule(body.customRule);
+                        }
+                        else {
+                            const opts = {};
+                            if (restorePrevious)
+                                opts.restorePrevious = true;
+                            if (hasCustomRule)
+                                opts.customRule = body.customRule;
+                            state = options.store.setArchitectureMode(hasMode ? body.mode : undefined, opts);
+                        }
+                        try {
+                            options.broadcastState?.();
+                        }
+                        catch {
+                            /* best-effort */
+                        }
+                        sendJson(res, 200, {
+                            ok: true,
+                            architecture: state.architecture,
+                            peerReview: state.peerReview,
+                            state,
+                        });
+                    }
+                    catch (error) {
+                        const routeError = error;
+                        sendJson(res, 400, {
+                            ok: false,
+                            error: routeError.code ?? 'invalid_architecture',
+                            ...(routeError.hint ? { hint: routeError.hint } : {}),
+                            ...(routeError.message ? { message: routeError.message } : {}),
+                        });
+                    }
+                    return;
+                }
+                if (pathname === '/_hub/main-agent/mode') {
+                    const modeRaw = body.operatingMode ?? body.mode;
+                    if (typeof modeRaw !== 'string' || !modeRaw.trim()) {
+                        return sendJson(res, 400, {
+                            ok: false, error: 'invalid_main_agent_mode', code: 'invalid_main_agent_mode',
+                            hint: 'Provide operatingMode: "direct" or "packet_only".',
+                        });
+                    }
+                    const maxTokensRaw = body.maxReturnTokens;
+                    if (maxTokensRaw !== undefined && (typeof maxTokensRaw !== 'number' || !Number.isFinite(maxTokensRaw))) {
+                        return sendJson(res, 400, {
+                            ok: false, error: 'invalid_max_return_tokens', code: 'invalid_max_return_tokens',
+                            hint: 'maxReturnTokens must be a finite number.',
+                        });
+                    }
+                    try {
+                        const maxReturnTokens = typeof maxTokensRaw === 'number' && Number.isFinite(maxTokensRaw) ? maxTokensRaw : undefined;
+                        const result = options.store.setMainAgentOperatingMode(modeRaw, maxReturnTokens !== undefined ? { maxReturnTokens } : {});
+                        try {
+                            options.broadcastState?.();
+                        }
+                        catch { /* best-effort */ }
+                        sendJson(res, 200, { ok: true, operatingMode: result.state.mainAgent?.operatingMode ?? 'direct', mainAgent: result.mainAgent, state: result.state });
+                    }
+                    catch (error) {
+                        const routeError = error;
+                        sendJson(res, 400, {
+                            ok: false, error: routeError.code ?? 'invalid_main_agent_mode', code: routeError.code ?? 'invalid_main_agent_mode',
+                            ...(routeError.hint ? { hint: routeError.hint } : {}), ...(routeError.message ? { message: routeError.message } : {}),
+                        });
+                    }
+                    return;
+                }
+                if (pathname === '/_hub/main-agent/takeover') {
+                    try {
+                        const result = options.store.takeoverMainAgent(body, { env: options.env ?? process.env });
+                        try {
+                            options.broadcastState?.();
+                        }
+                        catch { /* best-effort */ }
+                        sendJson(res, 200, { ok: true, action: result.action, handoff: result.handoff, mainAgent: result.mainAgent, state: result.state });
+                    }
+                    catch (error) {
+                        const routeError = error;
+                        const status = typeof routeError.status === 'number' && routeError.status >= 400 && routeError.status < 500 ? routeError.status : 400;
+                        sendJson(res, status, {
+                            ok: false, error: routeError.code ?? 'main_agent_takeover_failed',
+                            ...(routeError.hint ? { hint: routeError.hint } : {}), ...(routeError.message ? { message: routeError.message } : {}),
+                            ...(routeError.details !== undefined ? { details: routeError.details } : {}),
+                        });
+                    }
+                    return;
+                }
+                if (pathname === '/_hub/main-agent/compact-return') {
+                    if (!body.report || typeof body.report !== 'object' || Array.isArray(body.report)) {
+                        return sendJson(res, 400, {
+                            ok: false, error: 'invalid_subagent_report', code: 'invalid_subagent_report',
+                            hint: 'Provide a Contract v1 SubagentReport object in report.',
+                        });
+                    }
+                    try {
+                        const compact = (0, stateStore_1.buildMainAgentCompactReturn)({
+                            report: body.report,
+                            ...(body.acceptance && typeof body.acceptance === 'object' && !Array.isArray(body.acceptance)
+                                ? { acceptance: body.acceptance } : {}),
+                            ...(typeof body.maxTokens === 'number' && Number.isFinite(body.maxTokens) ? { maxTokens: body.maxTokens } : {}),
+                            ...(typeof body.rawText === 'string' ? { rawText: body.rawText } : {}),
+                            ...(Array.isArray(body.decisions) ? { decisions: body.decisions.filter((d) => typeof d === 'string') } : {}),
+                        });
+                        sendJson(res, 200, { ok: true, mainAgent: compact });
+                    }
+                    catch (error) {
+                        const routeError = error;
+                        sendJson(res, 400, {
+                            ok: false, error: routeError.code ?? 'invalid_compact_return',
+                            ...(routeError.hint ? { hint: routeError.hint } : {}), ...(routeError.message ? { message: routeError.message } : {}),
+                        });
+                    }
+                    return;
+                }
+                if (pathname === '/_hub/peer-review') {
+                    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+                        return sendJson(res, 400, {
+                            ok: false,
+                            error: 'invalid_peer_review_policy',
+                            hint: 'Provide a peerReview patch object.',
+                        });
+                    }
+                    const patch = {};
+                    for (const key of [
+                        'enabled',
+                        'maxRounds',
+                        'reviewerStrategy',
+                        'maxReviewCostUsd',
+                        'stopOnPassOrNoDiff',
+                        'onExhausted',
+                    ]) {
+                        if (body[key] !== undefined)
+                            patch[key] = body[key];
+                    }
+                    try {
+                        const state = options.store.setPeerReviewPolicy(patch);
+                        try {
+                            options.broadcastState?.();
+                        }
+                        catch {
+                            /* best-effort */
+                        }
+                        sendJson(res, 200, {
+                            ok: true,
+                            architecture: state.architecture,
+                            peerReview: state.peerReview,
+                            state,
+                        });
+                    }
+                    catch (error) {
+                        const routeError = error;
+                        sendJson(res, 400, {
+                            ok: false,
+                            error: routeError.code ?? 'invalid_peer_review_policy',
+                            ...(routeError.hint ? { hint: routeError.hint } : {}),
+                            ...(routeError.message ? { message: routeError.message } : {}),
+                        });
+                    }
                     return;
                 }
                 if (pathname === '/_hub/provider-priority') {
@@ -1314,13 +2148,17 @@ function handleHubRequest(req, res, options) {
                     : {};
                 const statusByCode = {
                     CLI_NOT_CONFIGURED: 409,
+                    SOLO_MODE_ACTIVE: 409,
                     NO_CANDIDATES: 422,
                     POLICY_DISABLED: 422,
                     CONTEXT_TOO_LARGE: 422,
                     MAX_TURNS_EXCEEDED: 422,
                     APPROVAL_REQUIRED: 422,
+                    ...ORCHESTRATOR_STATUS_BY_CODE,
                 };
-                const mappedStatus = typeof code === 'string' ? statusByCode[code] : undefined;
+                const mappedStatus = typeof code === 'string'
+                    ? (statusByCode[code] ?? (code.startsWith('ORCH_') ? 400 : undefined))
+                    : undefined;
                 const httpStatus = mappedStatus ??
                     (typeof status === 'number' && status >= 400 && status < 500 ? status : 500);
                 sendJson(res, httpStatus, {
