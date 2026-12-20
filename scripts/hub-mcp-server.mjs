@@ -15,7 +15,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
-import { pathToFileURL } from 'node:url';
+import { spawn } from 'node:child_process';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
@@ -43,6 +44,9 @@ const TOOL_PROFILES = ['legacy', 'orchestrator', 'all'];
 const ORCHESTRATOR_POLL_MS = 25000;
 const ORCHESTRATOR_HEARTBEAT_MS = 10000;
 const MAX_ORCHESTRATOR_TEXT = 10000;
+const AUTO_START_TIMEOUT_MS = 8000;
+const AUTO_START_POLL_MS = 150;
+const HUB_DAEMON_SCRIPT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 'hub-daemon.mjs');
 const MAX_ORCHESTRATOR_BODY_BYTES = 512 * 1024;
 const ORCHESTRATOR_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
@@ -102,7 +106,7 @@ function normalizeHubErrorPayload(parsed, token) {
 
 export function parseHubOptions(args) {
   const usage =
-    'Usage: node scripts/hub-mcp-server.mjs [--data-dir DIRECTORY] [--profile legacy|orchestrator|all]';
+    'Usage: node scripts/hub-mcp-server.mjs [--data-dir DIRECTORY] [--profile legacy|orchestrator|all] [--no-auto-start]';
   const options = {
     dataDirectory: path.join(os.homedir(), '.gemini', 'antigravity'),
   };
@@ -119,6 +123,10 @@ export function parseHubOptions(args) {
       if (!TOOL_PROFILES.includes(normalized)) throw fail(usage);
       options.profile = normalized;
       i++;
+      continue;
+    }
+    if (args[i] === '--no-auto-start') {
+      options.autoStart = false;
       continue;
     }
     throw fail(usage);
@@ -230,11 +238,88 @@ function requestJson(runtime, route, { signal, body, limit = MAX_RESPONSE_BYTES 
   });
 }
 
-async function fetchSnapshot(options, signal) {
+function isHubUnavailableError(error) {
+  if (!(error instanceof HubError)) return false;
+  if (typeof error.status === 'number' && error.status > 0) return false;
+  return /not running|Cannot reach the subagent hub/i.test(error.message);
+}
+
+export function shouldAutoStartHub(options) {
+  if (options?.autoStart === true) return true;
+  if (options?.autoStart === false) return false;
+  const envFlag = String(process.env.AGY_HUB_AUTO_START ?? '').trim().toLowerCase();
+  if (envFlag === '0' || envFlag === 'false' || envFlag === 'off') return false;
+  if (process.env.VITEST) return false;
+  return true;
+}
+
+function defaultSpawnStandaloneDaemon(options) {
+  const child = spawn(
+    process.execPath,
+    [HUB_DAEMON_SCRIPT, '--data-dir', options.dataDirectory],
+    {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+      env: { ...process.env },
+    },
+  );
+  child.unref();
+}
+
+function sleepWithSignal(ms, signal) {
+  return new Promise((resolve) => {
+    if (signal?.aborted) return resolve();
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+async function fetchSnapshotOnce(options, signal) {
   const runtime = readRuntime(options.dataDirectory);
   const snapshot = await requestJson(runtime, '/_hub/state', { signal, limit: MAX_STATE_BYTES });
   if (snapshot?.version !== 1 || typeof snapshot.state !== 'object') throw fail('Hub returned an unexpected state snapshot.');
   return { runtime, snapshot };
+}
+
+export async function ensureHubRuntime(options, signal, { allowAutoStart = true } = {}) {
+  try {
+    return await fetchSnapshotOnce(options, signal);
+  } catch (firstError) {
+    if (!allowAutoStart || !shouldAutoStartHub(options) || !isHubUnavailableError(firstError)) {
+      throw firstError;
+    }
+    const spawnFn = typeof options?.spawnDaemon === 'function' ? options.spawnDaemon : defaultSpawnStandaloneDaemon;
+    await spawnFn(options);
+    const timeoutMs =
+      typeof options?.autoStartTimeoutMs === 'number' && options.autoStartTimeoutMs > 0
+        ? options.autoStartTimeoutMs
+        : AUTO_START_TIMEOUT_MS;
+    const deadline = Date.now() + timeoutMs;
+    let lastError = firstError;
+    while (Date.now() < deadline && !signal?.aborted) {
+      await sleepWithSignal(AUTO_START_POLL_MS, signal);
+      if (signal?.aborted) break;
+      try {
+        return await fetchSnapshotOnce(options, signal);
+      } catch (err) {
+        lastError = err;
+        if (!isHubUnavailableError(err)) throw err;
+      }
+    }
+    throw lastError;
+  }
+}
+
+async function fetchSnapshot(options, signal, { allowAutoStart = true } = {}) {
+  return ensureHubRuntime(options, signal, { allowAutoStart });
 }
 
 function validateArguments(name, args) {
@@ -508,7 +593,8 @@ async function sendProgress(extra, progress, message) {
 }
 
 async function handleOrchestratorTool(name, args, extra, options, timeoutMs) {
-  const runtime = readRuntime(options.dataDirectory);
+  const bootstrapSignal = orchestratorSignal(Math.min(timeoutMs, REQUEST_TIMEOUT_MS), extra?.signal);
+  const { runtime } = await ensureHubRuntime(options, bootstrapSignal, { allowAutoStart: true });
   if (name === 'get_worker_capabilities') {
     const signal = orchestratorSignal(Math.min(timeoutMs, REQUEST_TIMEOUT_MS), extra?.signal);
     const result = await requestJson(runtime, '/_hub/orchestrator/capabilities', { signal, limit: 65536 });
@@ -733,8 +819,26 @@ export function startEventWatcher(server, options, { onDirty } = {}) {
   };
 }
 
+function normalizeCwdKey(cwd) {
+  if (typeof cwd !== 'string' || !cwd.trim()) return null;
+  const resolved = path.resolve(cwd.trim());
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function assertNotSoloEnv(env = process.env) {
+  const solo = String(env?.AGY_SOLO ?? '').trim();
+  const depth = Number(env?.AGY_DELEGATION_DEPTH ?? 0);
+  if (solo === '1' || solo.toLowerCase() === 'true' || (Number.isFinite(depth) && depth >= 1)) {
+    throw fail(
+      'Solo mode or nested delegation is active (AGY_SOLO=1 / AGY_DELEGATION_DEPTH>=1); recursive subagent dispatch is forbidden.',
+      { status: 409, code: 'SOLO_MODE_ACTIVE' },
+    );
+  }
+}
+
 export function createHubServer(options, { timeoutMs = REQUEST_TIMEOUT_MS } = {}) {
   const profile = normalizeToolProfile(options?.profile);
+  const activeWriteCwds = new Set();
   const allowedTools =
     profile === 'orchestrator'
       ? [...HUB_ORCHESTRATOR_TOOL_NAMES]
@@ -749,7 +853,7 @@ export function createHubServer(options, { timeoutMs = REQUEST_TIMEOUT_MS } = {}
   server.setRequestHandler(ListToolsRequestSchema, async () => {
     let snapshot = null;
     try {
-      snapshot = (await fetchSnapshot(options, AbortSignal.timeout(5000))).snapshot;
+      snapshot = (await fetchSnapshot(options, AbortSignal.timeout(5000), { allowAutoStart: false })).snapshot;
     } catch { snapshot = null; } // Graceful offline fallback: advertise the unlocked schema.
     return { tools: buildServerHubTools(profile, snapshot) };
   });
@@ -775,9 +879,25 @@ export function createHubServer(options, { timeoutMs = REQUEST_TIMEOUT_MS } = {}
         const text = JSON.stringify({ ok: Boolean(result?.ok), taskId: result?.taskId ?? args.task_id, status: result?.status ?? 'unknown' });
         return textResult(`${text}\n${formatHubRoutingStatus(snapshot)}`);
       }
+      assertNotSoloEnv(options?.env ?? process.env);
+      const writeCwdKey =
+        params.name === 'delegate_heavy_subagent'
+          ? normalizeCwdKey(args.cwd || args.packet?.cwd || args.packet?.writeDomain)
+          : null;
+      if (writeCwdKey && activeWriteCwds.has(writeCwdKey)) {
+        throw fail(
+          'Parallel delegate_heavy_subagent calls writing the same cwd are forbidden. Wait for the active task to finish or assign a disjoint cwd.',
+          { status: 409, code: 'PARALLEL_SAME_CWD_FORBIDDEN' },
+        );
+      }
+      if (writeCwdKey) activeWriteCwds.add(writeCwdKey);
       const route = params.name === 'offload_fast_task' ? '/_hub/offload' : '/_hub/delegate';
       const body = { ...args };
-      return toolText(await requestJson(runtime, route, { signal, body }), snapshot);
+      try {
+        return toolText(await requestJson(runtime, route, { signal, body }), snapshot);
+      } finally {
+        if (writeCwdKey) activeWriteCwds.delete(writeCwdKey);
+      }
     } catch (error) {
       const text = structuredErrorText(error, snapshot);
       return textResult(

@@ -6,12 +6,12 @@
 
 ## English
 
-A **Subagent Hub** and floating HUD addon for Antigravity Desktop (2.41.x). If a DeepSeek model is already configured, its usage data is shown in both the capsule and floating HUD. It routes subagent workloads across DeepSeek, WorkBuddy CLI, OpenRouter, Ollama, or custom OpenAI-compatible APIs with live token/cost telemetry, DPAPI-encrypted API key storage, priority ordering, and automatic context compaction.
+A **Subagent Hub** and floating HUD addon for Antigravity Desktop (>=2.41, layout-family verified). If a DeepSeek model is already configured, its usage data is shown in both the capsule and floating HUD. It routes subagent workloads across DeepSeek, WorkBuddy CLI, OpenRouter, Ollama, or custom OpenAI-compatible APIs with live token/cost telemetry, DPAPI-encrypted API key storage, priority ordering, and automatic context compaction.
 
 ### Requirements & Dependencies
 
 - **OS**: Windows 10/11 (primary target; macOS/Linux scripts included for core patch)
-- **Antigravity Desktop**: 2.41.x
+- **Antigravity Desktop**: >=2.41 (capability/AST verified; run `npm run adapt:live` on updates)
 - **Node.js**: >= 20
 - **Optional (WorkBuddy CLI)**: `@tencent-ai/codebuddy-code` (`npm i -g @tencent-ai/codebuddy-code`)
 
@@ -58,12 +58,12 @@ Apache License 2.0 — see [LICENSE](./LICENSE).
 
 ## 中文
 
-Antigravity Desktop（2.41.x）**Subagent Hub** 与悬浮 HUD 附加层。如已配置 DeepSeek 模型，其用量会同时显示在胶囊和悬浮窗。可将子智能体任务统一路由到 DeepSeek、WorkBuddy CLI、OpenRouter、Ollama 或自定义 OpenAI 兼容接口，并提供悬浮胶囊/面板、供应商优先顺序调度、实时速率与消耗统计、系统级 DPAPI 密钥加密存储及四层自动上下文压缩。
+Antigravity Desktop（>=2.41，按结构族与能力探测兼容）**Subagent Hub** 与悬浮 HUD 附加层。如已配置 DeepSeek 模型，其用量会同时显示在胶囊和悬浮窗。可将子智能体任务统一路由到 DeepSeek、WorkBuddy CLI、OpenRouter、Ollama 或自定义 OpenAI 兼容接口，并提供悬浮胶囊/面板、供应商优先顺序调度、实时速率与消耗统计、系统级 DPAPI 密钥加密存储及四层自动上下文压缩。
 
 ### 运行环境与依赖
 
 - **系统**：Windows 10/11（主力支持；核心补丁含 macOS/Linux 脚本）
-- **Antigravity Desktop**：2.41.x
+- **Antigravity Desktop**：>=2.41（AST/能力自检，升级后可运行 `npm run adapt:live`）
 - **Node.js**：>= 20
 - **可选（WorkBuddy CLI）**：`@tencent-ai/codebuddy-code`（`npm i -g @tencent-ai/codebuddy-code`）
 

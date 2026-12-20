@@ -1244,6 +1244,7 @@ export async function createHubRuntime(options: HubRuntimeOptions): Promise<HubR
     telemetry,
     analytics,
     profileLock: workbuddyProfileLock,
+    providerAccounts: providerAccountStore,
     ...(options.onDeepseekUsage ? { onDeepseekUsage: options.onDeepseekUsage } : {}),
     ...(options.loadCustomModels ? { resolveDeps } : {}),
     cliReady,
@@ -1764,6 +1765,7 @@ export async function createHubRuntime(options: HubRuntimeOptions): Promise<HubR
         });
       }
       base.providerAccounts = providerAccountsProjection;
+      base.busyChannels = workbuddyProfileLock.listBusy(nowMs);
       const workbuddyQuad =
         quadsBySource[activeSource] ?? quadsBySource[WORKBUDDY_SOURCE_CN];
       const workbuddyModelsSnapshot =

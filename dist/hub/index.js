@@ -1114,6 +1114,7 @@ async function createHubRuntime(options) {
         telemetry,
         analytics,
         profileLock: workbuddyProfileLock,
+        providerAccounts: providerAccountStore,
         ...(options.onDeepseekUsage ? { onDeepseekUsage: options.onDeepseekUsage } : {}),
         ...(options.loadCustomModels ? { resolveDeps } : {}),
         cliReady,
@@ -1600,6 +1601,7 @@ async function createHubRuntime(options) {
                 });
             }
             base.providerAccounts = providerAccountsProjection;
+            base.busyChannels = workbuddyProfileLock.listBusy(nowMs);
             const workbuddyQuad = quadsBySource[activeSource] ?? quadsBySource[workbuddyProfiles_1.WORKBUDDY_SOURCE_CN];
             const workbuddyModelsSnapshot = modelsBySource[activeSource] ?? modelsBySource[workbuddyProfiles_1.WORKBUDDY_SOURCE_CN];
             if (workbuddyQuad !== undefined)

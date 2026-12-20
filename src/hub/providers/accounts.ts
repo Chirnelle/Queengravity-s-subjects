@@ -7,7 +7,9 @@
  * credential adapters read those profiles directly at call time.
  */
 import * as fs from 'node:fs';
+import * as os from 'node:os';
 import * as path from 'node:path';
+import { createHash } from 'node:crypto';
 import {
   SCHEDULED_PROVIDER_IDS,
   accountKeyForProvider,
@@ -393,6 +395,123 @@ export class ProviderAccountStore {
     }
     // Metadata only: intentionally leave the on-disk profile untouched.
     this.persist();
+  }
+
+  /**
+   * REQ-025 — Safe read-only snapshot import from live local Qoder/Trae client login files
+   * into an isolated managed account profile dir (copy -> atomic temp -> SHA-256 verify).
+   */
+  importLocalLoginSnapshot(
+    providerId: ProviderId,
+    opts: { accountId?: string; label?: string; env?: NodeJS.ProcessEnv } = {},
+  ): { account: ProviderAccountRecord; copiedFiles: string[]; profileDir: string } {
+    if (!isManagedProvider(providerId)) {
+      throw new ProviderAccountError('INVALID_PROVIDER', `Unsupported provider: ${String(providerId)}`);
+    }
+    const env = opts.env ?? process.env;
+    const home = env.USERPROFILE || env.HOME || os.homedir();
+    const appData = env.APPDATA || path.join(home, 'AppData', 'Roaming');
+
+    let account = opts.accountId
+      ? this.state.accounts.find((a) => a.providerId === providerId && a.accountId === opts.accountId)
+      : this.getActiveAccount(providerId);
+    if (!account) {
+      account = this.addAccount({
+        providerId,
+        accountId: opts.accountId || `local-${Date.now()}`,
+        label: opts.label || `${providerId} local`,
+      });
+    }
+
+    const profileDir = getProfileDir(this.hubDir, providerId, account.accountId);
+    fs.mkdirSync(profileDir, { recursive: true });
+
+    const sources: Array<{ src: string; relDest: string }> = [];
+    if (providerId.startsWith('qoder')) {
+      const cliRoot = path.join(home, providerId === 'qoder-cn' ? '.qoder-cn' : '.qoder');
+      const desktopRoot = path.join(appData, providerId === 'qoder-cn' ? 'Qoder CN' : 'Qoder');
+      sources.push(
+        { src: path.join(cliRoot, '.auth', 'user'), relDest: path.join('.auth', 'user') },
+        { src: path.join(cliRoot, '.auth', 'machine_id'), relDest: path.join('.auth', 'machine_id') },
+        { src: path.join(desktopRoot, 'auth.v1.dat'), relDest: 'auth.v1.dat' },
+      );
+    } else {
+      const traeRoot = path.join(home, providerId === 'trae-cn' ? '.trae-cn' : '.trae');
+      const desktopRoot = path.join(appData, providerId === 'trae-cn' ? 'Trae CN' : 'Trae');
+      sources.push(
+        { src: path.join(traeRoot, 'auth.json'), relDest: 'auth.json' },
+        { src: path.join(traeRoot, 'traecli.toml'), relDest: 'traecli.toml' },
+        { src: path.join(desktopRoot, 'User', 'globalStorage', 'storage.json'), relDest: path.join('globalStorage', 'storage.json') },
+      );
+    }
+
+    const copiedFiles: string[] = [];
+    const checksums: Record<string, string> = {};
+    for (const item of sources) {
+      if (!fs.existsSync(item.src)) continue;
+      const bytes = fs.readFileSync(item.src);
+      const expectedHash = createHash('sha256').update(bytes).digest('hex');
+      const dest = path.join(profileDir, item.relDest);
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      const tmp = `${dest}.tmp-${process.pid}-${Date.now()}`;
+      fs.writeFileSync(tmp, bytes);
+      const writtenHash = createHash('sha256').update(fs.readFileSync(tmp)).digest('hex');
+      if (writtenHash !== expectedHash) {
+        fs.rmSync(tmp, { force: true });
+        throw new ProviderAccountError('SNAPSHOT_VERIFY_FAILED', `SHA-256 verification failed for ${item.relDest}`);
+      }
+      fs.renameSync(tmp, dest);
+      copiedFiles.push(item.relDest.replace(/\\/g, '/'));
+      checksums[item.relDest.replace(/\\/g, '/')] = expectedHash;
+    }
+
+    const manifestPath = path.join(profileDir, 'snapshot-manifest.json');
+    const manifestTmp = `${manifestPath}.tmp-${process.pid}-${Date.now()}`;
+    fs.writeFileSync(
+      manifestTmp,
+      JSON.stringify(
+        {
+          version: 1,
+          providerId,
+          accountKey: account.accountKey,
+          importedAt: new Date(this.now()).toISOString(),
+          files: copiedFiles,
+          checksums,
+        },
+        null,
+        2,
+      ) + '\n',
+      'utf8',
+    );
+    fs.renameSync(manifestTmp, manifestPath);
+    account.updatedAt = this.now();
+    this.persist();
+    return { account: { ...account }, copiedFiles, profileDir };
+  }
+
+  /** Resolve isolated CLI execution directory (`--config-dir` / `TRAE_HOME`) if the active account has a synced snapshot. */
+  resolveAccountCliEnv(
+    providerId: ProviderId,
+    accountKey?: string,
+  ): { configDir?: string; traeHome?: string; hasProfileAuth: boolean; accountKey?: string } {
+    const record = accountKey
+      ? this.state.accounts.find((a) => a.accountKey === accountKey)
+      : this.getActiveAccount(providerId);
+    if (!record) return { hasProfileAuth: false };
+    const profileDir = getProfileDir(this.hubDir, record.providerId, record.accountId);
+    const hasQoderAuth =
+      fs.existsSync(path.join(profileDir, '.auth', 'user')) ||
+      fs.existsSync(path.join(profileDir, 'auth.v1.dat'));
+    const hasTraeAuth =
+      fs.existsSync(path.join(profileDir, 'auth.json')) ||
+      fs.existsSync(path.join(profileDir, 'globalStorage', 'storage.json'));
+    if (providerId.startsWith('qoder') && hasQoderAuth) {
+      return { configDir: profileDir, hasProfileAuth: true, accountKey: record.accountKey };
+    }
+    if (providerId.startsWith('trae') && hasTraeAuth) {
+      return { traeHome: profileDir, hasProfileAuth: true, accountKey: record.accountKey };
+    }
+    return { hasProfileAuth: false, accountKey: record.accountKey };
   }
 }
 

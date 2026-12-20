@@ -155,6 +155,121 @@ export async function refreshOpenRouterQuota(
   });
 }
 
+export function isOpenCodeProvider(provider: Pick<ProviderConfig, 'id' | 'base_url'>): boolean {
+  const id = (provider.id || '').toLowerCase();
+  const base = (provider.base_url || '').toLowerCase();
+  return id === 'opencode' || id === 'opencode_go' || id === 'opencode-go' || id.startsWith('opencode') || base.includes('opencode.ai');
+}
+
+export interface OpenCodeGoWindowStats {
+  usedPercent: number;
+  remainingPercent: number;
+  spentUsd?: number;
+  limitUsd?: number;
+  remainingUsd?: number;
+  resetAt?: string;
+}
+
+export function parseOpenCodeGoQuotaPayload(raw: unknown): OpenCodeGoWindowStats | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  const win = (
+    (obj.window_5h && typeof obj.window_5h === 'object' ? obj.window_5h : null) ??
+    (obj.five_hour && typeof obj.five_hour === 'object' ? obj.five_hour : null) ??
+    (obj.rolling_5h && typeof obj.rolling_5h === 'object' ? obj.rolling_5h : null) ??
+    (obj.quota && typeof obj.quota === 'object' ? obj.quota : null) ??
+    obj
+  ) as Record<string, unknown>;
+
+  const num = (v: unknown): number | undefined => {
+    const n = typeof v === 'number' ? v : typeof v === 'string' && v.trim() ? Number(v) : NaN;
+    return Number.isFinite(n) ? n : undefined;
+  };
+
+  let usedPct = num(win.used_percent ?? win.usedPercent ?? win.percent_used ?? win.usage_percent);
+  let remPct = num(win.remaining_percent ?? win.remainingPercent);
+  const spentUsd = num(win.spent_usd ?? win.spentUsd ?? win.used_usd ?? win.used ?? obj.spent);
+  const limitUsd = num(win.limit_usd ?? win.limitUsd ?? win.quota_usd ?? win.limit ?? obj.limit);
+  const remainingUsd =
+    num(win.remaining_usd ?? win.remainingUsd ?? win.balance_usd ?? win.balance) ??
+    (limitUsd !== undefined && spentUsd !== undefined ? Math.max(0, limitUsd - spentUsd) : undefined);
+
+  if (usedPct === undefined && remPct !== undefined) usedPct = Math.max(0, Math.min(100, 100 - remPct));
+  if (usedPct === undefined && limitUsd && limitUsd > 0 && spentUsd !== undefined) {
+    usedPct = Math.max(0, Math.min(100, (spentUsd / limitUsd) * 100));
+  }
+  if (usedPct === undefined) return null;
+  usedPct = Math.round(Math.max(0, Math.min(100, usedPct)) * 10) / 10;
+  remPct = Math.round(Math.max(0, Math.min(100, 100 - usedPct)) * 10) / 10;
+  const resetAt =
+    typeof win.reset_at === 'string'
+      ? win.reset_at
+      : typeof win.resetAt === 'string'
+        ? win.resetAt
+        : undefined;
+  return {
+    usedPercent: usedPct,
+    remainingPercent: remPct,
+    ...(spentUsd !== undefined ? { spentUsd } : {}),
+    ...(limitUsd !== undefined ? { limitUsd } : {}),
+    ...(remainingUsd !== undefined ? { remainingUsd } : {}),
+    ...(resetAt ? { resetAt } : {}),
+  };
+}
+
+/** REQ-027 — OpenCode Console Go plan 5-hour rolling window quota driver. */
+export async function refreshOpenCodeGoQuota(
+  provider: ProviderConfig,
+  apiKey: string | undefined,
+  fetchImpl: FetchLike = nodeFetch,
+  localFallbackUsedPct = 0,
+): Promise<ProviderQuotaSnapshot> {
+  if (!apiKey) {
+    return snapshot(provider.id, 'balance_api', { status: 'unconfigured', source: 'opencode_go_5h' });
+  }
+  const headers = { Authorization: `Bearer ${apiKey}`, Accept: 'application/json' };
+  const endpoints = [
+    'https://opencode.ai/zen/v1/usage',
+    'https://opencode.ai/api/console/usage',
+  ];
+  for (const url of endpoints) {
+    try {
+      const res = await fetchImpl(url, { method: 'GET', headers, timeoutMs: TIMEOUT_MS });
+      if (res.status >= 200 && res.status < 300) {
+        const parsed = parseOpenCodeGoQuotaPayload(JSON.parse(res.body));
+        if (parsed) {
+          const status =
+            parsed.remainingPercent <= 10
+              ? 'cooldown'
+              : parsed.remainingPercent <= 25
+                ? 'warn'
+                : 'ok';
+          return snapshot(provider.id, 'balance_api', {
+            status,
+            source: 'opencode_go_5h',
+            balance: parsed.remainingUsd ?? parsed.remainingPercent,
+            currency: parsed.remainingUsd !== undefined ? 'USD' : '%',
+            window5hRemainingPct: parsed.remainingPercent,
+            ...(parsed.spentUsd !== undefined ? { spentTodayUsd: parsed.spentUsd } : {}),
+            ...(parsed.resetAt ? { cooldownUntil: parsed.resetAt } : {}),
+          });
+        }
+      }
+    } catch {
+      /* try next endpoint or fall back to local 5h window */
+    }
+  }
+  const usedPct = Math.round(Math.max(0, Math.min(100, localFallbackUsedPct)) * 10) / 10;
+  const remPct = Math.round(Math.max(0, Math.min(100, 100 - usedPct)) * 10) / 10;
+  return snapshot(provider.id, 'balance_api', {
+    status: remPct <= 10 ? 'cooldown' : remPct <= 25 ? 'warn' : 'ok',
+    source: 'opencode_go_5h_local',
+    balance: remPct,
+    currency: '%',
+    window5hRemainingPct: remPct,
+  });
+}
+
 export async function refreshBalanceApiQuota(
   provider: ProviderConfig,
   apiKey: string | undefined,
@@ -162,6 +277,7 @@ export async function refreshBalanceApiQuota(
 ): Promise<ProviderQuotaSnapshot> {
   if (provider.id === 'deepseek') return refreshDeepseekQuota(provider, apiKey, fetchImpl);
   if (provider.id === 'openrouter_free') return refreshOpenRouterQuota(provider, apiKey, fetchImpl);
+  if (isOpenCodeProvider(provider)) return refreshOpenCodeGoQuota(provider, apiKey, fetchImpl);
   // Generic balance providers: no public balance endpoint, report configured state.
   return snapshot(provider.id, 'balance_api', {
     status: apiKey ? 'ok' : 'unconfigured',

@@ -1,0 +1,324 @@
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.FREE_PROVIDER_BLUEPRINTS = void 0;
+exports.findFreeProviderBlueprint = findFreeProviderBlueprint;
+exports.parseBatchProviderImport = parseBatchProviderImport;
+exports.buildSafePoolSummary = buildSafePoolSummary;
+exports.FREE_PROVIDER_BLUEPRINTS = [
+    {
+        id: 'groq_free',
+        label: 'Groq (Free)',
+        protocol: 'openai_compatible',
+        apiFormat: 'openai',
+        baseUrl: 'https://api.groq.com/openai/v1',
+        defaultGroup: 'free-pool',
+        tierKind: 'permanent_free',
+        noCardRequired: true,
+        defaultModels: [
+            { id: 'llama-3.3-70b-versatile', contextWindow: 131072, isFree: true },
+            { id: 'qwen-qwq-32b', contextWindow: 131072, isFree: true },
+        ],
+    },
+    {
+        id: 'cerebras_free',
+        label: 'Cerebras (Free)',
+        protocol: 'openai_compatible',
+        apiFormat: 'openai',
+        baseUrl: 'https://api.cerebras.ai/v1',
+        defaultGroup: 'free-pool',
+        tierKind: 'permanent_free',
+        noCardRequired: true,
+        defaultModels: [{ id: 'llama-3.3-70b', contextWindow: 128000, isFree: true }],
+    },
+    {
+        id: 'sambanova_free',
+        label: 'SambaNova (Free)',
+        protocol: 'openai_compatible',
+        apiFormat: 'openai',
+        baseUrl: 'https://api.sambanova.ai/v1',
+        defaultGroup: 'free-pool',
+        tierKind: 'permanent_free',
+        noCardRequired: true,
+        defaultModels: [{ id: 'Meta-Llama-3.3-70B-Instruct', contextWindow: 131072, isFree: true }],
+    },
+    {
+        id: 'openrouter_free',
+        label: 'OpenRouter (:free)',
+        protocol: 'openai_compatible',
+        apiFormat: 'openai',
+        baseUrl: 'https://openrouter.ai/api/v1',
+        defaultGroup: 'free-pool',
+        tierKind: 'permanent_free',
+        noCardRequired: true,
+        defaultModels: [
+            { id: 'deepseek/deepseek-r1:free', contextWindow: 163840, isFree: true },
+            { id: 'meta-llama/llama-3.3-70b-instruct:free', contextWindow: 131072, isFree: true },
+        ],
+    },
+    {
+        id: 'google_gemini',
+        label: 'Google AI Studio',
+        protocol: 'google_gemini',
+        apiFormat: 'google',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+        defaultGroup: 'free-pool',
+        tierKind: 'permanent_free',
+        noCardRequired: true,
+        defaultModels: [
+            { id: 'gemini-2.5-flash', contextWindow: 1048576, isFree: true },
+            { id: 'gemini-2.5-pro', contextWindow: 1048576, isFree: true },
+        ],
+    },
+    {
+        id: 'nvidia_nim',
+        label: 'NVIDIA NIM',
+        protocol: 'openai_compatible',
+        apiFormat: 'openai',
+        baseUrl: 'https://integrate.api.nvidia.com/v1',
+        defaultGroup: 'free-pool',
+        tierKind: 'renewing_credits',
+        noCardRequired: true,
+        defaultModels: [{ id: 'deepseek-ai/deepseek-r1', contextWindow: 131072, isFree: true }],
+    },
+    {
+        id: 'github_models',
+        label: 'GitHub Models',
+        protocol: 'openai_compatible',
+        apiFormat: 'openai',
+        baseUrl: 'https://models.inference.ai.azure.com',
+        defaultGroup: 'free-pool',
+        tierKind: 'permanent_free',
+        noCardRequired: true,
+        defaultModels: [{ id: 'gpt-4o-mini', contextWindow: 128000, isFree: true }],
+    },
+    {
+        id: 'cloudflare_workers_ai',
+        label: 'Cloudflare Workers AI',
+        protocol: 'template_openai',
+        apiFormat: 'openai',
+        baseUrl: 'https://api.cloudflare.com/client/v4/accounts/{accountId}/ai/v1',
+        defaultGroup: 'free-pool',
+        tierKind: 'permanent_free',
+        noCardRequired: true,
+        defaultModels: [{ id: '@cf/meta/llama-3.3-70b-instruct-fp8-fast', contextWindow: 128000, isFree: true }],
+        notes: 'Replace {accountId} in baseUrl with your Cloudflare account ID.',
+    },
+    {
+        id: 'huggingface_router',
+        label: 'HuggingFace Router',
+        protocol: 'openai_compatible',
+        apiFormat: 'openai',
+        baseUrl: 'https://router.huggingface.co/v1',
+        defaultGroup: 'free-pool',
+        tierKind: 'renewing_credits',
+        noCardRequired: true,
+        defaultModels: [{ id: 'Qwen/Qwen2.5-Coder-32B-Instruct', contextWindow: 32768, isFree: true }],
+    },
+    {
+        id: 'mistral_free',
+        label: 'Mistral (La Plateforme Free)',
+        protocol: 'openai_compatible',
+        apiFormat: 'openai',
+        baseUrl: 'https://api.mistral.ai/v1',
+        defaultGroup: 'free-pool',
+        tierKind: 'permanent_free',
+        noCardRequired: true,
+        defaultModels: [{ id: 'codestral-latest', contextWindow: 256000, isFree: true }],
+    },
+    {
+        id: 'siliconflow_free',
+        label: 'SiliconFlow (Free Tier)',
+        protocol: 'openai_compatible',
+        apiFormat: 'openai',
+        baseUrl: 'https://api.siliconflow.cn/v1',
+        defaultGroup: 'free-pool',
+        tierKind: 'permanent_free',
+        noCardRequired: true,
+        defaultModels: [{ id: 'Qwen/Qwen2.5-7B-Instruct', contextWindow: 32768, isFree: true }],
+    },
+    {
+        id: 'zai_anthropic',
+        label: 'Z.AI (Anthropic Compat)',
+        protocol: 'anthropic_compatible',
+        apiFormat: 'anthropic',
+        baseUrl: 'https://api.z.ai/api/anthropic',
+        defaultGroup: 'free-pool',
+        tierKind: 'renewing_credits',
+        noCardRequired: true,
+        defaultModels: [{ id: 'glm-4.5-air', contextWindow: 128000, isFree: true }],
+    },
+    {
+        id: 'opencode_go',
+        label: 'OpenCode Go',
+        protocol: 'openai_compatible',
+        apiFormat: 'openai',
+        baseUrl: 'https://opencode.ai/inference/go/v1',
+        defaultGroup: 'go-plan',
+        tierKind: 'renewing_credits',
+        noCardRequired: false,
+        defaultModels: [{ id: 'opencode-go-default', contextWindow: 200000, isFree: false }],
+        notes: 'OpenCode Console Go plan with 5-hour rolling quota window.',
+    },
+];
+function findFreeProviderBlueprint(id) {
+    const norm = id.trim().toLowerCase();
+    return exports.FREE_PROVIDER_BLUEPRINTS.find((b) => b.id === norm);
+}
+function protocolToApiFormat(protocol) {
+    if (protocol === 'anthropic_compatible')
+        return 'anthropic';
+    if (protocol === 'google_gemini')
+        return 'google';
+    return 'openai';
+}
+/**
+ * Parse batch import payloads (structured array or CSV/pipe lines) into ready-to-save ProviderConfigs.
+ * Line format: `blueprintOrId,apiKey[,baseUrlOrAccountId[,group]]`
+ */
+function parseBatchProviderImport(input) {
+    const rows = [];
+    const errors = [];
+    if (typeof input === 'string') {
+        const trimmed = input.trim();
+        if (trimmed.startsWith('[')) {
+            try {
+                const parsed = JSON.parse(trimmed);
+                if (Array.isArray(parsed)) {
+                    for (const entry of parsed) {
+                        if (entry && typeof entry === 'object')
+                            rows.push(entry);
+                    }
+                }
+            }
+            catch (err) {
+                return { items: [], errors: [`Invalid JSON array: ${err.message}`] };
+            }
+        }
+        else {
+            for (const rawLine of trimmed.split(/\r?\n/)) {
+                const line = rawLine.trim();
+                if (!line || line.startsWith('#'))
+                    continue;
+                const parts = line.split(/[,\t|]/).map((s) => s.trim());
+                const id = parts[0];
+                if (!id)
+                    continue;
+                rows.push({
+                    providerId: id,
+                    blueprintId: id,
+                    ...(parts[1] ? { apiKey: parts[1] } : {}),
+                    ...(parts[2]
+                        ? parts[2].startsWith('http')
+                            ? { baseUrl: parts[2] }
+                            : { accountId: parts[2] }
+                        : {}),
+                    ...(parts[3] ? { group: parts[3] } : {}),
+                });
+            }
+        }
+    }
+    else if (Array.isArray(input)) {
+        rows.push(...input);
+    }
+    const items = [];
+    for (const row of rows) {
+        const rawId = (row.providerId || row.blueprintId || '').trim().toLowerCase().replace(/[^a-z0-9_-]/g, '_');
+        if (!rawId) {
+            errors.push('Skipped row with empty providerId');
+            continue;
+        }
+        const bp = findFreeProviderBlueprint(row.blueprintId || rawId);
+        const protocol = row.protocol || bp?.protocol || 'openai_compatible';
+        let baseUrl = (row.baseUrl || bp?.baseUrl || '').trim();
+        if (baseUrl.includes('{accountId}')) {
+            if (row.accountId && row.accountId.trim()) {
+                baseUrl = baseUrl.replace('{accountId}', row.accountId.trim());
+            }
+            else {
+                errors.push(`${rawId}: baseUrl template requires accountId`);
+                continue;
+            }
+        }
+        if (!baseUrl) {
+            errors.push(`${rawId}: missing baseUrl (not in blueprint catalog)`);
+            continue;
+        }
+        const group = (row.group || bp?.defaultGroup || 'free-pool').trim();
+        const models = Array.isArray(row.models) && row.models.length > 0
+            ? row.models.map((m) => ({
+                id: m.trim(),
+                context_window: 128000,
+                is_free: true,
+                price_per_1m_in: 0,
+                price_per_1m_out: 0,
+            }))
+            : (bp?.defaultModels ?? [{ id: 'default', contextWindow: 128000, isFree: true }]).map((m) => ({
+                id: m.id,
+                context_window: m.contextWindow,
+                is_free: m.isFree ?? true,
+                price_per_1m_in: 0,
+                price_per_1m_out: 0,
+            }));
+        items.push({
+            config: {
+                id: rawId,
+                label: row.label?.trim() || bp?.label || rawId,
+                driver: 'api_agent',
+                quota_driver: 'rate_limit',
+                api_format: bp?.apiFormat ?? protocolToApiFormat(protocol),
+                base_url: baseUrl,
+                models,
+            },
+            ...(row.apiKey?.trim() ? { apiKey: row.apiKey.trim() } : {}),
+            group,
+            ...(bp ? { blueprintId: bp.id } : {}),
+        });
+    }
+    return { items, errors };
+}
+/** Secret-free pool summary suitable for Agent-delegated pool management. */
+function buildSafePoolSummary(providers, state, nowMs = Date.now(), busyChannels = []) {
+    const disabledSet = new Set(state.disabledProviders || []);
+    const groups = {};
+    const entries = [];
+    const safeBusy = busyChannels.map((b) => ({
+        key: b.key,
+        ...(b.providerId ? { providerId: b.providerId } : {}),
+        ...(b.accountKey ? { accountKey: b.accountKey } : {}),
+        holderTaskId: b.holderTaskId,
+        elapsedMs: b.elapsedMs,
+    }));
+    for (const p of providers) {
+        const bp = findFreeProviderBlueprint(p.id);
+        const group = bp?.defaultGroup || (p.driver === 'cli_subagent' ? 'cli-pool' : 'custom-pool');
+        (groups[group] ?? (groups[group] = [])).push(p.id);
+        const cooldownEntry = Object.entries(state.cooldowns || {}).find(([k, v]) => (k === p.id || k.startsWith(`${p.id}:`)) && Date.parse(v.until) > nowMs);
+        const disabled = disabledSet.has(p.id);
+        const pidLower = p.id.toLowerCase();
+        const provBusyCount = safeBusy.filter((b) => b.providerId?.toLowerCase() === pidLower || b.key.toLowerCase().startsWith(`cli:${pidLower}:`)).length;
+        entries.push({
+            id: p.id,
+            label: p.label,
+            group,
+            protocol: bp?.protocol || p.api_format || p.driver,
+            driver: p.driver,
+            disabled,
+            coolingDown: Boolean(cooldownEntry),
+            ...(cooldownEntry ? { cooldownUntil: cooldownEntry[1].until } : {}),
+            modelCount: p.models?.length ?? 0,
+            hasFreeModel: Boolean(p.models?.some((m) => m.is_free === true || (m.price_per_1m_in === 0 && m.price_per_1m_out === 0))),
+            busy: provBusyCount > 0,
+            busyCount: provBusyCount,
+        });
+    }
+    return {
+        total: entries.length,
+        enabled: entries.filter((e) => !e.disabled).length,
+        coolingDown: entries.filter((e) => e.coolingDown).length,
+        busyCount: safeBusy.length,
+        busyChannels: safeBusy,
+        groups,
+        providers: entries,
+    };
+}
+//# sourceMappingURL=freeProviderCatalog.js.map

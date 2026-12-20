@@ -43,6 +43,7 @@ const modelManagement_1 = require("./modelManagement");
 const modelActions_1 = require("./modelActions");
 const iconResolver_1 = require("./hub/iconResolver");
 const cliSubagent_1 = require("./hub/drivers/cliSubagent");
+const qoderTraeCli_1 = require("./hub/drivers/qoderTraeCli");
 const workbuddyProfiles_1 = require("./hub/workbuddyProfiles");
 const types_1 = require("./hub/providers/types");
 const providerDelete_1 = require("./hub/providerDelete");
@@ -1625,7 +1626,16 @@ function registerCustomModelHandlers(hubOrGetter) {
             accountAction === 'add-account' ||
             accountAction === 'switch-account' ||
             accountAction === 'remove-account' ||
-            accountAction === 'launch-info') {
+            accountAction === 'launch-info' ||
+            accountAction === 'import-local' ||
+            accountAction === 'cli-probe') {
+            if (accountAction === 'cli-probe') {
+                const p = payload && typeof payload === 'object' ? payload : {};
+                const family = (0, qoderTraeCli_1.qoderTraeFamilyOf)(typeof p.providerId === 'string' ? p.providerId : typeof p.family === 'string' ? p.family : '');
+                if (!family)
+                    return { success: false, ok: false, error: 'invalid_provider' };
+                return { success: true, ok: true, family, ...(0, qoderTraeCli_1.probeQoderTraeCliModels)(family) };
+            }
             const store = hub.providerAccounts;
             if (!store) {
                 return { success: false, ok: false, error: 'provider_accounts_unavailable' };
@@ -1669,6 +1679,20 @@ function registerCustomModelHandlers(hubOrGetter) {
                 return `${pid.startsWith('qoder') ? 'qoder' : 'trae'}:${pid.endsWith('-cn') ? 'cn' : 'global'}:${accountId}`;
             };
             try {
+                if (accountAction === 'import-local') {
+                    const pid = (0, types_1.parseProviderId)(p.providerId);
+                    if (!pid)
+                        return { success: false, ok: false, error: 'invalid_provider' };
+                    if (typeof store.importLocalLoginSnapshot !== 'function') {
+                        return { success: false, ok: false, error: 'import_unsupported' };
+                    }
+                    const imported = store.importLocalLoginSnapshot(pid, {
+                        ...(typeof p.accountId === 'string' && p.accountId.trim() ? { accountId: p.accountId.trim() } : {}),
+                        ...(typeof p.label === 'string' && p.label.trim() ? { label: p.label.trim() } : {}),
+                    });
+                    broadcast();
+                    return { success: true, ok: true, ...imported };
+                }
                 if (accountAction === 'accounts-list') {
                     const accounts = store.listAccounts().map(publicOf);
                     const activeByProvider = {};

@@ -47,6 +47,8 @@ export interface ApiAgentResult {
     savedTokensEst?: number;
     compactionPhase?: 'none' | 'A' | 'B';
     messages?: ContextMessage[];
+    /** REQ-030: Workspace files modified via bounded local tool-calling loop. */
+    modifiedFiles?: string[];
 }
 export interface RunApiAgentOptions {
     provider: ProviderConfig;
@@ -60,6 +62,11 @@ export interface RunApiAgentOptions {
     summarize?: SemanticSummarizer;
     injectReturnDirective?: boolean;
     thinkingLevel?: ThinkingLevel;
+    /** REQ-030: Enable bounded local file/command tool-calling loop inside `cwd`. */
+    enableLocalTools?: boolean;
+    cwd?: string;
+    permissionMode?: string;
+    maxTurns?: number;
     signal?: AbortSignal;
     timeoutMs?: number;
     fetch?: typeof fetch;

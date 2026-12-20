@@ -1,5 +1,5 @@
 import { createDefaultProvidersConfig, createDefaultTiersConfig, type AddProviderInput, type CustomModelLike, type DeleteProviderOptions, type UpdateProviderConfigInput } from './config';
-import type { AgentArchitectureMode, CapsuleMetricId, CooldownEntry, CustomArchitectureRule, HubFlashEvent, HubPublicSnapshot, HubRuntimeInfo, HubState, MainAgentPublicSnapshot, MainAgentState, PeerReviewPolicy, ProviderPriorityConfig, ProviderQuotaSnapshot, ProvidersConfigFile, SubagentDefaultPolicy, SubagentOverridePolicy, TaskSnapshot, ThinkingLevel, TiersConfigFile, VisibleProviderSummary, WorkbuddySourceId, WorkbuddySourceState } from './types';
+import type { AgentArchitectureMode, ArchitectureState, CapsuleMetricId, CooldownEntry, CustomArchitectureRule, HubFlashEvent, HubPublicSnapshot, HubRuntimeInfo, HubState, MainAgentPublicSnapshot, MainAgentState, PeerReviewPolicy, ProviderPriorityConfig, ProviderQuotaSnapshot, ProvidersConfigFile, SubagentDefaultPolicy, SubagentOverridePolicy, TaskSnapshot, ThinkingLevel, TiersConfigFile, VisibleProviderSummary, WorkbuddySourceId, WorkbuddySourceState } from './types';
 import { type ContextCompactionConfig } from './contextCompactor';
 import { type SubagentReport, type TaskPacket } from './contractV1';
 import type { MainAgentCandidateView, MainAgentIdentity, MainAgentOperatingMode, MainAgentPermissions } from './types';
@@ -51,6 +51,7 @@ export declare function assertMainAgentPacketDispatchAllowed(packet: TaskPacket,
     lockedTarget?: string | null;
     mainModel?: string;
     architectureMode?: AgentArchitectureMode | string | null;
+    architectureState?: ArchitectureState | null;
     soloMode?: boolean;
     mainAgentState?: MainAgentState;
 }): void;
@@ -64,6 +65,7 @@ export declare function buildMainAgentCompactReturn(input: {
     maxTokens?: number;
     rawText?: string;
     decisions?: string[];
+    blind?: boolean;
 }): MainAgentCompactReturn;
 /** Contract UI v3.4 §2.3 — maximum pinned favorite providers (excluding Hub keystone). */
 export declare const MAX_PINNED_SLOTS = 6;

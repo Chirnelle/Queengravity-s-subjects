@@ -1,3 +1,4 @@
+import { runQoderTraeCliTask } from './drivers/qoderTraeCli';
 import { runCliSubagentTask, type ResolvedCliBinary } from './drivers/cliSubagent';
 import { type ResolveDeps } from './config';
 import { type WorkbuddySourceId } from './types';
@@ -7,7 +8,8 @@ import type { HubStateStore } from './stateStore';
 import { type HubAnalyticsStore } from './analytics';
 import type { SubagentTelemetry } from './telemetry';
 import type { ThinkingLevel } from './types';
-import { WorkspaceLock, WorkbuddyProfileLock } from './workspaceLock';
+import { WorkspaceLock, WorkbuddyProfileLock, type BusyChannelInfo } from './workspaceLock';
+import type { ProviderAccountStore } from './providers/accounts';
 import { type ContextCompactionConfig, type ContextMessage, type SemanticSummarizer } from './contextCompactor';
 export interface DeepseekUsageEvent {
     model: string;
@@ -25,10 +27,12 @@ export interface TaskManagerOptions {
     hubDir?: string;
     lock?: WorkspaceLock;
     profileLock?: WorkbuddyProfileLock;
+    providerAccounts?: ProviderAccountStore;
     resolveDeps?: ResolveDeps;
     cliReady?: boolean;
     cliBinary?: ResolvedCliBinary;
     runCliTask?: typeof runCliSubagentTask;
+    runQoderTraeTask?: typeof runQoderTraeCliTask;
     fetch?: typeof fetch;
     now?: () => number;
     telemetry?: SubagentTelemetry;
@@ -52,6 +56,10 @@ export interface OffloadRequest {
     cwd?: string;
     messages?: ContextMessage[];
     compaction?: Partial<ContextCompactionConfig>;
+    /** Contract v1 / REQ-022 — effective max turns for CLI subagent execution. */
+    maxTurns?: number;
+    /** Internal: prompt already includes the Custom architecture prompt suffix. */
+    architecturePromptApplied?: boolean;
 }
 export interface DelegateRequest {
     prompt: string;
@@ -67,6 +75,10 @@ export interface DelegateRequest {
     cwd?: string;
     messages?: ContextMessage[];
     compaction?: Partial<ContextCompactionConfig>;
+    /** Contract v1 / REQ-022 — effective max turns for CLI subagent execution. */
+    maxTurns?: number;
+    /** Internal: prompt already includes the Custom architecture prompt suffix. */
+    architecturePromptApplied?: boolean;
 }
 export interface TaskResult {
     taskId: string;
@@ -105,10 +117,12 @@ export declare class TaskManager {
     private readonly hubDir?;
     private readonly lock;
     private readonly profileLock;
+    private readonly providerAccounts?;
     private readonly resolveDeps;
     private cliReady;
     private cliBinary?;
     private readonly runCliTask;
+    private readonly runQoderTraeTask;
     private readonly fetchImpl?;
     private readonly now;
     private readonly telemetry?;
@@ -122,6 +136,14 @@ export declare class TaskManager {
     setCliReady(ready: boolean): void;
     /** Contract UI v3.6 §2 — update the resolved CLI binary after a fresh re-probe. */
     setCliBinary(binary: ResolvedCliBinary | undefined): void;
+    /** REQ-028: Read-only snapshot of busy non-concurrent CLI channels (zero secrets). */
+    getBusyChannels(nowMs?: number): BusyChannelInfo[];
+    /**
+     * REQ-028: Pick the first idle isolated CLI account slot for a Qoder/Trae provider.
+     * Distinct accounts with isolated `--config-dir` / `TRAE_HOME` can safely run in parallel;
+     * two sessions targeting the same account profile are serialized/avoided.
+     */
+    private acquireIdleCliAccountSlot;
     private getEffectiveCompaction;
     private createTask;
     private patchTask;

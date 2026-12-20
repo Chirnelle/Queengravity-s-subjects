@@ -11,6 +11,7 @@ import {
   resolveCliBinary,
   type ResolvedCliBinary,
 } from './hub/drivers/cliSubagent';
+import { probeQoderTraeCliModels, qoderTraeFamilyOf } from './hub/drivers/qoderTraeCli';
 import {
   isWorkbuddyAuthLoggedIn,
   reconcileWorkbuddyAuthForProfile,
@@ -1619,8 +1620,16 @@ export function registerCustomModelHandlers(hubOrGetter?: any): void {
       accountAction === 'add-account' ||
       accountAction === 'switch-account' ||
       accountAction === 'remove-account' ||
-      accountAction === 'launch-info'
+      accountAction === 'launch-info' ||
+      accountAction === 'import-local' ||
+      accountAction === 'cli-probe'
     ) {
+      if (accountAction === 'cli-probe') {
+        const p = payload && typeof payload === 'object' ? payload : {};
+        const family = qoderTraeFamilyOf(typeof p.providerId === 'string' ? p.providerId : typeof p.family === 'string' ? p.family : '');
+        if (!family) return { success: false, ok: false, error: 'invalid_provider' };
+        return { success: true, ok: true, family, ...probeQoderTraeCliModels(family) };
+      }
       const store = (hub as any).providerAccounts as
         | {
             listAccounts(): Array<{ accountKey: string; providerId: string; accountId: string; label: string }>;
@@ -1629,6 +1638,7 @@ export function registerCustomModelHandlers(hubOrGetter?: any): void {
             setActive(providerId: string, accountId: string): any;
             removeAccount(accountKey: string): void;
             getLaunchDescriptor(accountKey: string): any | null;
+            importLocalLoginSnapshot?(providerId: string, opts?: { accountId?: string; label?: string }): any;
           }
         | undefined;
       if (!store) {
@@ -1666,6 +1676,19 @@ export function registerCustomModelHandlers(hubOrGetter?: any): void {
         return `${pid.startsWith('qoder') ? 'qoder' : 'trae'}:${pid.endsWith('-cn') ? 'cn' : 'global'}:${accountId}`;
       };
       try {
+        if (accountAction === 'import-local') {
+          const pid = parseProviderId(p.providerId);
+          if (!pid) return { success: false, ok: false, error: 'invalid_provider' };
+          if (typeof store.importLocalLoginSnapshot !== 'function') {
+            return { success: false, ok: false, error: 'import_unsupported' };
+          }
+          const imported = store.importLocalLoginSnapshot(pid, {
+            ...(typeof p.accountId === 'string' && p.accountId.trim() ? { accountId: p.accountId.trim() } : {}),
+            ...(typeof p.label === 'string' && p.label.trim() ? { label: p.label.trim() } : {}),
+          });
+          broadcast();
+          return { success: true, ok: true, ...imported };
+        }
         if (accountAction === 'accounts-list') {
           const accounts = store.listAccounts().map(publicOf);
           const activeByProvider: Record<string, string> = {};

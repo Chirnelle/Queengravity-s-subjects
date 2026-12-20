@@ -186,6 +186,14 @@ function defaultWorkbuddyModels(): ProviderModelSpec[] {
   ];
 }
 
+function defaultQoderModels(): ProviderModelSpec[] {
+  return [model('qoder-default', 200000), model('auto', 200000)];
+}
+
+function defaultTraeModels(): ProviderModelSpec[] {
+  return [model('trae-default', 200000), model('auto', 200000)];
+}
+
 export function createDefaultProvidersConfig(): ProvidersConfigFile {
   const providers: ProviderConfig[] = [
     {
@@ -207,6 +215,42 @@ export function createDefaultProvidersConfig(): ProvidersConfigFile {
       workbuddySource: 'intl',
       resetTimezone: DEFAULT_RESET_TIMEZONE_INTL,
       models: defaultWorkbuddyModels(),
+    },
+    {
+      id: 'qoder-cn',
+      label: 'Qoder CN',
+      driver: 'cli_subagent',
+      quota_driver: 'oauth_credits',
+      cli_command: 'qodercli',
+      resetTimezone: DEFAULT_RESET_TIMEZONE_CN,
+      models: defaultQoderModels(),
+    },
+    {
+      id: 'qoder-global',
+      label: 'Qoder Global',
+      driver: 'cli_subagent',
+      quota_driver: 'oauth_credits',
+      cli_command: 'qodercli',
+      resetTimezone: DEFAULT_RESET_TIMEZONE_INTL,
+      models: defaultQoderModels(),
+    },
+    {
+      id: 'trae-cn',
+      label: 'Trae CN',
+      driver: 'cli_subagent',
+      quota_driver: 'oauth_credits',
+      cli_command: 'trae-cli',
+      resetTimezone: DEFAULT_RESET_TIMEZONE_CN,
+      models: defaultTraeModels(),
+    },
+    {
+      id: 'trae-global',
+      label: 'Trae Global',
+      driver: 'cli_subagent',
+      quota_driver: 'oauth_credits',
+      cli_command: 'trae-cli',
+      resetTimezone: DEFAULT_RESET_TIMEZONE_INTL,
+      models: defaultTraeModels(),
     },
     {
       id: 'deepseek',

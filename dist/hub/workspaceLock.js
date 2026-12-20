@@ -36,6 +36,7 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.WorkbuddyProfileLock = exports.WorkspaceLock = void 0;
 exports.normalizeWorkspaceKey = normalizeWorkspaceKey;
 exports.workbuddyProfileLockKey = workbuddyProfileLockKey;
+exports.cliAccountLockKey = cliAccountLockKey;
 /**
  * Per-workspace FIFO lock (Contract v1 §3). Prevents parallel writes to the
  * same cwd. Node stdlib only; no Electron imports.
@@ -174,6 +175,21 @@ function workbuddyProfileLockKey(input) {
         return `workbuddy:${input.edition}:${normalizeWorkspaceKey(profileDir)}`;
     return `workbuddy:${input.edition}:default`;
 }
+/**
+ * REQ-028: Per-account/per-profile lock key for CLI providers (Qoder, Trae, etc.)
+ * so concurrent sessions never mutate the same local CLI auth/profile directory,
+ * while distinct isolated accounts or regions can run in parallel safely.
+ */
+function cliAccountLockKey(input) {
+    const pid = input.providerId.trim().toLowerCase();
+    const accountKey = input.accountKey?.trim();
+    if (accountKey)
+        return `cli:${pid}:${accountKey}`;
+    const profileDir = input.profileDir?.trim();
+    if (profileDir)
+        return `cli:${pid}:${normalizeWorkspaceKey(profileDir)}`;
+    return `cli:${pid}:default`;
+}
 function profileLockError(code, message) {
     const error = new Error(message);
     error.code = code;
@@ -204,6 +220,8 @@ class WorkbuddyProfileLock {
             taskId,
             acquiredAtMs: opts?.nowMs ?? Date.now(),
             ...(opts?.retryAfterMs !== undefined ? { retryAfterMs: opts.retryAfterMs } : {}),
+            ...(opts?.providerId ? { providerId: opts.providerId } : {}),
+            ...(opts?.accountKey ? { accountKey: opts.accountKey } : {}),
         };
         this.holders.set(key, holder);
         let released = false;
@@ -248,7 +266,11 @@ class WorkbuddyProfileLock {
         if (queue.length === 0)
             this.waiters.delete(key);
         this.detachWaiter(key, next);
-        const lease = this.tryAcquire(key, next.taskId, { retryAfterMs: next.retryAfterMs });
+        const lease = this.tryAcquire(key, next.taskId, {
+            retryAfterMs: next.retryAfterMs,
+            ...(next.providerId ? { providerId: next.providerId } : {}),
+            ...(next.accountKey ? { accountKey: next.accountKey } : {}),
+        });
         if (!lease.ok) {
             this.drain(key);
             return;
@@ -262,6 +284,8 @@ class WorkbuddyProfileLock {
         const immediate = this.tryAcquire(key, taskId, {
             retryAfterMs: opts?.retryAfterMs,
             nowMs: opts?.nowMs,
+            ...(opts?.providerId ? { providerId: opts.providerId } : {}),
+            ...(opts?.accountKey ? { accountKey: opts.accountKey } : {}),
         });
         if (immediate.ok)
             return Promise.resolve(immediate);
@@ -272,6 +296,8 @@ class WorkbuddyProfileLock {
                 resolve,
                 reject,
                 retryAfterMs: opts?.retryAfterMs,
+                ...(opts?.providerId ? { providerId: opts.providerId } : {}),
+                ...(opts?.accountKey ? { accountKey: opts.accountKey } : {}),
             };
             let queue = this.waiters.get(key);
             if (!queue) {
@@ -303,6 +329,35 @@ class WorkbuddyProfileLock {
     }
     activeCount() {
         return this.holders.size;
+    }
+    /** REQ-028: Secret-free snapshot of currently busy non-concurrent channels. */
+    listBusy(nowMs = Date.now()) {
+        const out = [];
+        for (const [key, holder] of this.holders.entries()) {
+            out.push({
+                key,
+                holderTaskId: holder.taskId,
+                acquiredAtMs: holder.acquiredAtMs,
+                elapsedMs: Math.max(0, nowMs - holder.acquiredAtMs),
+                ...(holder.providerId ? { providerId: holder.providerId } : {}),
+                ...(holder.accountKey ? { accountKey: holder.accountKey } : {}),
+                ...(holder.retryAfterMs !== undefined ? { retryAfterMs: holder.retryAfterMs } : {}),
+            });
+        }
+        return out;
+    }
+    isProviderBusy(providerId) {
+        const pid = providerId.trim().toLowerCase();
+        for (const [key, holder] of this.holders.entries()) {
+            if (holder.providerId?.trim().toLowerCase() === pid)
+                return true;
+            if (key.startsWith(`cli:${pid}:`))
+                return true;
+        }
+        return false;
+    }
+    getBusyKeys() {
+        return new Set(this.holders.keys());
     }
 }
 exports.WorkbuddyProfileLock = WorkbuddyProfileLock;

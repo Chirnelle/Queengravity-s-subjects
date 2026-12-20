@@ -288,28 +288,47 @@ function renderPeerReviewRow(snapshot) {
             : '') +
         `</div>`);
 }
-/** REQ-005 / REQ-022 / REQ-023 \u2014 global architecture bar rendered at the top of every Subagent Hub view. */
+/** Primary 3 non-solo architecture buttons shown alongside Solo above the stats card. */
+const PRIMARY_ARCHITECTURE_MODES = [
+    'demiurge',
+    'orchestrator',
+    'boss',
+];
+/** REQ-005 / REQ-022 / REQ-023 — compact architecture bar rendered directly above the metrics/stats card. */
 function renderArchitectureBar(snapshotOrDeps) {
     const snapshot = snapshotOrDeps && typeof snapshotOrDeps === 'object' && 'snapshot' in snapshotOrDeps
         ? snapshotOrDeps.snapshot
         : snapshotOrDeps;
     const arch = activeArchitectureState(snapshot);
-    const modeButtons = exports.ARCHITECTURE_MODE_OPTIONS.map((option) => {
+    const primaryModeButtons = PRIMARY_ARCHITECTURE_MODES.map((modeId) => {
+        const option = exports.ARCHITECTURE_MODE_OPTIONS.find((item) => item.id === modeId);
         const active = option.id === arch.mode;
         return (`<button type="button" class="agy-hub-arch-mode-btn${active ? ' agy-hub-active' : ''}" ` +
             `data-agy-hub-control="architecture-mode" data-agy-hub-value="${(0, types_1.esc)(option.id)}" ` +
             `aria-pressed="${active ? 'true' : 'false'}" title="${(0, types_1.esc)(option.hint)}">${(0, types_1.esc)(option.label)}</button>`);
     }).join('');
-    return (`<section class="agy-hub-arch-bar" data-agy-arch-bar="true" data-agy-arch-mode="${(0, types_1.esc)(arch.mode)}">` +
-        `<div class="agy-hub-arch-top">` +
+    const customOption = exports.ARCHITECTURE_MODE_OPTIONS.find((item) => item.id === 'custom');
+    const customActive = arch.mode === 'custom';
+    const customModeButton = `<button type="button" class="agy-hub-arch-mode-btn agy-hub-arch-mode-btn--custom${customActive ? ' agy-hub-active' : ''}" ` +
+        `data-agy-hub-control="architecture-mode" data-agy-hub-value="custom" ` +
+        `aria-pressed="${customActive ? 'true' : 'false'}" title="${(0, types_1.esc)(customOption.hint)}">${(0, types_1.esc)(customOption.label)}</button>`;
+    return (`<section class="agy-hub-card agy-hub-arch-bar" data-agy-arch-bar="true" data-agy-arch-mode="${(0, types_1.esc)(arch.mode)}">` +
+        `<div class="agy-hub-arch-primary agy-hub-arch-modes" role="group" aria-label="Main Agent Architecture">` +
         renderSoloShortcut(snapshot) +
-        `<span class="agy-hub-arch-current" data-agy-arch-current="${(0, types_1.esc)(arch.mode)}">${(0, types_1.esc)(architectureLabel(arch.mode))}</span>` +
-        `<span class="agy-hub-head-spacer"></span>` +
+        primaryModeButtons +
         `</div>` +
-        `<div class="agy-hub-arch-modes" role="group" aria-label="Main Agent Architecture">${modeButtons}</div>` +
+        `<details class="agy-hub-arch-dropdown" data-agy-arch-dropdown="true"${customActive ? ' open' : ''}>` +
+        `<summary class="agy-hub-arch-dropdown-summary">` +
+        `<span>Architecture &amp; Rules</span>` +
+        `<span class="agy-hub-arch-current" data-agy-arch-current="${(0, types_1.esc)(arch.mode)}">${(0, types_1.esc)(architectureLabel(arch.mode))}</span>` +
+        `</summary>` +
+        `<div class="agy-hub-arch-dropdown-body">` +
+        `<div class="agy-hub-arch-dropdown-row">${customModeButton}</div>` +
         renderCustomArchitectureEditor(snapshot, arch.mode) +
         renderPeerReviewRow(snapshot) +
         renderMainAgentStatus(snapshot) +
+        `</div>` +
+        `</details>` +
         `</section>`);
 }
 /** REQ-015 MVP2+ — read-only MainAgent status strip (mode, owner, context budget, takeover candidates). */
@@ -587,20 +606,61 @@ function renderAddProviderForm(deps) {
 function renderProviderRows(deps) {
     const providers = deps.snapshot?.providers || [];
     const entries = (0, types_1.collapseHudWorkbuddyOverviewProviders)(providers, deps.selectedProviderId, deps.activeWorkbuddySourceId, deps.snapshot);
+    // REQ-025 — collapse qoder-cn/qoder-global into one Qoder row and trae-cn/trae-global into one Trae row (WorkBuddy pattern).
+    const collapsedEntries = [];
+    const seenFamily = new Set();
+    for (const entry of entries) {
+        const pid = entry.provider.id;
+        if (pid === 'qoder-cn' || pid === 'qoder-global') {
+            if (seenFamily.has('qoder'))
+                continue;
+            seenFamily.add('qoder');
+            const preferred = deps.selectedProviderId === 'qoder-global'
+                ? providers.find((p) => p.id === 'qoder-global') ?? entry.provider
+                : providers.find((p) => p.id === 'qoder-cn') ?? entry.provider;
+            collapsedEntries.push({ provider: preferred, unifiedFamily: 'qoder' });
+            continue;
+        }
+        if (pid === 'trae-cn' || pid === 'trae-global') {
+            if (seenFamily.has('trae'))
+                continue;
+            seenFamily.add('trae');
+            const preferred = deps.selectedProviderId === 'trae-global'
+                ? providers.find((p) => p.id === 'trae-global') ?? entry.provider
+                : providers.find((p) => p.id === 'trae-cn') ?? entry.provider;
+            collapsedEntries.push({ provider: preferred, unifiedFamily: 'trae' });
+            continue;
+        }
+        collapsedEntries.push(entry);
+    }
     const pinned = new Set(deps.snapshot?.state?.ui?.pinnedSlots || []);
     const icons = iconMap(deps);
-    const rows = entries
-        .map(({ provider: p, unifiedWorkbuddy, unifiedWorkbuddySource }) => {
+    const rows = collapsedEntries
+        .map(({ provider: p, unifiedWorkbuddy, unifiedWorkbuddySource, unifiedFamily }) => {
         const cat = categoryOf(p);
         const status = providerStatusText(p, deps.snapshot, deps.now);
         const valueId = unifiedWorkbuddy ? (unifiedWorkbuddySource ?? types_1.WORKBUDDY_SOURCE_CN) : p.id;
-        const label = unifiedWorkbuddy ? 'WorkBuddy' : p.label || p.id;
+        const label = unifiedWorkbuddy
+            ? 'WorkBuddy'
+            : unifiedFamily === 'qoder'
+                ? 'Qoder'
+                : unifiedFamily === 'trae'
+                    ? 'Trae'
+                    : p.label || p.id;
         const isPinned = (0, types_1.isHudWorkbuddyAlias)(p.id)
             ? [...pinned].some((id) => (0, types_1.isHudWorkbuddyAlias)(id))
-            : pinned.has(p.id) || [...pinned].some((id) => (0, types_1.hudProviderIdsMatch)(id, p.id));
+            : unifiedFamily === 'qoder'
+                ? pinned.has('qoder-cn') || pinned.has('qoder-global')
+                : unifiedFamily === 'trae'
+                    ? pinned.has('trae-cn') || pinned.has('trae-global')
+                    : pinned.has(p.id) || [...pinned].some((id) => (0, types_1.hudProviderIdsMatch)(id, p.id));
         const active = unifiedWorkbuddy
             ? (0, types_1.hudWorkbuddyGroupMatch)(p.id, deps.selectedProviderId)
-            : p.id === deps.selectedProviderId || (0, types_1.hudProviderIdsMatch)(p.id, deps.selectedProviderId);
+            : unifiedFamily === 'qoder'
+                ? deps.selectedProviderId === 'qoder-cn' || deps.selectedProviderId === 'qoder-global'
+                : unifiedFamily === 'trae'
+                    ? deps.selectedProviderId === 'trae-cn' || deps.selectedProviderId === 'trae-global'
+                    : p.id === deps.selectedProviderId || (0, types_1.hudProviderIdsMatch)(p.id, deps.selectedProviderId);
         const until = cooldownUntil(p, deps.snapshot);
         const cooling = (0, types_1.isCoolingDown)(until, deps.now);
         const dotClass = !p.configured ? 'agy-hub-dot--idle' : cooling ? 'agy-hub-dot--cooldown' : 'agy-hub-dot--ok';
@@ -910,6 +970,7 @@ function renderOverviewPanel(deps) {
             : '';
     return (`<div class="agy-hub-overview" data-agy-hub-card="overview">` +
         renderAnomalies(activities) +
+        renderArchitectureBar(deps) +
         renderOverviewMetricsCard(deps) +
         renderOrchestratorCard(deps) +
         renderCapsuleDisplayCard(deps) +

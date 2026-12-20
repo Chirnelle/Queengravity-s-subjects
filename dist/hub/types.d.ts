@@ -597,6 +597,16 @@ export interface HubPublicSnapshot {
     providerAccounts?: Record<string, ProviderAccountPublic[]>;
     /** REQ-015 MVP2+ — read-only MainAgent state/candidates/guards projection. */
     mainAgent?: MainAgentPublicSnapshot;
+    /** REQ-028 — cross-session busy non-concurrent CLI channels (zero secrets). */
+    busyChannels?: Array<{
+        key: string;
+        holderTaskId: string;
+        acquiredAtMs: number;
+        elapsedMs: number;
+        providerId?: string;
+        accountKey?: string;
+        retryAfterMs?: number;
+    }>;
 }
 /** IPC channel for the lightweight live-delta channel (additive; `hub:state` stays authoritative). */
 export declare const HUB_LIVE_DELTA_CHANNEL = "hub:live-delta";

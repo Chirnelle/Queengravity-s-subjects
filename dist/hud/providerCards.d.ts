@@ -74,6 +74,11 @@ export declare function renderWorkbuddySourceSwitch(activeSourceId: WorkbuddySou
 export declare function renderWorkbuddyLoginModal(deps: WorkbuddyCardDeps, view?: WorkbuddySourceView): string;
 /** DeepSeek single-provider card (legacy controls preserved). */
 export declare function renderDeepseekCard(deps: ProviderCardDeps): string;
+/**
+ * Unified segmented pill CN/Global region switch for dual-region CLI providers
+ * (mirrors `renderWorkbuddySourceSwitch` styling and sits at the top of the scrollable body).
+ */
+export declare function renderCliRegionSwitch(family: string, activeProviderId: string, cnId?: string, globalId?: string): string;
 /** Generic single-provider card (API / CLI / relay / local). */
 export declare function renderCapabilityCard(deps: WorkbuddyCardDeps, taskDrawerHtml?: string): string;
 /** Provider list rows (Overview) with cooldown-aware status. */

@@ -522,8 +522,12 @@ function defaultEnvSoloActive(env) {
 function buildMainAgentView(input) {
     const now = input.now ?? Date.now();
     const fallback = deriveDefaultMainAgentState(input.state);
-    const mainState = normalizeMainAgentState(input.state.mainAgent, fallback) ?? fallback;
-    const architectureMode = input.state.architecture?.mode ?? 'demiurge';
+    const normalizedMainState = normalizeMainAgentState(input.state.mainAgent, fallback) ?? fallback;
+    const architecturePolicy = (0, contractV1_1.resolveArchitecturePolicy)(input.state.architecture);
+    const mainState = architecturePolicy.dispatchOnly && normalizedMainState.operatingMode !== 'packet_only'
+        ? { ...normalizedMainState, operatingMode: 'packet_only' }
+        : normalizedMainState;
+    const architectureMode = architecturePolicy.mode;
     const selectedModels = collectMainAgentSelectedModels(input.state);
     const candidates = listMainAgentCandidates({
         providers: input.providers,
@@ -978,6 +982,7 @@ function assertMainAgentPacketDispatchAllowed(packet, ctx = {}) {
         lockedTarget: ctx.lockedTarget,
         mainModel: ctx.mainModel,
         architectureMode: ctx.architectureMode,
+        architectureState: ctx.architectureState,
         soloMode: ctx.soloMode,
     });
 }
@@ -986,8 +991,6 @@ function buildMainAgentCompactReturn(input) {
     const maxTokens = normalizeMainAgentMaxTokens(input.maxTokens, exports.DEFAULT_MAIN_AGENT_MAX_RETURN_TOKENS);
     const report = input.report;
     const rawSummary = typeof report?.summary === 'string' && report.summary.trim() ? report.summary : typeof input.rawText === 'string' ? input.rawText : '';
-    const summary = boundedSummary(rawSummary, maxTokens);
-    const tokenEstimate = (0, contextCompactor_2.estimateTokens)(summary);
     const artifacts = Array.isArray(report?.artifacts)
         ? report.artifacts
             .filter((ref) => isRecord(ref))
@@ -1010,6 +1013,11 @@ function buildMainAgentCompactReturn(input) {
         : undefined;
     const accepted = input.acceptance?.accepted === true;
     const reasons = (input.acceptance?.reasons ?? []).map((r) => redactAgentText(r).slice(0, 240));
+    const blind = input.blind === true;
+    const manifestSummary = `[manifests-only] packet=${String(report?.packetId ?? '')} task=${String(report?.taskId ?? '')} ` +
+        `status=${report?.status ?? 'failed'} accepted=${accepted} changedPaths=${changedPaths.length} artifacts=${artifacts.length}`;
+    const summary = boundedSummary(blind ? manifestSummary : rawSummary, maxTokens);
+    const tokenEstimate = (0, contextCompactor_2.estimateTokens)(summary);
     let nextAction = 'done';
     if (failure?.terminal)
         nextAction = 'escalate';
@@ -1030,7 +1038,7 @@ function buildMainAgentCompactReturn(input) {
         summary,
         tokenEstimate,
         maxTokens,
-        truncated: rawSummary.length > summary.length,
+        truncated: blind ? false : rawSummary.length > summary.length,
         changedPaths,
         diffHash: String(report?.diffHash ?? ''),
         artifacts,
@@ -2086,6 +2094,11 @@ class HubStateStore {
                 current.customRule = (0, types_1.createDefaultCustomArchitectureRule)();
             }
             state.architecture = current;
+            if (nextMode === 'boss') {
+                const fallbackMain = deriveDefaultMainAgentState(state);
+                const currentMain = normalizeMainAgentState(state.mainAgent, fallbackMain) ?? fallbackMain;
+                state.mainAgent = { ...currentMain, operatingMode: 'packet_only' };
+            }
             state.peerReview = (0, types_1.normalizePeerReviewPolicy)(state.peerReview);
         });
     }
@@ -2110,7 +2123,10 @@ class HubStateStore {
     /** REQ-015 MVP2+ — normalized MainAgent state (derived lazily when not yet persisted). */
     getMainAgentState() {
         const fallback = deriveDefaultMainAgentState(this.state);
-        return normalizeMainAgentState(this.state.mainAgent, fallback) ?? fallback;
+        const current = normalizeMainAgentState(this.state.mainAgent, fallback) ?? fallback;
+        return (0, contractV1_1.resolveArchitecturePolicy)(this.state.architecture).dispatchOnly && current.operatingMode !== 'packet_only'
+            ? { ...current, operatingMode: 'packet_only' }
+            : current;
     }
     /** REQ-015 MVP2+ — public MainAgent view + takeover candidates + guard telemetry. */
     getMainAgentView() {
@@ -2121,6 +2137,9 @@ class HubStateStore {
         const mode = normalizeMainAgentOperatingMode(modeInput);
         if (!mode)
             throwStateError('invalid_main_agent_mode', 'MainAgent operating mode must be "direct" or "packet_only".', 'Use one of: direct, packet_only.');
+        if ((0, contractV1_1.resolveArchitecturePolicy)(this.state.architecture).dispatchOnly && mode === 'direct') {
+            throw new contractV1_1.ContractViolationError('BOSS_IMPLEMENTATION_FORBIDDEN', 'BOSS architecture is dispatch-and-verify only; direct implementation is forbidden.', 409, { mode: 'boss' });
+        }
         const state = this.commit((draft) => {
             const base = this.getMainAgentState();
             const maxReturnTokens = opts.maxReturnTokens !== undefined

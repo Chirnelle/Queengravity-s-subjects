@@ -9,6 +9,13 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { packContextFiles, runApiAgentTask, ApiAgentError } from './drivers/apiAgent';
 import {
+  isQoderTraeProviderId,
+  qoderTraeFamilyOf,
+  QoderTraeCliError,
+  resolveQoderTraeCliBinary,
+  runQoderTraeCliTask,
+} from './drivers/qoderTraeCli';
+import {
   runCliSubagentTask,
   CliSubagentError,
   normalizeWorkbuddyPermissionMode,
@@ -19,6 +26,7 @@ import {
 import { resolveProviderApiKey, type ResolveDeps } from './config';
 import { estimateRequestTokens, type Candidate } from './fallbackRouter';
 import { resolveRoutingPlan } from './routingPlan';
+import { architecturePromptSuffix, resolveArchitecturePolicy } from './contractV1';
 import {
   findWorkbuddyRoutingModel,
   isWorkbuddyFreeQuotaExhausted,
@@ -70,8 +78,11 @@ import {
   WorkspaceLock,
   WorkbuddyProfileLock,
   workbuddyProfileLockKey,
+  cliAccountLockKey,
+  type BusyChannelInfo,
   type WorkbuddyProfileLease,
 } from './workspaceLock';
+import type { ProviderAccountStore } from './providers/accounts';
 import {
   createDefaultCompactionConfig,
   normalizeCompactionConfig,
@@ -97,10 +108,12 @@ export interface TaskManagerOptions {
   hubDir?: string;
   lock?: WorkspaceLock;
   profileLock?: WorkbuddyProfileLock;
+  providerAccounts?: ProviderAccountStore;
   resolveDeps?: ResolveDeps;
   cliReady?: boolean;
   cliBinary?: ResolvedCliBinary;
   runCliTask?: typeof runCliSubagentTask;
+  runQoderTraeTask?: typeof runQoderTraeCliTask;
   fetch?: typeof fetch;
   now?: () => number;
   telemetry?: SubagentTelemetry;
@@ -125,6 +138,10 @@ export interface OffloadRequest {
   cwd?: string;
   messages?: ContextMessage[];
   compaction?: Partial<ContextCompactionConfig>;
+  /** Contract v1 / REQ-022 — effective max turns for CLI subagent execution. */
+  maxTurns?: number;
+  /** Internal: prompt already includes the Custom architecture prompt suffix. */
+  architecturePromptApplied?: boolean;
 }
 
 export interface DelegateRequest {
@@ -141,6 +158,10 @@ export interface DelegateRequest {
   cwd?: string;
   messages?: ContextMessage[];
   compaction?: Partial<ContextCompactionConfig>;
+  /** Contract v1 / REQ-022 — effective max turns for CLI subagent execution. */
+  maxTurns?: number;
+  /** Internal: prompt already includes the Custom architecture prompt suffix. */
+  architecturePromptApplied?: boolean;
 }
 
 export interface TaskResult {
@@ -379,10 +400,12 @@ export class TaskManager {
   private readonly hubDir?: string;
   private readonly lock: WorkspaceLock;
   private readonly profileLock: WorkbuddyProfileLock;
+  private readonly providerAccounts?: ProviderAccountStore;
   private readonly resolveDeps: ResolveDeps;
   private cliReady: boolean;
   private cliBinary?: ResolvedCliBinary;
   private readonly runCliTask: typeof runCliSubagentTask;
+  private readonly runQoderTraeTask: typeof runQoderTraeCliTask;
   private readonly fetchImpl?: typeof fetch;
   private readonly now: () => number;
   private readonly telemetry?: SubagentTelemetry;
@@ -400,10 +423,12 @@ export class TaskManager {
     this.hubDir = options.hubDir;
     this.lock = options.lock ?? new WorkspaceLock();
     this.profileLock = options.profileLock ?? new WorkbuddyProfileLock();
+    this.providerAccounts = options.providerAccounts;
     this.resolveDeps = options.resolveDeps ?? {};
     this.cliReady = options.cliReady === true;
     this.cliBinary = options.cliBinary;
     this.runCliTask = options.runCliTask ?? runCliSubagentTask;
+    this.runQoderTraeTask = options.runQoderTraeTask ?? runQoderTraeCliTask;
     this.fetchImpl = options.fetch;
     this.now = options.now ?? Date.now;
     this.telemetry = options.telemetry;
@@ -419,6 +444,68 @@ export class TaskManager {
   /** Contract UI v3.6 §2 — update the resolved CLI binary after a fresh re-probe. */
   setCliBinary(binary: ResolvedCliBinary | undefined): void {
     this.cliBinary = binary;
+  }
+
+  /** REQ-028: Read-only snapshot of busy non-concurrent CLI channels (zero secrets). */
+  getBusyChannels(nowMs?: number): BusyChannelInfo[] {
+    return this.profileLock.listBusy(nowMs ?? this.now());
+  }
+
+  /**
+   * REQ-028: Pick the first idle isolated CLI account slot for a Qoder/Trae provider.
+   * Distinct accounts with isolated `--config-dir` / `TRAE_HOME` can safely run in parallel;
+   * two sessions targeting the same account profile are serialized/avoided.
+   */
+  private acquireIdleCliAccountSlot(
+    providerId: string,
+    taskId: string,
+  ):
+    | { ok: true; lease: WorkbuddyProfileLease; accountKey?: string; configDir?: string; traeHome?: string }
+    | { ok: false; holderTaskId: string; retryAfterMs: number } {
+    type Slot = { lockKey: string; accountKey?: string; configDir?: string; traeHome?: string };
+    const slots: Slot[] = [];
+    if (this.providerAccounts) {
+      const pid = providerId as Parameters<ProviderAccountStore['getActiveAccount']>[0];
+      const active = this.providerAccounts.getActiveAccount(pid);
+      const all = this.providerAccounts.listAccounts().filter((a) => a.providerId === pid);
+      const ordered = active ? [active, ...all.filter((a) => a.accountKey !== active.accountKey)] : all;
+      for (const acc of ordered) {
+        const env = this.providerAccounts.resolveAccountCliEnv(pid, acc.accountKey);
+        if (env.hasProfileAuth) {
+          slots.push({
+            lockKey: cliAccountLockKey({ providerId, accountKey: acc.accountKey }),
+            accountKey: acc.accountKey,
+            ...(env.configDir ? { configDir: env.configDir } : {}),
+            ...(env.traeHome ? { traeHome: env.traeHome } : {}),
+          });
+        }
+      }
+    }
+    if (slots.length === 0) {
+      slots.push({ lockKey: cliAccountLockKey({ providerId }) });
+    }
+    let lastHolder = 'unknown';
+    let lastRetryAfter = 30_000;
+    for (const slot of slots) {
+      const res = this.profileLock.tryAcquire(slot.lockKey, taskId, {
+        retryAfterMs: 30_000,
+        providerId,
+        ...(slot.accountKey ? { accountKey: slot.accountKey } : {}),
+      });
+      if (res.ok) {
+        return {
+          ok: true,
+          lease: res as WorkbuddyProfileLease,
+          ...(slot.accountKey ? { accountKey: slot.accountKey } : {}),
+          ...(slot.configDir ? { configDir: slot.configDir } : {}),
+          ...(slot.traeHome ? { traeHome: slot.traeHome } : {}),
+        };
+      }
+      const busyRes = res as { holderTaskId: string; retryAfterMs?: number };
+      lastHolder = busyRes.holderTaskId;
+      lastRetryAfter = busyRes.retryAfterMs ?? 30_000;
+    }
+    return { ok: false, holderTaskId: lastHolder, retryAfterMs: lastRetryAfter };
   }
 
   private getEffectiveCompaction(override?: Partial<ContextCompactionConfig>): ContextCompactionConfig {
@@ -615,9 +702,27 @@ export class TaskManager {
 
   private async run(
     tool: HubToolName,
-    request: { prompt: string; context?: string; files?: string[]; tier?: string; engine?: string; thinking_level?: ThinkingLevel; permission_mode?: string; cwd?: string; workbuddy_model?: string; session_id?: string; messages?: ContextMessage[]; compaction?: Partial<ContextCompactionConfig>; signal?: AbortSignal },
+    request: { prompt: string; context?: string; files?: string[]; tier?: string; engine?: string; thinking_level?: ThinkingLevel; permission_mode?: string; cwd?: string; workbuddy_model?: string; session_id?: string; messages?: ContextMessage[]; compaction?: Partial<ContextCompactionConfig>; maxTurns?: number; architecturePromptApplied?: boolean; signal?: AbortSignal },
   ): Promise<TaskResult> {
     const initialState = this.store.getState();
+    const architecturePolicy = resolveArchitecturePolicy(initialState.architecture);
+    const architectureSnippetSuffix = architecturePolicy.customPromptSnippet
+      ? architecturePromptSuffix(architecturePolicy.customPromptSnippet)
+      : '';
+    const effectivePrompt =
+      !request.architecturePromptApplied &&
+      architectureSnippetSuffix &&
+      !request.prompt.includes(architectureSnippetSuffix)
+        ? `${request.prompt}${architectureSnippetSuffix}`
+        : request.prompt;
+    const requestedMaxTurns =
+      typeof request.maxTurns === 'number' && Number.isFinite(request.maxTurns) && request.maxTurns >= 1
+        ? Math.floor(request.maxTurns)
+        : undefined;
+    const maxTurnCandidates = [requestedMaxTurns, architecturePolicy.maxSubagentTurns].filter(
+      (value): value is number => typeof value === 'number' && Number.isFinite(value) && value >= 1,
+    );
+    const effectiveMaxTurns = maxTurnCandidates.length > 0 ? Math.min(...maxTurnCandidates) : undefined;
     const initialConfigs = this.store.getConfigs();
     const initialNow = this.now();
     const triedCandidates: string[] = [];
@@ -715,7 +820,7 @@ export class TaskManager {
     const initialRoutingModels = this.getWorkbuddyRoutingModels(initialNow);
     const packed = request.files?.length ? packContextFiles(request.files, { cwd: request.cwd }) : '';
     const context = [request.context, packed].filter(Boolean).join('\n\n') || undefined;
-    const estimatedTokens = estimateRequestTokens(request.prompt, context);
+    const estimatedTokens = estimateRequestTokens(effectivePrompt, context);
     let visibleProviderIds: Set<string>;
     try {
       visibleProviderIds = new Set(
@@ -762,6 +867,34 @@ export class TaskManager {
             details: {
               ...baseDetails,
               hint: decision.hint ?? 'Switch the Subagent Hub architecture away from Solo to dispatch subagents.',
+            },
+          },
+        );
+      }
+      if (decision.rejectedCode === 'ARCHITECTURE_MODE_BLOCKED') {
+        throw new TaskManagerError(
+          'ARCHITECTURE_MODE_BLOCKED',
+          decision.reason || 'Architecture mode blocks subagent dispatch.',
+          {
+            status: 409,
+            details: {
+              ...baseDetails,
+              hint:
+                decision.hint ??
+                'Enable subagent dispatch in the Custom architecture rule, or switch architecture mode.',
+            },
+          },
+        );
+      }
+      if (decision.rejectedCode === 'ARCHITECTURE_TIER_NOT_ALLOWED') {
+        throw new TaskManagerError(
+          'ARCHITECTURE_TIER_NOT_ALLOWED',
+          decision.reason || 'Requested tier is not allowed by the Custom architecture rule.',
+          {
+            status: 422,
+            details: {
+              ...baseDetails,
+              hint: decision.hint ?? 'Use one of the tiers allowed by the Custom architecture rule.',
             },
           },
         );
@@ -830,7 +963,7 @@ export class TaskManager {
         modelId,
         ...(request.thinking_level ? { thinkingLevel: request.thinking_level } : {}),
         ...(request.session_id ? { sessionId: request.session_id } : {}),
-        prompt: request.prompt,
+        prompt: effectivePrompt,
         ...(request.cwd ? { cwd: request.cwd } : {}),
         savedAt: this.now(),
       };
@@ -897,14 +1030,17 @@ export class TaskManager {
           freshConfigs.providers.providers.find((p) => p.id === candidate.provider.id) ??
           this.findDecisionProvider(freshConfigs.providers.providers, candidate.provider.id) ??
           candidate.provider;
-        const resolvedSourceId =
-          this.resolveSourceIdForProvider(freshProvider, freshProvider.id) ??
-          (candidate.workbuddySource ? normalizeWorkbuddySourceId(candidate.workbuddySource) : undefined) ??
-          this.resolveSourceIdForProvider(candidate.provider, candidate.provider.id);
+        const isQoderTraeCli = isQoderTraeProviderId(freshProvider.id);
+        const resolvedSourceId = isQoderTraeCli
+          ? undefined
+          : this.resolveSourceIdForProvider(freshProvider, freshProvider.id) ??
+            (candidate.workbuddySource ? normalizeWorkbuddySourceId(candidate.workbuddySource) : undefined) ??
+            this.resolveSourceIdForProvider(candidate.provider, candidate.provider.id);
         const candidateIsCli =
-          Boolean(resolvedSourceId) ||
-          freshProvider.driver === 'cli_subagent' ||
-          normalizeWorkbuddySourceId(freshProvider.id) !== null;
+          !isQoderTraeCli &&
+          (Boolean(resolvedSourceId) ||
+            freshProvider.driver === 'cli_subagent' ||
+            normalizeWorkbuddySourceId(freshProvider.id) !== null);
         const effectiveSourceId: WorkbuddySourceId | undefined = candidateIsCli
           ? (resolvedSourceId ?? WORKBUDDY_SOURCE_CN)
           : undefined;
@@ -1051,14 +1187,6 @@ export class TaskManager {
             });
           }
 
-          chosenProviderId = sourceId;
-          chosenModelId = cliModel;
-          beginTelemetry(sourceId, cliModel);
-          triedCandidates.push(nodeKey);
-          this.log(task.taskId, `attempt: ${sourceId}:${cliModel} (cli)`);
-          const compactionConfig = this.getEffectiveCompaction(request.compaction);
-
-          let attemptSessionId: string | undefined = request.session_id;
           const effectiveProfileDir =
             profileDir ??
             path.join(
@@ -1071,41 +1199,67 @@ export class TaskManager {
             edition,
             profileDir: effectiveProfileDir,
           });
-          let profileLease: WorkbuddyProfileLease | undefined;
-          try {
-            const lease = this.profileLock.tryAcquire(profileLockKey, task.taskId, {
-              retryAfterMs: 30_000,
-            });
-            if (!lease.ok) {
-              const busy = lease as unknown as { holderTaskId: string; retryAfterMs?: number };
-              this.log(
-                task.taskId,
-                `blocked: WORKBUDDY_PROFILE_BUSY (${sourceId}, holder=${busy.holderTaskId})`,
-              );
-              throw new TaskManagerError(
-                'WORKBUDDY_PROFILE_BUSY',
-                `WorkBuddy profile is busy (held by task ${busy.holderTaskId}); wait, switch edition/account, or run directly.`,
-                {
-                  status: 409,
-                  details: buildErrorDetails({
-                    holderTaskId: busy.holderTaskId,
-                    retryAfterMs: busy.retryAfterMs ?? 30_000,
-                    hint: 'Wait for the active WorkBuddy task to finish, or switch WorkBuddy edition/account.',
-                    edition,
-                    sourceId,
-                  }),
-                },
-              );
+          const preLease = this.profileLock.tryAcquire(profileLockKey, task.taskId, {
+            retryAfterMs: 30_000,
+            providerId: sourceId,
+          });
+          if (!preLease.ok) {
+            const busy = preLease as unknown as { holderTaskId: string; retryAfterMs?: number };
+            const busyError = new TaskManagerError(
+              'WORKBUDDY_PROFILE_BUSY',
+              `WorkBuddy profile is busy (held by task ${busy.holderTaskId}); wait, switch edition/account, or run directly.`,
+              {
+                status: 409,
+                details: buildErrorDetails({
+                  holderTaskId: busy.holderTaskId,
+                  retryAfterMs: busy.retryAfterMs ?? 30_000,
+                  hint: 'Wait for the active WorkBuddy task to finish, or switch WorkBuddy edition/account.',
+                  edition,
+                  sourceId,
+                  busyChannels: this.profileLock.listBusy(this.now()),
+                }),
+              },
+            );
+            if (!explicitSingleTarget) {
+              const reason = `skipped: ${sourceId}:${cliModel} (profile_busy_avoided, holder=${busy.holderTaskId})`;
+              this.log(task.taskId, reason);
+              skippedReasons.push(reason);
+              lastError = busyError;
+              continue;
             }
-            profileLease = lease as WorkbuddyProfileLease;
+            this.log(
+              task.taskId,
+              `blocked: WORKBUDDY_PROFILE_BUSY (${sourceId}, holder=${busy.holderTaskId})`,
+            );
+            throw busyError;
+          }
+
+          chosenProviderId = sourceId;
+          chosenModelId = cliModel;
+          beginTelemetry(sourceId, cliModel);
+          triedCandidates.push(nodeKey);
+          this.log(task.taskId, `attempt: ${sourceId}:${cliModel} (cli)`);
+          const compactionConfig = this.getEffectiveCompaction(request.compaction);
+
+          let attemptSessionId: string | undefined = request.session_id;
+          let profileLease: WorkbuddyProfileLease | undefined = preLease as WorkbuddyProfileLease;
+          try {
             let progressPrev = { input: 0, output: 0, cached: 0 };
+            const wbMaxTurns =
+              typeof wb.maxTurns === 'number' && Number.isFinite(wb.maxTurns) && wb.maxTurns > 0
+                ? Math.floor(wb.maxTurns)
+                : undefined;
+            const cliTurnCandidates = [effectiveMaxTurns, wbMaxTurns].filter(
+              (value): value is number => typeof value === 'number' && value >= 1,
+            );
+            const cliMaxTurns = cliTurnCandidates.length > 0 ? Math.min(...cliTurnCandidates) : undefined;
             const cliResult = await this.runCliTask({
-              prompt: request.prompt,
+              prompt: effectivePrompt,
               ...(context ? { context } : {}),
               ...(request.cwd ? { cwd: request.cwd } : {}),
               ...(cliModel ? { model: cliModel } : {}),
               permissionMode,
-              ...(wb.maxTurns > 0 ? { maxTurns: wb.maxTurns } : {}),
+              ...(cliMaxTurns !== undefined ? { maxTurns: cliMaxTurns } : {}),
               ...(request.session_id ? { resumeSessionId: request.session_id } : {}),
               ...(wb.creditFuseLimit > 0 ? { creditFuseLimit: wb.creditFuseLimit } : {}),
               ...(timeoutMs ? { timeoutMs } : {}),
@@ -1542,6 +1696,143 @@ export class TaskManager {
           }
         }
 
+        if (isQoderTraeCli) {
+          const family = qoderTraeFamilyOf(freshProvider.id);
+          if (!explicitSingleTarget && family && !resolveQoderTraeCliBinary(family).available) {
+            const reason = `skipped: ${nodeKey} (cli_not_configured)`;
+            this.log(task.taskId, reason);
+            skippedReasons.push(reason);
+            continue;
+          }
+          const slotAcquire = this.acquireIdleCliAccountSlot(freshProvider.id, task.taskId);
+          if (!slotAcquire.ok) {
+            const busySlot = slotAcquire as { holderTaskId: string; retryAfterMs: number };
+            const busyErr = new TaskManagerError(
+              'CLI_PROFILE_BUSY',
+              `${freshProvider.id} CLI account profile is busy (held by task ${busySlot.holderTaskId}); wait, add an isolated account, or route to another idle provider.`,
+              {
+                status: 409,
+                details: buildErrorDetails({
+                  holderTaskId: busySlot.holderTaskId,
+                  retryAfterMs: busySlot.retryAfterMs,
+                  providerId: freshProvider.id,
+                  busyChannels: this.profileLock.listBusy(this.now()),
+                }),
+              },
+            );
+            if (!explicitSingleTarget) {
+              const reason = `skipped: ${nodeKey} (profile_busy_avoided, holder=${busySlot.holderTaskId})`;
+              this.log(task.taskId, reason);
+              skippedReasons.push(reason);
+              lastError = busyErr;
+              continue;
+            }
+            this.log(
+              task.taskId,
+              `blocked: CLI_PROFILE_BUSY (${freshProvider.id}, holder=${busySlot.holderTaskId})`,
+            );
+            throw busyErr;
+          }
+          const acquiredSlot = slotAcquire as {
+            ok: true;
+            lease: WorkbuddyProfileLease;
+            accountKey?: string;
+            configDir?: string;
+            traeHome?: string;
+          };
+          const qtProfileLease = acquiredSlot.lease;
+          triedCandidates.push(nodeKey);
+          this.log(
+            task.taskId,
+            `attempt: ${nodeKey} (${family} cli${acquiredSlot.accountKey ? `, account=${acquiredSlot.accountKey}` : ''})`,
+          );
+          chosenProviderId = freshProvider.id;
+          chosenModelId = candidate.model.id;
+          beginTelemetry(freshProvider.id, candidate.model.id);
+          const qtPermissionMode = (
+            request.permission_mode === 'bypassPermissions' ||
+            request.permission_mode === 'default' ||
+            request.permission_mode === 'plan' ||
+            request.permission_mode === 'dontAsk' ||
+            request.permission_mode === 'auto'
+              ? request.permission_mode
+              : 'acceptEdits'
+          );
+          try {
+            const qtResult = await this.runQoderTraeTask({
+              providerId: freshProvider.id,
+              prompt: effectivePrompt,
+              ...(candidate.model.id ? { model: candidate.model.id } : {}),
+              ...(request.cwd ? { cwd: request.cwd } : {}),
+              ...(request.session_id ? { sessionId: request.session_id } : {}),
+              ...(acquiredSlot.configDir ? { configDir: acquiredSlot.configDir } : {}),
+              ...(acquiredSlot.traeHome ? { traeHome: acquiredSlot.traeHome } : {}),
+              mode: tool === 'offload_fast_task' ? 'offload' : 'delegate',
+              permissionMode: qtPermissionMode,
+              ...(timeoutMs ? { timeoutMs } : {}),
+              signal: controller.signal,
+            });
+            const resolvedModel = qtResult.model || candidate.model.id;
+            const usage = {
+              input: qtResult.tokens?.input ?? 0,
+              output: qtResult.tokens?.output ?? 0,
+            };
+            lastUsage = usage;
+            const spent = '0';
+            const sessionId = qtResult.sessionId || request.session_id || randomUUID();
+            this.telemetry?.updateActivity(activityId, {
+              inputTokens: usage.input,
+              outputTokens: usage.output,
+            });
+            const final: TaskResult = {
+              taskId: task.taskId,
+              text: qtResult.text,
+              metaLine: '',
+              provider: freshProvider.id,
+              model: resolvedModel,
+              spent,
+              tokens: usage,
+              sessionId,
+              compactionCount: 0,
+              savedTokensEst: 0,
+            };
+            final.metaLine = metaFooter(final);
+            this.patchTask(task.taskId, {
+              status: 'completed',
+              provider: freshProvider.id,
+              model: resolvedModel,
+              spent,
+              tokens: usage,
+              sessionId,
+              endedAt: iso(this.now()),
+            });
+            this.log(task.taskId, `completed: ${nodeKey} (${family} cli)`);
+            return final;
+          } catch (error) {
+            const qtErr = error instanceof QoderTraeCliError ? error : null;
+            const kind =
+              qtErr?.code === 'RATE_LIMITED'
+                ? 'rate_limit'
+                : qtErr?.code === 'QUOTA_EXHAUSTED'
+                  ? 'quota_exhausted'
+                  : qtErr?.code === 'AUTH_REQUIRED'
+                    ? 'auth_error'
+                    : qtErr?.code === 'CLI_TIMEOUT'
+                      ? 'timeout'
+                      : 'provider_error';
+            if (explicitSingleTarget || !shouldFallback(kind, fallbackOn)) throw error;
+            lastError = error;
+            const until = iso(this.now() + defaultCooldownSec(kind) * 1000);
+            this.store.setCooldown(nodeKey, { until, reason: kind });
+            this.log(task.taskId, `cooldown: ${nodeKey} (${kind})`);
+            this.telemetry?.updateActivity(activityId, { retryIncrement: 1 });
+            if (candidates[index + 1] && !controller.signal.aborted) continue;
+            throw error;
+          } finally {
+            qtProfileLease.release();
+          }
+        }
+
         // ---- API provider candidate branch ----
         triedCandidates.push(nodeKey);
         this.log(task.taskId, `attempt: ${nodeKey}`);
@@ -1565,17 +1856,28 @@ export class TaskManager {
             provider: freshProvider,
             model: candidate.model,
             apiKey,
-            prompt: request.prompt,
+            prompt: effectivePrompt,
             ...(context ? { context } : {}),
             ...(request.messages ? { messages: request.messages } : {}),
             compaction: compactionConfig,
             ...(this.summarize ? { summarize: this.summarize } : {}),
             injectReturnDirective: true,
             ...(request.thinking_level ? { thinkingLevel: request.thinking_level } : {}),
+            ...(tool === 'delegate_heavy_subagent' && request.cwd
+              ? {
+                  enableLocalTools: true,
+                  cwd: request.cwd,
+                  permissionMode: request.permission_mode ?? 'acceptEdits',
+                  ...(effectiveMaxTurns !== undefined ? { maxTurns: effectiveMaxTurns } : {}),
+                }
+              : {}),
             signal: controller.signal,
             ...(timeoutMs ? { timeoutMs } : {}),
             ...(this.fetchImpl ? { fetch: this.fetchImpl } : {}),
           });
+          if (apiResult.modifiedFiles?.length) {
+            this.log(task.taskId, `modified_files: ${apiResult.modifiedFiles.join(', ')}`);
+          }
           const usage = apiResult.usage ?? { input: 0, output: 0 };
           lastUsage = usage;
           const spent = formatSpent(freshProvider.id, candidate.model, usage.input, usage.output);

@@ -249,12 +249,15 @@ export function buildHubInstructions(_snapshot, profile = 'legacy') {
     '- offload_fast_task: short, cheap, read-mostly work (summarise, extract, translate, draft).',
     '- delegate_heavy_subagent: large multi-step reasoning or review that would fill the main context.',
     'Rules:',
+    '- Main agent owns architecture, risk judgment, review, and final acceptance; subagents are bounded execution arms only.',
+    '- Never bypass the hub via native invoke_subagent (except browser) or external worker scripts, and never target DeepSeek models as subagents.',
     '- Always pass the returned session_id to refine the same session instead of restating the task.',
-    '- Never run parallel delegations that write the same cwd.',
+    '- Never run parallel delegations that write the same cwd (enforced at runtime by the hub gateway).',
     '- Pass permission_mode (for example bypassPermissions) only when the main agent itself has user-granted permission for shell/file operations; never grant more than the main agent has; default acceptEdits allows file edits only.',
     '- Use abort_subagent with the task_id from the [subagent_meta: ...] footer to stop a running task.',
-    '- Every result ends with a [subagent_meta: ...] footer carrying task_id, session_id, provider, model and spent.',
+    '- Every result ends with a [subagent_meta: ...] footer carrying task_id, session_id, provider, model and spent; do not print manual token/cost tables.',
     '- Routing arguments (engine, tier, workbuddy_model) are always accepted; the hub ignores them when user routing is locked or WorkBuddy auto model switching is off, and reports the live scope in a trailing [Hub Routing: ...] line.',
+    '- Solo mode / nested delegation (AGY_SOLO=1 or AGY_DELEGATION_DEPTH>=1) blocks dispatch at runtime.',
   ].join('\n');
   if (resolved === 'legacy') return legacy;
   const orchestrator = [

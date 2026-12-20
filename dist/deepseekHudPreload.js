@@ -5430,6 +5430,7 @@ function createFloatingHub(deps) {
                     renderPopover();
                     return;
                 }
+                case 'provider-checkin':
                 case 'provider-checkin-claim': {
                     const providerId = id || value;
                     if (!providerId)
@@ -5440,6 +5441,34 @@ function createFloatingHub(deps) {
                     }
                     catch {
                         /* IPC errors are reflected through hub state */
+                    }
+                    renderPopover();
+                    return;
+                }
+                case 'provider-import-local': {
+                    const providerId = id || value;
+                    if (!providerId)
+                        return;
+                    try {
+                        await ipc.invoke((0, types_1.hubIpcChannel)('provider-checkin-action'), 'import-local', { providerId });
+                        void pullHubState();
+                    }
+                    catch {
+                        /* best-effort */
+                    }
+                    renderPopover();
+                    return;
+                }
+                case 'provider-cli-probe': {
+                    const providerId = id || value;
+                    if (!providerId)
+                        return;
+                    try {
+                        await ipc.invoke((0, types_1.hubIpcChannel)('provider-checkin-action'), 'cli-probe', { providerId });
+                        void pullHubState();
+                    }
+                    catch {
+                        /* best-effort */
                     }
                     renderPopover();
                     return;
@@ -8602,28 +8631,47 @@ function renderPeerReviewRow(snapshot) {
             : '') +
         `</div>`);
 }
-/** REQ-005 / REQ-022 / REQ-023 \u2014 global architecture bar rendered at the top of every Subagent Hub view. */
+/** Primary 3 non-solo architecture buttons shown alongside Solo above the stats card. */
+const PRIMARY_ARCHITECTURE_MODES = [
+    'demiurge',
+    'orchestrator',
+    'boss',
+];
+/** REQ-005 / REQ-022 / REQ-023 — compact architecture bar rendered directly above the metrics/stats card. */
 function renderArchitectureBar(snapshotOrDeps) {
     const snapshot = snapshotOrDeps && typeof snapshotOrDeps === 'object' && 'snapshot' in snapshotOrDeps
         ? snapshotOrDeps.snapshot
         : snapshotOrDeps;
     const arch = activeArchitectureState(snapshot);
-    const modeButtons = exports.ARCHITECTURE_MODE_OPTIONS.map((option) => {
+    const primaryModeButtons = PRIMARY_ARCHITECTURE_MODES.map((modeId) => {
+        const option = exports.ARCHITECTURE_MODE_OPTIONS.find((item) => item.id === modeId);
         const active = option.id === arch.mode;
         return (`<button type="button" class="agy-hub-arch-mode-btn${active ? ' agy-hub-active' : ''}" ` +
             `data-agy-hub-control="architecture-mode" data-agy-hub-value="${(0, types_1.esc)(option.id)}" ` +
             `aria-pressed="${active ? 'true' : 'false'}" title="${(0, types_1.esc)(option.hint)}">${(0, types_1.esc)(option.label)}</button>`);
     }).join('');
-    return (`<section class="agy-hub-arch-bar" data-agy-arch-bar="true" data-agy-arch-mode="${(0, types_1.esc)(arch.mode)}">` +
-        `<div class="agy-hub-arch-top">` +
+    const customOption = exports.ARCHITECTURE_MODE_OPTIONS.find((item) => item.id === 'custom');
+    const customActive = arch.mode === 'custom';
+    const customModeButton = `<button type="button" class="agy-hub-arch-mode-btn agy-hub-arch-mode-btn--custom${customActive ? ' agy-hub-active' : ''}" ` +
+        `data-agy-hub-control="architecture-mode" data-agy-hub-value="custom" ` +
+        `aria-pressed="${customActive ? 'true' : 'false'}" title="${(0, types_1.esc)(customOption.hint)}">${(0, types_1.esc)(customOption.label)}</button>`;
+    return (`<section class="agy-hub-card agy-hub-arch-bar" data-agy-arch-bar="true" data-agy-arch-mode="${(0, types_1.esc)(arch.mode)}">` +
+        `<div class="agy-hub-arch-primary agy-hub-arch-modes" role="group" aria-label="Main Agent Architecture">` +
         renderSoloShortcut(snapshot) +
-        `<span class="agy-hub-arch-current" data-agy-arch-current="${(0, types_1.esc)(arch.mode)}">${(0, types_1.esc)(architectureLabel(arch.mode))}</span>` +
-        `<span class="agy-hub-head-spacer"></span>` +
+        primaryModeButtons +
         `</div>` +
-        `<div class="agy-hub-arch-modes" role="group" aria-label="Main Agent Architecture">${modeButtons}</div>` +
+        `<details class="agy-hub-arch-dropdown" data-agy-arch-dropdown="true"${customActive ? ' open' : ''}>` +
+        `<summary class="agy-hub-arch-dropdown-summary">` +
+        `<span>Architecture &amp; Rules</span>` +
+        `<span class="agy-hub-arch-current" data-agy-arch-current="${(0, types_1.esc)(arch.mode)}">${(0, types_1.esc)(architectureLabel(arch.mode))}</span>` +
+        `</summary>` +
+        `<div class="agy-hub-arch-dropdown-body">` +
+        `<div class="agy-hub-arch-dropdown-row">${customModeButton}</div>` +
         renderCustomArchitectureEditor(snapshot, arch.mode) +
         renderPeerReviewRow(snapshot) +
         renderMainAgentStatus(snapshot) +
+        `</div>` +
+        `</details>` +
         `</section>`);
 }
 /** REQ-015 MVP2+ — read-only MainAgent status strip (mode, owner, context budget, takeover candidates). */
@@ -8901,20 +8949,61 @@ function renderAddProviderForm(deps) {
 function renderProviderRows(deps) {
     const providers = deps.snapshot?.providers || [];
     const entries = (0, types_1.collapseHudWorkbuddyOverviewProviders)(providers, deps.selectedProviderId, deps.activeWorkbuddySourceId, deps.snapshot);
+    // REQ-025 — collapse qoder-cn/qoder-global into one Qoder row and trae-cn/trae-global into one Trae row (WorkBuddy pattern).
+    const collapsedEntries = [];
+    const seenFamily = new Set();
+    for (const entry of entries) {
+        const pid = entry.provider.id;
+        if (pid === 'qoder-cn' || pid === 'qoder-global') {
+            if (seenFamily.has('qoder'))
+                continue;
+            seenFamily.add('qoder');
+            const preferred = deps.selectedProviderId === 'qoder-global'
+                ? providers.find((p) => p.id === 'qoder-global') ?? entry.provider
+                : providers.find((p) => p.id === 'qoder-cn') ?? entry.provider;
+            collapsedEntries.push({ provider: preferred, unifiedFamily: 'qoder' });
+            continue;
+        }
+        if (pid === 'trae-cn' || pid === 'trae-global') {
+            if (seenFamily.has('trae'))
+                continue;
+            seenFamily.add('trae');
+            const preferred = deps.selectedProviderId === 'trae-global'
+                ? providers.find((p) => p.id === 'trae-global') ?? entry.provider
+                : providers.find((p) => p.id === 'trae-cn') ?? entry.provider;
+            collapsedEntries.push({ provider: preferred, unifiedFamily: 'trae' });
+            continue;
+        }
+        collapsedEntries.push(entry);
+    }
     const pinned = new Set(deps.snapshot?.state?.ui?.pinnedSlots || []);
     const icons = iconMap(deps);
-    const rows = entries
-        .map(({ provider: p, unifiedWorkbuddy, unifiedWorkbuddySource }) => {
+    const rows = collapsedEntries
+        .map(({ provider: p, unifiedWorkbuddy, unifiedWorkbuddySource, unifiedFamily }) => {
         const cat = categoryOf(p);
         const status = providerStatusText(p, deps.snapshot, deps.now);
         const valueId = unifiedWorkbuddy ? (unifiedWorkbuddySource ?? types_1.WORKBUDDY_SOURCE_CN) : p.id;
-        const label = unifiedWorkbuddy ? 'WorkBuddy' : p.label || p.id;
+        const label = unifiedWorkbuddy
+            ? 'WorkBuddy'
+            : unifiedFamily === 'qoder'
+                ? 'Qoder'
+                : unifiedFamily === 'trae'
+                    ? 'Trae'
+                    : p.label || p.id;
         const isPinned = (0, types_1.isHudWorkbuddyAlias)(p.id)
             ? [...pinned].some((id) => (0, types_1.isHudWorkbuddyAlias)(id))
-            : pinned.has(p.id) || [...pinned].some((id) => (0, types_1.hudProviderIdsMatch)(id, p.id));
+            : unifiedFamily === 'qoder'
+                ? pinned.has('qoder-cn') || pinned.has('qoder-global')
+                : unifiedFamily === 'trae'
+                    ? pinned.has('trae-cn') || pinned.has('trae-global')
+                    : pinned.has(p.id) || [...pinned].some((id) => (0, types_1.hudProviderIdsMatch)(id, p.id));
         const active = unifiedWorkbuddy
             ? (0, types_1.hudWorkbuddyGroupMatch)(p.id, deps.selectedProviderId)
-            : p.id === deps.selectedProviderId || (0, types_1.hudProviderIdsMatch)(p.id, deps.selectedProviderId);
+            : unifiedFamily === 'qoder'
+                ? deps.selectedProviderId === 'qoder-cn' || deps.selectedProviderId === 'qoder-global'
+                : unifiedFamily === 'trae'
+                    ? deps.selectedProviderId === 'trae-cn' || deps.selectedProviderId === 'trae-global'
+                    : p.id === deps.selectedProviderId || (0, types_1.hudProviderIdsMatch)(p.id, deps.selectedProviderId);
         const until = cooldownUntil(p, deps.snapshot);
         const cooling = (0, types_1.isCoolingDown)(until, deps.now);
         const dotClass = !p.configured ? 'agy-hub-dot--idle' : cooling ? 'agy-hub-dot--cooldown' : 'agy-hub-dot--ok';
@@ -9224,6 +9313,7 @@ function renderOverviewPanel(deps) {
             : '';
     return (`<div class="agy-hub-overview" data-agy-hub-card="overview">` +
         renderAnomalies(activities) +
+        renderArchitectureBar(deps) +
         renderOverviewMetricsCard(deps) +
         renderOrchestratorCard(deps) +
         renderCapsuleDisplayCard(deps) +
@@ -9351,6 +9441,7 @@ exports.resolveWorkbuddySourceView = resolveWorkbuddySourceView;
 exports.renderWorkbuddySourceSwitch = renderWorkbuddySourceSwitch;
 exports.renderWorkbuddyLoginModal = renderWorkbuddyLoginModal;
 exports.renderDeepseekCard = renderDeepseekCard;
+exports.renderCliRegionSwitch = renderCliRegionSwitch;
 exports.renderCapabilityCard = renderCapabilityCard;
 exports.renderProviderList = renderProviderList;
 exports.renderHubPanel = renderHubPanel;
@@ -10681,6 +10772,62 @@ function renderWorkbuddyModelPicker(deps, view, fallbackSelected) {
             : '') +
         `</div>`);
 }
+/**
+ * Unified segmented pill CN/Global region switch for dual-region CLI providers
+ * (mirrors `renderWorkbuddySourceSwitch` styling and sits at the top of the scrollable body).
+ */
+function renderCliRegionSwitch(family, activeProviderId, cnId = `${family}-cn`, globalId = `${family}-global`) {
+    const isCn = activeProviderId === cnId;
+    const title = `${family.charAt(0).toUpperCase()}${family.slice(1)} Region`;
+    return (`<div class="agy-hub-wb-switch" role="group" aria-label="${(0, types_1.esc)(title)}" data-agy-region-switch="${(0, types_1.esc)(family)}" data-agy-region-active="${isCn ? 'cn' : 'global'}">` +
+        `<span class="agy-hub-wb-switch-thumb" style="transform:translateX(${isCn ? '0' : '100%'})" aria-hidden="true"></span>` +
+        `<button type="button" class="agy-hub-wb-switch-opt${isCn ? ' agy-hub-active' : ''}" ` +
+        `data-agy-hub-control="select-provider" data-agy-hub-value="${(0, types_1.esc)(cnId)}" aria-pressed="${isCn ? 'true' : 'false'}">国内版 CN</button>` +
+        `<button type="button" class="agy-hub-wb-switch-opt${!isCn ? ' agy-hub-active' : ''}" ` +
+        `data-agy-hub-control="select-provider" data-agy-hub-value="${(0, types_1.esc)(globalId)}" aria-pressed="${!isCn ? 'true' : 'false'}">国际版 Global</button>` +
+        `</div>`);
+}
+/** Detect if a CLI provider belongs to a dual-region (CN + Global/INTL) pair. */
+function resolveDualRegionCliPair(providerId, providers) {
+    const m = /^([a-z0-9_]+)-(cn|global|intl)$/i.exec(providerId);
+    if (!m)
+        return null;
+    const family = m[1].toLowerCase();
+    const cnId = `${family}-cn`;
+    const hasIntl = providers.some((p) => p.id === `${family}-intl`);
+    const globalId = hasIntl ? `${family}-intl` : `${family}-global`;
+    const hasCn = providers.some((p) => p.id === cnId) || providerId === cnId;
+    const hasGlobal = providers.some((p) => p.id === globalId) || providerId === globalId;
+    if (hasCn && hasGlobal)
+        return { family, cnId, globalId };
+    if (family === 'qoder' || family === 'trae')
+        return { family, cnId: `${family}-cn`, globalId: `${family}-global` };
+    return null;
+}
+function renderCliAccountCard(deps, provider) {
+    const family = provider.id.replace(/-(cn|global|intl)$/i, '');
+    const accounts = deps.snapshot?.providerAccounts?.[provider.id] ?? [];
+    const activeAcc = accounts.find((a) => a.active) ?? accounts[0];
+    const accountOptions = accounts
+        .map((a) => `<option value="${(0, types_1.esc)(a.accountKey)}"${a.active ? ' selected' : ''}>${(0, types_1.esc)(a.label || a.accountId)}</option>`)
+        .join('');
+    const regionLabel = provider.id.endsWith('-cn') ? 'CN' : provider.id.endsWith('-global') || provider.id.endsWith('-intl') ? 'Global' : 'CLI';
+    return (`<div class="agy-hub-card agy-hub-qt-card" data-agy-qt-family="${(0, types_1.esc)(family)}" data-agy-qt-provider="${(0, types_1.esc)(provider.id)}">` +
+        `<div class="agy-hub-ctrl-row">` +
+        `<span class="agy-hub-ctrl-label">${(0, types_1.esc)(provider.label || provider.id)} · ${regionLabel}</span>` +
+        `<span class="agy-hub-muted">${(0, types_1.esc)(activeAcc ? activeAcc.label || activeAcc.accountId : 'local default')}</span>` +
+        `</div>` +
+        (accounts.length > 0
+            ? `<label class="agy-hub-ctrl-field"><span class="agy-hub-ctrl-label">Account</span>` +
+                `<select class="agy-hub-select" data-agy-hub-control="provider-account-select" data-agy-hub-provider="${(0, types_1.esc)(provider.id)}">${accountOptions}</select></label>`
+            : '') +
+        `<div class="agy-hub-price-actions">` +
+        `<button type="button" class="agy-hub-btn agy-hub-btn--sm" data-agy-hub-control="provider-import-local" data-agy-hub-value="${(0, types_1.esc)(provider.id)}">Import Local Login</button>` +
+        `<button type="button" class="agy-hub-btn agy-hub-btn--sm" data-agy-hub-control="provider-checkin" data-agy-hub-value="${(0, types_1.esc)(provider.id)}">Daily Check-in</button>` +
+        `<button type="button" class="agy-hub-btn agy-hub-btn--sm" data-agy-hub-control="provider-cli-probe" data-agy-hub-value="${(0, types_1.esc)(provider.id)}">Probe CLI</button>` +
+        `</div>` +
+        `</div>`);
+}
 /** Generic single-provider card (API / CLI / relay / local). */
 function renderCapabilityCard(deps, taskDrawerHtml) {
     if (deps.selectedProviderId === 'overview') {
@@ -10733,11 +10880,25 @@ function renderCapabilityCard(deps, taskDrawerHtml) {
     if (!provider) {
         return `<div class="agy-hub-card"><div class="agy-hub-empty">Provider not found</div></div>`;
     }
-    if ((0, types_1.isProviderCheckinId)(provider.id)) {
+    if ((0, types_1.isProviderCheckinId)(provider.id) || (provider.driver === 'cli_subagent' && !isWbSelection && !(0, types_1.isWorkbuddyProviderId)(provider.id))) {
+        const dual = resolveDualRegionCliPair(provider.id, deps.snapshot?.providers || []);
+        const cliDrawer = taskDrawerHtml !== undefined
+            ? taskDrawerHtml
+            : deps.taskDrawerHtml !== undefined
+                ? deps.taskDrawerHtml
+                : deps.snapshot
+                    ? (0, taskDrawer_1.renderTaskDrawer)(deps.snapshot, deps.now, provider.id)
+                    : '';
         return (renderProviderHeader(deps, provider) +
-            `<div class="agy-hub-panel-body">` +
+            `<div class="agy-hub-panel-body" data-agy-cli-template="true">` +
+            (dual ? renderCliRegionSwitch(dual.family, provider.id, dual.cnId, dual.globalId) : '') +
             renderDisabledBanner(deps, provider.id) +
-            (0, providerCheckinCards_1.renderProviderCheckinCard)(provider.id, deps.snapshot, deps.now) +
+            ((0, types_1.isProviderCheckinId)(provider.id) ? (0, providerCheckinCards_1.renderProviderCheckinCard)(provider.id, deps.snapshot, deps.now) : '') +
+            renderCliAccountCard(deps, provider) +
+            renderControlCard(deps, provider) +
+            renderProviderMetricsCard(deps, provider) +
+            cliDrawer +
+            renderConnectionCard(deps, provider) +
             `</div>`);
     }
     const isWorkbuddy = isWbSelection || (0, types_1.isWorkbuddyProviderId)(provider.id);
@@ -10846,9 +11007,9 @@ function renderCapabilityCard(deps, taskDrawerHtml) {
     const wbLoginStatusBanner = isWorkbuddy && wbLoginStatus
         ? `<div class="${wbLoginStatusClass}" role="status" aria-live="polite" data-agy-wb-login-status="${wbLoginStatusAttr}" data-agy-hub-source-id="${wbSourceId}">${(0, types_1.esc)(wbLoginStatus)}</div>`
         : '';
-    return ((isWorkbuddy && wbView ? renderWorkbuddySourceSwitch(wbView.sourceId) : '') +
-        renderProviderHeader(deps, provider) +
-        `<div class="agy-hub-panel-body">` +
+    return (renderProviderHeader(deps, provider) +
+        `<div class="agy-hub-panel-body"${isWorkbuddy ? ' data-agy-cli-template="true"' : ''}>` +
+        (isWorkbuddy && wbView ? renderWorkbuddySourceSwitch(wbView.sourceId) : '') +
         wbLoginStatusBanner +
         renderDisabledBanner(deps, provider.id) +
         (isWorkbuddy ? '' : renderControlCard(deps, provider)) +
@@ -10981,19 +11142,17 @@ function renderProviderList(deps) {
  * their own header + body via `renderDeepseekCard` / `renderCapabilityCard`.
  */
 function renderHubPanel(deps, taskDrawerHtml) {
-    const architectureBar = (0, overviewPanel_1.renderArchitectureBar)(deps);
     const selected = deps.selectedProviderId || 'overview';
     if (selected === 'overview') {
-        return (architectureBar +
-            (0, overviewPanel_1.renderOverviewHeader)(deps) +
+        return ((0, overviewPanel_1.renderOverviewHeader)(deps) +
             `<div class="agy-hub-panel-body">` +
             (0, overviewPanel_1.renderOverviewPanel)(deps) +
             `</div>`);
     }
     if (selected === 'deepseek') {
-        return architectureBar + renderDeepseekCard(deps);
+        return renderDeepseekCard(deps);
     }
-    return architectureBar + renderCapabilityCard(deps, taskDrawerHtml);
+    return renderCapabilityCard(deps, taskDrawerHtml);
 }
 //# sourceMappingURL=providerCards.js.map
   },
@@ -11525,7 +11684,7 @@ const HUD_COMPONENT_CSS = [
     '.agy-hub-kpi-sub{font-size:9.5px;color:var(--agy-muted);font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}',
     '.agy-hub-providers-card{display:flex;flex-direction:column;gap:6px;}',
     /* contract_ui_v3.3 §3.2: 2-row scrollable provider list chaining to popover scroll */
-    '.agy-hub-prov-list{display:flex;flex-direction:column;gap:2px;max-height:90px;overflow-y:auto;overscroll-behavior:auto;box-sizing:border-box;}',
+    '.agy-hub-prov-list{display:flex;flex-direction:column;gap:2px;max-height:184px;overflow-y:auto;overscroll-behavior:auto;box-sizing:border-box;}',
     '.agy-hub-prov-list::-webkit-scrollbar{width:4px;}',
     '.agy-hub-prov-list::-webkit-scrollbar-track{background:transparent;}',
     '.agy-hub-prov-list::-webkit-scrollbar-thumb{background:var(--agy-border);border-radius:999px;}',
@@ -11839,17 +11998,25 @@ const HUD_COMPONENT_CSS = [
     '.agy-hub-price-source{font-weight:600;padding:1px 6px;border-radius:999px;background:var(--agy-surface-hover);}',
     '.agy-hub-price-actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:6px;}',
     '.agy-hub-price-edit{margin-top:6px;display:flex;flex-direction:column;gap:4px;}',
-    /* --- REQ-005 / REQ-022 / REQ-023 architecture bar --- */
-    '.agy-hub-arch-bar{flex:none;display:flex;flex-direction:column;gap:6px;padding:8px 12px;border-bottom:1px solid var(--agy-hairline);background:var(--agy-surface);}',
-    '.agy-hub-arch-top{display:flex;align-items:center;gap:8px;}',
-    '.agy-hub-solo-btn{display:inline-flex;align-items:center;gap:4px;padding:4px 12px;border-radius:999px;border:1px solid var(--agy-border);background:var(--agy-surface-hover);color:var(--agy-text);font:700 11px/1.2 system-ui,sans-serif;cursor:pointer;transition:background .12s ease,border-color .12s ease,color .12s ease;}',
+    /* --- REQ-005 / REQ-022 / REQ-023 compact architecture bar above metrics --- */
+    '.agy-hub-arch-bar{flex:none;display:flex;flex-direction:column;gap:6px;padding:8px 10px;border-radius:10px;border:1px solid var(--agy-hairline);background:var(--agy-surface);}',
+    '.agy-hub-arch-primary{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:4px;align-items:center;}',
+    '.agy-hub-solo-btn{display:inline-flex;align-items:center;justify-content:center;gap:4px;min-width:0;padding:4px 6px;border-radius:7px;border:1px solid var(--agy-border);background:var(--agy-surface-hover);color:var(--agy-text);font:700 10.5px/1.2 system-ui,sans-serif;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;transition:background .12s ease,border-color .12s ease,color .12s ease;}',
     '.agy-hub-solo-btn:hover{border-color:var(--agy-accent);}',
     '.agy-hub-solo-btn--active,.agy-hub-solo-btn[aria-pressed="true"]{background:#dc2626;border-color:#dc2626;color:#fff;box-shadow:0 0 0 2px rgba(220,38,38,.22);}',
-    '.agy-hub-arch-current{font-size:11px;font-weight:600;color:var(--agy-muted);}',
-    '.agy-hub-arch-modes{display:flex;flex-wrap:wrap;gap:4px;}',
-    '.agy-hub-arch-mode-btn{flex:1 1 auto;padding:4px 7px;border-radius:7px;border:1px solid var(--agy-hairline);background:transparent;color:var(--agy-muted);font:600 10.5px/1.2 system-ui,sans-serif;cursor:pointer;white-space:nowrap;transition:background .12s ease,color .12s ease,border-color .12s ease;}',
+    '.agy-hub-arch-current{font-size:10.5px;font-weight:600;color:var(--agy-muted);}',
+    '.agy-hub-arch-modes{gap:4px;}',
+    '.agy-hub-arch-mode-btn{min-width:0;padding:4px 6px;border-radius:7px;border:1px solid var(--agy-hairline);background:transparent;color:var(--agy-muted);font:600 10.5px/1.2 system-ui,sans-serif;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;transition:background .12s ease,color .12s ease,border-color .12s ease;}',
     '.agy-hub-arch-mode-btn:hover{background:var(--agy-surface-hover);color:var(--agy-text);}',
     '.agy-hub-arch-mode-btn.agy-hub-active{background:var(--agy-active-bg);color:var(--agy-active-fg);border-color:transparent;}',
+    '.agy-hub-arch-dropdown{border-top:1px solid var(--agy-hairline);padding-top:5px;}',
+    '.agy-hub-arch-dropdown-summary{display:flex;align-items:center;justify-content:space-between;gap:8px;cursor:pointer;font:600 10.5px/1.2 system-ui,sans-serif;color:var(--agy-muted);user-select:none;list-style:none;}',
+    '.agy-hub-arch-dropdown-summary::-webkit-details-marker{display:none;}',
+    '.agy-hub-arch-dropdown-summary::after{content:"▾";font-size:10px;opacity:.75;transition:transform .14s ease;}',
+    '.agy-hub-arch-dropdown[open]>.agy-hub-arch-dropdown-summary::after{transform:rotate(180deg);}',
+    '.agy-hub-arch-dropdown-body{display:flex;flex-direction:column;gap:6px;padding-top:6px;}',
+    '.agy-hub-arch-dropdown-row{display:flex;align-items:center;gap:6px;}',
+    '.agy-hub-arch-mode-btn--custom{flex:1 1 auto;}',
     '.agy-hub-arch-custom{font-size:10.5px;color:var(--agy-muted);}',
     '.agy-hub-arch-custom>summary{cursor:pointer;font-weight:600;color:var(--agy-muted);user-select:none;}',
     '.agy-hub-arch-custom-body{display:flex;flex-direction:column;gap:5px;padding-top:6px;}',

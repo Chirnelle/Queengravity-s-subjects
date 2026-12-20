@@ -1692,6 +1692,77 @@ function renderWorkbuddyModelPicker(
   );
 }
 
+/**
+ * Unified segmented pill CN/Global region switch for dual-region CLI providers
+ * (mirrors `renderWorkbuddySourceSwitch` styling and sits at the top of the scrollable body).
+ */
+export function renderCliRegionSwitch(
+  family: string,
+  activeProviderId: string,
+  cnId = `${family}-cn`,
+  globalId = `${family}-global`,
+): string {
+  const isCn = activeProviderId === cnId;
+  const title = `${family.charAt(0).toUpperCase()}${family.slice(1)} Region`;
+  return (
+    `<div class="agy-hub-wb-switch" role="group" aria-label="${esc(title)}" data-agy-region-switch="${esc(family)}" data-agy-region-active="${isCn ? 'cn' : 'global'}">` +
+    `<span class="agy-hub-wb-switch-thumb" style="transform:translateX(${isCn ? '0' : '100%'})" aria-hidden="true"></span>` +
+    `<button type="button" class="agy-hub-wb-switch-opt${isCn ? ' agy-hub-active' : ''}" ` +
+    `data-agy-hub-control="select-provider" data-agy-hub-value="${esc(cnId)}" aria-pressed="${isCn ? 'true' : 'false'}">国内版 CN</button>` +
+    `<button type="button" class="agy-hub-wb-switch-opt${!isCn ? ' agy-hub-active' : ''}" ` +
+    `data-agy-hub-control="select-provider" data-agy-hub-value="${esc(globalId)}" aria-pressed="${!isCn ? 'true' : 'false'}">国际版 Global</button>` +
+    `</div>`
+  );
+}
+
+/** Detect if a CLI provider belongs to a dual-region (CN + Global/INTL) pair. */
+function resolveDualRegionCliPair(
+  providerId: string,
+  providers: readonly VisibleProviderSummary[],
+): { family: string; cnId: string; globalId: string } | null {
+  const m = /^([a-z0-9_]+)-(cn|global|intl)$/i.exec(providerId);
+  if (!m) return null;
+  const family = m[1].toLowerCase();
+  const cnId = `${family}-cn`;
+  const hasIntl = providers.some((p) => p.id === `${family}-intl`);
+  const globalId = hasIntl ? `${family}-intl` : `${family}-global`;
+  const hasCn = providers.some((p) => p.id === cnId) || providerId === cnId;
+  const hasGlobal = providers.some((p) => p.id === globalId) || providerId === globalId;
+  if (hasCn && hasGlobal) return { family, cnId, globalId };
+  if (family === 'qoder' || family === 'trae') return { family, cnId: `${family}-cn`, globalId: `${family}-global` };
+  return null;
+}
+
+function renderCliAccountCard(deps: ProviderCardDeps, provider: VisibleProviderSummary): string {
+  const family = provider.id.replace(/-(cn|global|intl)$/i, '');
+  const accounts = deps.snapshot?.providerAccounts?.[provider.id] ?? [];
+  const activeAcc = accounts.find((a) => a.active) ?? accounts[0];
+  const accountOptions = accounts
+    .map(
+      (a) =>
+        `<option value="${esc(a.accountKey)}"${a.active ? ' selected' : ''}>${esc(a.label || a.accountId)}</option>`,
+    )
+    .join('');
+  const regionLabel = provider.id.endsWith('-cn') ? 'CN' : provider.id.endsWith('-global') || provider.id.endsWith('-intl') ? 'Global' : 'CLI';
+  return (
+    `<div class="agy-hub-card agy-hub-qt-card" data-agy-qt-family="${esc(family)}" data-agy-qt-provider="${esc(provider.id)}">` +
+    `<div class="agy-hub-ctrl-row">` +
+    `<span class="agy-hub-ctrl-label">${esc(provider.label || provider.id)} · ${regionLabel}</span>` +
+    `<span class="agy-hub-muted">${esc(activeAcc ? activeAcc.label || activeAcc.accountId : 'local default')}</span>` +
+    `</div>` +
+    (accounts.length > 0
+      ? `<label class="agy-hub-ctrl-field"><span class="agy-hub-ctrl-label">Account</span>` +
+        `<select class="agy-hub-select" data-agy-hub-control="provider-account-select" data-agy-hub-provider="${esc(provider.id)}">${accountOptions}</select></label>`
+      : '') +
+    `<div class="agy-hub-price-actions">` +
+    `<button type="button" class="agy-hub-btn agy-hub-btn--sm" data-agy-hub-control="provider-import-local" data-agy-hub-value="${esc(provider.id)}">Import Local Login</button>` +
+    `<button type="button" class="agy-hub-btn agy-hub-btn--sm" data-agy-hub-control="provider-checkin" data-agy-hub-value="${esc(provider.id)}">Daily Check-in</button>` +
+    `<button type="button" class="agy-hub-btn agy-hub-btn--sm" data-agy-hub-control="provider-cli-probe" data-agy-hub-value="${esc(provider.id)}">Probe CLI</button>` +
+    `</div>` +
+    `</div>`
+  );
+}
+
 /** Generic single-provider card (API / CLI / relay / local). */
 export function renderCapabilityCard(deps: WorkbuddyCardDeps, taskDrawerHtml?: string): string {
   if (deps.selectedProviderId === 'overview') {
@@ -1744,12 +1815,27 @@ export function renderCapabilityCard(deps: WorkbuddyCardDeps, taskDrawerHtml?: s
   if (!provider) {
     return `<div class="agy-hub-card"><div class="agy-hub-empty">Provider not found</div></div>`;
   }
-  if (isProviderCheckinId(provider.id)) {
+  if (isProviderCheckinId(provider.id) || (provider.driver === 'cli_subagent' && !isWbSelection && !isWorkbuddyProviderId(provider.id))) {
+    const dual = resolveDualRegionCliPair(provider.id, deps.snapshot?.providers || []);
+    const cliDrawer =
+      taskDrawerHtml !== undefined
+        ? taskDrawerHtml
+        : deps.taskDrawerHtml !== undefined
+          ? deps.taskDrawerHtml
+          : deps.snapshot
+            ? renderTaskDrawer(deps.snapshot, deps.now, provider.id)
+            : '';
     return (
       renderProviderHeader(deps, provider) +
-      `<div class="agy-hub-panel-body">` +
+      `<div class="agy-hub-panel-body" data-agy-cli-template="true">` +
+      (dual ? renderCliRegionSwitch(dual.family, provider.id, dual.cnId, dual.globalId) : '') +
       renderDisabledBanner(deps, provider.id) +
-      renderProviderCheckinCard(provider.id, deps.snapshot, deps.now) +
+      (isProviderCheckinId(provider.id) ? renderProviderCheckinCard(provider.id, deps.snapshot, deps.now) : '') +
+      renderCliAccountCard(deps, provider) +
+      renderControlCard(deps, provider) +
+      renderProviderMetricsCard(deps, provider) +
+      cliDrawer +
+      renderConnectionCard(deps, provider) +
       `</div>`
     );
   }
@@ -1867,9 +1953,9 @@ export function renderCapabilityCard(deps: WorkbuddyCardDeps, taskDrawerHtml?: s
       : '';
 
   return (
-    (isWorkbuddy && wbView ? renderWorkbuddySourceSwitch(wbView.sourceId) : '') +
     renderProviderHeader(deps, provider) +
-    `<div class="agy-hub-panel-body">` +
+    `<div class="agy-hub-panel-body"${isWorkbuddy ? ' data-agy-cli-template="true"' : ''}>` +
+    (isWorkbuddy && wbView ? renderWorkbuddySourceSwitch(wbView.sourceId) : '') +
     wbLoginStatusBanner +
     renderDisabledBanner(deps, provider.id) +
     (isWorkbuddy ? '' : renderControlCard(deps, provider)) +
@@ -2011,11 +2097,9 @@ export function renderProviderList(deps: ProviderCardDeps): string {
  * their own header + body via `renderDeepseekCard` / `renderCapabilityCard`.
  */
 export function renderHubPanel(deps: WorkbuddyCardDeps, taskDrawerHtml?: string): string {
-  const architectureBar = renderArchitectureBar(deps);
   const selected = deps.selectedProviderId || 'overview';
   if (selected === 'overview') {
     return (
-      architectureBar +
       renderOverviewHeader(deps) +
       `<div class="agy-hub-panel-body">` +
       renderOverviewPanel(deps) +
@@ -2023,7 +2107,7 @@ export function renderHubPanel(deps: WorkbuddyCardDeps, taskDrawerHtml?: string)
     );
   }
   if (selected === 'deepseek') {
-    return architectureBar + renderDeepseekCard(deps);
+    return renderDeepseekCard(deps);
   }
-  return architectureBar + renderCapabilityCard(deps, taskDrawerHtml);
+  return renderCapabilityCard(deps, taskDrawerHtml);
 }

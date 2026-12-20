@@ -4288,6 +4288,7 @@ function createFloatingHub(deps) {
                     renderPopover();
                     return;
                 }
+                case 'provider-checkin':
                 case 'provider-checkin-claim': {
                     const providerId = id || value;
                     if (!providerId)
@@ -4298,6 +4299,34 @@ function createFloatingHub(deps) {
                     }
                     catch {
                         /* IPC errors are reflected through hub state */
+                    }
+                    renderPopover();
+                    return;
+                }
+                case 'provider-import-local': {
+                    const providerId = id || value;
+                    if (!providerId)
+                        return;
+                    try {
+                        await ipc.invoke((0, types_1.hubIpcChannel)('provider-checkin-action'), 'import-local', { providerId });
+                        void pullHubState();
+                    }
+                    catch {
+                        /* best-effort */
+                    }
+                    renderPopover();
+                    return;
+                }
+                case 'provider-cli-probe': {
+                    const providerId = id || value;
+                    if (!providerId)
+                        return;
+                    try {
+                        await ipc.invoke((0, types_1.hubIpcChannel)('provider-checkin-action'), 'cli-probe', { providerId });
+                        void pullHubState();
+                    }
+                    catch {
+                        /* best-effort */
                     }
                     renderPopover();
                     return;

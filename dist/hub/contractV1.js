@@ -10,6 +10,10 @@ exports.isArtifactRef = isArtifactRef;
 exports.normalizeArtifactRef = normalizeArtifactRef;
 exports.isDeepSeekTarget = isDeepSeekTarget;
 exports.isSoloModeActive = isSoloModeActive;
+exports.resolveArchitecturePolicy = resolveArchitecturePolicy;
+exports.assertArchitectureActionAllowed = assertArchitectureActionAllowed;
+exports.applyArchitecturePolicyToPacket = applyArchitecturePolicyToPacket;
+exports.architecturePromptSuffix = architecturePromptSuffix;
 exports.assertDispatchAllowed = assertDispatchAllowed;
 exports.parseTaskPacket = parseTaskPacket;
 exports.validateTaskPacket = validateTaskPacket;
@@ -206,12 +210,190 @@ function isSoloModeActive(input = {}) {
     }
     return false;
 }
+const ARCHITECTURE_MODES_FOR_POLICY = [
+    'solo', 'demiurge', 'orchestrator', 'boss', 'custom',
+];
+function isArchitecturePolicyInput(value) {
+    return Boolean(value &&
+        typeof value === 'object' &&
+        'canImplement' in value &&
+        'allowSubagents' in value);
+}
+function resolveArchitecturePolicy(architecture) {
+    const rawMode = architecture && typeof architecture === 'object'
+        ? String(architecture.mode ?? '').trim().toLowerCase()
+        : '';
+    const safeArchitecture = architecture &&
+        typeof architecture === 'object' &&
+        ARCHITECTURE_MODES_FOR_POLICY.includes(rawMode)
+        ? architecture
+        : undefined;
+    const normalized = (0, types_1.normalizeArchitectureState)(safeArchitecture);
+    const mode = normalized.mode;
+    if (mode === 'solo') {
+        return {
+            mode,
+            allowSubagents: false,
+            allowDagOrchestrator: false,
+            blindMainAgent: false,
+            dispatchOnly: false,
+            canImplement: true,
+            requiresPacket: false,
+            verificationRequired: false,
+        };
+    }
+    if (mode === 'boss') {
+        return {
+            mode,
+            allowSubagents: true,
+            allowDagOrchestrator: true,
+            blindMainAgent: true,
+            dispatchOnly: true,
+            canImplement: false,
+            requiresPacket: true,
+            verificationRequired: true,
+        };
+    }
+    if (mode === 'custom') {
+        const rule = normalized.customRule;
+        const maxSubagentTurns = rule && typeof rule.maxSubagentTurns === 'number' && Number.isFinite(rule.maxSubagentTurns)
+            ? Math.min(100, Math.max(1, Math.round(rule.maxSubagentTurns)))
+            : undefined;
+        const allowedTiers = rule?.allowedTiers?.map((tier) => tier.trim()).filter(Boolean);
+        const customPromptSnippet = typeof rule?.customPromptSnippet === 'string'
+            ? rule.customPromptSnippet.trim().slice(0, types_1.MAX_CUSTOM_PROMPT_SNIPPET_LENGTH)
+            : '';
+        return {
+            mode,
+            allowSubagents: rule?.allowSubagents !== false,
+            allowDagOrchestrator: rule?.allowDagOrchestrator !== false,
+            blindMainAgent: rule?.blindMainAgent === true,
+            dispatchOnly: false,
+            canImplement: true,
+            requiresPacket: false,
+            verificationRequired: rule?.blindMainAgent === true,
+            ...(maxSubagentTurns !== undefined ? { maxSubagentTurns } : {}),
+            ...(allowedTiers && allowedTiers.length > 0 ? { allowedTiers } : {}),
+            ...(customPromptSnippet ? { customPromptSnippet } : {}),
+        };
+    }
+    // Demiurge and Orchestrator (or legacy states without architecture) are permissive.
+    return {
+        mode: mode === 'orchestrator' ? 'orchestrator' : 'demiurge',
+        allowSubagents: true,
+        allowDagOrchestrator: true,
+        blindMainAgent: false,
+        dispatchOnly: false,
+        canImplement: true,
+        requiresPacket: false,
+        verificationRequired: false,
+    };
+}
+function coerceArchitecturePolicy(input) {
+    if (isArchitecturePolicyInput(input))
+        return input;
+    return resolveArchitecturePolicy(input);
+}
+function assertArchitectureActionAllowed(input, action) {
+    const policy = coerceArchitecturePolicy(input);
+    if (action === 'dispatch') {
+        if (policy.mode === 'solo') {
+            throw new ContractViolationError('SOLO_MODE_ACTIVE', 'Solo mode active; dispatch forbidden', 409);
+        }
+        if (!policy.allowSubagents) {
+            throw new ContractViolationError('ARCHITECTURE_MODE_BLOCKED', 'Custom architecture rule disables subagent dispatch (allowSubagents=false).', 409, { mode: policy.mode, rule: 'allowSubagents' });
+        }
+    }
+    else if (action === 'dag') {
+        if (policy.mode === 'solo') {
+            throw new ContractViolationError('SOLO_MODE_ACTIVE', 'Solo mode active; DAG orchestration forbidden', 409);
+        }
+        if (!policy.allowDagOrchestrator) {
+            throw new ContractViolationError('ARCHITECTURE_MODE_BLOCKED', 'Custom architecture rule disables DAG orchestration (allowDagOrchestrator=false).', 409, { mode: policy.mode, rule: 'allowDagOrchestrator' });
+        }
+    }
+    else if (action === 'direct-implement' || action === 'set-direct-mode') {
+        if (policy.dispatchOnly || !policy.canImplement) {
+            throw new ContractViolationError('BOSS_IMPLEMENTATION_FORBIDDEN', 'BOSS architecture is dispatch-and-verify only; direct implementation is forbidden.', 409, { mode: policy.mode });
+        }
+    }
+    return policy;
+}
+function applyArchitecturePolicyToPacket(packet, architecture) {
+    const policy = coerceArchitecturePolicy(architecture);
+    assertArchitectureActionAllowed(policy, 'dispatch');
+    let effective = { ...packet };
+    let derivedTier;
+    let derivedMaxTurns;
+    const allowedTiers = (policy.allowedTiers ?? []).map((tier) => tier.trim()).filter(Boolean);
+    if (allowedTiers.length > 0) {
+        const explicitTier = typeof effective.tier === 'string' ? effective.tier.trim() : '';
+        if (explicitTier) {
+            if (!allowedTiers.some((tier) => tier.toLowerCase() === explicitTier.toLowerCase())) {
+                throw new ContractViolationError('ARCHITECTURE_TIER_NOT_ALLOWED', `Tier "${explicitTier}" is not allowed by the Custom architecture rule.`, 422, { tier: explicitTier, allowedTiers });
+            }
+        }
+        else {
+            const first = allowedTiers[0];
+            effective = { ...effective, tier: first };
+            derivedTier = first;
+        }
+    }
+    if (policy.maxSubagentTurns !== undefined) {
+        const cap = policy.maxSubagentTurns;
+        if (typeof effective.maxTurns === 'number' && Number.isFinite(effective.maxTurns)) {
+            if (effective.maxTurns > cap) {
+                throw new ContractViolationError('ARCHITECTURE_MAX_TURNS_EXCEEDED', `maxTurns ${effective.maxTurns} exceeds the Custom architecture rule limit ${cap}.`, 422, { maxTurns: effective.maxTurns, limit: cap });
+            }
+        }
+        else {
+            effective = { ...effective, maxTurns: cap };
+            derivedMaxTurns = cap;
+        }
+    }
+    const promptSnippet = typeof policy.customPromptSnippet === 'string' && policy.customPromptSnippet
+        ? policy.customPromptSnippet
+        : undefined;
+    return {
+        packet: effective,
+        policy,
+        ...(derivedTier !== undefined ? { derivedTier } : {}),
+        ...(derivedMaxTurns !== undefined ? { derivedMaxTurns } : {}),
+        ...(promptSnippet ? { promptSnippet } : {}),
+    };
+}
+function architecturePromptSuffix(snippet) {
+    const clean = typeof snippet === 'string'
+        ? sanitizeContractText(snippet).trim().slice(0, types_1.MAX_CUSTOM_PROMPT_SNIPPET_LENGTH)
+        : '';
+    return clean ? `\n\nCustom architecture rule:\n${clean}` : '';
+}
 function assertDispatchAllowed(packet, ctx = {}) {
     const dirs = [packet.writeDomain, ...(ctx.dirs ?? [])].filter((d) => typeof d === 'string' && !!d);
+    const architecturePolicy = ctx.architecturePolicy ??
+        (ctx.architectureState ? resolveArchitecturePolicy(ctx.architectureState) : undefined);
     if (ctx.architectureMode === 'solo' ||
+        architecturePolicy?.mode === 'solo' ||
         ctx.soloMode === true ||
         isSoloModeActive({ env: ctx.env ?? process.env, dirs })) {
         throw new ContractViolationError('SOLO_MODE_ACTIVE', 'Solo mode active; dispatch forbidden', 409);
+    }
+    if (architecturePolicy) {
+        if (!architecturePolicy.allowSubagents) {
+            throw new ContractViolationError('ARCHITECTURE_MODE_BLOCKED', 'Custom architecture rule disables subagent dispatch (allowSubagents=false).', 409, { mode: architecturePolicy.mode });
+        }
+        const allowedTiers = architecturePolicy.allowedTiers ?? [];
+        const packetTier = typeof packet.tier === 'string' ? packet.tier.trim() : '';
+        if (allowedTiers.length > 0 &&
+            packetTier &&
+            !allowedTiers.some((tier) => tier.toLowerCase() === packetTier.toLowerCase())) {
+            throw new ContractViolationError('ARCHITECTURE_TIER_NOT_ALLOWED', `Tier "${packetTier}" is not allowed by the Custom architecture rule.`, 422, { tier: packetTier, allowedTiers });
+        }
+        if (architecturePolicy.maxSubagentTurns !== undefined &&
+            typeof packet.maxTurns === 'number' &&
+            packet.maxTurns > architecturePolicy.maxSubagentTurns) {
+            throw new ContractViolationError('ARCHITECTURE_MAX_TURNS_EXCEEDED', `maxTurns ${packet.maxTurns} exceeds the Custom architecture rule limit ${architecturePolicy.maxSubagentTurns}.`, 422, { maxTurns: packet.maxTurns, limit: architecturePolicy.maxSubagentTurns });
+        }
     }
     for (const target of [packet.engine, packet.tier, ctx.lockedTarget]) {
         if (typeof target === 'string' && target && isDeepSeekTarget(target)) {
@@ -328,8 +510,12 @@ function parseTaskPacket(raw, options = {}) {
 }
 function validateTaskPacket(raw, options) {
     const parsed = parseTaskPacket(raw, options);
-    if (parsed.ok === true)
+    if (parsed.ok === true) {
+        if (options?.architectureState !== undefined) {
+            return applyArchitecturePolicyToPacket(parsed.packet, options.architectureState).packet;
+        }
         return parsed.packet;
+    }
     const issues = parsed.issues;
     if (issues.some((issue) => issue.code === 'DEEPSEEK_SUBAGENT_FORBIDDEN')) {
         throw new ContractViolationError('DEEPSEEK_SUBAGENT_FORBIDDEN', issues, 422);
@@ -342,25 +528,39 @@ function buildSubagentReportDirective(_packet) {
         + '<subagent_report>{"status":"completed|failed|needs_input","summary":"...","changedPaths":["..."],"diffHash":"64-hex or empty"}</subagent_report>';
 }
 function buildDispatchEnvelope(packet, options = {}) {
-    const criteria = packet.acceptanceCriteria.map((c) => `- ${c}`).join('\n');
-    const prompt = `${packet.objective}\n\nAcceptance criteria:\n${criteria}\n\n${buildSubagentReportDirective(packet)}`;
+    const applied = options.architectureState !== undefined
+        ? applyArchitecturePolicyToPacket(packet, options.architectureState)
+        : undefined;
+    const effectivePacket = applied ? applied.packet : packet;
+    const policy = applied?.policy;
+    const suffix = policy?.customPromptSnippet ? architecturePromptSuffix(policy.customPromptSnippet) : '';
+    const criteria = effectivePacket.acceptanceCriteria.map((c) => `- ${c}`).join('\n');
+    const prompt = `${effectivePacket.objective}\n\nAcceptance criteria:\n${criteria}${suffix}\n\n${buildSubagentReportDirective(effectivePacket)}`;
     const request = {
         prompt,
-        cwd: packet.writeDomain,
-        permission_mode: packet.permissionMode,
+        cwd: effectivePacket.writeDomain,
+        permission_mode: effectivePacket.permissionMode,
     };
-    const files = Array.from(new Set(packet.inputRefs.map((r) => r.path)));
+    const files = Array.from(new Set(effectivePacket.inputRefs.map((r) => r.path)));
     if (files.length)
         request.files = files;
-    if (packet.tier !== undefined)
-        request.tier = packet.tier;
-    if (packet.engine !== undefined)
-        request.engine = packet.engine;
-    if (packet.sessionHint !== undefined)
-        request.session_id = packet.sessionHint;
+    if (effectivePacket.tier !== undefined)
+        request.tier = effectivePacket.tier;
+    if (effectivePacket.engine !== undefined)
+        request.engine = effectivePacket.engine;
+    if (effectivePacket.maxTurns !== undefined)
+        request.maxTurns = effectivePacket.maxTurns;
+    if (effectivePacket.sessionHint !== undefined)
+        request.session_id = effectivePacket.sessionHint;
+    if (suffix)
+        request.architecturePromptApplied = true;
     if (options.compaction !== undefined)
         request.compaction = options.compaction;
-    return { packet, request };
+    return {
+        packet: effectivePacket,
+        request,
+        ...(policy ? { architecturePolicy: policy } : {}),
+    };
 }
 function sanitizeContractText(text) {
     if (typeof text !== 'string')

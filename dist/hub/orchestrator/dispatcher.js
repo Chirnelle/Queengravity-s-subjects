@@ -1,6 +1,6 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.DISPATCHER_BLIND_CONTROL_CONFIG = exports.ANTIGRAVITY_241_PROBE = exports.DISPATCHER_LEAK_GUARDS = exports.DISPATCHER_SYSTEM_PROMPT = exports.DISPATCHER_THINKING_LEVEL = exports.DISPATCHER_ALLOWED_TOOLS = exports.DISPATCHER_DESCRIPTION = exports.DISPATCHER_STAGES = exports.DISPATCHER_PROMPT_BUDGET_TOKENS = exports.FileBlackboardStore = exports.OrchestratorDispatcher = void 0;
+exports.DISPATCHER_BLIND_CONTROL_CONFIG = exports.ANTIGRAVITY_CURRENT_PROBE = exports.ANTIGRAVITY_CAPABILITY_PROBE = exports.ANTIGRAVITY_242_PROBE = exports.ANTIGRAVITY_241_PROBE = exports.DISPATCHER_LEAK_GUARDS = exports.DISPATCHER_SYSTEM_PROMPT = exports.DISPATCHER_THINKING_LEVEL = exports.DISPATCHER_ALLOWED_TOOLS = exports.DISPATCHER_DESCRIPTION = exports.DISPATCHER_STAGES = exports.DISPATCHER_PROMPT_BUDGET_TOKENS = exports.FileBlackboardStore = exports.OrchestratorDispatcher = void 0;
 exports.createOrchestratorDispatcher = createOrchestratorDispatcher;
 exports.estimateDispatcherPromptTokens = estimateDispatcherPromptTokens;
 exports.buildDispatcherSystemPrompt = buildDispatcherSystemPrompt;
@@ -1321,7 +1321,7 @@ function createOrchestratorDispatcher(options) {
     return new OrchestratorDispatcher(options);
 }
 /**
- * Plan A Step 4 — Antigravity blind-control Dispatcher prompt & 2.41.x probe.
+ * Plan A Step 4 — Antigravity blind-control Dispatcher prompt & 2.41.x–2.42.x probe.
  *
  * The prompt body must stay identical (LF-normalized) to
  * `.agents/agents/dispatcher.md` after its frontmatter; tests enforce both the
@@ -1349,12 +1349,12 @@ exports.DISPATCHER_SYSTEM_PROMPT = [
     '- Final Reduce: summarize manifests, diffs, tests, and remaining risks.',
     'Use only orchestrator MCP tools; never call file or shell tools; never downgrade a tier.',
     '',
-    '2.41.x read-only probe (2.41.3): agent frontmatter keys mainAgent, subagent,',
-    'excludeDefaultComponents, and tools exist; .agents/hooks.json PreToolUse deny and',
-    'PostToolUse overwriteResult (cmd /c node) are supported; stdin result is present',
-    'in PostToolHookArgs proto but runtime population is unproven; timeoutSeconds',
-    'exists in McpServerConfig, but -1 unlimited is unproven -> fallback to concise',
-    'prompt + hooks + <=25s long-poll with progress heartbeats.',
+    'Antigravity >=2.41 capability probe (shared-ls-http-spread): agent frontmatter keys',
+    'mainAgent, subagent, excludeDefaultComponents, and tools exist; .agents/hooks.json',
+    'PreToolUse deny and PostToolUse overwriteResult (cmd /c node) are supported; stdin',
+    'result is present in PostToolHookArgs proto but runtime population is unproven;',
+    'timeoutSeconds exists in McpServerConfig, but -1 unlimited is unproven -> fallback',
+    'to concise prompt + hooks + <=25s long-poll with progress heartbeats.',
     '',
     '防漏口清单 (5 blind-control leak guards):',
     '1) /context: 检查 Rules/MCP 占比；调度会话只挂 4 个声明工具 (3 个 orchestrator MCP 工具)。',
@@ -1435,6 +1435,30 @@ exports.ANTIGRAVITY_241_PROBE = {
         'timeoutSeconds=-1 未证实时采用 <=25s 长轮询 + progress 心跳；仅改工作区级 .agents，不修改全局 ~/.gemini/config。',
     ],
 };
+exports.ANTIGRAVITY_242_PROBE = {
+    targetVersion: '2.42.0',
+    probeMode: 'read-only',
+    probedAt: '2026-12-20',
+    findings: [
+        ...exports.ANTIGRAVITY_241_PROBE.findings,
+        {
+            feature: 'app.asar dist/preload.js & dist/scriptJailLockdown.js runtime patch compatibility',
+            evidencePath: 'resources/app.asar',
+            verdict: 'supported',
+            detail: 'Static 2.42.0 diff vs 2.41.3 confirms dist/languageServer.js, dist/lsDefaults.js, dist/utils.js, and dist/authBootstrap.js are byte-identical; dist/preload.js adds computer-preview/fg-stage helpers and dist/scriptJailLockdown.js isolates dedicated script-jail workers without altering Hub contextBridge APIs, theme/WCV hooks, or language_server.exe CloudCode endpoint patching.',
+            fallback: '若后续版本调整 dist/main.js 或 dist/preload.js 注入锚点，deploy.mjs --check 会在写入前阻断并要求先更新 runtime-patch.mjs。',
+        },
+    ],
+    degradationPlan: [...exports.ANTIGRAVITY_241_PROBE.degradationPlan],
+};
+exports.ANTIGRAVITY_CAPABILITY_PROBE = {
+    targetVersion: '>=2.41',
+    probeMode: 'read-only',
+    probedAt: '2026-12-20',
+    findings: [...exports.ANTIGRAVITY_242_PROBE.findings],
+    degradationPlan: [...exports.ANTIGRAVITY_242_PROBE.degradationPlan],
+};
+exports.ANTIGRAVITY_CURRENT_PROBE = exports.ANTIGRAVITY_242_PROBE;
 exports.DISPATCHER_BLIND_CONTROL_CONFIG = {
     description: exports.DISPATCHER_DESCRIPTION,
     mainAgent: true,

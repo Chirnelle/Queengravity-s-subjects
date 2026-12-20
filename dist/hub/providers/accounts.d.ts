@@ -78,5 +78,25 @@ export declare class ProviderAccountStore {
     }): ProviderAccountRecord;
     setActive(providerId: ProviderId, accountId: string): ProviderAccountRecord;
     removeAccount(accountKey: string): void;
+    /**
+     * REQ-025 — Safe read-only snapshot import from live local Qoder/Trae client login files
+     * into an isolated managed account profile dir (copy -> atomic temp -> SHA-256 verify).
+     */
+    importLocalLoginSnapshot(providerId: ProviderId, opts?: {
+        accountId?: string;
+        label?: string;
+        env?: NodeJS.ProcessEnv;
+    }): {
+        account: ProviderAccountRecord;
+        copiedFiles: string[];
+        profileDir: string;
+    };
+    /** Resolve isolated CLI execution directory (`--config-dir` / `TRAE_HOME`) if the active account has a synced snapshot. */
+    resolveAccountCliEnv(providerId: ProviderId, accountKey?: string): {
+        configDir?: string;
+        traeHome?: string;
+        hasProfileAuth: boolean;
+        accountKey?: string;
+    };
 }
 //# sourceMappingURL=accounts.d.ts.map

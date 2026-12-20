@@ -29,6 +29,13 @@ import {
 import { normalizeFreeQuotaUnit } from './workbuddyFreeQuota';
 import { projectPublicWorkbuddyQuad } from './quota/oauthCredits';
 import { checkinWorkbuddySource } from './workbuddyCheckin';
+import { probeQoderTraeCliModels, qoderTraeFamilyOf } from './drivers/qoderTraeCli';
+import {
+  buildSafePoolSummary,
+  FREE_PROVIDER_BLUEPRINTS,
+  parseBatchProviderImport,
+  type BatchImportRow,
+} from './freeProviderCatalog';
 import type { WorkbuddyCheckinScheduler } from './workbuddyCheckinScheduler';
 import type { ProviderCheckinScheduler } from './providers/providerCheckinScheduler';
 import { parseProviderId, type ProviderRegistry } from './providers/types';
@@ -65,6 +72,7 @@ import {
   validateTaskPacket,
   ContractViolationError,
   isSoloModeActive,
+  resolveArchitecturePolicy,
   buildDispatchEnvelope,
   buildSubagentReport,
   buildSubagentReportFromTaskResult,
@@ -901,8 +909,23 @@ export function handleHubRequest(
     sendJson(res, 200, sanitizeZeroBodyPayload(enrichSnapshot(snapshot, options)));
     return true;
   }
+  if (method === 'GET' && pathname === '/_hub/architecture') {
+    const state = options.store.getState();
+    sendJson(res, 200, {
+      ok: true,
+      architecture: state.architecture,
+      policy: resolveArchitecturePolicy(state.architecture),
+      peerReview: state.peerReview,
+    });
+    return true;
+  }
   if (method === 'GET' && (pathname === '/_hub/main-agent' || pathname === '/_hub/main-agent/status')) {
-    sendJson(res, 200, { ok: true, mainAgent: options.store.getMainAgentView() });
+    const state = options.store.getState();
+    sendJson(res, 200, {
+      ok: true,
+      mainAgent: options.store.getMainAgentView(),
+      architecturePolicy: resolveArchitecturePolicy(state.architecture),
+    });
     return true;
   }
   if (method === 'GET' && pathname === '/_hub/compaction') {
@@ -984,6 +1007,23 @@ export function handleHubRequest(
     sendJson(res, 200, { ok: true, records });
     return true;
   }
+  if (method === 'GET' && pathname === '/_hub/free-pool/blueprints') {
+    sendJson(res, 200, { ok: true, blueprints: FREE_PROVIDER_BLUEPRINTS });
+    return true;
+  }
+  if (method === 'GET' && pathname === '/_hub/free-pool/status') {
+    const busyChannels = typeof options.tasks.getBusyChannels === 'function'
+      ? options.tasks.getBusyChannels()
+      : [];
+    const summary = buildSafePoolSummary(
+      options.store.getConfigs().providers.providers,
+      options.store.getState(),
+      Date.now(),
+      busyChannels,
+    );
+    sendJson(res, 200, { ok: true, pool: summary });
+    return true;
+  }
   if (method === 'GET' && pathname === '/_hub/providers/checkin/status') {
     const scheduler = options.providerCheckinScheduler;
     const records = scheduler
@@ -1020,7 +1060,11 @@ export function handleHubRequest(
   }
   if (method === 'GET' && pathname === '/_hub/orchestrator/capabilities') {
     try {
-      sendJson(res, 200, getOrchestratorService(options).getCapabilities());
+      const caps = getOrchestratorService(options).getCapabilities();
+      const busyChannels = typeof options.tasks.getBusyChannels === 'function'
+        ? options.tasks.getBusyChannels()
+        : [];
+      sendJson(res, 200, { ...caps, busyChannels });
     } catch (error) {
       sendOrchestratorRouteError(res, error);
     }
@@ -1381,6 +1425,88 @@ export function handleHubRequest(
           }
         }
 
+        if (pathname === '/_hub/free-pool/batch') {
+          const action = str(body.action);
+          const allProviders = options.store.getConfigs().providers.providers;
+          const summaryBefore = buildSafePoolSummary(allProviders, options.store.getState());
+          const group = str(body.group);
+          const targetIds: string[] = Array.isArray(body.providerIds)
+            ? body.providerIds.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+            : group
+              ? (summaryBefore.groups[group] ?? [])
+              : [];
+
+          if (action === 'enable' || action === 'disable') {
+            const disable = action === 'disable';
+            for (const pid of targetIds) {
+              options.store.setProviderDisabled(pid, disable);
+            }
+            try { options.broadcastState?.(); } catch { /* best-effort */ }
+            const pool = buildSafePoolSummary(allProviders, options.store.getState());
+            return sendJson(res, 200, { ok: true, action, affected: targetIds, pool });
+          }
+          if (action === 'clear_cooldown') {
+            const state = options.store.getState();
+            const keys = Object.keys(state.cooldowns || {}).filter((k) =>
+              targetIds.length === 0 || targetIds.some((pid) => k === pid || k.startsWith(`${pid}:`)),
+            );
+            for (const key of keys) {
+              options.store.setCooldown(key, { until: new Date(0).toISOString(), reason: 'manual_clear' });
+            }
+            try { options.broadcastState?.(); } catch { /* best-effort */ }
+            const pool = buildSafePoolSummary(allProviders, options.store.getState());
+            return sendJson(res, 200, { ok: true, action, cleared: keys, pool });
+          }
+          if (action === 'set_priority') {
+            const order = Array.isArray(body.order)
+              ? body.order.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+              : targetIds;
+            const enabled = typeof body.enabled === 'boolean' ? body.enabled : true;
+            options.store.setProviderPriority({ enabled, order });
+            try { options.broadcastState?.(); } catch { /* best-effort */ }
+            return sendJson(res, 200, { ok: true, action, order, enabled });
+          }
+          if (action === 'import') {
+            const rawInput = typeof body.input === 'string' || Array.isArray(body.input)
+              ? (body.input as string | BatchImportRow[])
+              : '';
+            const parsed = parseBatchProviderImport(rawInput);
+            return sendJson(res, 200, {
+              ok: true,
+              action,
+              importedCount: parsed.items.length,
+              providerIds: parsed.items.map((i) => i.config.id),
+              errors: parsed.errors,
+            });
+          }
+          return sendJson(res, 400, {
+            ok: false,
+            error: 'invalid_batch_action',
+            hint: 'Use enable, disable, clear_cooldown, set_priority, or import.',
+          });
+        }
+        if (pathname === '/_hub/providers/accounts/import-local') {
+          if (!options.providerAccounts) {
+            return sendJson(res, 503, { ok: false, error: 'provider_accounts_unavailable' });
+          }
+          const pid = str(body.providerId);
+          if (pid !== 'qoder-cn' && pid !== 'qoder-global' && pid !== 'trae-cn' && pid !== 'trae-global') {
+            return sendJson(res, 400, { ok: false, error: 'invalid_provider', hint: 'Use qoder-cn, qoder-global, trae-cn, or trae-global.' });
+          }
+          const imported = options.providerAccounts.importLocalLoginSnapshot(pid, {
+            ...(str(body.accountId) ? { accountId: str(body.accountId) } : {}),
+            ...(str(body.label) ? { label: str(body.label) } : {}),
+          });
+          try { options.broadcastState?.(); } catch { /* best-effort */ }
+          return sendJson(res, 200, { ok: true, ...imported });
+        }
+        if (pathname === '/_hub/providers/cli/probe') {
+          const family = qoderTraeFamilyOf(str(body.providerId) || str(body.family));
+          if (!family) {
+            return sendJson(res, 400, { ok: false, error: 'invalid_provider', hint: 'Use qoder or trae.' });
+          }
+          return sendJson(res, 200, { ok: true, family, ...probeQoderTraeCliModels(family) });
+        }
         const providerCheckinRoute = /^\/_hub\/providers\/checkin\/(claim|trigger)$/.test(pathname);
         const providerQuotaRoute = pathname === '/_hub/providers/quota/refresh';
         if (providerCheckinRoute || providerQuotaRoute) {
@@ -1557,7 +1683,9 @@ export function handleHubRequest(
               ? (packetRaw as Record<string, unknown>)
               : undefined;
           const soloDirs = [str(body.cwd), str(packetObj?.writeDomain)].filter(Boolean);
-          const architectureMode = options.store.getState().architecture?.mode;
+          const archState = options.store.getState().architecture;
+          const archPolicy = resolveArchitecturePolicy(archState);
+          const architectureMode = archPolicy.mode;
           if (architectureMode === 'solo' || isSoloModeActive({ env: options.env ?? process.env, dirs: soloDirs })) {
             sendJson(res, 409, {
               ok: false,
@@ -1570,19 +1698,35 @@ export function handleHubRequest(
             });
             return;
           }
+          if (!archPolicy.allowSubagents) {
+            sendJson(res, 409, {
+              ok: false,
+              error: 'ARCHITECTURE_MODE_BLOCKED',
+              code: 'ARCHITECTURE_MODE_BLOCKED',
+              hint: 'Custom architecture rule disables subagent dispatch (allowSubagents=false).',
+              architecturePolicy: archPolicy,
+            });
+            return;
+          }
 
           const mainAgentView = options.store.getMainAgentView();
           const packetOnly = mainAgentView.state.operatingMode === 'packet_only';
           if (packetOnly && packetRaw === undefined) {
+            const bossRequired = archPolicy.requiresPacket && archPolicy.dispatchOnly;
             sendJson(res, 400, {
-              ok: false, error: 'MAIN_AGENT_PACKET_REQUIRED', code: 'MAIN_AGENT_PACKET_REQUIRED',
-              hint: 'MainAgent is in packet_only mode; provide a Contract v1 packet for dispatch.',
+              ok: false,
+              error: bossRequired ? 'BOSS_PACKET_REQUIRED' : 'MAIN_AGENT_PACKET_REQUIRED',
+              code: bossRequired ? 'BOSS_PACKET_REQUIRED' : 'MAIN_AGENT_PACKET_REQUIRED',
+              ...(bossRequired ? { mainAgentCode: 'MAIN_AGENT_PACKET_REQUIRED' } : {}),
+              hint: bossRequired
+                ? 'BOSS architecture dispatches Contract v1 packets only; direct/legacy implementation is forbidden.'
+                : 'MainAgent is in packet_only mode; provide a Contract v1 packet for dispatch.',
             });
             return;
           }
 
           if (packetRaw !== undefined) {
-            const packet = validateTaskPacket(packetRaw);
+            const packet = validateTaskPacket(packetRaw, { architectureState: archState });
             const requiredTool = isOffload ? 'offload_fast_task' : 'delegate_heavy_subagent';
             if (packet.tool !== requiredTool) {
               throw new ContractViolationError(
@@ -1592,12 +1736,17 @@ export function handleHubRequest(
               );
             }
             assertMainAgentPacketDispatchAllowed(packet, {
-              env: options.env ?? process.env, lockedTarget: options.store.getState().routing?.lockedTarget,
-              architectureMode, mainAgentState: mainAgentView.state,
+              env: options.env ?? process.env,
+              lockedTarget: options.store.getState().routing?.lockedTarget,
+              architectureMode,
+              architectureState: archState,
+              mainAgentState: mainAgentView.state,
             });
             const envelope = buildDispatchEnvelope(packet, {
               compaction: options.getCompactionConfig?.(),
+              architectureState: archState,
             });
+            const effectivePacket = envelope.packet;
             const reportOpts = options.hubDir ? { hubDir: options.hubDir } : {};
             try {
               const result = isOffload
@@ -1607,35 +1756,66 @@ export function handleHubRequest(
                 : await options.tasks.runDelegate(
                     envelope.request as Parameters<typeof options.tasks.runDelegate>[0],
                   );
-              const report = buildSubagentReportFromTaskResult(packet, result, reportOpts);
-              const acceptance = acceptSubagentReport(packet, report, reportOpts);
-              if (packetOnly) {
+              const report = buildSubagentReportFromTaskResult(effectivePacket, result, reportOpts);
+              const acceptance = acceptSubagentReport(effectivePacket, report, reportOpts);
+              const blind = archPolicy.blindMainAgent === true;
+              if (packetOnly || blind) {
                 const compact = buildMainAgentCompactReturn({
-                  report, acceptance, maxTokens: mainAgentView.state.maxReturnTokens,
+                  report,
+                  acceptance,
+                  maxTokens: mainAgentView.state.maxReturnTokens,
+                  blind,
                   ...(typeof result.text === 'string' ? { rawText: result.text } : {}),
+                  ...(archPolicy.dispatchOnly
+                    ? { decisions: ['BOSS: dispatch + verify only; implementation delegated.'] }
+                    : {}),
                 });
+                const bossVerification = archPolicy.dispatchOnly
+                  ? {
+                      dispatchOnly: true,
+                      canImplement: false,
+                      verificationRequired: true,
+                      verified: acceptance.accepted,
+                      requirementsImplemented: acceptance.accepted,
+                      reasons: acceptance.reasons,
+                      nextAction: compact.nextAction,
+                    }
+                  : undefined;
                 sendJson(res, 200, {
-                  ok: true, taskId: result.taskId, ...(result.sessionId ? { sessionId: result.sessionId } : {}),
-                  provider: result.provider, model: result.model, spent: result.spent, tokens: result.tokens,
-                  ...(result.metaLine ? { metaLine: result.metaLine } : {}), text: compact.summary,
+                  ok: true,
+                  taskId: result.taskId,
+                  ...(result.sessionId ? { sessionId: result.sessionId } : {}),
+                  provider: result.provider,
+                  model: result.model,
+                  spent: result.spent,
+                  tokens: result.tokens,
+                  ...(result.metaLine ? { metaLine: result.metaLine } : {}),
+                  text: compact.summary,
                   contract: { version: CONTRACT_VERSION, accepted: acceptance.accepted, reasons: acceptance.reasons },
                   mainAgent: compact,
+                  architecturePolicy: archPolicy,
+                  ...(blind ? { blind: true } : {}),
+                  ...(bossVerification ? { bossVerification } : {}),
                 });
                 return;
               }
               sendJson(res, 200, {
-                ok: true, ...result, report,
+                ok: true,
+                ...result,
+                report,
                 contract: { version: CONTRACT_VERSION, accepted: acceptance.accepted, reasons: acceptance.reasons },
+                architecturePolicy: archPolicy,
               });
               return;
             } catch (error) {
               const failure = classifyContractFailure(error);
               const message = error instanceof Error ? error.message : String(error);
-              const errObj = error !== null && typeof error === 'object'
-                ? (error as Record<string, unknown>)
-                : {};
+              const errObj =
+                error !== null && typeof error === 'object'
+                  ? (error as Record<string, unknown>)
+                  : {};
               const failureReport = buildSubagentReport({
-                packet,
+                packet: effectivePacket,
                 taskId: str(errObj.taskId) || str(errObj.task_id),
                 status: 'failed',
                 summary: message,
@@ -1657,7 +1837,17 @@ export function handleHubRequest(
             }
           }
 
-          // Legacy path (no contract packet): exact original mapping.
+          // Legacy path (no contract packet): exact original mapping, plus BOSS/blind guards.
+          if (archPolicy.requiresPacket) {
+            sendJson(res, 400, {
+              ok: false,
+              error: 'BOSS_PACKET_REQUIRED',
+              code: 'BOSS_PACKET_REQUIRED',
+              mainAgentCode: 'MAIN_AGENT_PACKET_REQUIRED',
+              hint: 'BOSS architecture dispatches Contract v1 packets only; direct/legacy implementation is forbidden.',
+            });
+            return;
+          }
           const prompt = str(body.prompt);
           if (!prompt) return sendJson(res, 400, { ok: false, error: 'prompt_required' });
           const request = {
@@ -1676,6 +1866,30 @@ export function handleHubRequest(
           const result = isOffload
             ? await options.tasks.runOffload(request)
             : await options.tasks.runDelegate(request);
+          if (archPolicy.blindMainAgent) {
+            const outputChars = typeof result.text === 'string' ? result.text.length : 0;
+            const manifestSummary =
+              `[manifests-only] task=${result.taskId} status=completed provider=${result.provider} ` +
+              `model=${result.model} changedPaths=0 artifacts=0 outputChars=${outputChars}`;
+            const { text: _rawText, ...rest } = result;
+            sendJson(res, 200, {
+              ok: true,
+              ...rest,
+              text: manifestSummary,
+              blind: true,
+              architecturePolicy: archPolicy,
+              manifest: {
+                taskId: result.taskId,
+                ...(result.sessionId ? { sessionId: result.sessionId } : {}),
+                provider: result.provider,
+                model: result.model,
+                spent: result.spent,
+                tokens: result.tokens,
+                outputChars,
+              },
+            });
+            return;
+          }
           sendJson(res, 200, { ok: true, ...result });
           return;
         }
@@ -2113,6 +2327,7 @@ export function handleHubRequest(
             sendJson(res, 200, {
               ok: true,
               architecture: state.architecture,
+              policy: resolveArchitecturePolicy(state.architecture),
               peerReview: state.peerReview,
               state,
             });
@@ -2143,13 +2358,24 @@ export function handleHubRequest(
             });
           }
           try {
+            const archPolicy = resolveArchitecturePolicy(options.store.getState().architecture);
+            const normalizedRequested = typeof modeRaw === 'string' ? modeRaw.trim().toLowerCase() : '';
+            if (normalizedRequested === 'direct' && (archPolicy.dispatchOnly || !archPolicy.canImplement)) {
+              return sendJson(res, 409, {
+                ok: false,
+                error: 'BOSS_IMPLEMENTATION_FORBIDDEN',
+                code: 'BOSS_IMPLEMENTATION_FORBIDDEN',
+                hint: 'BOSS architecture is dispatch-and-verify only; direct implementation is forbidden.',
+              });
+            }
             const maxReturnTokens = typeof maxTokensRaw === 'number' && Number.isFinite(maxTokensRaw) ? maxTokensRaw : undefined;
             const result = options.store.setMainAgentOperatingMode(modeRaw, maxReturnTokens !== undefined ? { maxReturnTokens } : {});
             try { options.broadcastState?.(); } catch { /* best-effort */ }
             sendJson(res, 200, { ok: true, operatingMode: result.state.mainAgent?.operatingMode ?? 'direct', mainAgent: result.mainAgent, state: result.state });
           } catch (error) {
-            const routeError = error as { code?: string; hint?: string; message?: string };
-            sendJson(res, 400, {
+            const routeError = error as { code?: string; hint?: string; message?: string; status?: number };
+            const status = typeof routeError.status === 'number' && routeError.status >= 400 && routeError.status < 500 ? routeError.status : 400;
+            sendJson(res, status, {
               ok: false, error: routeError.code ?? 'invalid_main_agent_mode', code: routeError.code ?? 'invalid_main_agent_mode',
               ...(routeError.hint ? { hint: routeError.hint } : {}), ...(routeError.message ? { message: routeError.message } : {}),
             });
@@ -2179,6 +2405,8 @@ export function handleHubRequest(
               hint: 'Provide a Contract v1 SubagentReport object in report.',
             });
           }
+          const compactPolicy = resolveArchitecturePolicy(options.store.getState().architecture);
+          const compactBlind = compactPolicy.blindMainAgent || body.blind === true;
           try {
             const compact = buildMainAgentCompactReturn({
               report: body.report as Parameters<typeof buildMainAgentCompactReturn>[0]['report'],
@@ -2187,8 +2415,9 @@ export function handleHubRequest(
               ...(typeof body.maxTokens === 'number' && Number.isFinite(body.maxTokens) ? { maxTokens: body.maxTokens } : {}),
               ...(typeof body.rawText === 'string' ? { rawText: body.rawText } : {}),
               ...(Array.isArray(body.decisions) ? { decisions: body.decisions.filter((d): d is string => typeof d === 'string') } : {}),
+              blind: compactBlind,
             });
-            sendJson(res, 200, { ok: true, mainAgent: compact });
+            sendJson(res, 200, { ok: true, mainAgent: compact, ...(compactBlind ? { blind: true } : {}) });
           } catch (error) {
             const routeError = error as { code?: string; hint?: string; message?: string };
             sendJson(res, 400, {
@@ -2264,9 +2493,14 @@ export function handleHubRequest(
         const statusByCode: Record<string, number> = {
           CLI_NOT_CONFIGURED: 409,
           SOLO_MODE_ACTIVE: 409,
+          ARCHITECTURE_MODE_BLOCKED: 409,
+          BOSS_IMPLEMENTATION_FORBIDDEN: 409,
+          BOSS_PACKET_REQUIRED: 400,
           NO_CANDIDATES: 422,
           POLICY_DISABLED: 422,
           CONTEXT_TOO_LARGE: 422,
+          ARCHITECTURE_TIER_NOT_ALLOWED: 422,
+          ARCHITECTURE_MAX_TURNS_EXCEEDED: 422,
           MAX_TURNS_EXCEEDED: 422,
           APPROVAL_REQUIRED: 422,
           ...ORCHESTRATOR_STATUS_BY_CODE,

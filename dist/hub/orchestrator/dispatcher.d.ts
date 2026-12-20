@@ -70,7 +70,7 @@ export declare class OrchestratorDispatcher {
 export declare function createOrchestratorDispatcher(options: OrchestratorDispatcherOptions): OrchestratorDispatcher;
 export { FileBlackboardStore };
 /**
- * Plan A Step 4 — Antigravity blind-control Dispatcher prompt & 2.41.x probe.
+ * Plan A Step 4 — Antigravity blind-control Dispatcher prompt & 2.41.x–2.42.x probe.
  *
  * The prompt body must stay identical (LF-normalized) to
  * `.agents/agents/dispatcher.md` after its frontmatter; tests enforce both the
@@ -84,6 +84,9 @@ export declare const DISPATCHER_THINKING_LEVEL: DispatcherThinkingLevel;
 export declare const DISPATCHER_SYSTEM_PROMPT: string;
 export declare const DISPATCHER_LEAK_GUARDS: readonly DispatcherLeakGuardItem[];
 export declare const ANTIGRAVITY_241_PROBE: BlindControlProbeReport;
+export declare const ANTIGRAVITY_242_PROBE: BlindControlProbeReport;
+export declare const ANTIGRAVITY_CAPABILITY_PROBE: BlindControlProbeReport;
+export declare const ANTIGRAVITY_CURRENT_PROBE: BlindControlProbeReport;
 export declare const DISPATCHER_BLIND_CONTROL_CONFIG: DispatcherBlindControlConfig;
 /** Conservative mixed CJK/Latin estimate matching the collaboration metrics script. */
 export declare function estimateDispatcherPromptTokens(text: string): number;

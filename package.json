@@ -2,7 +2,7 @@
   "name": "subjects-of-queengravity",
   "productName": "Subjects of Queengravity",
   "version": "0.2.0",
-  "description": "Subjects of Queengravity — Antigravity 2.41.x Subagent Hub, DeepSeek HUD, and Electron addon patch",
+  "description": "Subjects of Queengravity — Antigravity >=2.41 Subagent Hub, DeepSeek HUD, and Electron addon patch",
   "repository": {
     "type": "git",
     "url": "https://github.com/Hazyfrost/Subjects-of-Queengravity"
@@ -28,13 +28,16 @@
     "patch:check": "node scripts/deploy.mjs --check",
     "patch:restore": "node scripts/deploy.mjs --restore",
     "hub:mcp": "node scripts/hub-mcp-server.mjs",
+    "hub:daemon": "node scripts/hub-daemon.mjs",
     "hub:mcp:install": "node scripts/hub-mcp-install.mjs",
     "hub:plugin:install": "node scripts/hub-plugin-install.mjs apply",
     "hub:plugin:status": "node scripts/hub-plugin-install.mjs status",
     "auto:status": "node scripts/auto-adapt.mjs --status",
     "auto:apply": "node scripts/auto-adapt.mjs --apply",
     "auto:install": "node scripts/auto-adapt.mjs --install",
-    "auto:uninstall": "node scripts/auto-adapt.mjs --uninstall"
+    "auto:uninstall": "node scripts/auto-adapt.mjs --uninstall",
+    "adapt:live": "node scripts/adapt-live.mjs",
+    "adapt:apply": "node scripts/adapt-live.mjs --apply"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.1",

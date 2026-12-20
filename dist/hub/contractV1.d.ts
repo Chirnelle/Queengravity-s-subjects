@@ -1,5 +1,5 @@
 import { type ContextCompactionConfig } from './contextCompactor';
-import { type HubToolName, type WorkbuddyPermissionMode, type SubagentCheckpoint } from './types';
+import { type AgentArchitectureMode, type ArchitectureState, type HubToolName, type WorkbuddyPermissionMode, type SubagentCheckpoint } from './types';
 import type { OffloadRequest, DelegateRequest, TaskResult } from './taskManager';
 export declare const CONTRACT_VERSION = "req-015-contract-v1";
 export type ContractVersion = typeof CONTRACT_VERSION;
@@ -81,12 +81,40 @@ export declare function isSoloModeActive(input?: {
     env?: NodeJS.ProcessEnv;
     dirs?: string[];
 }): boolean;
+export type ArchitectureAction = 'dispatch' | 'dag' | 'direct-implement' | 'set-direct-mode';
+export interface ArchitecturePolicy {
+    mode: AgentArchitectureMode;
+    allowSubagents: boolean;
+    allowDagOrchestrator: boolean;
+    blindMainAgent: boolean;
+    /** BOSS only: dispatch tasks and verify requirement completion, never implement locally. */
+    dispatchOnly: boolean;
+    canImplement: boolean;
+    requiresPacket: boolean;
+    verificationRequired: boolean;
+    maxSubagentTurns?: number;
+    allowedTiers?: string[];
+    customPromptSnippet?: string;
+}
+export declare function resolveArchitecturePolicy(architecture?: ArchitectureState | null): ArchitecturePolicy;
+export declare function assertArchitectureActionAllowed(input: ArchitecturePolicy | ArchitectureState | null | undefined, action: ArchitectureAction): ArchitecturePolicy;
+export interface AppliedArchitecturePolicy {
+    packet: TaskPacket;
+    policy: ArchitecturePolicy;
+    derivedTier?: string;
+    derivedMaxTurns?: number;
+    promptSnippet?: string;
+}
+export declare function applyArchitecturePolicyToPacket(packet: TaskPacket, architecture?: ArchitectureState | ArchitecturePolicy | null): AppliedArchitecturePolicy;
+export declare function architecturePromptSuffix(snippet?: string | null): string;
 export declare function assertDispatchAllowed(packet: TaskPacket, ctx?: {
     env?: NodeJS.ProcessEnv;
     dirs?: string[];
     lockedTarget?: string | null;
     mainModel?: string;
     architectureMode?: string | null;
+    architectureState?: ArchitectureState | null;
+    architecturePolicy?: ArchitecturePolicy | null;
     soloMode?: boolean;
 }): void;
 export type ParseTaskPacketResult = {
@@ -101,14 +129,17 @@ export declare function parseTaskPacket(raw: unknown, options?: {
 }): ParseTaskPacketResult;
 export declare function validateTaskPacket(raw: unknown, options?: {
     allowBypassPermissions?: boolean;
+    architectureState?: ArchitectureState | null;
 }): TaskPacket;
 export declare function buildSubagentReportDirective(_packet?: TaskPacket): string;
 export interface DispatchEnvelope {
     packet: TaskPacket;
     request: OffloadRequest | DelegateRequest;
+    architecturePolicy?: ArchitecturePolicy;
 }
 export declare function buildDispatchEnvelope(packet: TaskPacket, options?: {
     compaction?: Partial<ContextCompactionConfig>;
+    architectureState?: ArchitectureState | null;
 }): DispatchEnvelope;
 export declare function sanitizeContractText(text: string): string;
 export declare function shouldOffloadContractText(text: string): boolean;

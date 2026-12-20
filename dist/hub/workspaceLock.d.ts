@@ -24,6 +24,17 @@ export interface WorkbuddyProfileLockHolder {
     taskId: string;
     acquiredAtMs: number;
     retryAfterMs?: number;
+    providerId?: string;
+    accountKey?: string;
+}
+export interface BusyChannelInfo {
+    key: string;
+    holderTaskId: string;
+    acquiredAtMs: number;
+    elapsedMs: number;
+    providerId?: string;
+    accountKey?: string;
+    retryAfterMs?: number;
 }
 export interface WorkbuddyProfileBusyResult {
     ok: false;
@@ -41,12 +52,24 @@ export declare function workbuddyProfileLockKey(input: {
     profileDir?: string;
     accountKey?: string;
 }): string;
+/**
+ * REQ-028: Per-account/per-profile lock key for CLI providers (Qoder, Trae, etc.)
+ * so concurrent sessions never mutate the same local CLI auth/profile directory,
+ * while distinct isolated accounts or regions can run in parallel safely.
+ */
+export declare function cliAccountLockKey(input: {
+    providerId: string;
+    accountKey?: string;
+    profileDir?: string;
+}): string;
 export declare class WorkbuddyProfileLock {
     private readonly holders;
     private readonly waiters;
     tryAcquire(key: string, taskId: string, opts?: {
         retryAfterMs?: number;
         nowMs?: number;
+        providerId?: string;
+        accountKey?: string;
     }): WorkbuddyProfileLease | WorkbuddyProfileBusyResult;
     private detachWaiter;
     private drain;
@@ -55,9 +78,15 @@ export declare class WorkbuddyProfileLock {
         signal?: AbortSignal;
         retryAfterMs?: number;
         nowMs?: number;
+        providerId?: string;
+        accountKey?: string;
     }): Promise<WorkbuddyProfileLease>;
     getHolder(key: string): WorkbuddyProfileLockHolder | undefined;
     isLocked(key: string): boolean;
     activeCount(): number;
+    /** REQ-028: Secret-free snapshot of currently busy non-concurrent channels. */
+    listBusy(nowMs?: number): BusyChannelInfo[];
+    isProviderBusy(providerId: string): boolean;
+    getBusyKeys(): Set<string>;
 }
 //# sourceMappingURL=workspaceLock.d.ts.map

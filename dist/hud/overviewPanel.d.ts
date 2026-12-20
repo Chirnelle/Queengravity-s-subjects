@@ -118,7 +118,7 @@ export declare function renderSoloShortcut(snapshot: HubPublicSnapshot | null): 
 export declare function renderCustomArchitectureEditor(snapshot: HubPublicSnapshot | null, mode?: AgentArchitectureMode): string;
 /** REQ-023 \u2014 bounded peer-review toggle; disabled/greyed while Solo is active. */
 export declare function renderPeerReviewRow(snapshot: HubPublicSnapshot | null): string;
-/** REQ-005 / REQ-022 / REQ-023 \u2014 global architecture bar rendered at the top of every Subagent Hub view. */
+/** REQ-005 / REQ-022 / REQ-023 — compact architecture bar rendered directly above the metrics/stats card. */
 export declare function renderArchitectureBar(snapshotOrDeps: {
     snapshot: HubPublicSnapshot | null;
 } | HubPublicSnapshot | null): string;

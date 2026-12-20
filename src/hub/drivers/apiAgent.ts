@@ -2,6 +2,7 @@
  * API agent driver: thinking-level mapping, context packing, and a single
  * provider-agnostic chat completion call (Contract v1 §3-§4).
  */
+import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import type {
@@ -12,6 +13,16 @@ import type {
   ThinkingMapping,
 } from '../types';
 import { parseRetryAfter } from '../../proxy/requestOptions';
+import {
+  buildLocalToolsSystemNote,
+  executeLocalToolCall,
+  getAnthropicToolSchemas,
+  getGoogleToolSchemas,
+  getOpenAiToolSchemas,
+  isShellAuthorized,
+  isUnsupportedToolsError,
+  type LocalToolContext,
+} from './apiAgentTools';
 import {
   DEFAULT_COMPACT_RETURN_MAX_TOKENS,
   DEFAULT_TOOL_OUTPUT_MAX_LINES,
@@ -218,6 +229,8 @@ export interface ApiAgentResult {
   savedTokensEst?: number;
   compactionPhase?: 'none' | 'A' | 'B';
   messages?: ContextMessage[];
+  /** REQ-030: Workspace files modified via bounded local tool-calling loop. */
+  modifiedFiles?: string[];
 }
 
 export interface RunApiAgentOptions {
@@ -232,6 +245,11 @@ export interface RunApiAgentOptions {
   summarize?: SemanticSummarizer;
   injectReturnDirective?: boolean;
   thinkingLevel?: ThinkingLevel;
+  /** REQ-030: Enable bounded local file/command tool-calling loop inside `cwd`. */
+  enableLocalTools?: boolean;
+  cwd?: string;
+  permissionMode?: string;
+  maxTurns?: number;
   signal?: AbortSignal;
   timeoutMs?: number;
   fetch?: typeof fetch;
@@ -345,10 +363,25 @@ function buildMessagesBody(
   };
 }
 
+function isOpenCodeProvider(provider: ProviderConfig): boolean {
+  const id = (provider.id || '').trim().toLowerCase();
+  const base = (provider.base_url || '').trim().toLowerCase();
+  return id === 'opencode' || id.startsWith('opencode') || base.includes('opencode.ai');
+}
+
 function endpointFor(provider: ProviderConfig, format: ApiFormat, modelId: string): string {
   const base = (provider.base_url || '').replace(/\/+$/, '');
-  if (format === 'anthropic') return `${base}/v1/messages`;
+  if (format === 'anthropic') {
+    if (/\/v1\/messages$/i.test(base)) return base;
+    if (/\/v1$/i.test(base)) return `${base}/messages`;
+    return `${base}/v1/messages`;
+  }
   if (format === 'google') return `${base}/v1beta/models/${encodeURIComponent(modelId)}:generateContent`;
+  if (/\/chat\/completions$/i.test(base)) return base;
+  // OpenCode Go / Inference endpoints require `/v1/chat/completions` when base_url is e.g. `https://opencode.ai/inference/go`
+  if (isOpenCodeProvider(provider) && !/\/v\d+$/i.test(base)) {
+    return `${base}/v1/chat/completions`;
+  }
   return `${base}/chat/completions`;
 }
 
@@ -361,6 +394,11 @@ function headersFor(provider: ProviderConfig, format: ApiFormat, apiKey: string)
     headers['x-goog-api-key'] = apiKey;
   } else {
     headers.authorization = `Bearer ${apiKey}`;
+  }
+  if (isOpenCodeProvider(provider)) {
+    const idHex = randomUUID().replace(/-/g, '').slice(0, 16);
+    headers['x-opencode-session'] = `ses_${idHex}`;
+    headers['x-opencode-request'] = `req_${idHex}`;
   }
   return headers;
 }
@@ -503,60 +541,204 @@ export async function runApiAgentTask(options: RunApiAgentOptions): Promise<ApiA
   if (effectiveModel !== model.id) body.model = effectiveModel;
 
   const doFetch = options.fetch ?? fetch;
-  const controller = new AbortController();
-  const onAbort = () => controller.abort();
-  if (signal) {
-    if (signal.aborted) throw new ApiAgentError('aborted', 'Request aborted.');
-    signal.addEventListener('abort', onAbort, { once: true });
-  }
-  const timer = options.timeoutMs ? setTimeout(() => controller.abort(), options.timeoutMs) : undefined;
-  timer?.unref?.();
+  let localToolsActive = Boolean(options.enableLocalTools && options.cwd && options.cwd.trim());
+  const allowShell = isShellAuthorized(options.permissionMode);
+  const toolCtx: LocalToolContext | null = localToolsActive
+    ? { cwd: options.cwd!.trim(), allowShell, modifiedFiles: new Set<string>() }
+    : null;
+  const maxToolTurns = localToolsActive
+    ? Math.max(1, Math.min(30, typeof options.maxTurns === 'number' && options.maxTurns >= 1 ? Math.floor(options.maxTurns) : 12))
+    : 1;
 
-  let response: Response;
-  try {
-    response = await doFetch(endpointFor(provider, format, effectiveModel), {
-      method: 'POST',
-      headers: headersFor(provider, format, apiKey),
-      body: JSON.stringify(body),
-      signal: controller.signal,
-    });
-  } catch (error) {
-    if (signal?.aborted) throw new ApiAgentError('aborted', 'Request aborted.');
-    if (controller.signal.aborted) throw new ApiAgentError('timeout', 'Request timed out.');
-    const message = error instanceof Error ? error.message : 'Network error';
-    throw new ApiAgentError('network', message);
-  } finally {
-    if (timer) clearTimeout(timer);
-    if (signal) signal.removeEventListener('abort', onAbort);
-  }
-
-  if (!response.ok) {
-    const retryAfterSec = Math.ceil(parseRetryAfter(response.headers.get('retry-after') ?? undefined) / 1000);
-    let detail = '';
-    try {
-      detail = (await response.text()).slice(0, 500);
-    } catch {
-      /* ignore body read errors */
+  if (localToolsActive && toolCtx) {
+    const sysNote = buildLocalToolsSystemNote(toolCtx.cwd, allowShell);
+    if (format === 'anthropic') {
+      body.tools = getAnthropicToolSchemas(allowShell);
+      body.system = typeof body.system === 'string' && body.system.trim()
+        ? `${sysNote}\n\n${body.system}`
+        : sysNote;
+    } else if (format === 'google') {
+      body.tools = getGoogleToolSchemas(allowShell);
+      body.systemInstruction = { parts: [{ text: sysNote }] };
+    } else {
+      body.tools = getOpenAiToolSchemas(allowShell);
+      body.tool_choice = 'auto';
+      const msgs = Array.isArray(body.messages) ? (body.messages as Array<Record<string, unknown>>) : [];
+      body.messages = [{ role: 'system', content: sysNote }, ...msgs];
     }
-    throw new ApiAgentError(classifyStatus(response.status), `HTTP ${response.status}${detail ? `: ${detail}` : ''}`, {
-      status: response.status,
-      ...(retryAfterSec > 0 ? { retryAfterSec } : {}),
+  }
+
+  const totalUsage: ApiAgentUsage = { input: 0, output: 0 };
+  let hasUsage = false;
+  let lastRateLimit: Record<string, string> | undefined;
+  let finalText = '';
+  let unsupportedToolsNotice = false;
+
+  const mergeUsage = (u: ApiAgentUsage | undefined) => {
+    if (!u) return;
+    hasUsage = true;
+    totalUsage.input += u.input || 0;
+    totalUsage.output += u.output || 0;
+    if (typeof u.cached === 'number') totalUsage.cached = (totalUsage.cached ?? 0) + u.cached;
+    if (typeof u.reasoning === 'number') totalUsage.reasoning = (totalUsage.reasoning ?? 0) + u.reasoning;
+  };
+
+  for (let turn = 0; turn < maxToolTurns; turn += 1) {
+    const controller = new AbortController();
+    const onAbort = () => controller.abort();
+    if (signal) {
+      if (signal.aborted) throw new ApiAgentError('aborted', 'Request aborted.');
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+    const timer = options.timeoutMs ? setTimeout(() => controller.abort(), options.timeoutMs) : undefined;
+    timer?.unref?.();
+
+    let response: Response;
+    try {
+      response = await doFetch(endpointFor(provider, format, effectiveModel), {
+        method: 'POST',
+        headers: headersFor(provider, format, apiKey),
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      });
+    } catch (error) {
+      if (signal?.aborted) throw new ApiAgentError('aborted', 'Request aborted.');
+      if (controller.signal.aborted) throw new ApiAgentError('timeout', 'Request timed out.');
+      const message = error instanceof Error ? error.message : 'Network error';
+      throw new ApiAgentError('network', message);
+    } finally {
+      if (timer) clearTimeout(timer);
+      if (signal) signal.removeEventListener('abort', onAbort);
+    }
+
+    if (!response.ok) {
+      const retryAfterSec = Math.ceil(parseRetryAfter(response.headers.get('retry-after') ?? undefined) / 1000);
+      let detail = '';
+      try {
+        detail = (await response.text()).slice(0, 500);
+      } catch {
+        /* ignore body read errors */
+      }
+      if (turn === 0 && localToolsActive && isUnsupportedToolsError(response.status, detail)) {
+        // Model/endpoint does not support tool-calling; retry once without tools and surface a clear notice.
+        delete body.tools;
+        delete body.tool_choice;
+        localToolsActive = false;
+        unsupportedToolsNotice = true;
+        continue;
+      }
+      throw new ApiAgentError(classifyStatus(response.status), `HTTP ${response.status}${detail ? `: ${detail}` : ''}`, {
+        status: response.status,
+        ...(retryAfterSec > 0 ? { retryAfterSec } : {}),
+      });
+    }
+
+    lastRateLimit = collectRateLimit(response.headers) ?? lastRateLimit;
+
+    let json: Record<string, unknown>;
+    try {
+      json = (await response.json()) as Record<string, unknown>;
+    } catch {
+      throw new ApiAgentError('http', 'Invalid JSON response from provider.', { status: response.status });
+    }
+
+    mergeUsage(parseUsage(format, json));
+    finalText = extractText(format, json);
+
+    if (!localToolsActive || !toolCtx || turn >= maxToolTurns - 1) break;
+
+    if (format === 'anthropic') {
+      const contentBlocks = Array.isArray(json.content) ? (json.content as Array<Record<string, unknown>>) : [];
+      const toolUses = contentBlocks.filter((b) => b && b.type === 'tool_use' && typeof b.name === 'string');
+      if (toolUses.length === 0) break;
+      const msgs = Array.isArray(body.messages) ? (body.messages as Array<Record<string, unknown>>) : [];
+      msgs.push({ role: 'assistant', content: contentBlocks });
+      const toolResults: Array<Record<string, unknown>> = [];
+      for (const tu of toolUses) {
+        const res = await executeLocalToolCall(
+          { name: String(tu.name), args: (tu.input && typeof tu.input === 'object' ? tu.input : {}) as Record<string, unknown> },
+          toolCtx,
+        );
+        toolResults.push({
+          type: 'tool_result',
+          tool_use_id: String(tu.id || ''),
+          content: res.output,
+          ...(res.ok ? {} : { is_error: true }),
+        });
+      }
+      msgs.push({ role: 'user', content: toolResults });
+      body.messages = msgs;
+      continue;
+    }
+
+    if (format === 'google') {
+      const candidates = Array.isArray(json.candidates) ? (json.candidates as Array<Record<string, unknown>>) : [];
+      const contentObj = (candidates[0]?.content ?? {}) as Record<string, unknown>;
+      const parts = Array.isArray(contentObj.parts) ? (contentObj.parts as Array<Record<string, unknown>>) : [];
+      const fnCalls = parts.filter((p) => p && p.functionCall && typeof p.functionCall === 'object');
+      if (fnCalls.length === 0) break;
+      const contents = Array.isArray(body.contents) ? (body.contents as Array<Record<string, unknown>>) : [];
+      contents.push({ role: 'model', parts });
+      const respParts: Array<Record<string, unknown>> = [];
+      for (const part of fnCalls) {
+        const fc = part.functionCall as Record<string, unknown>;
+        const name = String(fc.name || '');
+        const res = await executeLocalToolCall(
+          { name, args: (fc.args && typeof fc.args === 'object' ? fc.args : {}) as Record<string, unknown> },
+          toolCtx,
+        );
+        respParts.push({ functionResponse: { name, response: { output: res.output, ok: res.ok } } });
+      }
+      contents.push({ role: 'user', parts: respParts });
+      body.contents = contents;
+      continue;
+    }
+
+    // OpenAI / OpenAI-compatible tool_calls loop
+    const choices = Array.isArray(json.choices) ? (json.choices as Array<Record<string, unknown>>) : [];
+    const msg = (choices[0]?.message ?? {}) as Record<string, unknown>;
+    const toolCalls = Array.isArray(msg.tool_calls) ? (msg.tool_calls as Array<Record<string, unknown>>) : [];
+    if (toolCalls.length === 0) break;
+    const msgs = Array.isArray(body.messages) ? (body.messages as Array<Record<string, unknown>>) : [];
+    msgs.push({
+      role: 'assistant',
+      content: typeof msg.content === 'string' ? msg.content : null,
+      tool_calls: toolCalls,
     });
+    for (const tc of toolCalls) {
+      const fn = (tc.function ?? {}) as Record<string, unknown>;
+      const name = String(fn.name || '');
+      let parsedArgs: Record<string, unknown> = {};
+      if (typeof fn.arguments === 'string' && fn.arguments.trim()) {
+        try {
+          parsedArgs = JSON.parse(fn.arguments) as Record<string, unknown>;
+        } catch {
+          parsedArgs = {};
+        }
+      } else if (fn.arguments && typeof fn.arguments === 'object') {
+        parsedArgs = fn.arguments as Record<string, unknown>;
+      }
+      const res = await executeLocalToolCall({ name, args: parsedArgs }, toolCtx);
+      msgs.push({
+        role: 'tool',
+        tool_call_id: String(tc.id || ''),
+        content: res.output,
+      });
+    }
+    body.messages = msgs;
   }
 
-  let json: Record<string, unknown>;
-  try {
-    json = (await response.json()) as Record<string, unknown>;
-  } catch {
-    throw new ApiAgentError('http', 'Invalid JSON response from provider.', { status: response.status });
+  const modifiedFiles = toolCtx ? Array.from(toolCtx.modifiedFiles) : [];
+  if (unsupportedToolsNotice) {
+    finalText = `${finalText}\n\n[Notice: This API model does not support tool-calling; no local files were modified.]`.trim();
   }
 
-  const parsed: ParsedResponse = { text: extractText(format, json), usage: parseUsage(format, json) };
   return {
-    text: parsed.text,
+    text: finalText,
     model: effectiveModel,
-    ...(parsed.usage ? { usage: parsed.usage } : {}),
-    ...(collectRateLimit(response.headers) ? { rateLimit: collectRateLimit(response.headers) } : {}),
+    ...(hasUsage ? { usage: totalUsage } : {}),
+    ...(lastRateLimit ? { rateLimit: lastRateLimit } : {}),
+    ...(modifiedFiles.length > 0 ? { modifiedFiles } : {}),
     compactionCount,
     savedTokensEst,
     compactionPhase,

@@ -955,7 +955,7 @@ function samePath(a, b) {
 
 function systemRoot(options = {}) {
   const env = envOf(options);
-  return env.SystemRoot || env.SYSTEMROOT || env.windir || 'C:\\Windows';
+  return env.SystemRoot || env.SYSTEMROOT || env.windir || path.win32.join(env.SystemDrive || 'C:', 'Windows');
 }
 
 function defaultAntigravityExe(options = {}) {

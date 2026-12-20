@@ -12,6 +12,7 @@ exports.buildPlanCandidates = buildPlanCandidates;
 const types_1 = require("./types");
 const costRouter_1 = require("./costRouter");
 const workbuddyProfiles_1 = require("./workbuddyProfiles");
+const contractV1_1 = require("./contractV1");
 const DEFAULT_CONFIGS = {
     providers: { version: 1, providers: [] },
     tiers: { version: 1, tiers: {} },
@@ -1795,6 +1796,119 @@ function rejectedMeta(scope, code, reason, displayBadge, skipped, providerId = '
         ...(extra?.suggestedAction ? { suggestedAction: extra.suggestedAction } : {}),
     };
 }
+function canonicalCustomTierKey(raw) {
+    let id = String(raw ?? '').trim().toLowerCase();
+    if (id.startsWith('tier:'))
+        id = id.slice('tier:'.length).trim();
+    return (0, types_1.normalizeRoutingTarget)(id).toLowerCase();
+}
+function applyArchitectureRoutingPolicy(request, state, configs, scope) {
+    const policy = (0, contractV1_1.resolveArchitecturePolicy)(state.architecture);
+    if (policy.mode === 'solo') {
+        return {
+            scope,
+            rejected: {
+                code: 'SOLO_MODE_ACTIVE',
+                reason: 'Solo mode is active; the main agent must implement directly without dispatching subagents.',
+                badge: '⛔ Solo mode',
+                hint: 'Switch the Subagent Hub architecture away from Solo to dispatch subagents.',
+            },
+        };
+    }
+    if (policy.mode === 'custom' && !policy.allowSubagents) {
+        return {
+            scope,
+            rejected: {
+                code: 'ARCHITECTURE_MODE_BLOCKED',
+                reason: 'Custom architecture rule disables subagent dispatch (allowSubagents=false).',
+                badge: '⛔ custom rule blocks dispatch',
+                hint: 'Enable allowSubagents in the Custom architecture rule to dispatch subagents.',
+            },
+        };
+    }
+    if (policy.mode !== 'custom')
+        return { scope };
+    const allowedTiers = (policy.allowedTiers ?? []).map((tier) => tier.trim()).filter(Boolean);
+    if (allowedTiers.length === 0)
+        return { scope };
+    const allowedKeys = new Set(allowedTiers.map(canonicalCustomTierKey));
+    const explicitTierRaw = typeof request.tier === 'string' ? request.tier.trim() : '';
+    if (explicitTierRaw && !allowedKeys.has(canonicalCustomTierKey(explicitTierRaw))) {
+        return {
+            scope,
+            rejected: {
+                code: 'ARCHITECTURE_TIER_NOT_ALLOWED',
+                reason: `Tier "${explicitTierRaw}" is not allowed by the Custom architecture rule.`,
+                badge: '⛔ custom rule tier',
+                targetOverride: explicitTierRaw,
+                hint: `Use one of the allowed tiers: ${allowedTiers.join(', ')}.`,
+            },
+        };
+    }
+    const explicitTarget = Boolean(explicitTierRaw) ||
+        Boolean(typeof request.engine === 'string' && request.engine.trim()) ||
+        Boolean(typeof request.workbuddyModel === 'string' && request.workbuddyModel.trim()) ||
+        scope.isExplicitLock ||
+        scope.isExplicitSingleTarget ||
+        scope.isCliSingleLock;
+    if (explicitTarget) {
+        const lockTier = scope.tierId?.trim();
+        const tierStrategies = [
+            'custom_tier', 'cheap_workhorse', 'free_first', 'free_then_cheap', 'workbuddy_or_workhorse',
+        ];
+        if (scope.isExplicitLock &&
+            lockTier &&
+            tierStrategies.includes(scope.strategy) &&
+            !allowedKeys.has(canonicalCustomTierKey(lockTier))) {
+            return {
+                scope,
+                rejected: {
+                    code: 'ARCHITECTURE_TIER_NOT_ALLOWED',
+                    reason: `Locked routing target "${lockTier}" is not allowed by the Custom architecture rule.`,
+                    badge: '⛔ custom rule tier',
+                    targetOverride: lockTier,
+                    hint: `Use one of the allowed tiers: ${allowedTiers.join(', ')}.`,
+                },
+            };
+        }
+        return { scope };
+    }
+    let derived;
+    for (const candidateTier of allowedTiers) {
+        const resolved = resolveTierStrategy(candidateTier, configs);
+        if (!resolved)
+            continue;
+        const target = resolved.strategy === 'workbuddy_or_workhorse'
+            ? 'workbuddy'
+            : resolved.strategy === 'custom_tier'
+                ? resolved.tierId
+                : resolved.strategy;
+        derived = { ...resolved, target };
+        break;
+    }
+    if (!derived) {
+        return {
+            scope,
+            rejected: {
+                code: 'ARCHITECTURE_TIER_NOT_ALLOWED',
+                reason: `Custom architecture rule allowed tiers are not configured: ${allowedTiers.join(', ')}.`,
+                badge: '⛔ custom rule tier',
+                hint: 'Configure one of the allowed tiers or update allowedTiers in the Custom architecture rule.',
+            },
+        };
+    }
+    return {
+        scope: {
+            ...scope,
+            strategy: derived.strategy,
+            target: derived.target,
+            tierId: derived.tierId,
+            isExplicitLock: false,
+            isExplicitSingleTarget: false,
+            isCliSingleLock: false,
+        },
+    };
+}
 // ───────────────────────────── Main resolver (§1) ─────────────────────────────
 function resolveRoutingPlan(request, state, configs) {
     const cfg = configs ?? DEFAULT_CONFIGS;
@@ -1802,16 +1916,18 @@ function resolveRoutingPlan(request, state, configs) {
     const resolvedScope = resolveScope(request, state, cfg);
     let scope = resolvedScope.scope;
     const reasonHint = resolvedScope.reasonHint;
-    // REQ-005 / REQ-022 — Solo architecture blocks every subagent dispatch path.
-    if (state.architecture?.mode === 'solo') {
-        const reason = 'Solo mode is active; the main agent must implement directly without dispatching subagents.';
+    // REQ-005 / REQ-022 — Solo / Custom architecture routing policy.
+    const archAdjustment = applyArchitectureRoutingPolicy(request, state, cfg, scope);
+    if (archAdjustment.rejected) {
+        const rejected = archAdjustment.rejected;
         return {
             allowed: false,
             scope,
-            decisionMeta: rejectedMeta(scope, 'SOLO_MODE_ACTIVE', reason, '⛔ Solo mode', [], '', undefined, { hint: 'Switch the Subagent Hub architecture away from Solo to dispatch subagents.' }),
+            decisionMeta: rejectedMeta(scope, rejected.code, rejected.reason, rejected.badge, [], '', rejected.targetOverride, rejected.hint ? { hint: rejected.hint } : undefined),
             candidates: [],
         };
     }
+    scope = archAdjustment.scope;
     // Target-level disabled precheck (explicit single target / lock sentinel)
     const disabledLabel = precheckTargetDisabled(request, scope, state, cfg);
     if (disabledLabel) {
@@ -1925,7 +2041,12 @@ function resolveRoutingPlan(request, state, configs) {
 function buildPlanCandidates(request, state, configs) {
     const cfg = configs ?? DEFAULT_CONFIGS;
     const now = request.now ?? Date.now();
-    const { scope } = resolveScope(request, state, cfg);
+    const { scope: baseScope } = resolveScope(request, state, cfg);
+    const archAdjustment = applyArchitectureRoutingPolicy(request, state, cfg, baseScope);
+    if (archAdjustment.rejected) {
+        return { scope: baseScope, candidates: [], skipped: [], rejectedCode: archAdjustment.rejected.code };
+    }
+    const scope = archAdjustment.scope;
     const disabledLabel = precheckTargetDisabled(request, scope, state, cfg);
     if (disabledLabel) {
         return { scope, candidates: [], skipped: [], rejectedCode: 'POLICY_DISABLED' };
