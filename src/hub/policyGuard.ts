@@ -21,6 +21,8 @@ export interface PolicyRequest {
   workbuddyModels?: WorkbuddyRoutingModelsInput;
   /** Optional deterministic clock for cooldown checks. */
   now?: number;
+  /** REQ-029 — optional session/conversation scope override. */
+  sessionId?: string;
 }
 
 interface Configs {
@@ -45,6 +47,7 @@ export function evaluatePolicy(state: HubState, configs: Configs, request: Polic
       cliReady: true,
       workbuddyModels: request.workbuddyModels,
       now: request.now,
+      ...(request.sessionId ? { sessionId: request.sessionId } : {}),
     },
     state,
     configs,
@@ -72,6 +75,7 @@ export function evaluateNativeSubagentPolicy(
   state: HubState,
   selector: string,
   configs?: Configs,
+  sessionId?: string,
 ): {
   allowed: boolean;
   reason?: string;
@@ -86,6 +90,7 @@ export function evaluateNativeSubagentPolicy(
       selector,
       estimatedTokens: 0,
       cliReady: true,
+      ...(sessionId ? { sessionId } : {}),
     },
     state,
     configs,
@@ -124,6 +129,7 @@ export function evaluateNativeSubagentPolicy(
       engine: selector,
       estimatedTokens: 0,
       cliReady: true,
+      ...(sessionId ? { sessionId } : {}),
     },
     state,
     configs,

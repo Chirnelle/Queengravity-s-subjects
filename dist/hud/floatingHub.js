@@ -10,6 +10,8 @@ const themeSampler_1 = require("./themeSampler");
 const sourceDock_1 = require("./sourceDock");
 const liveMotion_1 = require("./liveMotion");
 const overviewPanel_1 = require("./overviewPanel");
+const sessionBinding_1 = require("./sessionBinding");
+const capsuleLiveDriver_1 = require("./capsuleLiveDriver");
 const analyticsPopover_1 = require("./analyticsPopover");
 const types_1 = require("./types");
 function createFloatingHub(deps) {
@@ -34,9 +36,36 @@ function createFloatingHub(deps) {
     let popover = null;
     let analyticsPopover = null;
     let stopped = false;
+    let activeSessionId = null;
+    let hudScopeMode = 'session';
+    let sessionBinder = null;
+    let providerSearchQuery = '';
+    let connectionCheckBusy = false;
+    let connectionCheckModal = null;
+    let groupModalOpen = false;
+    let groupModalQuery = '';
+    let groupBatchStatus = '';
+    let groupSelectedIds = [];
+    let groupDraftName = 'free-pool';
+    let groupProbeStatus = {};
+    let freeBatchStatus = '';
+    let providerAuthBusy = null;
+    let providerAuthStatus = {};
+    const effectiveScopeSessionId = () => hudScopeMode === 'session' ? activeSessionId : null;
+    const withSessionScope = (payload) => {
+        const sid = effectiveScopeSessionId();
+        return sid ? { ...payload, sessionId: sid } : payload;
+    };
     let firstSeen = 0;
     let latestStats = null;
     let snapshot = null;
+    const effectiveArchitectureMode = () => {
+        const sid = effectiveScopeSessionId();
+        const sessionMode = sid
+            ? snapshot?.state?.sessionSettings?.[sid]?.architecture?.mode
+            : undefined;
+        return String(sessionMode ?? snapshot?.state?.architecture?.mode ?? 'demiurge').trim().toLowerCase();
+    };
     let currentTheme = 'light';
     let flashEvent = null;
     let flashTimer;
@@ -71,10 +100,13 @@ function createFloatingHub(deps) {
     let deltaSubscribed = false;
     let deltaUnsubscribe = null;
     let liveMotion = null;
+    let capsuleFrameRev = 0;
+    let capsuleLiveDriver = null;
     let lastAnimationFrames = 0;
     let lastLiveMotionPausedReason = 'idle';
     let liveMotionAttachDirty = false;
     let closedPopoverRenderBudget = 0;
+    let taskDetailState = null;
     let visualCache = null;
     let visualCacheValidUntil = Number.POSITIVE_INFINITY;
     let visualCacheDirty = true;
@@ -1117,6 +1149,30 @@ function createFloatingHub(deps) {
         updateLiveMotionState(now);
         if (liveMotionAttachDirty && popoverRenderedOnce)
             attachLiveMotionRoots();
+        if (snapshot && badge) {
+            const capEl = capsuleCache?.capsule ?? badge.querySelector('.ag-capsule');
+            if (capEl) {
+                if (!capsuleLiveDriver) {
+                    capsuleLiveDriver = (0, capsuleLiveDriver_1.createCapsuleLiveDriver)({
+                        now: nowFn,
+                        onDeadline: () => {
+                            if (!stopped && !doc.hidden && windowFocused) {
+                                modernUiTick(nowFn());
+                            }
+                        },
+                    });
+                }
+                capsuleLiveDriver.attach({
+                    capsule: capEl,
+                    rateEl: capEl.querySelector('.agy-hub-rate'),
+                    todayEl: capEl.querySelector('.agy-hub-today'),
+                    costEl: capEl.querySelector('.agy-hub-cost'),
+                });
+                capsuleLiveDriver.setPaused(Boolean(doc.hidden) || !windowFocused);
+                const frame = (0, capsuleLiveDriver_1.buildHudCapsuleFrame)(snapshot, ++capsuleFrameRev, now, latestStats?.today?.totalTokens ?? 0);
+                capsuleLiveDriver.applyFrame(frame);
+            }
+        }
     };
     const patchMountedPanel = (existingPanel, freshPanel, freshPanelHtml, resetUnfocusedInputs) => {
         if (freshPanelHtml === lastPanelHtml && !resetUnfocusedInputs)
@@ -1190,7 +1246,13 @@ function createFloatingHub(deps) {
             `|wbs:${activeWorkbuddySourceId()},${hashUnknown(wbLoginStatusBySource)}` +
             `|ad:${addProviderOpen ? 1 : 0},${addProviderKind},${addProviderApiFormat},${addProviderFetching ? 1 : 0},${addProviderFetchError},${hashUnknown(addProviderDraft)},${hashUnknown(addProviderDiscoveredModels)},${hashUnknown(addProviderSelectedModels)}` +
             `|pf:${hashUnknown(providerFetchStatus)}|pp:${hashUnknown(providerPricingStatus)}|pe:${providerPriceEditOpen ? 1 : 0},${providerPriceEditModelId}` +
-            `|cm:${hashUnknown(providerContextMenu)}|pm:${priorityModalOpen ? 1 : 0}`;
+            `|cm:${hashUnknown(providerContextMenu)}|pm:${priorityModalOpen ? 1 : 0}` +
+            `|ss:${activeSessionId ?? ''},${hudScopeMode}|sq:${providerSearchQuery}` +
+            `|cc:${connectionCheckBusy ? 1 : 0},${hashUnknown(connectionCheckModal)}` +
+            `|grp:${groupModalOpen ? 1 : 0},${groupModalQuery},${groupBatchStatus},${groupDraftName},${groupSelectedIds.join(',')},${hashUnknown(groupProbeStatus)},${hashUnknown(snap?.state?.providerGroups)}|fbs:${freeBatchStatus}` +
+            `|pa:${providerAuthBusy ?? ''},${hashUnknown(providerAuthStatus)}`;
+        if (taskDetailState)
+            sig += `|td:${hashUnknown(taskDetailState)}`;
         if (workbuddySnapshot)
             sig += `|wbv:${hashUnknown(workbuddySnapshot)}`;
         if (Object.keys(workbuddySnapshots).length > 0)
@@ -1210,6 +1272,10 @@ function createFloatingHub(deps) {
         sig += `|rt:${routing?.allowAgentPickEngine ? 1 : 0},${routing?.lockedTarget ?? ''}`;
         const architecture = snap.state?.architecture;
         sig += `|arch:${architecture?.mode ?? ''},${architecture?.previousNonSoloMode ?? ''},${hashUnknown(architecture?.customRule)}`;
+        const sessionArchitecture = hudScopeMode !== 'global' && activeSessionId
+            ? snap.state?.sessionSettings?.[activeSessionId]?.architecture
+            : undefined;
+        sig += `|archsess:${sessionArchitecture?.mode ?? architecture?.mode ?? ''},${hashUnknown(sessionArchitecture)}`;
         sig += `|pr:${hashUnknown(snap.state?.peerReview)}`;
         if (snap.state?.providerSettings)
             sig += `|ps:${hashUnknown(snap.state.providerSettings)}`;
@@ -1259,7 +1325,8 @@ function createFloatingHub(deps) {
         for (const t of snap.state?.tasks ?? []) {
             if (!t)
                 continue;
-            sig += `${t.taskId}:${t.status}:${t.provider ?? ''}:${t.error ?? ''}:${t.compactionCount ?? 0}:${t.savedTokensEst ?? 0}:${(t.logs ?? []).length};`;
+            const tk = t.tokens ? `${t.tokens.input ?? ''},${t.tokens.output ?? ''},${t.tokens.cached ?? ''}` : '';
+            sig += `${t.taskId}:${t.status}:${t.title ?? ''}:${t.provider ?? ''}:${t.model ?? ''}:${t.endedAt ?? ''}:${t.spent ?? ''}:${t.spentCredits ?? ''}:${tk}:${t.error ?? ''}:${t.compactionCount ?? 0}:${t.savedTokensEst ?? 0}:${(t.logs ?? []).length};`;
         }
         return sig;
     };
@@ -2070,6 +2137,7 @@ function createFloatingHub(deps) {
         renderPopoverCalls++;
         if (!popover)
             return;
+        syncTaskDetailFromSnapshot();
         const isOpen = popover.classList.contains('agy-ds-pop-open');
         const now = nowFn();
         if (popoverRenderedOnce && !isOpen && closedPopoverRenderBudget <= 0) {
@@ -2109,7 +2177,7 @@ function createFloatingHub(deps) {
             metricRange,
             iconUrls: iconHydrator.urls,
             taskDrawerHtml: snapshot
-                ? (0, taskDrawer_1.renderTaskDrawer)(snapshot, now, (0, types_1.isWorkbuddyProviderId)(selectedProviderId) ? activeWorkbuddySourceId() : selectedProviderId)
+                ? (0, taskDrawer_1.renderTaskDrawer)(snapshot, now, (0, types_1.isWorkbuddyProviderId)(selectedProviderId) ? activeWorkbuddySourceId() : selectedProviderId, taskDetailState)
                 : '',
             workbuddySnapshot,
             workbuddySnapshots,
@@ -2135,6 +2203,20 @@ function createFloatingHub(deps) {
             providerPriceEditModelId,
             providerContextMenu,
             priorityModalOpen,
+            activeSessionId,
+            hudScopeMode,
+            providerSearchQuery,
+            connectionCheckBusy,
+            connectionCheckModal,
+            groupModalOpen,
+            groupModalQuery,
+            groupBatchStatus,
+            groupSelectedIds,
+            groupDraftName,
+            groupProbeStatus,
+            freeBatchStatus,
+            providerAuthBusy: providerAuthBusy ?? undefined,
+            providerAuthStatus,
         };
         let freshDockHtml = '';
         let freshPanelHtml = '';
@@ -2466,6 +2548,10 @@ function createFloatingHub(deps) {
                 task.taskId = summary.taskId;
                 if (summary.status !== undefined)
                     task.status = summary.status;
+                if (summary.title !== undefined)
+                    task.title = summary.title;
+                else
+                    delete task.title;
                 if (summary.tool !== undefined)
                     task.tool = summary.tool;
                 if (summary.startedAt !== undefined)
@@ -2899,6 +2985,7 @@ function createFloatingHub(deps) {
             popover?.classList.remove('agy-ds-pop-open');
             statsExpanded = false;
             wbLoginModalOpen = false;
+            taskDetailState = null;
             analyticsPopover?.classList.remove('agy-ds-pop-open');
             if (wasOpen) {
                 lastLiveRefreshAt = nowFn();
@@ -2989,7 +3076,29 @@ function createFloatingHub(deps) {
         });
         popover.addEventListener('input', (event) => {
             const raw = event.target;
-            if (!raw || raw.dataset?.agyHubInput !== 'add-provider-model-search')
+            if (!raw)
+                return;
+            if (raw.dataset?.agyHubInput === 'task-message') {
+                if (taskDetailState) {
+                    taskDetailState = { ...taskDetailState, draft: String(raw.value || '') };
+                }
+                return;
+            }
+            if (raw.dataset?.agyHubInput === 'provider-search') {
+                providerSearchQuery = String(raw.value || '');
+                renderPopover();
+                return;
+            }
+            if (raw.dataset?.agyHubInput === 'provider-group-name') {
+                groupDraftName = String(raw.value || '');
+                return;
+            }
+            if (raw.dataset?.agyHubInput === 'group-modal-query') {
+                groupModalQuery = String(raw.value || '');
+                renderPopover();
+                return;
+            }
+            if (raw.dataset?.agyHubInput !== 'add-provider-model-search')
                 return;
             const q = String(raw.value || '').trim().toLowerCase();
             const options = popover.querySelectorAll('.agy-hub-model-option');
@@ -3008,12 +3117,40 @@ function createFloatingHub(deps) {
             renderPopover();
         });
         doc.addEventListener('keydown', (event) => {
-            if (event.key !== 'Escape' && event.key !== 'Esc')
+            const key = event.key;
+            if (key === 'Escape' || key === 'Esc') {
+                if (taskDetailState) {
+                    taskDetailState = null;
+                    closedPopoverRenderBudget++;
+                    renderPopover({ force: true });
+                    closedPopoverRenderBudget = Math.max(0, closedPopoverRenderBudget - 1);
+                    return;
+                }
+                if (groupModalOpen) {
+                    groupModalOpen = false;
+                    groupModalQuery = '';
+                    groupBatchStatus = '';
+                    closedPopoverRenderBudget++;
+                    renderPopover();
+                    closedPopoverRenderBudget = Math.max(0, closedPopoverRenderBudget - 1);
+                    return;
+                }
+                if (!providerContextMenu)
+                    return;
+                providerContextMenu = null;
+                renderPopover();
                 return;
-            if (!providerContextMenu)
-                return;
-            providerContextMenu = null;
-            renderPopover();
+            }
+            if (key === 'Enter' || key === ' ') {
+                const raw = event.target;
+                if (raw && typeof raw.closest === 'function') {
+                    const row = raw.closest('[data-agy-hub-control="task-open"]');
+                    if (row && row === raw) {
+                        event.preventDefault();
+                        dispatchHubControl('task-open', row.dataset?.agyHubValue ?? '');
+                    }
+                }
+            }
         });
         analyticsPopover.addEventListener('click', (event) => {
             const raw = event.target;
@@ -3651,13 +3788,361 @@ function createFloatingHub(deps) {
                     renderPopover();
                     return;
                 }
+                case 'toggle-group-select': {
+                    if (groupModalOpen) {
+                        groupModalOpen = false;
+                        groupSelectedIds = [];
+                        groupModalQuery = '';
+                        groupBatchStatus = '';
+                        renderPopover();
+                        return;
+                    }
+                    groupModalOpen = true;
+                    groupModalQuery = '';
+                    groupBatchStatus = '';
+                    groupDraftName = groupDraftName || 'free-pool';
+                    groupSelectedIds = (0, overviewPanel_1.computeDefaultGroupSelection)(snapshot, snapshot?.providers || [], selectedProviderId);
+                    renderPopover();
+                    return;
+                }
+                case 'close-group-modal': {
+                    groupModalOpen = false;
+                    groupModalQuery = '';
+                    groupBatchStatus = '';
+                    renderPopover();
+                    return;
+                }
+                case 'toggle-group-member': {
+                    const pid = String(id || '').trim();
+                    if (!pid)
+                        return;
+                    groupSelectedIds = groupSelectedIds.includes(pid)
+                        ? groupSelectedIds.filter((x) => x !== pid)
+                        : Array.from(new Set([...groupSelectedIds, pid]));
+                    groupBatchStatus = '';
+                    renderPopover();
+                    return;
+                }
+                case 'select-all-group-members': {
+                    groupSelectedIds = (0, overviewPanel_1.computeAllGroupProviderIds)(snapshot, snapshot?.providers || [], selectedProviderId);
+                    groupBatchStatus = '';
+                    renderPopover();
+                    return;
+                }
+                case 'select-none-group-members': {
+                    groupSelectedIds = [];
+                    groupBatchStatus = '';
+                    renderPopover();
+                    return;
+                }
+                case 'probe-selected-group-members': {
+                    const ids = Array.from(new Set(groupSelectedIds));
+                    if (ids.length === 0)
+                        return;
+                    groupBatchStatus = `Checking ${ids.length}\u2026`;
+                    renderPopover();
+                    try {
+                        const res = await ipc.invoke((0, types_1.hubIpcChannel)('set-provider-priority'), {
+                            groupAction: 'probe',
+                            providerIds: ids,
+                        });
+                        if (res && (res.ok === false || res.success === false)) {
+                            groupBatchStatus = `Check failed: ${res.error || 'unknown error'}`;
+                            renderPopover();
+                            return;
+                        }
+                        const list = Array.isArray(res?.results) ? res.results : [];
+                        const ok = list.filter((r) => r.ok === true).length;
+                        const failed = list
+                            .filter((r) => r.ok !== true)
+                            .map((r) => `${r.providerId}: ${r.error || 'failed'}`);
+                        groupBatchStatus =
+                            failed.length === 0
+                                ? `${ok}/${list.length} healthy`
+                                : `${ok}/${list.length} healthy \u00b7 Failed: ${failed.slice(0, 3).join('; ')}`;
+                    }
+                    catch (err) {
+                        groupBatchStatus = `Check failed: ${err instanceof Error ? err.message : 'unknown error'}`;
+                    }
+                    renderPopover();
+                    return;
+                }
+                case 'enable-selected-providers':
+                case 'disable-selected-providers': {
+                    const ids = Array.from(new Set(groupSelectedIds));
+                    if (ids.length === 0)
+                        return;
+                    const targetDisabled = control === 'disable-selected-providers';
+                    const failures = [];
+                    let okCount = 0;
+                    for (const pid of ids) {
+                        try {
+                            const res = await ipc.invoke((0, types_1.hubIpcChannel)('set-provider-disabled'), pid, targetDisabled, effectiveScopeSessionId());
+                            if (res && res.success === false)
+                                failures.push(pid);
+                            else
+                                okCount += 1;
+                        }
+                        catch {
+                            failures.push(pid);
+                        }
+                    }
+                    const verb = targetDisabled ? 'Disabled' : 'Enabled';
+                    groupBatchStatus =
+                        failures.length === 0
+                            ? `${verb} ${okCount}/${ids.length}`
+                            : `${verb} ${okCount}/${ids.length} \u00b7 Failed: ${failures.slice(0, 3).join(', ')}`;
+                    void pullHubState(true);
+                    renderPopover();
+                    return;
+                }
+                case 'open-free-key-url': {
+                    const bpId = String(value || '').trim();
+                    if (bpId) {
+                        try {
+                            await ipc.invoke((0, types_1.hubIpcChannel)('open-provider-login'), bpId);
+                        }
+                        catch {
+                            /* best-effort */
+                        }
+                    }
+                    return;
+                }
+                case 'batch-import-free-keys': {
+                    const textarea = popover?.querySelector('[data-agy-hub-input="free-batch-keys"]');
+                    const rawText = textarea?.value || '';
+                    const parsed = (0, overviewPanel_1.parseHudFreeBatchKeys)(rawText);
+                    if (parsed.items.length === 0) {
+                        freeBatchStatus = parsed.unmatched.length > 0
+                            ? `Unrecognized: ${parsed.unmatched.slice(0, 3).join(', ')}`
+                            : 'Paste at least one provider=API_KEY line';
+                        renderPopover();
+                        return;
+                    }
+                    freeBatchStatus = `Importing ${parsed.items.length}...`;
+                    renderPopover();
+                    try {
+                        const res = await ipc.invoke((0, types_1.hubIpcChannel)('add-provider'), {
+                            batchFreeImport: true,
+                            items: parsed.items,
+                            addToFreePool: true,
+                        });
+                        if (res?.snapshot) {
+                            snapshot = res.snapshot;
+                            invalidateSnapshotDerivedCaches();
+                        }
+                        const addedN = Array.isArray(res?.importedIds) ? res.importedIds.length : 0;
+                        const updN = Array.isArray(res?.updatedIds) ? res.updatedIds.length : 0;
+                        const failN = Array.isArray(res?.failed) ? res.failed.length : 0;
+                        const unmNote = parsed.unmatched.length > 0 ? ` · skipped ${parsed.unmatched.length}` : '';
+                        freeBatchStatus = `Added ${addedN}, updated ${updN}${failN > 0 ? `, failed ${failN}` : ''}${unmNote} (in free-pool)`;
+                        if (textarea)
+                            textarea.value = '';
+                    }
+                    catch (err) {
+                        freeBatchStatus = `Import failed: ${err instanceof Error ? err.message : 'unknown error'}`;
+                    }
+                    void pullHubState(true);
+                    renderPopover();
+                    return;
+                }
+                case 'pick-free-blueprint': {
+                    const bp = overviewPanel_1.HUD_FREE_BLUEPRINTS.find((b) => b.id === value);
+                    if (!bp)
+                        return;
+                    const existing = snapshot?.providers?.find((p) => p.id === bp.id);
+                    if (existing) {
+                        selectedProviderId = existing.id;
+                        renderPopover();
+                        return;
+                    }
+                    addProviderOpen = true;
+                    addProviderKind = 'api';
+                    addProviderApiFormat = bp.apiFormat || 'openai';
+                    addProviderDraft = {
+                        name: bp.label,
+                        baseUrl: bp.baseUrl,
+                        defaultModel: bp.defaultModel,
+                        apiKey: '',
+                    };
+                    addProviderDiscoveredModels = bp.defaultModel
+                        ? [{ id: bp.defaultModel, context_window: 131072, is_free: true }]
+                        : [];
+                    addProviderSelectedModels = bp.defaultModel ? [bp.defaultModel] : [];
+                    addProviderFetchError = '';
+                    renderPopover();
+                    return;
+                }
+                case 'save-provider-group': {
+                    if (groupSelectedIds.length === 0)
+                        return;
+                    const nameInput = popover?.querySelector('[data-agy-hub-input="provider-group-name"]');
+                    const name = (nameInput?.value || groupDraftName || 'free-pool').trim();
+                    const id = name.toLowerCase().replace(/[^a-z0-9_-]/g, '-').slice(0, 64) || 'free-pool';
+                    try {
+                        const res = await ipc.invoke((0, types_1.hubIpcChannel)('set-provider-priority'), {
+                            groupAction: 'upsert',
+                            id,
+                            name,
+                            providerIds: Array.from(new Set(groupSelectedIds)),
+                        });
+                        if (res && (res.ok === false || res.success === false)) {
+                            groupBatchStatus = `Save failed: ${res.error || 'unknown error'}`;
+                            renderPopover();
+                            return;
+                        }
+                        if (res?.state && snapshot) {
+                            snapshot = { ...snapshot, state: res.state };
+                            invalidateSnapshotDerivedCaches();
+                        }
+                        groupModalOpen = false;
+                        groupSelectedIds = [];
+                        groupModalQuery = '';
+                        groupBatchStatus = '';
+                        void pullHubState(false);
+                        renderPopover();
+                        return;
+                    }
+                    catch (err) {
+                        groupBatchStatus = `Save failed: ${err instanceof Error ? err.message : 'unknown error'}`;
+                        renderPopover();
+                        return;
+                    }
+                }
+                case 'delete-provider-group': {
+                    const gid = String(value || '').trim();
+                    if (gid) {
+                        try {
+                            const res = await ipc.invoke((0, types_1.hubIpcChannel)('set-provider-priority'), {
+                                groupAction: 'delete',
+                                id: gid,
+                            });
+                            if (res?.state && snapshot) {
+                                snapshot = { ...snapshot, state: res.state };
+                                invalidateSnapshotDerivedCaches();
+                            }
+                            delete groupProbeStatus[gid];
+                        }
+                        catch {
+                            /* best-effort */
+                        }
+                    }
+                    void pullHubState(false);
+                    renderPopover();
+                    return;
+                }
+                case 'probe-provider-group': {
+                    const gid = String(value || '').trim();
+                    if (!gid)
+                        return;
+                    groupProbeStatus = { ...groupProbeStatus, [gid]: 'Checking...' };
+                    renderPopover();
+                    try {
+                        const res = await ipc.invoke((0, types_1.hubIpcChannel)('set-provider-priority'), {
+                            groupAction: 'probe',
+                            id: gid,
+                        });
+                        const list = Array.isArray(res?.results) ? res.results : [];
+                        const ok = list.filter((r) => r.ok === true).length;
+                        const failed = list.filter((r) => r.ok !== true).map((r) => `${r.providerId}: ${r.error || 'failed'}`);
+                        groupProbeStatus = {
+                            ...groupProbeStatus,
+                            [gid]: failed.length === 0
+                                ? `${ok}/${list.length} healthy`
+                                : `${ok}/${list.length} healthy · Failed: ${failed.slice(0, 3).join('; ')}`,
+                        };
+                    }
+                    catch (err) {
+                        groupProbeStatus = {
+                            ...groupProbeStatus,
+                            [gid]: `Probe failed: ${err instanceof Error ? err.message : 'unknown error'}`,
+                        };
+                    }
+                    renderPopover();
+                    return;
+                }
+                case 'close-connection-check': {
+                    connectionCheckModal = null;
+                    renderPopover();
+                    return;
+                }
+                case 'check-all-connections': {
+                    if (connectionCheckBusy)
+                        return;
+                    const allProviders = Array.isArray(snapshot?.providers) ? snapshot.providers : [];
+                    connectionCheckBusy = true;
+                    renderPopover();
+                    const failures = [];
+                    let okCount = 0;
+                    let total = allProviders.length;
+                    try {
+                        const res = await ipc.invoke((0, types_1.hubIpcChannel)('refresh-quota'), { checkAllConnections: true });
+                        const results = Array.isArray(res?.results) ? res.results : null;
+                        if (results) {
+                            total = results.length;
+                            for (const item of results) {
+                                if (item && item.ok === true) {
+                                    okCount += 1;
+                                }
+                                else if (item) {
+                                    failures.push({
+                                        providerId: String(item.providerId || ''),
+                                        label: String(item.label || item.providerId || 'Unknown'),
+                                        reason: String(item.reason || 'Connection check failed'),
+                                    });
+                                }
+                            }
+                        }
+                        else {
+                            failures.push({
+                                providerId: 'hub',
+                                label: 'Subagent Hub',
+                                reason: String(res?.error || 'Connection probe returned no results'),
+                            });
+                        }
+                    }
+                    catch (err) {
+                        failures.push({
+                            providerId: 'hub',
+                            label: 'Subagent Hub',
+                            reason: err instanceof Error ? err.message : 'Connection check failed',
+                        });
+                    }
+                    finally {
+                        connectionCheckBusy = false;
+                        connectionCheckModal = {
+                            open: true,
+                            total,
+                            okCount,
+                            failures,
+                        };
+                        renderPopover();
+                    }
+                    return;
+                }
+                case 'toggle-session-scope': {
+                    const nextMode = value === 'global' ? 'global' : value === 'session' ? 'session' : hudScopeMode === 'session' ? 'global' : 'session';
+                    hudScopeMode = nextMode;
+                    await pullHubState(false);
+                    renderPopover();
+                    return;
+                }
+                case 'reset-session-scope': {
+                    if (activeSessionId) {
+                        await ipc.invoke((0, types_1.hubIpcChannel)('set-architecture'), {
+                            sessionId: activeSessionId,
+                            clearSessionOverride: true,
+                        });
+                    }
+                    break;
+                }
                 case 'toggle-solo': {
-                    const currentMode = String(snapshot?.state?.architecture?.mode ?? 'demiurge').trim().toLowerCase();
+                    const currentMode = effectiveArchitectureMode();
                     if (currentMode === 'solo') {
-                        await ipc.invoke((0, types_1.hubIpcChannel)('set-architecture'), { restorePrevious: true });
+                        await ipc.invoke((0, types_1.hubIpcChannel)('set-architecture'), withSessionScope({ restorePrevious: true }));
                     }
                     else {
-                        await ipc.invoke((0, types_1.hubIpcChannel)('set-architecture'), { mode: 'solo' });
+                        await ipc.invoke((0, types_1.hubIpcChannel)('set-architecture'), withSessionScope({ mode: 'solo' }));
                     }
                     break;
                 }
@@ -3665,7 +4150,7 @@ function createFloatingHub(deps) {
                     const mode = String(value ?? '').trim().toLowerCase();
                     if (!['solo', 'demiurge', 'orchestrator', 'boss', 'custom'].includes(mode))
                         break;
-                    await ipc.invoke((0, types_1.hubIpcChannel)('set-architecture'), { mode });
+                    await ipc.invoke((0, types_1.hubIpcChannel)('set-architecture'), withSessionScope({ mode }));
                     break;
                 }
                 case 'arch-custom-save': {
@@ -3695,11 +4180,11 @@ function createFloatingHub(deps) {
                         allowedTiers,
                         customPromptSnippet: readField('arch-prompt-snippet'),
                     };
-                    await ipc.invoke((0, types_1.hubIpcChannel)('set-architecture'), { mode: 'custom', customRule });
+                    await ipc.invoke((0, types_1.hubIpcChannel)('set-architecture'), withSessionScope({ mode: 'custom', customRule }));
                     break;
                 }
                 case 'peer-review-toggle': {
-                    const archMode = String(snapshot?.state?.architecture?.mode ?? 'demiurge').trim().toLowerCase();
+                    const archMode = effectiveArchitectureMode();
                     if (archMode === 'solo')
                         break;
                     const currentEnabled = snapshot?.state?.peerReview?.enabled === true;
@@ -3731,11 +4216,11 @@ function createFloatingHub(deps) {
                     else {
                         patch = { allowAgentPickEngine: false, lockedTarget: 'free_first' };
                     }
-                    await ipc.invoke((0, types_1.hubIpcChannel)('set-routing'), patch);
+                    await ipc.invoke((0, types_1.hubIpcChannel)('set-routing'), withSessionScope(patch));
                     break;
                 }
                 case 'routing-unlock': {
-                    await ipc.invoke((0, types_1.hubIpcChannel)('set-routing'), { allowAgentPickEngine: true, lockedTarget: 'auto' });
+                    await ipc.invoke((0, types_1.hubIpcChannel)('set-routing'), withSessionScope({ allowAgentPickEngine: true, lockedTarget: 'auto' }));
                     break;
                 }
                 case 'tier': {
@@ -3747,7 +4232,7 @@ function createFloatingHub(deps) {
                             : null;
                     if (!lockedTarget)
                         break;
-                    await ipc.invoke((0, types_1.hubIpcChannel)('set-routing'), { allowAgentPickEngine: false, lockedTarget });
+                    await ipc.invoke((0, types_1.hubIpcChannel)('set-routing'), withSessionScope({ allowAgentPickEngine: false, lockedTarget }));
                     break;
                 }
                 case 'capsule-metric': {
@@ -3761,6 +4246,23 @@ function createFloatingHub(deps) {
                         break;
                     }
                     await ipc.invoke((0, types_1.hubIpcChannel)('set-capsule-metric'), metric);
+                    break;
+                }
+                case 'local-model-idle-toggle': {
+                    const currentEnabled = snapshot?.state?.localModelLifecycle?.enabled !== false;
+                    const nextEnabled = value === '1' ? true : value === '0' ? false : !currentEnabled;
+                    await ipc.invoke((0, types_1.hubIpcChannel)('set-local-model-idle'), { enabled: nextEnabled });
+                    break;
+                }
+                case 'local-model-idle-timeout': {
+                    const minutes = Number(value);
+                    if (!Number.isFinite(minutes) || minutes <= 0)
+                        break;
+                    await ipc.invoke((0, types_1.hubIpcChannel)('set-local-model-idle'), { idleTimeoutMinutes: minutes });
+                    break;
+                }
+                case 'local-model-unload': {
+                    await ipc.invoke((0, types_1.hubIpcChannel)('unload-local-model'), {});
                     break;
                 }
                 case 'toggle-add-provider': {
@@ -3794,10 +4296,10 @@ function createFloatingHub(deps) {
                 case 'priority-toggle': {
                     const currentEnabled = snapshot?.state?.providerPriority?.enabled === true;
                     const order = getMergedPriorityOrder();
-                    const res = await ipc.invoke((0, types_1.hubIpcChannel)('set-provider-priority'), {
+                    const res = await ipc.invoke((0, types_1.hubIpcChannel)('set-provider-priority'), withSessionScope({
                         enabled: !currentEnabled,
                         order,
-                    });
+                    }));
                     if (res?.state && snapshot) {
                         snapshot = { ...snapshot, state: res.state };
                         invalidateSnapshotDerivedCaches();
@@ -3815,10 +4317,10 @@ function createFloatingHub(deps) {
                     if (idx >= 0 && swapIdx >= 0 && swapIdx < order.length) {
                         const nextOrder = [...order];
                         [nextOrder[idx], nextOrder[swapIdx]] = [nextOrder[swapIdx], nextOrder[idx]];
-                        const res = await ipc.invoke((0, types_1.hubIpcChannel)('set-provider-priority'), {
+                        const res = await ipc.invoke((0, types_1.hubIpcChannel)('set-provider-priority'), withSessionScope({
                             enabled: currentEnabled,
                             order: nextOrder,
-                        });
+                        }));
                         if (res?.state && snapshot) {
                             snapshot = { ...snapshot, state: res.state };
                             invalidateSnapshotDerivedCaches();
@@ -4400,10 +4902,95 @@ function createFloatingHub(deps) {
                 }
                 case 'abort':
                     await ipc.invoke((0, types_1.hubIpcChannel)('abort-task'), id);
+                    if (taskDetailState && taskDetailState.taskId === id) {
+                        void fetchTaskDetail(id);
+                    }
                     break;
                 case 'abort-activity':
                     await ipc.invoke((0, types_1.hubIpcChannel)('abort-activity'), id);
+                    if (taskDetailState && taskDetailState.taskId === id) {
+                        void fetchTaskDetail(id);
+                    }
                     break;
+                case 'task-open': {
+                    const taskId = String(id || '').trim();
+                    if (!taskId)
+                        return;
+                    taskDetailState = { taskId, loading: true, draft: '' };
+                    renderPopover({ force: true });
+                    void fetchTaskDetail(taskId);
+                    return;
+                }
+                case 'task-close':
+                    taskDetailState = null;
+                    renderPopover({ force: true });
+                    return;
+                case 'task-refresh':
+                    if (!taskDetailState)
+                        return;
+                    await fetchTaskDetail(taskDetailState.taskId);
+                    return;
+                case 'task-send': {
+                    if (!taskDetailState)
+                        return;
+                    const taskId = taskDetailState.taskId;
+                    const textarea = popover?.querySelector('textarea[data-agy-hub-input="task-message"]');
+                    const message = String(textarea ? textarea.value : taskDetailState.draft ?? '').trim();
+                    if (!message) {
+                        taskDetailState = {
+                            ...taskDetailState,
+                            sendError: '消息内容不能为空。',
+                            sendNotice: undefined,
+                        };
+                        renderPopover({ force: true });
+                        return;
+                    }
+                    taskDetailState = {
+                        ...taskDetailState,
+                        sendBusy: true,
+                        sendError: undefined,
+                        sendNotice: undefined,
+                        draft: message,
+                    };
+                    renderPopover({ force: true });
+                    try {
+                        const res = (await ipc.invoke((0, types_1.hubIpcChannel)('send-task-message'), taskId, message));
+                        const ok = !!(res && (res.ok === true || res.accepted === true || res.success === true));
+                        if (!taskDetailState || taskDetailState.taskId !== taskId)
+                            return;
+                        if (ok) {
+                            taskDetailState = {
+                                ...taskDetailState,
+                                sendBusy: false,
+                                draft: '',
+                                sendNotice: '消息已发送。',
+                            };
+                            void pullHubState();
+                        }
+                        else {
+                            taskDetailState = {
+                                ...taskDetailState,
+                                sendBusy: false,
+                                sendError: String(res?.error || res?.code || '发送失败'),
+                            };
+                        }
+                    }
+                    catch (error) {
+                        if (!taskDetailState || taskDetailState.taskId !== taskId)
+                            return;
+                        taskDetailState = {
+                            ...taskDetailState,
+                            sendBusy: false,
+                            sendError: error instanceof Error && error.message ? error.message : String(error || '发送失败'),
+                        };
+                    }
+                    await fetchTaskDetail(taskId);
+                    return;
+                }
+                case 'task-close-backdrop':
+                    taskDetailState = null;
+                    renderPopover({ force: true });
+                    return;
                 case 'abort-orchestrator': {
                     const safeRunId = typeof id === 'string' ? id.trim() : '';
                     if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(safeRunId) || safeRunId.includes('..')) {
@@ -4416,7 +5003,7 @@ function createFloatingHub(deps) {
                     await ipc.invoke((0, types_1.hubIpcChannel)('recover-activity'), id);
                     break;
                 case 'set-active-subagent':
-                    await ipc.invoke((0, types_1.hubIpcChannel)('set-active-subagent'), { providerId: id, lockRouting: true });
+                    await ipc.invoke((0, types_1.hubIpcChannel)('set-active-subagent'), withSessionScope({ providerId: id, lockRouting: true }));
                     break;
                 case 'subagent-override': {
                     const existingTarget = snapshot?.state?.subagentOverrides?.[id]?.target;
@@ -4444,6 +5031,38 @@ function createFloatingHub(deps) {
                     break;
                 }
                 case 'open-login': {
+                    if ((0, types_1.isProviderCheckinId)(id)) {
+                        if (providerAuthBusy === id)
+                            return;
+                        providerAuthBusy = id;
+                        providerAuthStatus = { ...providerAuthStatus, [id]: 'Starting authorization…' };
+                        renderPopover();
+                        let res;
+                        try {
+                            res = (await ipc.invoke((0, types_1.hubIpcChannel)('open-provider-login'), id));
+                        }
+                        catch (error) {
+                            res = { ok: false, message: error instanceof Error ? error.message : 'Authorization failed' };
+                        }
+                        const ok = res?.ok === true && res?.loggedIn !== false;
+                        providerAuthBusy = null;
+                        providerAuthStatus = {
+                            ...providerAuthStatus,
+                            [id]: ok
+                                ? res?.message || 'Authorization complete.'
+                                : res?.message || res?.error || 'Authorization failed',
+                        };
+                        if (ok) {
+                            try {
+                                await pullHubState(true);
+                            }
+                            catch {
+                                /* state refresh is best-effort */
+                            }
+                        }
+                        renderPopover();
+                        return;
+                    }
                     if ((0, types_1.isWorkbuddyProviderId)(id)) {
                         const isLegacyNonPerSource = id === 'workbuddy' && !shouldUsePerSourceWorkbuddy();
                         if (isLegacyNonPerSource) {
@@ -4642,14 +5261,14 @@ function createFloatingHub(deps) {
                     const pid = providerContextMenu?.providerId || id;
                     const currentlyDisabled = (snapshot?.state?.disabledProviders ?? []).includes(pid);
                     providerContextMenu = null;
-                    await ipc.invoke((0, types_1.hubIpcChannel)('set-provider-disabled'), pid, !currentlyDisabled);
+                    await ipc.invoke((0, types_1.hubIpcChannel)('set-provider-disabled'), pid, !currentlyDisabled, effectiveScopeSessionId());
                     renderPopover();
                     void pullHubState(true);
                     return;
                 }
                 case 'toggle-provider-disabled': {
                     const currentlyDisabled = (snapshot?.state?.disabledProviders ?? []).includes(id);
-                    await ipc.invoke((0, types_1.hubIpcChannel)('set-provider-disabled'), id, !currentlyDisabled);
+                    await ipc.invoke((0, types_1.hubIpcChannel)('set-provider-disabled'), id, !currentlyDisabled, effectiveScopeSessionId());
                     break;
                 }
                 case 'wb-verify':
@@ -4719,6 +5338,70 @@ function createFloatingHub(deps) {
             /* hub unavailable — legacy path still works */
         }
     }
+    function syncTaskDetailFromSnapshot() {
+        if (!taskDetailState?.detail?.task || !snapshot)
+            return;
+        const live = snapshot.state.tasks?.find((t) => t && t.taskId === taskDetailState.taskId);
+        if (!live)
+            return;
+        taskDetailState = {
+            ...taskDetailState,
+            detail: {
+                ...taskDetailState.detail,
+                task: { ...taskDetailState.detail.task, ...live },
+            },
+        };
+    }
+    async function fetchTaskDetail(taskId) {
+        if (!taskId)
+            return;
+        if (!taskDetailState || taskDetailState.taskId !== taskId) {
+            taskDetailState = { taskId, loading: true };
+        }
+        else {
+            taskDetailState = { ...taskDetailState, loading: true, error: undefined };
+        }
+        renderPopover({ force: true });
+        try {
+            const res = (await ipc.invoke((0, types_1.hubIpcChannel)('get-task'), taskId));
+            if (!taskDetailState || taskDetailState.taskId !== taskId)
+                return;
+            if (res && res.success !== false && res.ok !== false && (res.task || res.ok === true)) {
+                taskDetailState = {
+                    ...taskDetailState,
+                    loading: false,
+                    error: undefined,
+                    detail: {
+                        task: res.task,
+                        canMessage: res.canMessage === true,
+                        ...(res.messageUnsupportedReason
+                            ? { messageUnsupportedReason: String(res.messageUnsupportedReason) }
+                            : {}),
+                        ...(res.thinkingUnavailableReason
+                            ? { thinkingUnavailableReason: String(res.thinkingUnavailableReason) }
+                            : {}),
+                    },
+                };
+            }
+            else {
+                taskDetailState = {
+                    ...taskDetailState,
+                    loading: false,
+                    error: String(res?.error || res?.code || '任务不存在或已被清理。'),
+                };
+            }
+        }
+        catch (error) {
+            if (!taskDetailState || taskDetailState.taskId !== taskId)
+                return;
+            taskDetailState = {
+                ...taskDetailState,
+                loading: false,
+                error: error instanceof Error && error.message ? error.message : String(error || '无法加载任务详情'),
+            };
+        }
+        renderPopover({ force: true });
+    }
     function applySnapshot(next, background = false) {
         const resolvedNext = (0, types_1.withResolvedOrchestratorSummary)(next);
         const nextRev = snapshotRevisionOf(resolvedNext);
@@ -4786,7 +5469,10 @@ function createFloatingHub(deps) {
         hubStateInFlight = true;
         let invokePromise;
         try {
-            invokePromise = ipc.invoke((0, types_1.hubIpcChannel)('get-state'));
+            const scopedSid = effectiveScopeSessionId();
+            invokePromise = scopedSid
+                ? ipc.invoke((0, types_1.hubIpcChannel)('get-state'), { sessionId: scopedSid })
+                : ipc.invoke((0, types_1.hubIpcChannel)('get-state'));
         }
         catch {
             hubStateInFlight = false;
@@ -5064,13 +5750,13 @@ function createFloatingHub(deps) {
     // and uses low-frequency fallback pulls; revision-less legacy snapshots keep
     // the v27 polling cadence.
     liveRefreshTimer = setInterval(() => {
-        if (stopped || doc.hidden)
+        // Pause all 1s live ticks while the host window is hidden or blurred, for
+        // both revisioned push mode and legacy polling.
+        if (stopped || doc.hidden || !windowFocused)
             return;
         const now = nowFn();
         const open = Boolean(popover?.classList.contains('agy-ds-pop-open'));
         if (revisionedHub) {
-            if (!windowFocused)
-                return;
             modernUiTick(now);
             const fallbackMs = open ? MODERN_FALLBACK_OPEN_MS : MODERN_FALLBACK_CLOSED_MS;
             if (now - lastHubStateAt >= fallbackMs) {
@@ -5171,10 +5857,30 @@ function createFloatingHub(deps) {
     /* ------------------------------ lifecycle ----------------------------- */
     // Initial paint: legacy stats path always; hub state is fetched once and
     // then kept fresh by pushes plus the 1s live refresh loop.
+    sessionBinder = (0, sessionBinding_1.createSessionBinder)({
+        window: win,
+        document: doc,
+        isPaused: () => !windowFocused,
+        onSessionChange: (resolved) => {
+            if (activeSessionId === resolved.sessionId)
+                return;
+            activeSessionId = resolved.sessionId;
+            if (hudScopeMode === 'session') {
+                void pullHubState(false);
+            }
+            renderPopover();
+        },
+    });
+    sessionBinder.start();
+    activeSessionId = sessionBinder.getCurrent().sessionId;
     poll();
     void pullHubState();
     const destroy = () => {
         stopped = true;
+        capsuleLiveDriver?.destroy();
+        capsuleLiveDriver = null;
+        sessionBinder?.stop();
+        sessionBinder = null;
         unsubscribeLiveDelta();
         if (liveRefreshTimer)
             clearInterval(liveRefreshTimer);

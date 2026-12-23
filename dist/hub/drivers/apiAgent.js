@@ -320,8 +320,11 @@ function endpointFor(provider, format, modelId) {
             return `${base}/messages`;
         return `${base}/v1/messages`;
     }
-    if (format === 'google')
+    if (format === 'google') {
+        if (/\/v1beta$/i.test(base))
+            return `${base}/models/${encodeURIComponent(modelId)}:generateContent`;
         return `${base}/v1beta/models/${encodeURIComponent(modelId)}:generateContent`;
+    }
     if (/\/chat\/completions$/i.test(base))
         return base;
     // OpenCode Go / Inference endpoints require `/v1/chat/completions` when base_url is e.g. `https://opencode.ai/inference/go`
@@ -486,29 +489,55 @@ async function runApiAgentTask(options) {
         : model.id;
     if (effectiveModel !== model.id)
         body.model = effectiveModel;
+    let googleExtensionsApplied = false;
+    if (format === 'google') {
+        const genCfg = body.generationConfig && typeof body.generationConfig === 'object'
+            ? body.generationConfig
+            : {};
+        if (options.responseJsonSchema && !options.enableLocalTools) {
+            genCfg.responseMimeType = 'application/json';
+            genCfg.responseSchema = options.responseJsonSchema;
+            body.generationConfig = genCfg;
+            googleExtensionsApplied = true;
+        }
+        if (typeof options.cachedContentName === 'string' && options.cachedContentName.trim()) {
+            body.cachedContent = options.cachedContentName.trim();
+            googleExtensionsApplied = true;
+        }
+    }
     const doFetch = options.fetch ?? fetch;
+    const readOnly = options.readOnly === true;
     let localToolsActive = Boolean(options.enableLocalTools && options.cwd && options.cwd.trim());
-    const allowShell = (0, apiAgentTools_1.isShellAuthorized)(options.permissionMode);
+    const allowShell = !readOnly && (0, apiAgentTools_1.isShellAuthorized)(options.permissionMode);
     const toolCtx = localToolsActive
-        ? { cwd: options.cwd.trim(), allowShell, modifiedFiles: new Set() }
+        ? {
+            cwd: options.cwd.trim(),
+            allowShell,
+            modifiedFiles: new Set(),
+            ...(readOnly ? { readOnly: true } : {}),
+            ...(options.writeDomain ? { writeDomain: options.writeDomain } : {}),
+            ...(options.allowedWritePaths ? { allowedWritePaths: options.allowedWritePaths } : {}),
+            ...(options.denyPath ? { denyPath: options.denyPath } : {}),
+        }
         : null;
     const maxToolTurns = localToolsActive
         ? Math.max(1, Math.min(30, typeof options.maxTurns === 'number' && options.maxTurns >= 1 ? Math.floor(options.maxTurns) : 12))
         : 1;
     if (localToolsActive && toolCtx) {
-        const sysNote = (0, apiAgentTools_1.buildLocalToolsSystemNote)(toolCtx.cwd, allowShell);
+        const toolOpts = readOnly ? { readOnly: true } : {};
+        const sysNote = (0, apiAgentTools_1.buildLocalToolsSystemNote)(toolCtx.cwd, allowShell, toolOpts);
         if (format === 'anthropic') {
-            body.tools = (0, apiAgentTools_1.getAnthropicToolSchemas)(allowShell);
+            body.tools = (0, apiAgentTools_1.getAnthropicToolSchemas)(allowShell, toolOpts);
             body.system = typeof body.system === 'string' && body.system.trim()
                 ? `${sysNote}\n\n${body.system}`
                 : sysNote;
         }
         else if (format === 'google') {
-            body.tools = (0, apiAgentTools_1.getGoogleToolSchemas)(allowShell);
+            body.tools = (0, apiAgentTools_1.getGoogleToolSchemas)(allowShell, toolOpts);
             body.systemInstruction = { parts: [{ text: sysNote }] };
         }
         else {
-            body.tools = (0, apiAgentTools_1.getOpenAiToolSchemas)(allowShell);
+            body.tools = (0, apiAgentTools_1.getOpenAiToolSchemas)(allowShell, toolOpts);
             body.tool_choice = 'auto';
             const msgs = Array.isArray(body.messages) ? body.messages : [];
             body.messages = [{ role: 'system', content: sysNote }, ...msgs];
@@ -578,6 +607,23 @@ async function runApiAgentTask(options) {
                 delete body.tool_choice;
                 localToolsActive = false;
                 unsupportedToolsNotice = true;
+                continue;
+            }
+            if (turn === 0 &&
+                format === 'google' &&
+                response.status === 400 &&
+                googleExtensionsApplied &&
+                /responseSchema|responseMimeType|thinkingConfig|cachedContent|Unknown name/i.test(detail)) {
+                // REQ-009: Graceful 400 fallback when upstream Google-compatible endpoint rejects extension fields.
+                if (body.generationConfig && typeof body.generationConfig === 'object') {
+                    const genCfg = body.generationConfig;
+                    delete genCfg.responseSchema;
+                    delete genCfg.responseMimeType;
+                    delete genCfg.thinkingConfig;
+                }
+                delete body.cachedContent;
+                googleExtensionsApplied = false;
+                turn -= 1;
                 continue;
             }
             throw new ApiAgentError(classifyStatus(response.status), `HTTP ${response.status}${detail ? `: ${detail}` : ''}`, {

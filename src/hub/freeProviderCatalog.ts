@@ -182,10 +182,77 @@ export const FREE_PROVIDER_BLUEPRINTS: readonly FreeProviderBlueprint[] = [
     defaultModels: [{ id: 'opencode-go-default', contextWindow: 200000, isFree: false }],
     notes: 'OpenCode Console Go plan with 5-hour rolling quota window.',
   },
+  {
+    id: 'modelscope_free',
+    label: 'ModelScope (Free)',
+    protocol: 'openai_compatible',
+    apiFormat: 'openai',
+    baseUrl: 'https://api-inference.modelscope.cn/v1',
+    defaultGroup: 'free-pool',
+    tierKind: 'permanent_free',
+    noCardRequired: true,
+    defaultModels: [
+      { id: 'Qwen/Qwen2.5-Coder-32B-Instruct', contextWindow: 32768, isFree: true },
+      { id: 'deepseek-ai/DeepSeek-R1', contextWindow: 65536, isFree: true },
+    ],
+    notes: 'Low-friction free inference tier via ModelScope API.',
+  },
+  {
+    id: 'kilo_gateway',
+    label: 'Kilo AI Gateway / BlockRun',
+    protocol: 'openai_compatible',
+    apiFormat: 'openai',
+    baseUrl: 'https://api.kilo.ai/api/gateway/v1',
+    defaultGroup: 'free-pool',
+    tierKind: 'renewing_credits',
+    noCardRequired: true,
+    defaultModels: [{ id: 'kilo/auto', contextWindow: 128000, isFree: true }],
+    notes: 'OpenAI-compatible gateway (supports Kilo AI Gateway / BlockRun endpoints).',
+  },
+  {
+    id: 'vercel_ai_gateway',
+    label: 'Vercel AI Gateway',
+    protocol: 'openai_compatible',
+    apiFormat: 'openai',
+    baseUrl: 'https://ai-gateway.vercel.sh/v1',
+    defaultGroup: 'free-pool',
+    tierKind: 'renewing_credits',
+    noCardRequired: true,
+    defaultModels: [{ id: 'openai/gpt-4o-mini', contextWindow: 128000, isFree: true }],
+    notes: 'Unified OpenAI-compatible gateway with free developer credits.',
+  },
+  {
+    id: 'meganova_free',
+    label: 'MegaNova AI',
+    protocol: 'openai_compatible',
+    apiFormat: 'openai',
+    baseUrl: 'https://api.meganova.ai/v1',
+    defaultGroup: 'free-pool',
+    tierKind: 'permanent_free',
+    noCardRequired: true,
+    defaultModels: [{ id: 'meganova-free-default', contextWindow: 128000, isFree: true }],
+  },
+  {
+    id: 'ovh_ai_endpoints',
+    label: 'OVH AI Endpoints',
+    protocol: 'openai_compatible',
+    apiFormat: 'openai',
+    baseUrl: 'https://oai.endpoints.kepler.ai.cloud.ovh.net/v1',
+    defaultGroup: 'free-pool',
+    tierKind: 'permanent_free',
+    noCardRequired: true,
+    defaultModels: [{ id: 'Meta-Llama-3_3-70B-Instruct', contextWindow: 131072, isFree: true }],
+  },
 ];
 
 export function findFreeProviderBlueprint(id: string): FreeProviderBlueprint | undefined {
-  const norm = id.trim().toLowerCase();
+  const raw = id.trim().toLowerCase();
+  const aliases: Record<string, string> = {
+    google_ai_studio: 'google_gemini',
+    'google-ai-studio': 'google_gemini',
+    aistudio: 'google_gemini',
+  };
+  const norm = aliases[raw] ?? raw;
   return FREE_PROVIDER_BLUEPRINTS.find((b) => b.id === norm);
 }
 

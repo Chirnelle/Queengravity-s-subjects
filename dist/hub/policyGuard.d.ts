@@ -14,6 +14,8 @@ export interface PolicyRequest {
     workbuddyModels?: WorkbuddyRoutingModelsInput;
     /** Optional deterministic clock for cooldown checks. */
     now?: number;
+    /** REQ-029 — optional session/conversation scope override. */
+    sessionId?: string;
 }
 interface Configs {
     providers: ProvidersConfigFile;
@@ -29,7 +31,7 @@ export declare const WORKBUDDY_NATIVE_FALLBACK_WARNING = "WorkBuddy CLI locked -
  * Native `invoke_subagent` guard, converged on the unified routing plan.
  * CLI-source locks are rejected; broad tiers and unlocked defaults stay allowed.
  */
-export declare function evaluateNativeSubagentPolicy(state: HubState, selector: string, configs?: Configs): {
+export declare function evaluateNativeSubagentPolicy(state: HubState, selector: string, configs?: Configs, sessionId?: string): {
     allowed: boolean;
     reason?: string;
     resolvedTarget?: string;

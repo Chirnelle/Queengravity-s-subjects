@@ -20,6 +20,7 @@ function evaluatePolicy(state, configs, request) {
         cliReady: true,
         workbuddyModels: request.workbuddyModels,
         now: request.now,
+        ...(request.sessionId ? { sessionId: request.sessionId } : {}),
     }, state, configs);
     const { scopeSource: _scopeSource, skipped: _skipped, ...decision } = plan.decisionMeta;
     return decision;
@@ -31,12 +32,13 @@ const NATIVE_CLI_LOCK_REASON = (target) => `Routing locked to CLI source (${targ
  * Native `invoke_subagent` guard, converged on the unified routing plan.
  * CLI-source locks are rejected; broad tiers and unlocked defaults stay allowed.
  */
-function evaluateNativeSubagentPolicy(state, selector, configs) {
+function evaluateNativeSubagentPolicy(state, selector, configs, sessionId) {
     const plan = (0, routingPlan_1.resolveRoutingPlan)({
         channel: 'native_subagent',
         selector,
         estimatedTokens: 0,
         cliReady: true,
+        ...(sessionId ? { sessionId } : {}),
     }, state, configs);
     const { scope, decisionMeta } = plan;
     if (decisionMeta.rejectedCode === 'SOLO_MODE_ACTIVE') {
@@ -69,6 +71,7 @@ function evaluateNativeSubagentPolicy(state, selector, configs) {
         engine: selector,
         estimatedTokens: 0,
         cliReady: true,
+        ...(sessionId ? { sessionId } : {}),
     }, state, configs);
     if (directPlan.decisionMeta.rejectedCode === 'SOLO_MODE_ACTIVE') {
         return {

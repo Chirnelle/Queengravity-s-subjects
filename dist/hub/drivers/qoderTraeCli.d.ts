@@ -32,6 +32,8 @@ export interface QoderTraeCliTaskOptions {
 }
 export interface QoderTraeCliResult {
     text: string;
+    /** Optional reasoning text when the CLI stream exposes it. */
+    thinking?: string;
     sessionId?: string;
     model?: string;
     tokens: QoderTraeTokenUsage;
@@ -53,6 +55,20 @@ export declare function isQoderProviderId(id: string | null | undefined): boolea
 export declare function isTraeProviderId(id: string | null | undefined): boolean;
 export declare function isQoderTraeProviderId(id: string | null | undefined): boolean;
 export declare function qoderTraeFamilyOf(id: string | null | undefined): QoderTraeFamily | null;
+export interface QoderTraeAccountProfileEnvSource {
+    resolveAccountCliEnv?: (providerId: string, accountKey?: string) => {
+        configDir?: string;
+        traeHome?: string;
+        hasProfileAuth?: boolean;
+        accountKey?: string;
+    };
+}
+/**
+ * Build a CLI probe environment from the same managed-account profile resolution
+ * used by task execution (`resolveAccountCliEnv`), so `traex models --json` sees
+ * the isolated logged-in `TRAE_HOME` (and qoder sees its `QODER_CONFIG_DIR`).
+ */
+export declare function buildQoderTraeCliProbeEnv(family: QoderTraeFamily, providerId: string | null | undefined, accounts: QoderTraeAccountProfileEnvSource | null | undefined, baseEnv?: NodeJS.ProcessEnv): NodeJS.ProcessEnv;
 export declare function resolveQoderTraeCliBinary(family: QoderTraeFamily, env?: NodeJS.ProcessEnv, override?: string): QoderTraeCliBinary;
 export declare function buildQoderCliArgs(opts: QoderTraeCliTaskOptions): string[];
 export declare function buildTraeCliArgs(opts: QoderTraeCliTaskOptions): string[];
@@ -64,9 +80,68 @@ export declare function parseQoderTraeOutput(rawStdout: string, fallbackModel?: 
 };
 export declare function classifyQoderTraeCliError(exitCode: number | null, stdout: string, stderr: string, family: QoderTraeFamily): QoderTraeCliError;
 export declare function runQoderTraeCliTask(options: QoderTraeCliTaskOptions): Promise<QoderTraeCliResult>;
-export declare function probeQoderTraeCliModels(family: QoderTraeFamily, env?: NodeJS.ProcessEnv, override?: string): {
+export interface QoderTraeModelInfo {
+    id: string;
+    available: boolean;
+    unavailableReason?: string;
+}
+export declare function parseQoderTraeModelList(stdout: string): QoderTraeModelInfo[];
+export interface QoderTraeCliProbeResult {
     available: boolean;
     binaryPath: string;
     models: string[];
-};
+    modelDetails: QoderTraeModelInfo[];
+    error?: string;
+    errorCode?: 'cli_not_found' | 'probe_failed' | 'empty_model_list';
+}
+export declare function probeQoderTraeCliModels(family: QoderTraeFamily, env?: NodeJS.ProcessEnv, override?: string): QoderTraeCliProbeResult;
+export interface QoderTraeAuthDeps {
+    env?: NodeJS.ProcessEnv;
+    resolveBinary?: typeof resolveQoderTraeCliBinary;
+    spawnLogin?: (cmd: string, args: string[], opts: {
+        shell: boolean;
+        env: NodeJS.ProcessEnv;
+    }) => {
+        ok: boolean;
+        error?: string;
+        waitExit: () => Promise<number | null>;
+        cancel: () => void;
+    };
+    probeCliLoginHelp?: (cmd: string, env: NodeJS.ProcessEnv) => boolean;
+    openExternal?: (url: string) => Promise<void>;
+    checkCredential?: () => {
+        loggedIn: boolean;
+        status: string;
+    } | Promise<{
+        loggedIn: boolean;
+        status: string;
+    }>;
+    verifyLogin?: () => Promise<{
+        ok: boolean;
+        error?: string;
+    }>;
+    sleep?: (ms: number) => Promise<void>;
+    now?: () => number;
+    timeoutMs?: number;
+    pollMs?: number;
+    onStatus?: (info: {
+        status: 'starting' | 'waiting' | 'verifying' | 'success' | 'error';
+        message: string;
+    }) => void;
+}
+export interface QoderTraeOneClickAuthInput {
+    providerId: string;
+    mode?: 'auto' | 'cli' | 'browser';
+}
+export interface QoderTraeOneClickAuthResult {
+    ok: boolean;
+    providerId?: string;
+    family?: 'qoder' | 'trae';
+    region?: 'cn' | 'global';
+    mode?: 'cli_login' | 'browser';
+    loggedIn?: boolean;
+    error?: string;
+    message?: string;
+}
+export declare function launchQoderTraeOneClickAuth(input: QoderTraeOneClickAuthInput, deps: QoderTraeAuthDeps): Promise<QoderTraeOneClickAuthResult>;
 //# sourceMappingURL=qoderTraeCli.d.ts.map

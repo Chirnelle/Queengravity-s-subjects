@@ -35,6 +35,7 @@ import {
   type RoutingPlanRequest,
 } from '../routingPlan';
 import { workbuddySourceForProvider } from '../costRouter';
+import { isQoderTraeProviderId } from '../drivers/qoderTraeCli';
 import {
   editionForSourceId,
   getWorkbuddyProfileDir,
@@ -483,8 +484,8 @@ function taskManagerEngineForWorker(worker: WorkerSlot): string | undefined {
 
 /**
  * Derive tiered worker slots from the live routing plan, preserving free_first
- * ordering and user provider priority. Trae/Qoder non-routable providers are
- * naturally excluded by the routing gate.
+ * ordering and user provider priority. Configured Trae/Qoder CLI providers
+ * are routable and enter the pool; unconfigured ones are filtered out.
  *
  * Plan A Step 5 multi-source extensions:
  *  - WorkBuddy CN/INTL map to `wb-cn:<account>` / `wb-intl:<account>` slots
@@ -502,7 +503,11 @@ export function buildOrchestratorWorkerSlots(options: BuildWorkerSlotsOptions): 
     const visible = options.store.getVisibleProviders();
     visibleProviderIds = new Set(
       visible
-        .filter((p) => p.configured || p.driver === 'cli_subagent')
+        .filter(
+          (p) =>
+            p.configured ||
+            (p.driver === 'cli_subagent' && !isQoderTraeProviderId(p.id)),
+        )
         .map((p) => p.id),
     );
   } catch {
@@ -855,7 +860,7 @@ export interface OrchestratorCapabilities {
     providerPriority?: { enabled: boolean; order: string[] };
   };
   workers: WorkerSlot[];
-  /** Trae/Qoder metadata stays non-routable and appears only in capabilities. */
+  /** Providers that remain non-routable (currently none; kept for schema compatibility). */
   nonRoutableWorkers: OrchestratorNonRoutableWorker[];
   tiers: Record<WorkerTier, number>;
   workerCount: number;
@@ -1064,8 +1069,8 @@ export class OrchestratorService {
     });
   }
 
-  private assertArchitectureAllowsDispatch(): { mode: string; reason?: string } {
-    const state = this.hubStore.getState();
+  private assertArchitectureAllowsDispatch(sessionId?: string): { mode: string; reason?: string } {
+    const state = sessionId ? this.hubStore.getEffectiveState(sessionId) : this.hubStore.getState();
     const arch = state.architecture as
       | {
           mode?: string;
@@ -1683,35 +1688,9 @@ export class OrchestratorService {
   }
 
   private nonRoutableWorkerMetadata(): OrchestratorNonRoutableWorker[] {
-    const entries = new Map<string, OrchestratorNonRoutableWorker>();
-    const add = (providerId: string, accountKey = 'default', label?: string) => {
-      const safeProvider = providerId.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 48);
-      const safeAccount = accountKey.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 32);
-      const key = `${providerId}:${accountKey}`;
-      if (entries.has(key)) return;
-      entries.set(key, {
-        workerId: `unroutable-${safeProvider}-${safeAccount}`,
-        providerId,
-        accountKey,
-        ...(label ? { label } : {}),
-        routable: false,
-        reason: 'provider_not_routable',
-      });
-    };
-    const canonical = ['trae-cn', 'trae-global', 'qoder-cn', 'qoder-global'];
-    for (const providerId of canonical) add(providerId);
-    if (this.providerAccounts && typeof this.providerAccounts.listAccounts === 'function') {
-      try {
-        for (const account of this.providerAccounts.listAccounts()) {
-          if (!account || typeof account.providerId !== 'string') continue;
-          if (!canonical.includes(account.providerId)) continue;
-          add(account.providerId, account.accountKey || 'default', account.label);
-        }
-      } catch {
-        /* account metadata is best-effort */
-      }
-    }
-    return [...entries.values()];
+    // Trae/Qoder now execute through the real CLI driver and are routable;
+    // no canonical provider remains non-routable.
+    return [];
   }
 
   /** Plan A Step 5 — bounded read-only summary for HUD/telemetry snapshots. */
@@ -1797,14 +1776,14 @@ export class OrchestratorService {
     };
   }
 
-  getCapabilities(): OrchestratorCapabilities {
-    const state = this.hubStore.getState();
+  getCapabilities(sessionId?: string): OrchestratorCapabilities {
+    const state = sessionId ? this.hubStore.getEffectiveState(sessionId) : this.hubStore.getState();
     const arch = state.architecture as { mode?: string } | undefined;
     const mode = arch?.mode ?? 'demiurge';
     let blocked = false;
     let reason: string | undefined;
     try {
-      this.assertArchitectureAllowsDispatch();
+      this.assertArchitectureAllowsDispatch(sessionId);
     } catch (error) {
       blocked = true;
       reason = error instanceof Error ? error.message : String(error);

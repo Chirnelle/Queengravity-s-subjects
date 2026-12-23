@@ -6,6 +6,8 @@
 import * as http from 'node:http';
 import { timingSafeEqual } from 'node:crypto';
 import type { HubStateStore } from './stateStore';
+import type { AdvisorCoordinator } from './bridges/advisorCoordinator';
+import { normalizeLocalModelIdleConfig, type LocalModelLifecycleManager } from './localModelLifecycle';
 import type { TaskManager } from './taskManager';
 import type { QuotaManager } from './quota';
 import type { WorkbuddyModelsManager, WorkbuddyModelOverride } from './workbuddyModels';
@@ -13,8 +15,8 @@ import type { WorkbuddyAuthService } from './workbuddyAuthService';
 import type { HubAnalyticsStore } from './analytics';
 import type { OrchestratorSummary, SubagentTelemetry } from './telemetry';
 import { applyDeepseekStatsFallback, buildProviderStats } from './telemetry';
-import type { AnalyticsRange, HubFlashEvent, HubPublicSnapshot } from './types';
-import { validateRoutingTargetInput } from './types';
+import type { AnalyticsRange, HubFlashEvent, HubPublicSnapshot, SessionArchitecturePatch, SessionRoutingPatch } from './types';
+import { normalizeSessionId, validateRoutingTargetInput } from './types';
 import type {
   AddProviderInput,
   UpdateProviderConfigInput,
@@ -29,19 +31,25 @@ import {
 import { normalizeFreeQuotaUnit } from './workbuddyFreeQuota';
 import { projectPublicWorkbuddyQuad } from './quota/oauthCredits';
 import { checkinWorkbuddySource } from './workbuddyCheckin';
-import { probeQoderTraeCliModels, qoderTraeFamilyOf } from './drivers/qoderTraeCli';
+import {
+  buildQoderTraeCliProbeEnv,
+  probeQoderTraeCliModels,
+  qoderTraeFamilyOf,
+} from './drivers/qoderTraeCli';
 import {
   buildSafePoolSummary,
   FREE_PROVIDER_BLUEPRINTS,
   parseBatchProviderImport,
   type BatchImportRow,
 } from './freeProviderCatalog';
+import { ProviderGroupManager } from './providerGroups';
 import type { WorkbuddyCheckinScheduler } from './workbuddyCheckinScheduler';
 import type { ProviderCheckinScheduler } from './providers/providerCheckinScheduler';
+import { buildProviderCheckinSnapshot } from './providers/providerCheckinSnapshot';
 import { parseProviderId, type ProviderRegistry } from './providers/types';
 import { deleteProviderForHub } from './providerDelete';
 import { discoverProviderModelsForHub } from './providerDiscovery';
-import { refreshProviderPricingForHub } from './providerPricing';
+import { autoRefreshProviderPricingForHub, refreshProviderPricingForHub } from './providerPricing';
 import type { PricingCatalog } from './pricingCatalog';
 import {
   WORKBUDDY_SOURCE_CN,
@@ -117,6 +125,8 @@ export interface HubRoutesOptions {
   getCompactionConfig?: () => ContextCompactionConfig;
   compaction?: ContextCompactionConfig;
   providerAccounts?: import('./providers/accounts').ProviderAccountStore;
+  localModelLifecycle?: LocalModelLifecycleManager;
+  advisorCoordinator?: AdvisorCoordinator;
   allowDeepseekWorker?: boolean;
   accountKeysByProvider?: Record<string, string[]>;
   broadcastState?: () => void;
@@ -820,6 +830,22 @@ function enrichSnapshot(
     }
     enriched = { ...enriched, workbuddyCheckinStates: checkinStates };
   }
+  if (options.providerCheckinScheduler || options.providerAccounts) {
+    const providerCheckinProjection = buildProviderCheckinSnapshot({
+      providerCheckinScheduler: options.providerCheckinScheduler,
+      providerRegistry: options.providerRegistry,
+      providerAccounts: options.providerAccounts,
+    });
+    enriched = {
+      ...enriched,
+      ...(providerCheckinProjection.providerCheckins
+        ? { providerCheckins: providerCheckinProjection.providerCheckins }
+        : {}),
+      ...(providerCheckinProjection.providerAccounts
+        ? { providerAccounts: providerCheckinProjection.providerAccounts }
+        : {}),
+    };
+  }
   const hudSignals = options.getHudSignals ? options.getHudSignals(enriched, at) : undefined;
   const visualInput = {
     ...enriched,
@@ -854,6 +880,37 @@ function enrichSnapshot(
     ...(orchestratorSummary ? { orchestratorSummary } : {}),
     visualState,
   };
+}
+
+/**
+ * REQ-029 — resolve an optional conversation/session scope from body, headers, or query.
+ * `provided` is true when a non-empty value was supplied; `sessionId` is null when invalid.
+ */
+function extractSessionIdFromRequest(
+  req: http.IncomingMessage,
+  url: URL,
+  body?: Record<string, unknown>,
+): { provided: boolean; sessionId: string | null } {
+  const headerCandidates = [req.headers['x-agy-session-id'], req.headers['x-session-id']];
+  const candidates: unknown[] = [
+    body?.sessionId,
+    body?.session_id,
+    body?.conversationId,
+    body?.conversation_id,
+    ...headerCandidates,
+    url.searchParams.get('sessionId'),
+    url.searchParams.get('session_id'),
+    url.searchParams.get('conversationId'),
+    url.searchParams.get('conversation_id'),
+  ];
+  for (const candidate of candidates) {
+    if (candidate === undefined || candidate === null) continue;
+    const raw = Array.isArray(candidate) ? candidate[0] : candidate;
+    if (raw === undefined || raw === null) continue;
+    if (typeof raw === 'string' && raw.trim() === '') continue;
+    return { provided: true, sessionId: normalizeSessionId(raw) };
+  }
+  return { provided: false, sessionId: null };
 }
 
 /**
@@ -905,18 +962,145 @@ export function handleHubRequest(
     return true;
   }
   if (method === 'GET' && pathname === '/_hub/state') {
-    const snapshot = options.store.getPublicSnapshot(options.getDeepseekStats?.());
+    const sessionLookup = extractSessionIdFromRequest(req, url);
+    if (sessionLookup.provided && !sessionLookup.sessionId) {
+      sendJson(res, 400, { ok: false, error: 'invalid_session_id', hint: 'Provide a valid sessionId (1-128 chars).' });
+      return true;
+    }
+    let snapshot = options.store.getPublicSnapshot(options.getDeepseekStats?.());
+    if (sessionLookup.sessionId) {
+      const effective = options.store.getEffectiveState(sessionLookup.sessionId);
+      if (effective !== options.store.getState()) {
+        snapshot = { ...snapshot, state: effective };
+      }
+    }
+    const advisorSummary = options.advisorCoordinator?.getSnapshotSummary();
+    if (advisorSummary) snapshot = { ...snapshot, advisor: advisorSummary };
     sendJson(res, 200, sanitizeZeroBodyPayload(enrichSnapshot(snapshot, options)));
     return true;
   }
+  if (method === 'GET' && pathname.startsWith('/_hub/tasks/')) {
+    const rawId = pathname.slice('/_hub/tasks/'.length);
+    let taskId = '';
+    try {
+      taskId = decodeURIComponent(rawId);
+    } catch {
+      taskId = '';
+    }
+    if (!taskId || taskId.includes('/')) {
+      sendJson(res, 404, { ok: false, error: 'task_not_found', code: 'task_not_found' });
+      return true;
+    }
+    const detail = options.tasks.getTaskDetail(taskId);
+    if (!detail) {
+      sendJson(res, 404, { ok: false, error: 'task_not_found', code: 'task_not_found' });
+      return true;
+    }
+    sendJson(res, 200, { ok: true, ...detail });
+    return true;
+  }
   if (method === 'GET' && pathname === '/_hub/architecture') {
-    const state = options.store.getState();
+    const sessionLookup = extractSessionIdFromRequest(req, url);
+    if (sessionLookup.provided && !sessionLookup.sessionId) {
+      sendJson(res, 400, { ok: false, error: 'invalid_session_id', hint: 'Provide a valid sessionId (1-128 chars).' });
+      return true;
+    }
+    const state = options.store.getEffectiveState(sessionLookup.sessionId);
     sendJson(res, 200, {
       ok: true,
       architecture: state.architecture,
       policy: resolveArchitecturePolicy(state.architecture),
       peerReview: state.peerReview,
+      ...(sessionLookup.sessionId ? { sessionId: sessionLookup.sessionId } : {}),
     });
+    return true;
+  }
+  if (method === 'GET' && pathname === '/_hub/session-settings') {
+    const sessionLookup = extractSessionIdFromRequest(req, url);
+    if (sessionLookup.provided && !sessionLookup.sessionId) {
+      sendJson(res, 400, { ok: false, error: 'invalid_session_id', hint: 'Provide a valid sessionId (1-128 chars).' });
+      return true;
+    }
+    const globalState = options.store.getState();
+    if (!sessionLookup.sessionId) {
+      const sessions = options.store
+        .listSessionSettings()
+        .map(({ sessionId, settings }) => ({ sessionId, settings }));
+      sendJson(res, 200, {
+        ok: true,
+        sessions,
+        defaults: { architecture: globalState.architecture, routing: globalState.routing },
+      });
+      return true;
+    }
+    const settings = options.store.getSessionSettings(sessionLookup.sessionId) ?? null;
+    const effective = options.store.getEffectiveState(sessionLookup.sessionId);
+    sendJson(res, 200, {
+      ok: true,
+      sessionId: sessionLookup.sessionId,
+      settings,
+      inherited: !settings,
+      effective: { architecture: effective.architecture, routing: effective.routing },
+      defaults: { architecture: globalState.architecture, routing: globalState.routing },
+    });
+    return true;
+  }
+  if (method === 'GET' && pathname.startsWith('/_hub/advisor/')) {
+    const coordinator = options.advisorCoordinator;
+    if (!coordinator) {
+      sendJson(res, 503, { ok: false, error: 'advisor_not_configured' });
+      return true;
+    }
+    if (pathname === '/_hub/advisor/status') {
+      sendJson(res, 200, { ok: true, advisor: coordinator.getStatus() });
+      return true;
+    }
+    if (pathname === '/_hub/advisor/facts' || pathname === '/_hub/advisor/manager/inbox') {
+      const sessionLookup = extractSessionIdFromRequest(req, url);
+      if (sessionLookup.provided && !sessionLookup.sessionId) {
+        sendJson(res, 400, { ok: false, error: 'invalid_session_id', hint: 'Provide a valid sessionId (1-128 chars).' });
+        return true;
+      }
+      try {
+        if (pathname === '/_hub/advisor/facts') {
+          const facts = coordinator.getFacts(sessionLookup.sessionId ? { sessionId: sessionLookup.sessionId } : {});
+          sendJson(res, 200, { ok: true, facts });
+          return true;
+        }
+        const inbox = coordinator.getManagerInbox({ sessionId: sessionLookup.sessionId ?? undefined });
+        sendJson(res, 200, inbox);
+        return true;
+      } catch (error) {
+        const code = (error as { code?: string }).code;
+        const statusMap: Record<string, number> = {
+          ADVISOR_NOT_INITIALIZED: 409,
+          SESSION_REQUIRED: 400,
+          INVALID_SESSION: 400,
+          SESSION_OUT_OF_SCOPE: 403,
+          SOLO_MODE_ACTIVE: 409,
+        };
+        const status = typeof code === 'string' ? (statusMap[code] ?? 500) : 500;
+        sendJson(res, status, {
+          ok: false,
+          error: error instanceof Error ? error.message : 'internal_error',
+          ...(code ? { code } : {}),
+        });
+        return true;
+      }
+    }
+    sendJson(res, 404, {
+      ok: false,
+      error: 'not_found',
+      code: 'HUB_ROUTE_NOT_FOUND',
+      hint: 'This Hub build may be stale; rebuild/restart the standalone Hub so /_hub/advisor/* routes are served.',
+    });
+    return true;
+  }
+  if (method === 'GET' && pathname === '/_hub/local-model') {
+    const config = normalizeLocalModelIdleConfig(options.store.getLocalModelLifecycleConfig());
+    const localModelsStatus =
+      options.localModelLifecycle?.getStatus() ?? options.store.getPublicSnapshot().localModelsStatus;
+    sendJson(res, 200, { ok: true, config, localModelsStatus });
     return true;
   }
   if (method === 'GET' && (pathname === '/_hub/main-agent' || pathname === '/_hub/main-agent/status')) {
@@ -1007,6 +1191,16 @@ export function handleHubRequest(
     sendJson(res, 200, { ok: true, records });
     return true;
   }
+  if (method === 'GET' && pathname === '/_hub/provider-groups') {
+    const mgr = new ProviderGroupManager(options.store.getProviderGroups());
+    const state = options.store.getState();
+    const groups = mgr.listGroups().map((g) => ({
+      ...g,
+      status: mgr.getGroupStatus(g.id, state),
+    }));
+    sendJson(res, 200, { ok: true, groups });
+    return true;
+  }
   if (method === 'GET' && pathname === '/_hub/free-pool/blueprints') {
     sendJson(res, 200, { ok: true, blueprints: FREE_PROVIDER_BLUEPRINTS });
     return true;
@@ -1059,12 +1253,21 @@ export function handleHubRequest(
     return true;
   }
   if (method === 'GET' && pathname === '/_hub/orchestrator/capabilities') {
+    const sessionLookup = extractSessionIdFromRequest(req, url);
+    if (sessionLookup.provided && !sessionLookup.sessionId) {
+      sendJson(res, 400, { ok: false, error: 'invalid_session_id', hint: 'Provide a valid sessionId (1-128 chars).' });
+      return true;
+    }
     try {
-      const caps = getOrchestratorService(options).getCapabilities();
+      const caps = getOrchestratorService(options).getCapabilities(sessionLookup.sessionId ?? undefined);
       const busyChannels = typeof options.tasks.getBusyChannels === 'function'
         ? options.tasks.getBusyChannels()
         : [];
-      sendJson(res, 200, { ...caps, busyChannels });
+      sendJson(res, 200, {
+        ...caps,
+        ...(sessionLookup.sessionId ? { sessionId: sessionLookup.sessionId } : {}),
+        busyChannels,
+      });
     } catch (error) {
       sendOrchestratorRouteError(res, error);
     }
@@ -1266,6 +1469,30 @@ export function handleHubRequest(
         const body = await readBody(req, controller.signal);
 
         if (pathname === '/_hub/orchestrator/runs') {
+          const sessionLookup = extractSessionIdFromRequest(req, url, body);
+          if (sessionLookup.provided && !sessionLookup.sessionId) {
+            sendJson(res, 400, {
+              ok: false,
+              error: 'invalid_session_id',
+              hint: 'Provide a valid sessionId (1-128 chars).',
+            });
+            return;
+          }
+          const routingSessionId = sessionLookup.sessionId ?? undefined;
+          const orchArchitecture = options.store.getEffectiveState(routingSessionId).architecture;
+          const orchArchitectureMode = resolveArchitecturePolicy(orchArchitecture).mode;
+          if (
+            orchArchitectureMode === 'boss' &&
+            !options.advisorCoordinator?.hasClaimedManagerDirective(routingSessionId)
+          ) {
+            sendJson(res, 409, {
+              ok: false,
+              error: 'BOSS_DIRECTIVE_REQUIRED',
+              code: 'BOSS_DIRECTIVE_REQUIRED',
+              hint: 'Gemini 主导模式下必须先调用 boss_manager_inbox 并经 boss_manager_claim 认领用户已确认的 Gemini 指令；无已认领指令时禁止派发任何 subagent。',
+            });
+            return;
+          }
           const created = await getOrchestratorService(options).createRun(
             body as unknown as CreateOrchestratorRunInput,
           );
@@ -1425,6 +1652,40 @@ export function handleHubRequest(
           }
         }
 
+        if (pathname === '/_hub/provider-groups') {
+          const action = str(body.action) || 'upsert';
+          const mgr = new ProviderGroupManager(options.store.getProviderGroups());
+          if (action === 'delete') {
+            const groupId = str(body.id) || str(body.groupId);
+            if (!groupId) return sendJson(res, 400, { ok: false, error: 'missing_group_id' });
+            const deleted = mgr.deleteGroup(groupId);
+            options.store.setProviderGroups(mgr.toRecord());
+            try { options.broadcastState?.(); } catch { /* best-effort */ }
+            return sendJson(res, 200, { ok: true, deleted, groups: mgr.listGroups() });
+          }
+          const id = str(body.id) || str(body.groupId) || 'free-pool';
+          const providerIds = Array.isArray(body.providerIds)
+            ? body.providerIds.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+            : [];
+          const group = mgr.upsertGroup({
+            id,
+            ...(typeof body.name === 'string' && body.name.trim() ? { name: body.name.trim() } : {}),
+            ...(providerIds.length > 0 ? { providerIds } : {}),
+            ...(typeof body.enabled === 'boolean' ? { enabled: body.enabled } : {}),
+            ...(typeof body.taskScope === 'string' ? { taskScope: body.taskScope as any } : {}),
+            ...(typeof body.maxConcurrencyPerProvider === 'number' ? { maxConcurrencyPerProvider: body.maxConcurrencyPerProvider } : {}),
+            ...(typeof body.maxGroupConcurrency === 'number' ? { maxGroupConcurrency: body.maxGroupConcurrency } : {}),
+            ...(typeof body.autoBalance === 'boolean' ? { autoBalance: body.autoBalance } : {}),
+          });
+          options.store.setProviderGroups(mgr.toRecord());
+          try { options.broadcastState?.(); } catch { /* best-effort */ }
+          return sendJson(res, 200, {
+            ok: true,
+            group,
+            status: mgr.getGroupStatus(group.id, options.store.getState()),
+          });
+        }
+
         if (pathname === '/_hub/free-pool/batch') {
           const action = str(body.action);
           const allProviders = options.store.getConfigs().providers.providers;
@@ -1501,11 +1762,26 @@ export function handleHubRequest(
           return sendJson(res, 200, { ok: true, ...imported });
         }
         if (pathname === '/_hub/providers/cli/probe') {
-          const family = qoderTraeFamilyOf(str(body.providerId) || str(body.family));
+          const rawId = str(body.providerId) || str(body.family);
+          const providerId = parseProviderId(rawId);
+          const family = qoderTraeFamilyOf(providerId ?? rawId);
           if (!family) {
             return sendJson(res, 400, { ok: false, error: 'invalid_provider', hint: 'Use qoder or trae.' });
           }
-          return sendJson(res, 200, { ok: true, family, ...probeQoderTraeCliModels(family) });
+          const probeEnv = buildQoderTraeCliProbeEnv(
+            family,
+            providerId ?? rawId,
+            options.providerAccounts,
+            options.env ?? process.env,
+          );
+          const probe = probeQoderTraeCliModels(family, probeEnv);
+          const ok = probe.available && probe.models.length > 0;
+          return sendJson(res, 200, {
+            ...probe,
+            ok,
+            family,
+            ...(ok ? {} : { error: probe.error ?? `${family} CLI returned no models` }),
+          });
         }
         const providerCheckinRoute = /^\/_hub\/providers\/checkin\/(claim|trigger)$/.test(pathname);
         const providerQuotaRoute = pathname === '/_hub/providers/quota/refresh';
@@ -1675,7 +1951,124 @@ export function handleHubRequest(
           sendJson(res, 200, { ok: true });
           return;
         }
+        if (pathname.startsWith('/_hub/advisor/')) {
+          const coordinator = options.advisorCoordinator;
+          if (!coordinator) {
+            sendJson(res, 503, { ok: false, error: 'advisor_not_configured' });
+            return;
+          }
+          if (pathname === '/_hub/advisor/poll-once') {
+            const workspacePath = str(body.workspacePath);
+            const sessionId = str(body.sessionId);
+            const result = await coordinator.pollOnce({
+              ...(workspacePath ? { workspacePath } : {}),
+              ...(sessionId ? { sessionId } : {}),
+            });
+            sendJson(res, 200, result);
+            return;
+          }
+          if (pathname === '/_hub/advisor/wake') {
+            const directiveId = str(body.directiveId);
+            const workspacePath = str(body.workspacePath);
+            const result = coordinator.wake({
+              ...(directiveId ? { directiveId } : {}),
+              ...(workspacePath ? { workspacePath } : {}),
+            });
+            sendJson(res, 200, result);
+            return;
+          }
+          if (pathname === '/_hub/advisor/enable') {
+            const workspacePath = str(body.workspacePath);
+            sendJson(res, 200, coordinator.enable(workspacePath ? { workspacePath } : {}));
+            return;
+          }
+          if (pathname === '/_hub/advisor/disable') {
+            sendJson(res, 200, coordinator.disable());
+            return;
+          }
+          if (pathname === '/_hub/advisor/emergency-stop') {
+            const reason = str(body.reason);
+            sendJson(res, 200, coordinator.emergencyStop(reason || undefined));
+            return;
+          }
+          if (pathname === '/_hub/advisor/push-facts') {
+            const sessionId = str(body.sessionId);
+            const result = await coordinator.pushFacts(sessionId ? { sessionId } : {});
+            if (!result.ok) {
+              sendJson(res, result.code === 'ADVISOR_UNAVAILABLE' ? 503 : 502, result);
+              return;
+            }
+            sendJson(res, 200, result);
+            return;
+          }
+          if (pathname === '/_hub/advisor/lead/enter') {
+            const result = await coordinator.leadEnter({
+              sessionId: body.sessionId,
+              workspacePath: body.workspacePath,
+            });
+            sendJson(res, 200, result);
+            return;
+          }
+          if (pathname === '/_hub/advisor/lead/exit') {
+            const result = await coordinator.leadExit({
+              sessionId: body.sessionId,
+              workspacePath: body.workspacePath,
+              restoreArchitecture: body.restoreArchitecture,
+              previousArchitecture: body.previousArchitecture,
+            });
+            sendJson(res, 200, result);
+            return;
+          }
+          if (pathname === '/_hub/advisor/lead/register-fork') {
+            const result = coordinator.leadRegisterFork({
+              parentSessionId: body.parentSessionId,
+              forkSessionId: body.forkSessionId,
+              workspacePath: body.workspacePath,
+            });
+            sendJson(res, 200, result);
+            return;
+          }
+          if (pathname === '/_hub/advisor/manager/claim') {
+            const sessionLookup = extractSessionIdFromRequest(req, url, body);
+            if (sessionLookup.provided && !sessionLookup.sessionId) {
+              sendJson(res, 400, { ok: false, error: 'invalid_session_id', hint: 'Provide a valid sessionId (1-128 chars).' });
+              return;
+            }
+            const result = coordinator.claimManagerItem({
+              directiveId: body.directiveId,
+              sessionId: body.sessionId ?? sessionLookup.sessionId ?? undefined,
+            });
+            sendJson(res, 200, result);
+            return;
+          }
+          if (pathname === '/_hub/advisor/manager/report') {
+            const sessionLookup = extractSessionIdFromRequest(req, url, body);
+            if (sessionLookup.provided && !sessionLookup.sessionId) {
+              sendJson(res, 400, { ok: false, error: 'invalid_session_id', hint: 'Provide a valid sessionId (1-128 chars).' });
+              return;
+            }
+            const result = await coordinator.reportManagerItem({
+              directiveId: body.directiveId,
+              sessionId: body.sessionId ?? sessionLookup.sessionId ?? undefined,
+              status: body.status,
+              summary: body.summary,
+              modifiedPaths: body.modifiedPaths,
+              code: body.code,
+            });
+            sendJson(res, 200, result);
+            return;
+          }
+          sendJson(res, 404, { ok: false, error: 'not_found' });
+          return;
+        }
         if (pathname === '/_hub/offload' || pathname === '/_hub/delegate') {
+          const sessionLookup = extractSessionIdFromRequest(req, url, body);
+          if (sessionLookup.provided && !sessionLookup.sessionId) {
+            sendJson(res, 400, { ok: false, error: 'invalid_session_id', hint: 'Provide a valid sessionId (1-128 chars).' });
+            return;
+          }
+          const routingSessionId = sessionLookup.sessionId ?? undefined;
+          const effectiveDispatchState = options.store.getEffectiveState(routingSessionId);
           const isOffload = pathname === '/_hub/offload';
           const packetRaw = body.packet;
           const packetObj =
@@ -1683,7 +2076,7 @@ export function handleHubRequest(
               ? (packetRaw as Record<string, unknown>)
               : undefined;
           const soloDirs = [str(body.cwd), str(packetObj?.writeDomain)].filter(Boolean);
-          const archState = options.store.getState().architecture;
+          const archState = effectiveDispatchState.architecture;
           const archPolicy = resolveArchitecturePolicy(archState);
           const architectureMode = archPolicy.mode;
           if (architectureMode === 'solo' || isSoloModeActive({ env: options.env ?? process.env, dirs: soloDirs })) {
@@ -1705,6 +2098,15 @@ export function handleHubRequest(
               code: 'ARCHITECTURE_MODE_BLOCKED',
               hint: 'Custom architecture rule disables subagent dispatch (allowSubagents=false).',
               architecturePolicy: archPolicy,
+            });
+            return;
+          }
+          if (architectureMode === 'boss' && !options.advisorCoordinator?.hasClaimedManagerDirective(routingSessionId)) {
+            sendJson(res, 409, {
+              ok: false,
+              error: 'BOSS_DIRECTIVE_REQUIRED',
+              code: 'BOSS_DIRECTIVE_REQUIRED',
+              hint: 'Gemini 主导模式下必须先调用 boss_manager_inbox 并经 boss_manager_claim 认领用户已确认的 Gemini 指令；无已认领指令时禁止派发任何 subagent。',
             });
             return;
           }
@@ -1737,7 +2139,7 @@ export function handleHubRequest(
             }
             assertMainAgentPacketDispatchAllowed(packet, {
               env: options.env ?? process.env,
-              lockedTarget: options.store.getState().routing?.lockedTarget,
+              lockedTarget: effectiveDispatchState.routing?.lockedTarget,
               architectureMode,
               architectureState: archState,
               mainAgentState: mainAgentView.state,
@@ -1747,6 +2149,9 @@ export function handleHubRequest(
               architectureState: archState,
             });
             const effectivePacket = envelope.packet;
+            if (routingSessionId) {
+              (envelope.request as { routing_session_id?: string }).routing_session_id = routingSessionId;
+            }
             const reportOpts = options.hubDir ? { hubDir: options.hubDir } : {};
             try {
               const result = isOffload
@@ -1858,6 +2263,7 @@ export function handleHubRequest(
             ...(str(body.engine) ? { engine: str(body.engine)! } : {}),
             ...(str(body.workbuddy_model) ? { workbuddy_model: str(body.workbuddy_model)! } : {}),
             ...(str(body.session_id) ? { session_id: str(body.session_id)! } : {}),
+            ...(routingSessionId ? { routing_session_id: routingSessionId } : {}),
             ...(str(body.thinking_level) ? { thinking_level: body.thinking_level as never } : {}),
             ...(typeof body.permission_mode === 'string' ? { permission_mode: body.permission_mode } : {}),
             ...(str(body.cwd) ? { cwd: str(body.cwd)! } : {}),
@@ -1891,6 +2297,23 @@ export function handleHubRequest(
             return;
           }
           sendJson(res, 200, { ok: true, ...result });
+          return;
+        }
+        if (pathname.startsWith('/_hub/tasks/') && pathname.endsWith('/message')) {
+          const rawId = pathname.slice('/_hub/tasks/'.length, -'/message'.length);
+          let taskId = '';
+          try {
+            taskId = decodeURIComponent(rawId);
+          } catch {
+            taskId = '';
+          }
+          if (!taskId || taskId.includes('/')) {
+            sendJson(res, 404, { ok: false, error: 'task_not_found', code: 'task_not_found' });
+            return;
+          }
+          const message = str(body.message) ?? str(body.text) ?? '';
+          const result = await options.tasks.sendTaskMessage(taskId, message);
+          sendJson(res, result.httpStatus, result);
           return;
         }
         if (pathname === '/_hub/abort') {
@@ -1942,8 +2365,15 @@ export function handleHubRequest(
           if (Object.keys(patch).length === 0) {
             return sendJson(res, 400, { ok: false, error: 'patch_required' });
           }
-          const snapshot = options.store.updateProviderConfig(providerId, patch);
-          sendJson(res, 200, { ok: true, snapshot: enrichSnapshot(snapshot, options) });
+          let snapshot = options.store.updateProviderConfig(providerId, patch);
+          const autoPricing = patch.models !== undefined && options.hubDir
+            ? await autoRefreshProviderPricingForHub(
+                { store: options.store, hubDir: options.hubDir, providerId, trigger: 'models_update' },
+                { ...(options.env ? { env: options.env } : {}), ...(options.providerPricingDeps ?? {}), ...(options.pricingCatalog ? { pricingCatalog: options.pricingCatalog } : {}) },
+              )
+            : undefined;
+          if (autoPricing && autoPricing.updatedModels > 0) snapshot = options.store.getPublicSnapshot();
+          sendJson(res, 200, { ok: true, snapshot: enrichSnapshot(snapshot, options), ...(autoPricing?.attempted ? { pricingRefresh: autoPricing } : {}) });
           return;
         }
         if (pathname === '/_hub/provider/add') {
@@ -1970,13 +2400,16 @@ export function handleHubRequest(
           if (typeof body.disabled !== 'boolean') {
             return sendJson(res, 400, { ok: false, error: 'disabled_boolean_required' });
           }
-          const state = options.store.setProviderDisabled(providerId, body.disabled);
+          const sessionId = str(body.sessionId);
+          const state = options.store.setProviderDisabled(providerId, body.disabled, sessionId);
+          const effective = sessionId ? options.store.getEffectiveState(sessionId) : state;
           const wbSource = normalizeWorkbuddySourceId(providerId);
           sendJson(res, 200, {
             ok: true,
             providerId,
+            ...(sessionId ? { sessionId } : {}),
             ...(wbSource ? workbuddySourceMeta(wbSource) : {}),
-            state,
+            state: effective,
           });
           return;
         }
@@ -1998,12 +2431,23 @@ export function handleHubRequest(
           if (str(body.apiKey)) params.apiKey = str(body.apiKey);
           const hint = str(body.providerHint) ?? str(body.provider);
           if (hint) params.providerHint = hint;
-          const result = await discoverProviderModelsForHub({ store: options.store, ...params }, { ...(options.env ? { env: options.env } : {}), ...(options.providerDiscoveryDeps ?? {}) });
+          const result = await discoverProviderModelsForHub({ store: options.store, ...params }, {
+            ...(options.env ? { env: options.env } : {}),
+            ...(options.providerAccounts ? { providerAccounts: options.providerAccounts } : {}),
+            ...(options.providerDiscoveryDeps ?? {}),
+          });
           if (!result.ok) {
             const status = result.error?.code === 'blocked_target' ? 403 : (typeof result.error?.status === 'number' && result.error.status >= 400 && result.error.status < 500 ? result.error.status : 400);
             return sendJson(res, status, { ok: false, error: result.error?.code ?? 'discovery_failed', code: result.error?.code ?? 'discovery_failed', message: result.error?.message ?? 'Model discovery failed', ...(result.warnings.length ? { warnings: result.warnings } : {}) });
           }
-          sendJson(res, 200, { ...result });
+          const autoPricing = rawId && options.hubDir
+            ? await autoRefreshProviderPricingForHub(
+                { store: options.store, hubDir: options.hubDir, providerId: rawId, trigger: 'discovery' },
+                { ...(options.env ? { env: options.env } : {}), ...(options.providerPricingDeps ?? {}), ...(options.pricingCatalog ? { pricingCatalog: options.pricingCatalog } : {}) },
+              )
+            : undefined;
+          if (autoPricing && autoPricing.updatedModels > 0) options.broadcastState?.();
+          sendJson(res, 200, { ...result, ...(autoPricing?.attempted ? { pricingRefresh: autoPricing } : {}) });
           return;
         }
         if (pathname === '/_hub/provider/refresh-pricing') {
@@ -2241,6 +2685,10 @@ export function handleHubRequest(
           return;
         }
         if (pathname === '/_hub/routing') {
+          const sessionLookup = extractSessionIdFromRequest(req, url, body);
+          if (sessionLookup.provided && !sessionLookup.sessionId) {
+            return sendJson(res, 400, { ok: false, error: 'invalid_session_id', hint: 'Provide a valid sessionId (1-128 chars).' });
+          }
           const patch: { allowAgentPickEngine?: boolean; lockedTarget?: string | null } = {};
           if (body.allowAgentPickEngine !== undefined) {
             if (typeof body.allowAgentPickEngine !== 'boolean') {
@@ -2271,8 +2719,27 @@ export function handleHubRequest(
             });
           }
           try {
-            const state = options.store.setRouting(patch);
-            sendJson(res, 200, { ok: true, routing: state.routing, state });
+            if (sessionLookup.sessionId) {
+              const state = options.store.setSessionSettings(sessionLookup.sessionId, {
+                routing: patch as SessionRoutingPatch,
+              });
+              try {
+                options.broadcastState?.();
+              } catch {
+                /* best-effort */
+              }
+              const effective = options.store.getEffectiveState(sessionLookup.sessionId);
+              sendJson(res, 200, {
+                ok: true,
+                sessionId: sessionLookup.sessionId,
+                routing: effective.routing,
+                sessionSettings: options.store.getSessionSettings(sessionLookup.sessionId) ?? null,
+                state,
+              });
+            } else {
+              const state = options.store.setRouting(patch);
+              sendJson(res, 200, { ok: true, routing: state.routing, state });
+            }
           } catch (error) {
             const routeError = error as { code?: string; hint?: string; message?: string };
             sendJson(res, 400, {
@@ -2285,6 +2752,10 @@ export function handleHubRequest(
           return;
         }
         if (pathname === '/_hub/architecture') {
+          const sessionLookup = extractSessionIdFromRequest(req, url, body);
+          if (sessionLookup.provided && !sessionLookup.sessionId) {
+            return sendJson(res, 400, { ok: false, error: 'invalid_session_id', hint: 'Provide a valid sessionId (1-128 chars).' });
+          }
           if (body.restorePrevious !== undefined && typeof body.restorePrevious !== 'boolean') {
             return sendJson(res, 400, {
               ok: false,
@@ -2310,27 +2781,53 @@ export function handleHubRequest(
             });
           }
           try {
-            let state;
-            if (!hasMode && !restorePrevious && hasCustomRule) {
-              state = options.store.setCustomArchitectureRule(body.customRule as Record<string, unknown>);
+            if (sessionLookup.sessionId) {
+              const architecturePatch: SessionArchitecturePatch = {};
+              if (hasMode) architecturePatch.mode = body.mode as string;
+              if (restorePrevious) architecturePatch.restorePrevious = true;
+              if (hasCustomRule) architecturePatch.customRule = body.customRule as Record<string, unknown>;
+              const state = options.store.setSessionSettings(sessionLookup.sessionId, {
+                architecture: architecturePatch,
+              });
+              try {
+                options.broadcastState?.();
+              } catch {
+                /* best-effort */
+              }
+              const effective = options.store.getEffectiveState(sessionLookup.sessionId);
+              sendJson(res, 200, {
+                ok: true,
+                sessionId: sessionLookup.sessionId,
+                architecture: effective.architecture,
+                policy: resolveArchitecturePolicy(effective.architecture),
+                peerReview: effective.peerReview,
+                sessionSettings: options.store.getSessionSettings(sessionLookup.sessionId) ?? null,
+                effective: { architecture: effective.architecture, routing: effective.routing },
+                state,
+              });
             } else {
-              const opts: { restorePrevious?: boolean; customRule?: Record<string, unknown> } = {};
-              if (restorePrevious) opts.restorePrevious = true;
-              if (hasCustomRule) opts.customRule = body.customRule as Record<string, unknown>;
-              state = options.store.setArchitectureMode(hasMode ? (body.mode as string) : undefined, opts);
+              let state;
+              if (!hasMode && !restorePrevious && hasCustomRule) {
+                state = options.store.setCustomArchitectureRule(body.customRule as Record<string, unknown>);
+              } else {
+                const opts: { restorePrevious?: boolean; customRule?: Record<string, unknown> } = {};
+                if (restorePrevious) opts.restorePrevious = true;
+                if (hasCustomRule) opts.customRule = body.customRule as Record<string, unknown>;
+                state = options.store.setArchitectureMode(hasMode ? (body.mode as string) : undefined, opts);
+              }
+              try {
+                options.broadcastState?.();
+              } catch {
+                /* best-effort */
+              }
+              sendJson(res, 200, {
+                ok: true,
+                architecture: state.architecture,
+                policy: resolveArchitecturePolicy(state.architecture),
+                peerReview: state.peerReview,
+                state,
+              });
             }
-            try {
-              options.broadcastState?.();
-            } catch {
-              /* best-effort */
-            }
-            sendJson(res, 200, {
-              ok: true,
-              architecture: state.architecture,
-              policy: resolveArchitecturePolicy(state.architecture),
-              peerReview: state.peerReview,
-              state,
-            });
           } catch (error) {
             const routeError = error as { code?: string; hint?: string; message?: string };
             sendJson(res, 400, {
@@ -2341,6 +2838,85 @@ export function handleHubRequest(
             });
           }
           return;
+        }
+        if (pathname === '/_hub/session-settings') {
+          const sessionLookup = extractSessionIdFromRequest(req, url, body);
+          if (!sessionLookup.provided || !sessionLookup.sessionId) {
+            return sendJson(res, 400, {
+              ok: false,
+              error: 'invalid_session_id',
+              hint: 'Provide a valid sessionId (body.sessionId/session_id, header, or query).',
+            });
+          }
+          const sessionId = sessionLookup.sessionId;
+          try {
+            if (body.clear === true || body.action === 'clear') {
+              const state = options.store.clearSessionSettings(sessionId);
+              try {
+                options.broadcastState?.();
+              } catch {
+                /* best-effort */
+              }
+              const effective = options.store.getEffectiveState(sessionId);
+              sendJson(res, 200, {
+                ok: true,
+                sessionId,
+                cleared: true,
+                settings: null,
+                effective: { architecture: effective.architecture, routing: effective.routing },
+                state,
+              });
+              return;
+            }
+            const patch: { architecture?: SessionArchitecturePatch; routing?: SessionRoutingPatch } = {};
+            if (body.architecture !== undefined) {
+              if (body.architecture === null || typeof body.architecture !== 'object' || Array.isArray(body.architecture)) {
+                return sendJson(res, 400, { ok: false, error: 'invalid_architecture', hint: 'architecture must be an object.' });
+              }
+              patch.architecture = body.architecture as SessionArchitecturePatch;
+            }
+            if (body.routing !== undefined) {
+              if (body.routing === null || typeof body.routing !== 'object' || Array.isArray(body.routing)) {
+                return sendJson(res, 400, { ok: false, error: 'invalid_routing', hint: 'routing must be an object.' });
+              }
+              patch.routing = body.routing as SessionRoutingPatch;
+            }
+            if (!patch.architecture && !patch.routing) {
+              return sendJson(res, 400, {
+                ok: false,
+                error: 'session_settings_fields_required',
+                hint: 'Provide architecture and/or routing overrides, or clear: true.',
+              });
+            }
+            const state = options.store.setSessionSettings(sessionId, patch);
+            try {
+              options.broadcastState?.();
+            } catch {
+              /* best-effort */
+            }
+            const effective = options.store.getEffectiveState(sessionId);
+            sendJson(res, 200, {
+              ok: true,
+              sessionId,
+              settings: options.store.getSessionSettings(sessionId) ?? null,
+              architecture: effective.architecture,
+              routing: effective.routing,
+              policy: resolveArchitecturePolicy(effective.architecture),
+              peerReview: effective.peerReview,
+              effective: { architecture: effective.architecture, routing: effective.routing },
+              state,
+            });
+            return;
+          } catch (error) {
+            const routeError = error as { code?: string; hint?: string; message?: string };
+            sendJson(res, 400, {
+              ok: false,
+              error: routeError.code ?? 'invalid_session_settings',
+              ...(routeError.hint ? { hint: routeError.hint } : {}),
+              ...(routeError.message ? { message: routeError.message } : {}),
+            });
+            return;
+          }
         }
         if (pathname === '/_hub/main-agent/mode') {
           const modeRaw = body.operatingMode ?? body.mode;
@@ -2476,8 +3052,123 @@ export function handleHubRequest(
           if (Array.isArray(body.order)) {
             patch.order = body.order.filter((v): v is string => typeof v === 'string');
           }
-          const state = options.store.setProviderPriority(patch);
-          sendJson(res, 200, { ok: true, providerPriority: state.providerPriority, state });
+          const sessionId = str(body.sessionId);
+          const state = options.store.setProviderPriority(patch, sessionId);
+          const effective = sessionId ? options.store.getEffectiveState(sessionId) : state;
+          sendJson(res, 200, {
+            ok: true,
+            ...(sessionId ? { sessionId } : {}),
+            providerPriority: effective.providerPriority,
+            state: effective,
+          });
+          return;
+        }
+        if (pathname === '/_hub/local-model/config') {
+          if (!body || typeof body !== 'object' || Array.isArray(body)) {
+            return sendJson(res, 400, {
+              ok: false,
+              error: 'invalid_local_model_config',
+              hint: 'Provide a JSON object with enabled and/or idleTimeoutMs/idleTimeoutMinutes.',
+            });
+          }
+          const patch: { enabled?: boolean; idleTimeoutMs?: number } = {};
+          if (body.enabled !== undefined) {
+            if (typeof body.enabled !== 'boolean') {
+              return sendJson(res, 400, {
+                ok: false,
+                error: 'invalid_enabled',
+                hint: 'enabled must be a boolean.',
+              });
+            }
+            patch.enabled = body.enabled;
+          }
+          if (body.idleTimeoutMinutes !== undefined) {
+            const minutes = Number(body.idleTimeoutMinutes);
+            if (!Number.isFinite(minutes) || minutes <= 0) {
+              return sendJson(res, 400, {
+                ok: false,
+                error: 'invalid_idle_timeout',
+                hint: 'idleTimeoutMinutes must be a positive number.',
+              });
+            }
+            patch.idleTimeoutMs = Math.round(minutes * 60_000);
+          } else if (body.idleTimeoutMs !== undefined) {
+            const ms = Number(body.idleTimeoutMs);
+            if (!Number.isFinite(ms) || ms <= 0) {
+              return sendJson(res, 400, {
+                ok: false,
+                error: 'invalid_idle_timeout',
+                hint: 'idleTimeoutMs must be a positive number.',
+              });
+            }
+            patch.idleTimeoutMs = Math.round(ms);
+          }
+          try {
+            const state = options.store.setLocalModelLifecycleConfig(patch);
+            const config = normalizeLocalModelIdleConfig(state.localModelLifecycle);
+            options.localModelLifecycle?.setConfig(config);
+            try {
+              options.broadcastState?.();
+            } catch {
+              /* best-effort */
+            }
+            sendJson(res, 200, {
+              ok: true,
+              config,
+              ...(options.localModelLifecycle ? { localModelsStatus: options.localModelLifecycle.getStatus() } : {}),
+            });
+          } catch (error) {
+            const routeError = error as { code?: string; hint?: string; message?: string };
+            sendJson(res, 400, {
+              ok: false,
+              error: routeError.code ?? 'invalid_local_model_config',
+              ...(routeError.hint ? { hint: routeError.hint } : {}),
+              ...(routeError.message ? { message: routeError.message } : {}),
+            });
+          }
+          return;
+        }
+        if (pathname === '/_hub/local-model/unload') {
+          const raw = body && typeof body === 'object' && !Array.isArray(body)
+            ? (body as Record<string, unknown>)
+            : {};
+          const providerRaw = raw.providerId ?? raw.provider_id;
+          const modelRaw = raw.modelId ?? raw.model_id;
+          if (providerRaw !== undefined && (typeof providerRaw !== 'string' || !providerRaw.trim())) {
+            return sendJson(res, 400, {
+              ok: false,
+              error: 'invalid_provider_id',
+              hint: 'providerId must be a non-empty string.',
+            });
+          }
+          if (modelRaw !== undefined && (typeof modelRaw !== 'string' || !modelRaw.trim())) {
+            return sendJson(res, 400, {
+              ok: false,
+              error: 'invalid_model_id',
+              hint: 'modelId must be a non-empty string.',
+            });
+          }
+          if (!options.localModelLifecycle) {
+            return sendJson(res, 503, {
+              ok: false,
+              error: 'local_model_lifecycle_unavailable',
+              hint: 'Local model lifecycle manager is not available in this runtime.',
+            });
+          }
+          const results = await options.localModelLifecycle.unloadNow(
+            typeof providerRaw === 'string' ? providerRaw.trim() : undefined,
+            typeof modelRaw === 'string' ? modelRaw.trim() : undefined,
+          );
+          try {
+            options.broadcastState?.();
+          } catch {
+            /* best-effort */
+          }
+          sendJson(res, 200, {
+            ok: true,
+            results,
+            localModelsStatus: options.localModelLifecycle.getStatus(),
+          });
           return;
         }
         sendJson(res, 404, { ok: false, error: 'not_found' });
@@ -2503,6 +3194,30 @@ export function handleHubRequest(
           ARCHITECTURE_MAX_TURNS_EXCEEDED: 422,
           MAX_TURNS_EXCEEDED: 422,
           APPROVAL_REQUIRED: 422,
+          ADVISOR_NOT_INITIALIZED: 409,
+          ADVISOR_UNAVAILABLE: 503,
+          WORKSPACE_CONFLICT: 409,
+          INVALID_WORKSPACE: 400,
+          SESSION_REQUIRED: 400,
+          INVALID_SESSION: 400,
+          SESSION_OUT_OF_SCOPE: 403,
+          LEAD_SCOPE_NOT_FOUND: 409,
+          SESSION_SCOPE_CONFLICT: 409,
+          MANAGER_ITEM_NOT_FOUND: 404,
+          MANAGER_ITEM_DUPLICATE: 409,
+          MANAGER_ITEM_CLAIMED: 409,
+          MANAGER_ITEM_TERMINAL: 409,
+          MANAGER_ITEM_NOT_CLAIMED: 409,
+          REPORT_DELIVERY_FAILED: 502,
+          FACTS_PUSH_FAILED: 502,
+          INVALID_DIRECTIVE: 400,
+          INVALID_REPORT_STATUS: 400,
+          INVALID_REPORT_SUMMARY: 400,
+          INVALID_PATHS: 400,
+          FORBIDDEN_PATH: 400,
+          PLAN_MODE_WRITE_FORBIDDEN: 409,
+          WRITE_DOMAIN_VIOLATION: 403,
+          ALLOWED_PATHS_VIOLATION: 403,
           ...ORCHESTRATOR_STATUS_BY_CODE,
         };
         const mappedStatus =

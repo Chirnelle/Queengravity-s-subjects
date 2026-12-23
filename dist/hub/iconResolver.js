@@ -9,9 +9,11 @@
  * being returned.
  */
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.OVERVIEW_ICON_SLUG = exports.WORKBUDDY_ICON_SLUGS = exports.PROVIDER_LOGIN_URLS = exports.WORKBUDDY_LOGIN_URLS = exports.PRESET_DOCK_PROVIDER_IDS = void 0;
+exports.APPICONS_AI_BASE = exports.OVERVIEW_ICON_SLUG = exports.WORKBUDDY_ICON_SLUGS = exports.PROVIDER_LOGIN_URLS = exports.WORKBUDDY_LOGIN_URLS = exports.PRESET_DOCK_PROVIDER_IDS = void 0;
 exports.getWorkbuddyLoginUrl = getWorkbuddyLoginUrl;
 exports.getProviderLoginUrl = getProviderLoginUrl;
+exports.resolveAppIconsAiPageUrl = resolveAppIconsAiPageUrl;
+exports.extractAppIconsImageUrl = extractAppIconsImageUrl;
 exports.resolvePresetIconUrls = resolvePresetIconUrls;
 exports.isSafePublicHost = isSafePublicHost;
 exports.sanitizeSvg = sanitizeSvg;
@@ -51,9 +53,33 @@ exports.PROVIDER_LOGIN_URLS = {
     'workbuddy-intl': exports.WORKBUDDY_LOGIN_URLS.intl,
     'wb-cn': exports.WORKBUDDY_LOGIN_URLS.cn,
     'wb-intl': exports.WORKBUDDY_LOGIN_URLS.intl,
+    'trae-cn': 'https://www.trae.cn',
+    'trae-global': 'https://www.trae.ai',
+    'qoder-cn': 'https://qoder.com.cn',
+    'qoder-global': 'https://qoder.com',
     openrouter: 'https://openrouter.ai/settings/keys',
     openrouter_free: 'https://openrouter.ai/settings/keys',
     google_gemini: 'https://aistudio.google.com/apikey',
+    'google-ai-studio': 'https://aistudio.google.com/apikey',
+    google_ai_studio: 'https://aistudio.google.com/apikey',
+    aistudio: 'https://aistudio.google.com/apikey',
+    nvidia_nim: 'https://build.nvidia.com/explore/discover',
+    cloudflare_workers_ai: 'https://dash.cloudflare.com/?to=/:account/ai/workers-ai',
+    groq_free: 'https://console.groq.com/keys',
+    zai_anthropic: 'https://z.ai/manage-apikey/apikey-list',
+    modelscope_free: 'https://modelscope.cn/my/myaccesstoken',
+    kilo_gateway: 'https://app.kilo.ai/',
+    vercel_ai_gateway: 'https://vercel.com/ai-gateway',
+    meganova_free: 'https://studio.meganova.ai/',
+    ovh_ai_endpoints: 'https://endpoints.ai.cloud.ovh.net/',
+    cerebras_free: 'https://cloud.cerebras.ai/',
+    sambanova_free: 'https://cloud.sambanova.ai/apis',
+    github_models: 'https://github.com/settings/tokens',
+    huggingface_router: 'https://huggingface.co/settings/tokens',
+    mistral_free: 'https://console.mistral.ai/api-keys/',
+    siliconflow_free: 'https://cloud.siliconflow.cn/account/ak',
+    opencode_go: 'https://opencode.ai/',
+    opencode: 'https://opencode.ai/',
     openai: 'https://platform.openai.com/api-keys',
     anthropic: 'https://console.anthropic.com/settings/keys',
     zhipu: 'https://open.bigmodel.cn/',
@@ -140,6 +166,70 @@ const DEFAULT_SUCCESS_TTL_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_FAIL_TTL_MS = 5 * 60 * 1000;
 const DARK_FILL = '#f4f4f5';
 const LIGHT_FILL = '#18181b';
+/** REQ-031 — Trusted AI icon directory (`https://appicons.co/ai-icons`). */
+exports.APPICONS_AI_BASE = 'https://appicons.co/ai-icons';
+const APPICONS_AI_SLUGS = {
+    qoder: 'qoder',
+    'qoder-cn': 'qoder',
+    'qoder-global': 'qoder',
+    'qoder-intl': 'qoder',
+    trae: 'trae',
+    'trae-cn': 'trae',
+    'trae-global': 'trae',
+    'trae-intl': 'trae',
+    deepseek: 'deepseek',
+    groq: 'groq',
+    groq_free: 'groq',
+    openrouter: 'openrouter',
+    openrouter_free: 'openrouter',
+    anthropic: 'claude',
+    openai: 'openai',
+    google_gemini: 'aistudio',
+    'google-ai-studio': 'aistudio',
+    google_ai_studio: 'aistudio',
+    aistudio: 'aistudio',
+    ollama: 'ollama',
+    mistral: 'mistral',
+    mistral_free: 'mistral',
+    cerebras_free: 'cerebras',
+    huggingface_router: 'huggingface',
+    nvidia_nim: 'nvidia',
+};
+function resolveAppIconsAiPageUrl(providerId) {
+    if (!providerId || typeof providerId !== 'string')
+        return null;
+    const key = providerId.trim().toLowerCase();
+    const mapped = APPICONS_AI_SLUGS[key];
+    const slug = mapped ?? key.replace(/[-_](?:cn|global|intl|free)$/i, '').replace(/[^a-z0-9-]/g, '');
+    if (!slug)
+        return null;
+    return `${exports.APPICONS_AI_BASE}/${encodeURIComponent(slug)}`;
+}
+function extractAppIconsImageUrl(html, pageUrl) {
+    if (!html || typeof html !== 'string')
+        return null;
+    const patterns = [
+        /<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i,
+        /<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:image["']/i,
+        /<img[^>]+src=["']([^"']+\.(?:svg|png|webp)(?:\?[^"']*)?)["']/i,
+        /<link[^>]+rel=["'][^"']*icon[^"']*["'][^>]+href=["']([^"']+)["']/i,
+    ];
+    for (const re of patterns) {
+        const m = re.exec(html);
+        if (!m?.[1])
+            continue;
+        try {
+            const resolved = new URL(m[1], pageUrl);
+            if (resolved.protocol === 'https:' && isSafePublicHost(resolved.hostname)) {
+                return resolved.toString();
+            }
+        }
+        catch {
+            /* ignore invalid URL */
+        }
+    }
+    return null;
+}
 /** Returns the ordered list of trusted CDN mirror URLs for a preset icon slug. */
 function resolvePresetIconUrls(slug) {
     return [
@@ -464,6 +554,105 @@ function createIconResolver(options = {}) {
         }
         return fetchFirst(overviewFallbackIconUrls(), theme);
     }
+    async function fetchJsonWithTimeout(url) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), timeoutMs);
+        try {
+            const res = await fetchFn(url, {
+                method: 'GET',
+                headers: { Accept: 'application/json' },
+                signal: controller.signal,
+            });
+            if (!res.ok)
+                return null;
+            const data = (await res.json());
+            return data && typeof data === 'object' && !Array.isArray(data) ? data : null;
+        }
+        catch {
+            return null;
+        }
+        finally {
+            clearTimeout(timer);
+        }
+    }
+    async function resolveFromAppIconsAi(providerId, theme) {
+        if (!providerId || typeof providerId !== 'string')
+            return null;
+        const key = providerId.trim().toLowerCase();
+        const mapped = APPICONS_AI_SLUGS[key];
+        const queryText = key.replace(/[-_](?:cn|global|intl|free)$/i, '').replace(/[-_]+/g, ' ').trim();
+        let slug = mapped || '';
+        try {
+            // 1. Official AppIcons.co API: search_ai_icons -> get_ai_icon -> verified asset_url
+            if (!slug && queryText) {
+                const searchUrl = `https://appicons.co/api/ai-icons?query=${encodeURIComponent(queryText)}&limit=5`;
+                const searchJson = await fetchJsonWithTimeout(searchUrl);
+                const results = Array.isArray(searchJson?.results) ? searchJson.results : [];
+                if (results[0] && typeof results[0].slug === 'string' && results[0].slug.trim()) {
+                    slug = results[0].slug.trim();
+                }
+            }
+            if (slug) {
+                const getAssetUrl = async (variant, format) => {
+                    const detailUrl = `https://appicons.co/api/ai-icons/${encodeURIComponent(slug)}?variant=${encodeURIComponent(variant)}&format=${encodeURIComponent(format)}&theme=${encodeURIComponent(theme)}`;
+                    const detail = await fetchJsonWithTimeout(detailUrl);
+                    const assetUrl = typeof detail?.asset_url === 'string' && detail.asset_url.startsWith('https://') ? detail.asset_url : null;
+                    const variants = Array.isArray(detail?.available_variants)
+                        ? detail.available_variants
+                        : [];
+                    return { assetUrl, variants };
+                };
+                const first = await getAssetUrl('color', 'svg');
+                let assetUrl = first.assetUrl;
+                if (!assetUrl && first.variants.length > 0) {
+                    const variantOrder = ['color', 'mono', 'avatar', 'text'];
+                    const formatOrder = ['svg', 'png', 'webp'];
+                    const chosenVariant = variantOrder.map((id) => first.variants.find((v) => v.id === id)).find(Boolean) ?? first.variants[0];
+                    const availFormats = Array.isArray(chosenVariant?.formats) ? chosenVariant.formats : [];
+                    const chosenFormat = formatOrder.find((f) => availFormats.includes(f)) ?? availFormats[0] ?? 'svg';
+                    if (chosenVariant?.id) {
+                        const retry = await getAssetUrl(chosenVariant.id, chosenFormat);
+                        assetUrl = retry.assetUrl;
+                    }
+                }
+                if (assetUrl) {
+                    const resolved = new URL(assetUrl);
+                    if (resolved.protocol === 'https:' && isSafePublicHost(resolved.hostname)) {
+                        const dataUrl = await fetchOne(assetUrl, theme);
+                        if (dataUrl)
+                            return dataUrl;
+                    }
+                }
+            }
+            // 2. Legacy HTML fallback (for offline/mocked tests)
+            const pageUrl = resolveAppIconsAiPageUrl(providerId);
+            if (!pageUrl)
+                return null;
+            const controller = new AbortController();
+            const timer = setTimeout(() => controller.abort(), timeoutMs);
+            let html = '';
+            try {
+                const res = await fetchFn(pageUrl, {
+                    method: 'GET',
+                    headers: { Accept: 'text/html,application/xhtml+xml' },
+                    signal: controller.signal,
+                });
+                if (!res.ok)
+                    return null;
+                html = (await res.text()).slice(0, 128000);
+            }
+            finally {
+                clearTimeout(timer);
+            }
+            const imgUrl = extractAppIconsImageUrl(html, pageUrl);
+            if (!imgUrl)
+                return null;
+            return fetchOne(imgUrl, theme);
+        }
+        catch {
+            return null;
+        }
+    }
     async function resolvePreset(providerId, theme) {
         const isWorkbuddyId = providerId === 'workbuddy' ||
             providerId === 'workbuddy_cli' ||
@@ -478,9 +667,12 @@ function createIconResolver(options = {}) {
             return fetchFirst(exports.WORKBUDDY_ICON_SLUGS.flatMap((slug) => resolvePresetIconUrls(slug)), theme);
         }
         const slug = PRESET_ICON_SLUGS[providerId];
-        if (!slug)
-            return null;
-        return fetchFirst(resolvePresetIconUrls(slug), theme);
+        if (slug) {
+            const lobe = await fetchFirst(resolvePresetIconUrls(slug), theme);
+            if (lobe)
+                return lobe;
+        }
+        return resolveFromAppIconsAi(providerId, theme);
     }
     async function resolveCustom(endpoint, theme) {
         const host = extractHostname(endpoint);
@@ -507,10 +699,16 @@ function createIconResolver(options = {}) {
             id.startsWith('workbuddy') ||
             id.startsWith('wb-cn') ||
             id.startsWith('wb-intl');
-        if (isWorkbuddyId || PRESET_ICON_SLUGS[id])
+        if (isWorkbuddyId || PRESET_ICON_SLUGS[id] || APPICONS_AI_SLUGS[id])
             return resolvePreset(id, theme);
-        if (endpoint)
-            return resolveCustom(endpoint, theme);
+        const appIcon = await resolveFromAppIconsAi(id, theme);
+        if (appIcon)
+            return appIcon;
+        if (endpoint) {
+            const custom = await resolveCustom(endpoint, theme);
+            if (custom)
+                return custom;
+        }
         return null;
     }
     return {

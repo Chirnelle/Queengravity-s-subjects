@@ -66,18 +66,100 @@ function isShellAuthorized(permissionMode) {
     const m = (permissionMode || '').trim();
     return m === 'bypassPermissions' || m === 'auto' || m === 'dontAsk';
 }
-/** Resolve `targetPath` strictly inside `cwd`; throws on traversal outside `cwd`. */
+const FORBIDDEN_LOCAL_PATH_PATTERNS = [
+    /(^|\/)\.git(\/|$)/i,
+    /(^|\/)\.env($|\.)/i,
+    /(^|\/)\.ag-advisor(\/|$)/i,
+    /(^|\/)runtime\.json$/i,
+    /(^|\/)providers\.json$/i,
+    /(^|\/)mcp_config\.json$/i,
+    /(^|\/)\.agents\/hooks\.json$/i,
+    /\.(pem|key|p12|pfx|jks)$/i,
+];
+function normalizeRelForPolicy(rel) {
+    return rel.replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '');
+}
+function isPathWithin(rel, allowed) {
+    const r = normalizeRelForPolicy(rel);
+    const a = normalizeRelForPolicy(allowed);
+    if (!a || a === '.')
+        return true;
+    return r === a || r.startsWith(`${a}/`);
+}
+function isForbiddenLocalPath(rel) {
+    const normalized = normalizeRelForPolicy(rel);
+    return FORBIDDEN_LOCAL_PATH_PATTERNS.some((pattern) => pattern.test(normalized));
+}
+function assertPathPolicyAllowed(ctx, rel, abs, op) {
+    const normalized = normalizeRelForPolicy(rel);
+    if (normalized === '.' ||
+        normalized.includes('\0') ||
+        isForbiddenLocalPath(normalized) ||
+        ctx.denyPath?.(normalized, abs, op) === true) {
+        throw new Error(`Path is forbidden (${op}): ${normalized}`);
+    }
+    if (op === 'write') {
+        if (ctx.readOnly)
+            throw new Error('Write tools are disabled in read-only mode.');
+        const domain = typeof ctx.writeDomain === 'string' ? ctx.writeDomain.trim() : '';
+        if (domain && !isPathWithin(normalized, domain)) {
+            throw new Error(`Path is outside writeDomain "${domain}": ${normalized}`);
+        }
+        const allowList = Array.isArray(ctx.allowedWritePaths)
+            ? ctx.allowedWritePaths.filter((p) => typeof p === 'string' && p.trim())
+            : [];
+        if (allowList.length > 0 && !allowList.some((p) => isPathWithin(normalized, p))) {
+            throw new Error(`Path is outside allowed write paths: ${normalized}`);
+        }
+    }
+}
+/** Resolve `targetPath` strictly inside `cwd`; throws on traversal outside `cwd` or symlink escape. */
 function resolveSafeWorkspacePath(cwd, targetPath) {
     const root = path.resolve(cwd);
     const cleaned = (targetPath || '.').trim();
+    if (cleaned.includes('\0'))
+        throw new Error(`Invalid path "${targetPath}".`);
     const abs = path.isAbsolute(cleaned) ? path.resolve(cleaned) : path.resolve(root, cleaned);
     const rel = path.relative(root, abs);
     if (rel.startsWith('..') || path.isAbsolute(rel)) {
         throw new Error(`Path "${targetPath}" escapes workspace cwd "${root}".`);
     }
+    let realRoot = root;
+    try {
+        realRoot = fs.realpathSync(root);
+    }
+    catch {
+        realRoot = root;
+    }
+    if (fs.existsSync(abs)) {
+        if (fs.lstatSync(abs).isSymbolicLink()) {
+            throw new Error(`Path "${targetPath}" is a symlink and is rejected.`);
+        }
+        const realAbs = fs.realpathSync(abs);
+        const realRel = path.relative(realRoot, realAbs);
+        if (realRel.startsWith('..') || path.isAbsolute(realRel)) {
+            throw new Error(`Path "${targetPath}" escapes workspace cwd "${root}".`);
+        }
+    }
+    else {
+        let probe = path.dirname(abs);
+        while (!fs.existsSync(probe)) {
+            const parent = path.dirname(probe);
+            if (parent === probe)
+                break;
+            probe = parent;
+        }
+        if (fs.existsSync(probe)) {
+            const realProbe = fs.realpathSync(probe);
+            const relProbe = path.relative(realRoot, realProbe);
+            if (relProbe.startsWith('..') || path.isAbsolute(relProbe)) {
+                throw new Error(`Path "${targetPath}" escapes workspace cwd "${root}".`);
+            }
+        }
+    }
     return { abs, rel: rel.replace(/\\/g, '/') || '.' };
 }
-function getToolSpecs(allowShell) {
+function getToolSpecs(allowShell, opts = {}) {
     const specs = [
         {
             name: 'list_dir',
@@ -103,7 +185,9 @@ function getToolSpecs(allowShell) {
                 required: ['path'],
             },
         },
-        {
+    ];
+    if (!opts.readOnly) {
+        specs.push({
             name: 'edit_file',
             description: 'Replace an exact text block in an existing file inside cwd.',
             parameters: {
@@ -116,8 +200,7 @@ function getToolSpecs(allowShell) {
                 },
                 required: ['path', 'target', 'replacement'],
             },
-        },
-        {
+        }, {
             name: 'write_file',
             description: 'Create or overwrite a file inside cwd (creates parent directories automatically).',
             parameters: {
@@ -128,9 +211,9 @@ function getToolSpecs(allowShell) {
                 },
                 required: ['path', 'content'],
             },
-        },
-    ];
-    if (allowShell) {
+        });
+    }
+    if (allowShell && !opts.readOnly) {
         specs.push({
             name: 'run_command',
             description: 'Run a non-interactive shell command inside cwd and return stdout/stderr + exit code.',
@@ -146,8 +229,8 @@ function getToolSpecs(allowShell) {
     }
     return specs;
 }
-function getOpenAiToolSchemas(allowShell) {
-    return getToolSpecs(allowShell).map((spec) => ({
+function getOpenAiToolSchemas(allowShell, opts = {}) {
+    return getToolSpecs(allowShell, opts).map((spec) => ({
         type: 'function',
         function: {
             name: spec.name,
@@ -156,17 +239,17 @@ function getOpenAiToolSchemas(allowShell) {
         },
     }));
 }
-function getAnthropicToolSchemas(allowShell) {
-    return getToolSpecs(allowShell).map((spec) => ({
+function getAnthropicToolSchemas(allowShell, opts = {}) {
+    return getToolSpecs(allowShell, opts).map((spec) => ({
         name: spec.name,
         description: spec.description,
         input_schema: spec.parameters,
     }));
 }
-function getGoogleToolSchemas(allowShell) {
+function getGoogleToolSchemas(allowShell, opts = {}) {
     return [
         {
-            functionDeclarations: getToolSpecs(allowShell).map((spec) => ({
+            functionDeclarations: getToolSpecs(allowShell, opts).map((spec) => ({
                 name: spec.name,
                 description: spec.description,
                 parameters: spec.parameters,
@@ -174,13 +257,18 @@ function getGoogleToolSchemas(allowShell) {
         },
     ];
 }
-function buildLocalToolsSystemNote(cwd, allowShell) {
-    const toolNames = allowShell
-        ? 'list_dir, read_file, edit_file, write_file, run_command'
-        : 'list_dir, read_file, edit_file, write_file';
+function buildLocalToolsSystemNote(cwd, allowShell, opts = {}) {
+    const toolNames = opts.readOnly
+        ? 'list_dir, read_file'
+        : allowShell
+            ? 'list_dir, read_file, edit_file, write_file, run_command'
+            : 'list_dir, read_file, edit_file, write_file';
+    const instruction = opts.readOnly
+        ? 'This is a read-only plan/analysis task; do not attempt to modify files.'
+        : 'Use edit_file or write_file to apply code changes directly on disk instead of only outputting code blocks. ' +
+            'After editing, summarize the exact modified file paths and changes concisely.';
     return (`[Workspace Tools Active] You have direct local workspace tools (${toolNames}) scoped strictly to cwd="${cwd}". ` +
-        'Use edit_file or write_file to apply code changes directly on disk instead of only outputting code blocks. ' +
-        'After editing, summarize the exact modified file paths and changes concisely.');
+        instruction);
 }
 function runShellInCwd(command, cwd, timeoutSec) {
     const clampedMs = Math.max(1000, Math.min(60000, Math.floor((timeoutSec || 30) * 1000)));
@@ -210,6 +298,10 @@ function runShellInCwd(command, cwd, timeoutSec) {
 async function executeLocalToolCall(call, ctx) {
     const args = call.args && typeof call.args === 'object' ? call.args : {};
     try {
+        if (ctx.readOnly === true &&
+            (call.name === 'edit_file' || call.name === 'write_file' || call.name === 'run_command')) {
+            return { ok: false, output: `Error: tool "${call.name}" is disabled in read-only mode.` };
+        }
         switch (call.name) {
             case 'list_dir': {
                 const target = typeof args.path === 'string' && args.path.trim() ? args.path : '.';
@@ -234,6 +326,7 @@ async function executeLocalToolCall(call, ctx) {
                 if (!filePath.trim())
                     return { ok: false, output: 'Error: path is required.' };
                 const { abs, rel } = resolveSafeWorkspacePath(ctx.cwd, filePath);
+                assertPathPolicyAllowed(ctx, rel, abs, 'read');
                 if (!fs.existsSync(abs) || fs.statSync(abs).isDirectory()) {
                     return { ok: false, output: `Error: file not found or is a directory: ${rel}` };
                 }
@@ -262,6 +355,7 @@ async function executeLocalToolCall(call, ctx) {
                 if (!target)
                     return { ok: false, output: 'Error: target is required and must be non-empty.' };
                 const { abs, rel } = resolveSafeWorkspacePath(ctx.cwd, filePath);
+                assertPathPolicyAllowed(ctx, rel, abs, 'write');
                 if (!fs.existsSync(abs))
                     return { ok: false, output: `Error: file does not exist: ${rel}` };
                 const before = fs.readFileSync(abs, 'utf8');
@@ -292,6 +386,7 @@ async function executeLocalToolCall(call, ctx) {
                 if (!filePath.trim())
                     return { ok: false, output: 'Error: path is required.' };
                 const { abs, rel } = resolveSafeWorkspacePath(ctx.cwd, filePath);
+                assertPathPolicyAllowed(ctx, rel, abs, 'write');
                 fs.mkdirSync(path.dirname(abs), { recursive: true });
                 fs.writeFileSync(abs, content, 'utf8');
                 ctx.modifiedFiles.add(rel);

@@ -21,6 +21,7 @@ import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import {
+  HUB_ADVISOR_TOOL_NAMES,
   HUB_ORCHESTRATOR_TOOL_NAMES,
   HUB_TOOL_NAMES,
   buildHubInstructions,
@@ -46,7 +47,25 @@ const ORCHESTRATOR_HEARTBEAT_MS = 10000;
 const MAX_ORCHESTRATOR_TEXT = 10000;
 const AUTO_START_TIMEOUT_MS = 8000;
 const AUTO_START_POLL_MS = 150;
-const HUB_DAEMON_SCRIPT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 'hub-daemon.mjs');
+const INSTALLED_HUB_DAEMON_SCRIPT = path.join(
+  os.homedir(),
+  '.gemini',
+  'config',
+  'plugins',
+  'antigravity-subagent-hub',
+  'scripts',
+  'hub-daemon.mjs',
+);
+const PLUGIN_SOURCE_HUB_DAEMON_SCRIPT = fileURLToPath(
+  new URL('../plugin/antigravity-subagent-hub/scripts/hub-daemon.mjs', import.meta.url),
+);
+const LEGACY_HUB_DAEMON_SCRIPT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 'hub-daemon.mjs');
+export function resolveHubDaemonScript() {
+  if (fs.existsSync(INSTALLED_HUB_DAEMON_SCRIPT)) return INSTALLED_HUB_DAEMON_SCRIPT;
+  if (fs.existsSync(PLUGIN_SOURCE_HUB_DAEMON_SCRIPT)) return PLUGIN_SOURCE_HUB_DAEMON_SCRIPT;
+  return LEGACY_HUB_DAEMON_SCRIPT;
+}
+const HUB_DAEMON_SCRIPT = resolveHubDaemonScript();
 const MAX_ORCHESTRATOR_BODY_BYTES = 512 * 1024;
 const ORCHESTRATOR_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
@@ -104,9 +123,53 @@ function normalizeHubErrorPayload(parsed, token) {
   return nested ? { ...nested, ...sanitized } : sanitized;
 }
 
+export function normalizeMcpSessionId(value) {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 128) return null;
+  if (trimmed === '__proto__' || trimmed === 'constructor' || trimmed === 'prototype') return null;
+  if (/[\u0000-\u001f\u007f]/.test(trimmed)) return null;
+  return trimmed;
+}
+
+/** REQ-029 — explicit option or launcher-provided host session/conversation id. */
+export function resolveConfiguredSessionId(options, env = options?.env ?? process.env) {
+  const direct = normalizeMcpSessionId(options?.sessionId);
+  if (direct) return direct;
+  for (const key of ['AGY_SESSION_ID', 'AGY_CONVERSATION_ID', 'HUB_SESSION_ID', 'HUB_CONVERSATION_ID']) {
+    const value = normalizeMcpSessionId(env?.[key]);
+    if (value) return value;
+  }
+  return null;
+}
+
+/** Fallback for host processes without session injection: infer only when one active lead session exists. */
+async function resolveFallbackSessionId(runtime, signal) {
+  try {
+    const status = await requestJson(runtime, '/_hub/advisor/status', { signal, limit: 32768 });
+    const advisor = status?.advisor && typeof status.advisor === 'object' ? status.advisor : status;
+    const scopes = Array.isArray(advisor?.leadScopes) ? advisor.leadScopes : [];
+    const ids = new Set();
+    for (const scope of scopes) {
+      if (!scope || typeof scope !== 'object') continue;
+      if (typeof scope.primarySessionId === 'string') ids.add(scope.primarySessionId);
+      if (Array.isArray(scope.allowedSessionIds)) {
+        for (const sid of scope.allowedSessionIds) {
+          if (typeof sid === 'string') ids.add(sid);
+        }
+      }
+    }
+    const unique = [...new Set([...ids].map((sid) => normalizeMcpSessionId(sid)).filter(Boolean))];
+    if (unique.length === 1) return unique[0];
+  } catch {
+    // No fallback available; caller emits actionable SESSION_REQUIRED.
+  }
+  return null;
+}
+
 export function parseHubOptions(args) {
   const usage =
-    'Usage: node scripts/hub-mcp-server.mjs [--data-dir DIRECTORY] [--profile legacy|orchestrator|all] [--no-auto-start]';
+    'Usage: node scripts/hub-mcp-server.mjs [--data-dir DIRECTORY] [--profile legacy|orchestrator|all] [--session-id ID] [--no-auto-start]';
   const options = {
     dataDirectory: path.join(os.homedir(), '.gemini', 'antigravity'),
   };
@@ -122,6 +185,14 @@ export function parseHubOptions(args) {
       const normalized = value.trim().toLowerCase();
       if (!TOOL_PROFILES.includes(normalized)) throw fail(usage);
       options.profile = normalized;
+      i++;
+      continue;
+    }
+    if (args[i] === '--session-id') {
+      const raw = args[i + 1];
+      const normalized = normalizeMcpSessionId(raw);
+      if (!raw || raw.startsWith('--') || !normalized) throw fail(usage);
+      options.sessionId = normalized;
       i++;
       continue;
     }
@@ -166,7 +237,7 @@ export function readRuntime(dataDirectory) {
   }
 }
 
-function requestJson(runtime, route, { signal, body, limit = MAX_RESPONSE_BYTES } = {}) {
+function requestJson(runtime, route, { signal, body, limit = MAX_RESPONSE_BYTES, sessionId } = {}) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) return reject(fail('Hub request cancelled or timed out.'));
     let settled = false;
@@ -184,6 +255,7 @@ function requestJson(runtime, route, { signal, body, limit = MAX_RESPONSE_BYTES 
         Authorization: `Bearer ${runtime.token}`,
         Accept: 'application/json',
         ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
+        ...(sessionId ? { 'X-AGY-Session-Id': sessionId } : {}),
       },
     }, (res) => {
       response = res;
@@ -256,7 +328,7 @@ export function shouldAutoStartHub(options) {
 function defaultSpawnStandaloneDaemon(options) {
   const child = spawn(
     process.execPath,
-    [HUB_DAEMON_SCRIPT, '--data-dir', options.dataDirectory],
+    [HUB_DAEMON_SCRIPT, '--data-dir', options.dataDirectory, '--idle-timeout-ms', '0'],
     {
       detached: true,
       stdio: 'ignore',
@@ -284,7 +356,12 @@ function sleepWithSignal(ms, signal) {
 
 async function fetchSnapshotOnce(options, signal) {
   const runtime = readRuntime(options.dataDirectory);
-  const snapshot = await requestJson(runtime, '/_hub/state', { signal, limit: MAX_STATE_BYTES });
+  const sessionId = resolveConfiguredSessionId(options);
+  const snapshot = await requestJson(runtime, '/_hub/state', {
+    signal,
+    limit: MAX_STATE_BYTES,
+    ...(sessionId ? { sessionId } : {}),
+  });
   if (snapshot?.version !== 1 || typeof snapshot.state !== 'object') throw fail('Hub returned an unexpected state snapshot.');
   return { runtime, snapshot };
 }
@@ -485,7 +562,10 @@ function validateOrchestratorId(value, field) {
 function validateOrchestratorArguments(name, args) {
   if (!isPlainObject(args)) throw fail('Tool arguments must be an object.');
   if (name === 'get_worker_capabilities') {
-    if (Object.keys(args).length > 0) throw fail('Unsupported tool argument.');
+    const allowed = ['session_id'];
+    if (Object.keys(args).some((key) => !allowed.includes(key))) throw fail('Unsupported tool argument.');
+    if (args.session_id !== undefined && !normalizeMcpSessionId(args.session_id))
+      throw fail('session_id must be a non-empty string up to 128 chars.');
     return;
   }
   if (name === 'read_manifest') {
@@ -595,9 +675,17 @@ async function sendProgress(extra, progress, message) {
 async function handleOrchestratorTool(name, args, extra, options, timeoutMs) {
   const bootstrapSignal = orchestratorSignal(Math.min(timeoutMs, REQUEST_TIMEOUT_MS), extra?.signal);
   const { runtime } = await ensureHubRuntime(options, bootstrapSignal, { allowAutoStart: true });
+  const configuredSessionId = resolveConfiguredSessionId(options);
+  const argSid = typeof args.session_id === 'string' ? normalizeMcpSessionId(args.session_id) : null;
+  if (configuredSessionId && argSid && configuredSessionId !== argSid) {
+    throw fail('Hub tools are scoped to the current session.', { status: 403, code: 'SESSION_OUT_OF_SCOPE' });
+  }
+  const sessionOpt = configuredSessionId ? { sessionId: configuredSessionId } : {};
   if (name === 'get_worker_capabilities') {
     const signal = orchestratorSignal(Math.min(timeoutMs, REQUEST_TIMEOUT_MS), extra?.signal);
-    const result = await requestJson(runtime, '/_hub/orchestrator/capabilities', { signal, limit: 65536 });
+    const resolvedSessionId = configuredSessionId ?? argSid ?? (await resolveFallbackSessionId(runtime, signal));
+    const capsSessionOpt = resolvedSessionId ? { sessionId: resolvedSessionId } : {};
+    const result = await requestJson(runtime, '/_hub/orchestrator/capabilities', { signal, limit: 65536, ...capsSessionOpt });
     return textResult(capOrchestratorText(JSON.stringify(sanitizeHubValue(result, runtime.token))));
   }
   if (name === 'read_manifest') {
@@ -606,7 +694,7 @@ async function handleOrchestratorTool(name, args, extra, options, timeoutMs) {
     const route = args.include_checkpoint
       ? `${base}/checkpoints/${encodeURIComponent(args.task_id)}`
       : `${base}/manifests/${encodeURIComponent(args.task_id)}`;
-    const result = await requestJson(runtime, route, { signal, limit: 65536 });
+    const result = await requestJson(runtime, route, { signal, limit: 65536, ...sessionOpt });
     return textResult(capOrchestratorText(JSON.stringify(sanitizeHubValue(result, runtime.token))));
   }
 
@@ -746,6 +834,138 @@ function structuredErrorText(error, snapshot = null) {
   return JSON.stringify(body);
 }
 
+function validateAdvisorArguments(name, args) {
+  if (!isPlainObject(args)) throw fail('Tool arguments must be an object.');
+  const allowedByTool = {
+    boss_advisor_status: ['session_id'],
+    boss_advisor_facts: ['session_id'],
+    boss_advisor_poll_once: ['session_id'],
+    boss_advisor_emergency_stop: ['reason'],
+    boss_manager_inbox: ['session_id'],
+    boss_manager_claim: ['directive_id', 'session_id'],
+    boss_manager_report: ['directive_id', 'status', 'summary', 'modified_paths', 'code', 'session_id'],
+  };
+  const allowed = allowedByTool[name];
+  if (!allowed) throw fail('Unknown advisor tool.');
+  if (Object.keys(args).some((key) => !allowed.includes(key))) throw fail('Unsupported tool argument.');
+  for (const key of ['session_id', 'reason', 'directive_id', 'code', 'summary']) {
+    if (args[key] !== undefined && typeof args[key] !== 'string') throw fail(`${key} must be a string.`);
+  }
+  if (args.session_id !== undefined && !normalizeMcpSessionId(args.session_id)) throw fail('Invalid session_id.');
+  if (name === 'boss_manager_claim' || name === 'boss_manager_report') {
+    if (typeof args.directive_id !== 'string' || !args.directive_id.trim() || args.directive_id.length > 256)
+      throw fail('Provide a valid directive_id.');
+  }
+  if (name === 'boss_manager_report') {
+    if (!['COMPLETED', 'FAILED', 'ABORTED'].includes(args.status))
+      throw fail('status must be COMPLETED, FAILED, or ABORTED.');
+    if (args.modified_paths !== undefined) {
+      if (
+        !Array.isArray(args.modified_paths) ||
+        args.modified_paths.length > 64 ||
+        args.modified_paths.some((entry) => typeof entry !== 'string' || !entry.trim() || entry.length > 512)
+      ) {
+        throw fail('modified_paths must be an array of non-empty relative path strings.');
+      }
+    }
+    if (typeof args.summary === 'string' && args.summary.length > 4000) throw fail('summary must not exceed 4000 chars.');
+  }
+}
+
+async function handleAdvisorTool(name, args, extra, options, timeoutMs) {
+  const configured = resolveConfiguredSessionId(options);
+  const argSid = typeof args.session_id === 'string' ? normalizeMcpSessionId(args.session_id) : null;
+  if (configured && argSid && configured !== argSid) {
+    throw fail('Advisor tools are scoped to the current session.', { status: 403, code: 'SESSION_OUT_OF_SCOPE' });
+  }
+  const signals = [AbortSignal.timeout(Math.min(timeoutMs, REQUEST_TIMEOUT_MS))];
+  if (extra?.signal) signals.push(extra.signal);
+  const signal = AbortSignal.any(signals);
+  if (name === 'boss_advisor_emergency_stop') {
+    const { runtime } = await ensureHubRuntime(options, signal, { allowAutoStart: true });
+    const result = await requestJson(runtime, '/_hub/advisor/emergency-stop', {
+      signal,
+      limit: 65536,
+      body: { ...(typeof args.reason === 'string' && args.reason.trim() ? { reason: args.reason.trim() } : {}) },
+    });
+    return textResult(JSON.stringify(sanitizeHubValue(result, runtime.token)));
+  }
+  let sessionId = configured ?? argSid;
+  if (!sessionId) {
+    const { runtime: bootstrapRuntime } = await ensureHubRuntime(options, signal, { allowAutoStart: true });
+    sessionId = await resolveFallbackSessionId(bootstrapRuntime, signal);
+    if (!sessionId) {
+      throw fail(
+        'session_id is required for Gemini-Advisor tools. Pass session_id explicitly, or start the Hub MCP server with --session-id/AGY_SESSION_ID; no unique active Gemini-lead scope could be inferred.',
+        { status: 400, code: 'SESSION_REQUIRED' },
+      );
+    }
+  }
+  const fetched = await fetchSnapshot({ ...options, sessionId }, signal);
+  const { runtime, snapshot } = fetched;
+  const advisor = snapshot?.advisor;
+  if (advisor?.leadActive) {
+    const scopes = Array.isArray(advisor.leadScopes) ? advisor.leadScopes : [];
+    const inScope = scopes.some(
+      (scope) => scope && Array.isArray(scope.allowedSessionIds) && scope.allowedSessionIds.includes(sessionId),
+    );
+    if (!inScope) {
+      throw fail('Session is outside the active Gemini-lead scope.', { status: 403, code: 'SESSION_OUT_OF_SCOPE' });
+    }
+  }
+  if (snapshot?.state?.architecture?.mode !== 'boss') {
+    throw fail('Gemini-Advisor tools require Hub BOSS architecture mode.', { status: 409, code: 'BOSS_MODE_REQUIRED' });
+  }
+  assertNotSoloEnv(options?.env ?? process.env);
+  const request = (route, { body } = {}) =>
+    requestJson(runtime, route, {
+      signal,
+      ...(body !== undefined ? { body } : {}),
+      sessionId,
+      limit: 65536,
+    });
+  let result;
+  switch (name) {
+    case 'boss_advisor_status':
+      result = await request('/_hub/advisor/status');
+      break;
+    case 'boss_advisor_facts':
+      result = await request('/_hub/advisor/facts');
+      break;
+    case 'boss_advisor_poll_once':
+      result = await request('/_hub/advisor/poll-once', { body: {} });
+      break;
+    case 'boss_advisor_emergency_stop':
+      result = await request('/_hub/advisor/emergency-stop', {
+        body: { ...(typeof args.reason === 'string' && args.reason.trim() ? { reason: args.reason.trim() } : {}) },
+      });
+      break;
+    case 'boss_manager_inbox':
+      result = await request('/_hub/advisor/manager/inbox');
+      break;
+    case 'boss_manager_claim':
+      result = await request('/_hub/advisor/manager/claim', {
+        body: { directiveId: args.directive_id, sessionId },
+      });
+      break;
+    case 'boss_manager_report':
+      result = await request('/_hub/advisor/manager/report', {
+        body: {
+          directiveId: args.directive_id,
+          sessionId,
+          status: args.status,
+          summary: typeof args.summary === 'string' ? args.summary : '',
+          ...(args.modified_paths !== undefined ? { modifiedPaths: args.modified_paths } : {}),
+          ...(typeof args.code === 'string' && args.code.trim() ? { code: args.code.trim() } : {}),
+        },
+      });
+      break;
+    default:
+      throw fail('Unknown advisor tool.');
+  }
+  return textResult(JSON.stringify(sanitizeHubValue(result, runtime.token)));
+}
+
 /**
  * Start the SSE watcher. Returns `{ close(), connectionCount }`.
  * Backoff doubles from 1s up to 15s and resets after a successful `ready` event.
@@ -863,15 +1083,27 @@ export function createHubServer(options, { timeoutMs = REQUEST_TIMEOUT_MS } = {}
     try {
       if (!allowedTools.includes(params.name)) throw fail('Unknown hub tool.');
       const args = params.arguments || {};
+      if (HUB_ADVISOR_TOOL_NAMES.includes(params.name)) {
+        validateAdvisorArguments(params.name, args);
+        return await handleAdvisorTool(params.name, args, extra, options, timeoutMs);
+      }
       if (HUB_ORCHESTRATOR_TOOL_NAMES.includes(params.name)) {
         validateOrchestratorArguments(params.name, args);
         return await handleOrchestratorTool(params.name, args, extra, options, timeoutMs);
       }
       validateArguments(params.name, args);
+      const configuredSessionId = resolveConfiguredSessionId(options);
+      const argSessionId =
+        typeof args.session_id === 'string' && args.session_id.trim()
+          ? normalizeMcpSessionId(args.session_id) ?? configuredSessionId
+          : configuredSessionId;
       const signals = [AbortSignal.timeout(Math.min(timeoutMs, REQUEST_TIMEOUT_MS))];
       if (extra?.signal) signals.push(extra.signal);
       const signal = AbortSignal.any(signals);
-      const fetched = await fetchSnapshot(options, signal);
+      const fetched = await fetchSnapshot(
+        argSessionId ? { ...options, sessionId: argSessionId } : options,
+        signal,
+      );
       const runtime = fetched.runtime;
       snapshot = fetched.snapshot;
       if (params.name === 'abort_subagent') {
@@ -894,7 +1126,14 @@ export function createHubServer(options, { timeoutMs = REQUEST_TIMEOUT_MS } = {}
       const route = params.name === 'offload_fast_task' ? '/_hub/offload' : '/_hub/delegate';
       const body = { ...args };
       try {
-        return toolText(await requestJson(runtime, route, { signal, body }), snapshot);
+        return toolText(
+          await requestJson(runtime, route, {
+            signal,
+            body,
+            ...(argSessionId ? { sessionId: argSessionId } : {}),
+          }),
+          snapshot,
+        );
       } finally {
         if (writeCwdKey) activeWriteCwds.delete(writeCwdKey);
       }

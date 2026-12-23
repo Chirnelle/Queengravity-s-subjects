@@ -26,6 +26,8 @@ export interface SelectOptions {
     now?: number;
     /** Live WorkBuddy routing metadata: per-source map or legacy single snapshot. */
     workbuddyModels?: WorkbuddyRoutingModelsInput;
+    /** REQ-029 — optional session/conversation scope override. */
+    sessionId?: string;
 }
 /** Rough token estimate: ~3.5 chars/token plus prior history tokens. */
 export declare function estimateRequestTokens(prompt: string, context?: string, historyTokens?: number): number;

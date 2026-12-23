@@ -9,6 +9,7 @@ const subagentModels_1 = require("../proxy/subagentModels");
 const fallbackRouter_1 = require("./fallbackRouter");
 const costRouter_1 = require("./costRouter");
 const routingPlan_1 = require("./routingPlan");
+const geminiTeamPolicy_1 = require("./geminiTeamPolicy");
 const types_1 = require("./types");
 const workbuddyProfiles_1 = require("./workbuddyProfiles");
 /** The IDE's fixed Gemini tiers, mirrored from `proxy/subagentRouting`. */
@@ -24,6 +25,7 @@ const BROAD_ROUTING_STRATEGIES = new Set([
 /** Bare selectors that always mean "let the Hub pick", never a model name. */
 const HUB_TARGET_ALIASES = new Set([
     'auto',
+    'gemini_team',
     'free_first',
     'cheap_workhorse',
     'free_then_cheap',
@@ -492,6 +494,7 @@ function resolveNativeSubagentToCustomModel(input) {
         ...(input.nativeTierFallbackMode
             ? { nativeTierFallbackMode: input.nativeTierFallbackMode }
             : {}),
+        ...(input.sessionId ? { sessionId: input.sessionId } : {}),
     }, state, configs);
     const { scope, decisionMeta } = plan;
     const resolve = (target) => resolveTargetToCustomModel(target, {
@@ -543,6 +546,22 @@ function resolveNativeSubagentToCustomModel(input) {
                     : `Routing locked to CLI source (${scope.target}); use delegate_heavy_subagent instead.`),
             resolvedTarget: scope.target,
             source: 'policy_block',
+        };
+    }
+    // 1b — REQ-009: Explicit `gemini_team` selector routes to optimal native Gemini tier.
+    if (selector.toLowerCase() === 'gemini_team') {
+        const profile = (0, geminiTeamPolicy_1.classifyGeminiTaskProfile)({
+            channel: 'native_subagent',
+            tool: 'native_subagent',
+            selector,
+            typeName,
+            role: input.role,
+        });
+        return {
+            allowed: true,
+            modelName: profile.tier,
+            resolvedTarget: `gemini_team:${profile.tier}`,
+            source: 'hub_target',
         };
     }
     const isBroad = BROAD_ROUTING_STRATEGIES.has(scope.strategy) || scope.target.startsWith('tier:');

@@ -23,6 +23,7 @@ function selectCandidates(options) {
         cliReady: true,
         workbuddyModels: options.workbuddyModels,
         now: options.now ?? Date.now(),
+        ...(options.sessionId ? { sessionId: options.sessionId } : {}),
     }, options.state, options.configs);
     return plan.candidates.map((c) => ({
         nodeKey: c.nodeKey,

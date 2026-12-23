@@ -222,7 +222,7 @@ export async function refreshOpenCodeGoQuota(
   provider: ProviderConfig,
   apiKey: string | undefined,
   fetchImpl: FetchLike = nodeFetch,
-  localFallbackUsedPct = 0,
+  localFallbackUsedPct?: number,
 ): Promise<ProviderQuotaSnapshot> {
   if (!apiKey) {
     return snapshot(provider.id, 'balance_api', { status: 'unconfigured', source: 'opencode_go_5h' });
@@ -259,14 +259,22 @@ export async function refreshOpenCodeGoQuota(
       /* try next endpoint or fall back to local 5h window */
     }
   }
-  const usedPct = Math.round(Math.max(0, Math.min(100, localFallbackUsedPct)) * 10) / 10;
-  const remPct = Math.round(Math.max(0, Math.min(100, 100 - usedPct)) * 10) / 10;
+  if (typeof localFallbackUsedPct === 'number' && Number.isFinite(localFallbackUsedPct)) {
+    const usedPct = Math.round(Math.max(0, Math.min(100, localFallbackUsedPct)) * 10) / 10;
+    const remPct = Math.round(Math.max(0, Math.min(100, 100 - usedPct)) * 10) / 10;
+    return snapshot(provider.id, 'balance_api', {
+      status: remPct <= 10 ? 'cooldown' : remPct <= 25 ? 'warn' : 'ok',
+      source: 'opencode_go_5h_local',
+      balance: remPct,
+      currency: '%',
+      window5hRemainingPct: remPct,
+    });
+  }
+  // No API response and no real local 5h usage: report unavailable without fabricated balance.
   return snapshot(provider.id, 'balance_api', {
-    status: remPct <= 10 ? 'cooldown' : remPct <= 25 ? 'warn' : 'ok',
-    source: 'opencode_go_5h_local',
-    balance: remPct,
-    currency: '%',
-    window5hRemainingPct: remPct,
+    status: 'unavailable',
+    source: 'opencode_go_5h_unavailable',
+    cooldownReason: 'quota_api_unavailable',
   });
 }
 
@@ -274,10 +282,11 @@ export async function refreshBalanceApiQuota(
   provider: ProviderConfig,
   apiKey: string | undefined,
   fetchImpl: FetchLike = nodeFetch,
+  localFallbackUsedPct?: number,
 ): Promise<ProviderQuotaSnapshot> {
   if (provider.id === 'deepseek') return refreshDeepseekQuota(provider, apiKey, fetchImpl);
   if (provider.id === 'openrouter_free') return refreshOpenRouterQuota(provider, apiKey, fetchImpl);
-  if (isOpenCodeProvider(provider)) return refreshOpenCodeGoQuota(provider, apiKey, fetchImpl);
+  if (isOpenCodeProvider(provider)) return refreshOpenCodeGoQuota(provider, apiKey, fetchImpl, localFallbackUsedPct);
   // Generic balance providers: no public balance endpoint, report configured state.
   return snapshot(provider.id, 'balance_api', {
     status: apiKey ? 'ok' : 'unconfigured',

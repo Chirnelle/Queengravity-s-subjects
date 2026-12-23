@@ -293,11 +293,18 @@ function candidateKeys(model: PricingLookupModel): string[] {
     .replace(/[^a-z0-9]+/g, '_');
   const normalized = normalizeModelId(model.id ?? '', hint);
   const lastSegment = normalized.includes('/') ? normalized.slice(normalized.lastIndexOf('/') + 1) : '';
-  const keys = [pricingKey(hint, normalized)];
-  if (lastSegment && lastSegment !== normalized) {
-    keys.push(pricingKey(hint, lastSegment));
-    const prefix = normalized.slice(0, normalized.indexOf('/'));
-    if (prefix) keys.push(pricingKey(prefix, lastSegment));
+  const hints = [hint];
+  if (hint === 'google_gemini' || hint === 'google_ai_studio' || hint === 'aistudio') hints.push('google');
+  else if (hint === 'opencode') hints.push('opencode_go');
+  else if (hint === 'opencode_go') hints.push('opencode');
+  const keys: string[] = [];
+  for (const h of hints) {
+    keys.push(pricingKey(h, normalized));
+    if (lastSegment && lastSegment !== normalized) {
+      keys.push(pricingKey(h, lastSegment));
+      const prefix = normalized.slice(0, normalized.indexOf('/'));
+      if (prefix) keys.push(pricingKey(prefix, lastSegment));
+    }
   }
   if (!hint) keys.push(pricingKey('', lastSegment || normalized));
   return [...new Set(keys.filter(Boolean))];
@@ -477,7 +484,6 @@ export class PricingCatalog {
       this.memoryFetchedAt = this.now();
     } catch {
       this.state = emptyPricingState();
-      this.memoryFetchedAt = this.now();
     }
     return this.state;
   }

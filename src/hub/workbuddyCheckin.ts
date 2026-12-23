@@ -112,9 +112,34 @@ export function buildCheckinHeaders(cred: WorkbuddyCheckinCredential): Record<st
 
 interface Envelope {
   httpStatus: number;
+  isJson: boolean;
+  hasExplicitCode: boolean;
+  explicitFailure: boolean;
   code: number;
   message: string;
   data: Record<string, unknown>;
+}
+
+function parseEnvelopeCode(raw: unknown): { hasExplicitCode: boolean; code: number } {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    return { hasExplicitCode: true, code: raw };
+  }
+  if (typeof raw === 'string' && raw.trim() !== '') {
+    const parsed = Number(raw.trim());
+    if (Number.isFinite(parsed)) return { hasExplicitCode: true, code: parsed };
+  }
+  return { hasExplicitCode: false, code: -1 };
+}
+
+function hasPositiveCheckinProof(data: Record<string, unknown>): boolean {
+  if (data.today_checked_in === true || data.todayCheckedIn === true || data.checked_in === true) {
+    return true;
+  }
+  for (const key of ['daily_credit', 'today_credit', 'streak_days'] as const) {
+    const v = data[key];
+    if (typeof v === 'number' && Number.isFinite(v) && v > 0) return true;
+  }
+  return false;
 }
 
 async function post(
@@ -134,28 +159,54 @@ async function post(
       signal: ctrl.signal,
     });
     const text = await res.text();
-    let json: Record<string, unknown> = {};
+    let json: Record<string, unknown> | null = null;
     try {
-      json = asObj(JSON.parse(text)) ?? {};
+      json = asObj(JSON.parse(text));
     } catch {
-      /* non-JSON body */
+      json = null;
     }
-    const code = Number(json.code);
+    if (!json) {
+      return {
+        httpStatus: res.status,
+        isJson: false,
+        hasExplicitCode: false,
+        explicitFailure: true,
+        code: -1,
+        message: 'Non-JSON response from check-in endpoint',
+        data: {},
+      };
+    }
+    const { hasExplicitCode, code } = parseEnvelopeCode(json.code);
+    const data = asObj(json.data) ?? {};
+    const explicitFailure =
+      json.success === false ||
+      json.ok === false ||
+      typeof json.error === 'string' ||
+      (asObj(json.error) !== null);
+    const effectiveCode = hasExplicitCode
+      ? code
+      : !explicitFailure && res.status >= 200 && res.status < 300 && (json.success === true || hasPositiveCheckinProof(data))
+        ? 0
+        : -1;
     return {
       httpStatus: res.status,
-      code: Number.isFinite(code) ? code : res.status >= 200 && res.status < 300 ? 0 : -1,
-      message: str(json.message) ?? str(json.msg) ?? '',
-      data: asObj(json.data) ?? {},
+      isJson: true,
+      hasExplicitCode,
+      explicitFailure,
+      code: effectiveCode,
+      message: str(json.message) ?? str(json.msg) ?? (typeof json.error === 'string' ? json.error : ''),
+      data,
     };
   } finally {
     clearTimeout(timer);
   }
 }
 
-const isOk = (e: Envelope): boolean => e.httpStatus >= 200 && e.httpStatus < 300 && (e.code === 0 || e.code === 200);
+const isOk = (e: Envelope): boolean =>
+  e.isJson && !e.explicitFailure && e.httpStatus >= 200 && e.httpStatus < 300 && (e.code === 0 || e.code === 200);
 const isAuthFail = (e: Envelope): boolean =>
   e.httpStatus === 401 || e.httpStatus === 403 || e.code === 401 || e.code === 403;
-const isAlreadyMsg = (m: string): boolean => /已签到|已经签到|repeat|already/i.test(m);
+const isAlreadyMsg = (m: string): boolean => /已签到|已经签到|already\s*checked\s*in/i.test(m);
 
 function credits(data: Record<string, unknown>): Pick<WorkbuddyCheckinResult, 'dailyCredit' | 'todayCredit' | 'totalCredits' | 'streakDays'> {
   const n = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) ? v : undefined);
@@ -213,7 +264,32 @@ export async function performWorkbuddyCheckin(
     for (const key of ['dailyCredit', 'todayCredit', 'totalCredits', 'streakDays'] as const) {
       if (resReward[key] !== undefined) mergedReward[key] = resReward[key];
     }
-    if (isOk(res)) return { ok: true, outcome: 'checked_in_now', region, ...mergedReward };
+    if (isOk(res)) {
+      if (hasPositiveCheckinProof(res.data)) {
+        return { ok: true, outcome: 'checked_in_now', region, ...mergedReward };
+      }
+      // REQ-034: Never trust an empty 200 OK without positive proof — read back status to verify.
+      let verify = await post(fetchFn, region, 'checkin-activity-status', cred);
+      if (!isOk(verify) && !isAuthFail(verify)) verify = await post(fetchFn, region, 'checkin-status', cred);
+      if (isAuthFail(verify)) return failure(region, verify);
+      if (isOk(verify)) {
+        const verifiedDone = verify.data.today_checked_in ?? verify.data.todayCheckedIn;
+        if (verifiedDone === true) {
+          const vReward = credits(verify.data);
+          for (const key of ['dailyCredit', 'todayCredit', 'totalCredits', 'streakDays'] as const) {
+            if (vReward[key] !== undefined) mergedReward[key] = vReward[key];
+          }
+          return { ok: true, outcome: 'checked_in_now', region, ...mergedReward };
+        }
+      }
+      return {
+        ok: false,
+        outcome: 'retryable',
+        region,
+        code: res.code,
+        message: 'Check-in response could not be verified as checked in.',
+      };
+    }
     if (isAlreadyMsg(res.message)) return { ok: true, outcome: 'already_checked_in', region, message: res.message, ...mergedReward };
     return failure(region, res);
   } catch (err) {

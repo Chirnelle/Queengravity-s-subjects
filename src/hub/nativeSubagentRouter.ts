@@ -20,6 +20,7 @@ import {
   type WorkbuddyRoutingModelsInput,
 } from './costRouter';
 import { resolveRoutingPlan, type RoutingScopeSource } from './routingPlan';
+import { classifyGeminiTaskProfile } from './geminiTeamPolicy';
 import { isProviderDisabled, normalizeRoutingTarget, type HubState, type ProviderConfig, type ProvidersConfigFile, type TiersConfigFile } from './types';
 import { isWorkbuddyProviderId, normalizeWorkbuddySourceId } from './workbuddyProfiles';
 
@@ -36,6 +37,8 @@ export interface NativeSubagentResolveInput {
   workbuddyModels?: WorkbuddyRoutingModelsInput;
   /** Override for the broad-tier fallback when no API custom model matched. */
   nativeTierFallbackMode?: 'passthrough_with_warning' | 'block';
+  /** REQ-029 — optional session/conversation scope override. */
+  sessionId?: string;
 }
 
 export interface NativeSubagentResolveResult {
@@ -63,6 +66,7 @@ const BROAD_ROUTING_STRATEGIES = new Set([
 /** Bare selectors that always mean "let the Hub pick", never a model name. */
 const HUB_TARGET_ALIASES = new Set([
   'auto',
+  'gemini_team',
   'free_first',
   'cheap_workhorse',
   'free_then_cheap',
@@ -563,6 +567,7 @@ export function resolveNativeSubagentToCustomModel(
       ...(input.nativeTierFallbackMode
         ? { nativeTierFallbackMode: input.nativeTierFallbackMode }
         : {}),
+      ...(input.sessionId ? { sessionId: input.sessionId } : {}),
     },
     state,
     configs,
@@ -624,6 +629,23 @@ export function resolveNativeSubagentToCustomModel(
           : `Routing locked to CLI source (${scope.target}); use delegate_heavy_subagent instead.`),
       resolvedTarget: scope.target,
       source: 'policy_block',
+    };
+  }
+
+  // 1b — REQ-009: Explicit `gemini_team` selector routes to optimal native Gemini tier.
+  if (selector.toLowerCase() === 'gemini_team') {
+    const profile = classifyGeminiTaskProfile({
+      channel: 'native_subagent',
+      tool: 'native_subagent',
+      selector,
+      typeName,
+      role: input.role,
+    });
+    return {
+      allowed: true,
+      modelName: profile.tier,
+      resolvedTarget: `gemini_team:${profile.tier}`,
+      source: 'hub_target',
     };
   }
 

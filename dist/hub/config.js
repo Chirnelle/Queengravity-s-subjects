@@ -37,6 +37,7 @@ exports.BUILTIN_PROVIDER_IDS = exports.HubConfigError = exports.normalizeCompact
 exports.setSafeStorageProvider = setSafeStorageProvider;
 exports.isSafeStorageAvailable = isSafeStorageAvailable;
 exports.encryptApiKey = encryptApiKey;
+exports.setOsDpapiHooks = setOsDpapiHooks;
 exports.decryptApiKey = decryptApiKey;
 exports.createDefaultProvidersConfig = createDefaultProvidersConfig;
 exports.createDefaultTiersConfig = createDefaultTiersConfig;
@@ -53,14 +54,34 @@ exports.watchHubConfigs = watchHubConfigs;
  * Hub configuration: default providers/tiers, loading, API-key resolution,
  * visible-provider projection, and debounced file watching (Contract v1 §3, v2 §4).
  */
+const crypto = __importStar(require("node:crypto"));
+const node_child_process_1 = require("node:child_process");
 const fs = __importStar(require("node:fs"));
 const path = __importStar(require("node:path"));
 const contextCompactor_1 = require("./contextCompactor");
 const workbuddyProfiles_1 = require("./workbuddyProfiles");
+const qoderTraeCli_1 = require("./drivers/qoderTraeCli");
 const timezone_1 = require("./timezone");
 var contextCompactor_2 = require("./contextCompactor");
 Object.defineProperty(exports, "createDefaultCompactionConfig", { enumerable: true, get: function () { return contextCompactor_2.createDefaultCompactionConfig; } });
 Object.defineProperty(exports, "normalizeCompactionConfig", { enumerable: true, get: function () { return contextCompactor_2.normalizeCompactionConfig; } });
+function cliProviderConfigured(providerId, deps) {
+    const family = (0, qoderTraeCli_1.qoderTraeFamilyOf)(providerId);
+    if (!family)
+        return deps.cliReady === true;
+    const baseEnv = deps.env ?? process.env;
+    const env = deps.resolveAccountCliEnv
+        ? (0, qoderTraeCli_1.buildQoderTraeCliProbeEnv)(family, providerId, { resolveAccountCliEnv: deps.resolveAccountCliEnv }, baseEnv)
+        : baseEnv;
+    try {
+        if (deps.resolveCliBinary)
+            return Boolean(deps.resolveCliBinary(family, env).available);
+        return (0, qoderTraeCli_1.resolveQoderTraeCliBinary)(family, env).available;
+    }
+    catch {
+        return false;
+    }
+}
 class HubConfigError extends Error {
     constructor(code, message, status = 400) {
         super(message);
@@ -126,19 +147,161 @@ function encryptApiKey(plainText) {
         return undefined;
     }
 }
-/** Decrypt a persisted `apiKeyEnc` value (`dpapi:<base64>`) via OS safeStorage. */
-function decryptApiKey(encryptedValue) {
-    if (typeof encryptedValue !== 'string' || !encryptedValue.startsWith('dpapi:'))
-        return undefined;
-    const safeStorage = getSafeStorage();
-    if (!safeStorage)
+let osDpapiHooks = {};
+const osMasterKeyCache = new Map();
+/** Inject a headless OS DPAPI decrypt seam (null restores the default PowerShell path). */
+function setOsDpapiHooks(hooks) {
+    osDpapiHooks = hooks ?? {};
+    osMasterKeyCache.clear();
+}
+const DPAPI_BLOB_MAGIC = Buffer.from([0x01, 0x00, 0x00, 0x00]);
+function unprotectDpapiRaw(blob) {
+    if (osDpapiHooks.unprotect) {
+        try {
+            const result = osDpapiHooks.unprotect(blob);
+            return Buffer.isBuffer(result) && result.length ? result : undefined;
+        }
+        catch {
+            return undefined;
+        }
+    }
+    // Only the real Windows OS path may invoke PowerShell; never run it in Vitest.
+    if (process.platform !== 'win32' || process.env.VITEST === 'true')
         return undefined;
     try {
-        if (!safeStorage.isEncryptionAvailable())
+        // stdin protocol: Node writes base64 text; Windows PowerShell's
+        // [Console]::In has no ReadAllBytes(), so decode the text inside PowerShell.
+        const script = [
+            "Add-Type -AssemblyName System.Security",
+            "$ErrorActionPreference='Stop'",
+            '$b=[Convert]::FromBase64String(([Console]::In.ReadToEnd()).Trim())',
+            '$p=[System.Security.Cryptography.ProtectedData]::Unprotect($b,$null,[System.Security.Cryptography.DataProtectionScope]::CurrentUser)',
+            '[Console]::Out.Write([Convert]::ToBase64String($p))',
+        ].join('; ');
+        const res = (0, node_child_process_1.spawnSync)('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
+            input: `${blob.toString('base64')}\n`,
+            encoding: 'utf8',
+            timeout: 5000,
+            maxBuffer: 1024 * 1024,
+            windowsHide: true,
+        });
+        if (res.error || res.status !== 0 || typeof res.stdout !== 'string')
             return undefined;
-        const payload = Buffer.from(encryptedValue.slice('dpapi:'.length), 'base64');
-        const plain = safeStorage.decryptString(payload);
-        return typeof plain === 'string' && plain ? plain : undefined;
+        const encoded = res.stdout.trim();
+        if (!encoded)
+            return undefined;
+        const decoded = Buffer.from(encoded, 'base64');
+        return decoded.length ? decoded : undefined;
+    }
+    catch {
+        return undefined;
+    }
+}
+function localStateCandidates(env) {
+    const out = [];
+    const add = (candidate) => {
+        if (candidate && candidate.trim() && !out.includes(candidate))
+            out.push(candidate);
+    };
+    add(env.AGY_LOCAL_STATE_PATH);
+    const appData = env.APPDATA?.trim();
+    if (appData) {
+        add(path.join(appData, 'Antigravity', 'Local State'));
+    }
+    const localAppData = env.LOCALAPPDATA?.trim();
+    if (localAppData) {
+        add(path.join(localAppData, 'Antigravity', 'Local State'));
+    }
+    return out;
+}
+/** Resolve the 32-byte OSCrypt master key from Antigravity Local State, cached by path+mtime. */
+function loadOsMasterKey(env) {
+    for (const candidate of localStateCandidates(env)) {
+        let stat;
+        try {
+            stat = fs.statSync(candidate);
+        }
+        catch {
+            continue;
+        }
+        const signature = `${stat.mtimeMs}:${stat.size}`;
+        const cached = osMasterKeyCache.get(candidate);
+        if (cached && cached.signature === signature)
+            return cached.key;
+        let encryptedKey;
+        try {
+            const parsed = JSON.parse(fs.readFileSync(candidate, 'utf8'));
+            encryptedKey = parsed.os_crypt?.encrypted_key;
+        }
+        catch {
+            continue;
+        }
+        if (typeof encryptedKey !== 'string')
+            continue;
+        const wrapped = Buffer.from(encryptedKey, 'base64');
+        if (wrapped.length <= 5 || wrapped.subarray(0, 5).toString('ascii') !== 'DPAPI')
+            continue;
+        const masterKey = unprotectDpapiRaw(wrapped.subarray(5));
+        if (!masterKey || masterKey.length !== 32)
+            continue;
+        osMasterKeyCache.set(candidate, { signature, key: masterKey });
+        return masterKey;
+    }
+    return undefined;
+}
+function decryptWithWindowsOs(payload, env) {
+    if (payload.length >= 31 && payload.subarray(0, 3).toString('ascii') === 'v10') {
+        const masterKey = loadOsMasterKey(env);
+        if (!masterKey)
+            return undefined;
+        try {
+            const nonce = payload.subarray(3, 15);
+            const tag = payload.subarray(payload.length - 16);
+            const ciphertext = payload.subarray(15, payload.length - 16);
+            const decipher = crypto.createDecipheriv('aes-256-gcm', masterKey, nonce);
+            decipher.setAuthTag(tag);
+            const plain = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8');
+            return plain || undefined;
+        }
+        catch {
+            return undefined;
+        }
+    }
+    if (payload.subarray(0, 4).equals(DPAPI_BLOB_MAGIC)) {
+        const plain = unprotectDpapiRaw(payload)?.toString('utf8');
+        return plain || undefined;
+    }
+    return undefined;
+}
+/** Decrypt a persisted `apiKeyEnc` value (`dpapi:<base64>`) via OS safeStorage or headless DPAPI. */
+function decryptApiKey(encryptedValue, env = process.env) {
+    if (typeof encryptedValue !== 'string' || !encryptedValue.startsWith('dpapi:'))
+        return undefined;
+    const rawBase64 = encryptedValue.slice('dpapi:'.length);
+    let payload;
+    try {
+        payload = Buffer.from(rawBase64, 'base64');
+        if (!payload.length)
+            return undefined;
+    }
+    catch {
+        return undefined;
+    }
+    const safeStorage = getSafeStorage();
+    if (safeStorage) {
+        try {
+            if (safeStorage.isEncryptionAvailable()) {
+                const plain = safeStorage.decryptString(payload);
+                if (typeof plain === 'string' && plain)
+                    return plain;
+            }
+        }
+        catch {
+            /* fall through to headless OS decryption */
+        }
+    }
+    try {
+        return decryptWithWindowsOs(payload, env);
     }
     catch {
         return undefined;
@@ -421,11 +584,17 @@ function priceFieldsFrom(src) {
     return out;
 }
 function normalizeModelSpec(m) {
-    return {
+    const out = {
         id: String(m.id),
         context_window: typeof m.context_window === 'number' && m.context_window > 0 ? m.context_window : 32768,
         ...priceFieldsFrom(m),
     };
+    if (typeof m.available === 'boolean')
+        out.available = m.available;
+    if (typeof m.unavailableReason === 'string' && m.unavailableReason.trim()) {
+        out.unavailableReason = m.unavailableReason.trim().slice(0, 120);
+    }
+    return out;
 }
 /** REQ-017 §4.2 — apply a validated pricing patch to the first model. */
 function applyPricingPatch(models, patch) {
@@ -612,6 +781,17 @@ function normalizeProviders(raw) {
             else
                 providers.push(intl);
         }
+    }
+    // Merge missing built-in provider definitions into older persisted configs
+    // (e.g. qoder-cn/qoder-global/trae-cn/trae-global) without touching existing
+    // entries, their order, or user customizations.
+    const presentIds = new Set(providers.map((p) => p.id));
+    for (const builtin of fallback.providers) {
+        if (presentIds.has(builtin.id))
+            continue;
+        providers.push(JSON.parse(JSON.stringify(builtin)));
+        presentIds.add(builtin.id);
+        changed = true;
     }
     return {
         value: providers.length ? { version: 1, providers } : fallback,
@@ -809,7 +989,7 @@ function usableKey(value) {
  */
 function resolveProviderApiKey(provider, deps = {}) {
     if (provider.apiKeyEnc) {
-        return usableKey(decryptApiKey(provider.apiKeyEnc));
+        return usableKey(decryptApiKey(provider.apiKeyEnc, deps.env));
     }
     if (typeof provider.apiKey === 'string') {
         const legacy = usableKey(provider.apiKey);
@@ -989,10 +1169,11 @@ function getVisibleProviders(config, deps = {}) {
         };
         if (provider.driver === 'cli_subagent') {
             // CLI providers are always listed so the UI can render an install guide,
-            // but routing skips them when the CLI is unavailable.
+            // but routing skips them when the CLI is unavailable. WorkBuddy keeps the
+            // global cliReady signal; Qoder/Trae use their own CLI binary readiness.
             result.push({
                 ...common,
-                configured: deps.cliReady === true,
+                configured: cliProviderConfigured(provider.id, deps),
             });
             continue;
         }
@@ -1007,10 +1188,10 @@ function getVisibleProviders(config, deps = {}) {
     // These stay out of routing config (providers.json) and are projection-only:
     // read-only CLI entries that obtain quota via the provider_checkin driver.
     const CHECKIN_BUILTINS = [
-        { id: 'trae-cn', label: 'Trae CN' },
-        { id: 'trae-global', label: 'Trae Global' },
-        { id: 'qoder-cn', label: 'Qoder CN' },
-        { id: 'qoder-global', label: 'Qoder Global' },
+        { id: 'trae-cn', label: 'Trae CN', models: defaultTraeModels },
+        { id: 'trae-global', label: 'Trae Global', models: defaultTraeModels },
+        { id: 'qoder-cn', label: 'Qoder CN', models: defaultQoderModels },
+        { id: 'qoder-global', label: 'Qoder Global', models: defaultQoderModels },
     ];
     for (const builtin of CHECKIN_BUILTINS) {
         if (coveredIds.has(builtin.id))
@@ -1020,8 +1201,8 @@ function getVisibleProviders(config, deps = {}) {
             label: builtin.label,
             driver: 'cli_subagent',
             quota_driver: 'provider_checkin',
-            configured: true,
-            models: [],
+            configured: cliProviderConfigured(builtin.id, deps),
+            models: builtin.models(),
             thinkingKinds: 'none',
             category: 'cli',
             hasApiKey: false,

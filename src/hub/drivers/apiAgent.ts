@@ -221,6 +221,8 @@ export interface ApiAgentUsage {
 
 export interface ApiAgentResult {
   text: string;
+  /** Optional reasoning text when the provider response exposes it. */
+  thinking?: string;
   model: string;
   usage?: ApiAgentUsage;
   rateLimit?: Record<string, string>;
@@ -245,6 +247,10 @@ export interface RunApiAgentOptions {
   summarize?: SemanticSummarizer;
   injectReturnDirective?: boolean;
   thinkingLevel?: ThinkingLevel;
+  /** REQ-009: Optional Google structured JSON output schema (api_format === 'google'). */
+  responseJsonSchema?: Record<string, unknown>;
+  /** REQ-009: Optional Google explicit cachedContents resource name (opt-in). */
+  cachedContentName?: string;
   /** REQ-030: Enable bounded local file/command tool-calling loop inside `cwd`. */
   enableLocalTools?: boolean;
   cwd?: string;
@@ -253,6 +259,14 @@ export interface RunApiAgentOptions {
   signal?: AbortSignal;
   timeoutMs?: number;
   fetch?: typeof fetch;
+  /** REQ-010: Restrict local tools to read-only (list_dir/read_file); hides write & shell tools. */
+  readOnly?: boolean;
+  /** REQ-010: Optional relative write domain inside cwd. */
+  writeDomain?: string;
+  /** REQ-010: Optional relative write allowlist inside cwd. */
+  allowedWritePaths?: string[];
+  /** REQ-010: Optional custom denylist hook for local tool paths. */
+  denyPath?: (rel: string, abs: string, op: 'read' | 'write') => boolean;
 }
 
 interface ParsedResponse {
@@ -376,7 +390,10 @@ function endpointFor(provider: ProviderConfig, format: ApiFormat, modelId: strin
     if (/\/v1$/i.test(base)) return `${base}/messages`;
     return `${base}/v1/messages`;
   }
-  if (format === 'google') return `${base}/v1beta/models/${encodeURIComponent(modelId)}:generateContent`;
+  if (format === 'google') {
+    if (/\/v1beta$/i.test(base)) return `${base}/models/${encodeURIComponent(modelId)}:generateContent`;
+    return `${base}/v1beta/models/${encodeURIComponent(modelId)}:generateContent`;
+  }
   if (/\/chat\/completions$/i.test(base)) return base;
   // OpenCode Go / Inference endpoints require `/v1/chat/completions` when base_url is e.g. `https://opencode.ai/inference/go`
   if (isOpenCodeProvider(provider) && !/\/v\d+$/i.test(base)) {
@@ -540,28 +557,56 @@ export async function runApiAgentTask(options: RunApiAgentOptions): Promise<ApiA
     : model.id;
   if (effectiveModel !== model.id) body.model = effectiveModel;
 
+  let googleExtensionsApplied = false;
+  if (format === 'google') {
+    const genCfg =
+      body.generationConfig && typeof body.generationConfig === 'object'
+        ? (body.generationConfig as Record<string, unknown>)
+        : {};
+    if (options.responseJsonSchema && !options.enableLocalTools) {
+      genCfg.responseMimeType = 'application/json';
+      genCfg.responseSchema = options.responseJsonSchema;
+      body.generationConfig = genCfg;
+      googleExtensionsApplied = true;
+    }
+    if (typeof options.cachedContentName === 'string' && options.cachedContentName.trim()) {
+      body.cachedContent = options.cachedContentName.trim();
+      googleExtensionsApplied = true;
+    }
+  }
+
   const doFetch = options.fetch ?? fetch;
+  const readOnly = options.readOnly === true;
   let localToolsActive = Boolean(options.enableLocalTools && options.cwd && options.cwd.trim());
-  const allowShell = isShellAuthorized(options.permissionMode);
+  const allowShell = !readOnly && isShellAuthorized(options.permissionMode);
   const toolCtx: LocalToolContext | null = localToolsActive
-    ? { cwd: options.cwd!.trim(), allowShell, modifiedFiles: new Set<string>() }
+    ? {
+        cwd: options.cwd!.trim(),
+        allowShell,
+        modifiedFiles: new Set<string>(),
+        ...(readOnly ? { readOnly: true } : {}),
+        ...(options.writeDomain ? { writeDomain: options.writeDomain } : {}),
+        ...(options.allowedWritePaths ? { allowedWritePaths: options.allowedWritePaths } : {}),
+        ...(options.denyPath ? { denyPath: options.denyPath } : {}),
+      }
     : null;
   const maxToolTurns = localToolsActive
     ? Math.max(1, Math.min(30, typeof options.maxTurns === 'number' && options.maxTurns >= 1 ? Math.floor(options.maxTurns) : 12))
     : 1;
 
   if (localToolsActive && toolCtx) {
-    const sysNote = buildLocalToolsSystemNote(toolCtx.cwd, allowShell);
+    const toolOpts = readOnly ? { readOnly: true } : {};
+    const sysNote = buildLocalToolsSystemNote(toolCtx.cwd, allowShell, toolOpts);
     if (format === 'anthropic') {
-      body.tools = getAnthropicToolSchemas(allowShell);
+      body.tools = getAnthropicToolSchemas(allowShell, toolOpts);
       body.system = typeof body.system === 'string' && body.system.trim()
         ? `${sysNote}\n\n${body.system}`
         : sysNote;
     } else if (format === 'google') {
-      body.tools = getGoogleToolSchemas(allowShell);
+      body.tools = getGoogleToolSchemas(allowShell, toolOpts);
       body.systemInstruction = { parts: [{ text: sysNote }] };
     } else {
-      body.tools = getOpenAiToolSchemas(allowShell);
+      body.tools = getOpenAiToolSchemas(allowShell, toolOpts);
       body.tool_choice = 'auto';
       const msgs = Array.isArray(body.messages) ? (body.messages as Array<Record<string, unknown>>) : [];
       body.messages = [{ role: 'system', content: sysNote }, ...msgs];
@@ -625,6 +670,25 @@ export async function runApiAgentTask(options: RunApiAgentOptions): Promise<ApiA
         delete body.tool_choice;
         localToolsActive = false;
         unsupportedToolsNotice = true;
+        continue;
+      }
+      if (
+        turn === 0 &&
+        format === 'google' &&
+        response.status === 400 &&
+        googleExtensionsApplied &&
+        /responseSchema|responseMimeType|thinkingConfig|cachedContent|Unknown name/i.test(detail)
+      ) {
+        // REQ-009: Graceful 400 fallback when upstream Google-compatible endpoint rejects extension fields.
+        if (body.generationConfig && typeof body.generationConfig === 'object') {
+          const genCfg = body.generationConfig as Record<string, unknown>;
+          delete genCfg.responseSchema;
+          delete genCfg.responseMimeType;
+          delete genCfg.thinkingConfig;
+        }
+        delete body.cachedContent;
+        googleExtensionsApplied = false;
+        turn -= 1;
         continue;
       }
       throw new ApiAgentError(classifyStatus(response.status), `HTTP ${response.status}${detail ? `: ${detail}` : ''}`, {

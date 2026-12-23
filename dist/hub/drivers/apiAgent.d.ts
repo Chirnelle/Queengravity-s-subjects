@@ -39,6 +39,8 @@ export interface ApiAgentUsage {
 }
 export interface ApiAgentResult {
     text: string;
+    /** Optional reasoning text when the provider response exposes it. */
+    thinking?: string;
     model: string;
     usage?: ApiAgentUsage;
     rateLimit?: Record<string, string>;
@@ -62,6 +64,10 @@ export interface RunApiAgentOptions {
     summarize?: SemanticSummarizer;
     injectReturnDirective?: boolean;
     thinkingLevel?: ThinkingLevel;
+    /** REQ-009: Optional Google structured JSON output schema (api_format === 'google'). */
+    responseJsonSchema?: Record<string, unknown>;
+    /** REQ-009: Optional Google explicit cachedContents resource name (opt-in). */
+    cachedContentName?: string;
     /** REQ-030: Enable bounded local file/command tool-calling loop inside `cwd`. */
     enableLocalTools?: boolean;
     cwd?: string;
@@ -70,6 +76,14 @@ export interface RunApiAgentOptions {
     signal?: AbortSignal;
     timeoutMs?: number;
     fetch?: typeof fetch;
+    /** REQ-010: Restrict local tools to read-only (list_dir/read_file); hides write & shell tools. */
+    readOnly?: boolean;
+    /** REQ-010: Optional relative write domain inside cwd. */
+    writeDomain?: string;
+    /** REQ-010: Optional relative write allowlist inside cwd. */
+    allowedWritePaths?: string[];
+    /** REQ-010: Optional custom denylist hook for local tool paths. */
+    denyPath?: (rel: string, abs: string, op: 'read' | 'write') => boolean;
 }
 /** Run a single API-agent completion. Never includes the API key in errors. */
 export declare function runApiAgentTask(options: RunApiAgentOptions): Promise<ApiAgentResult>;

@@ -11,7 +11,7 @@
  */
 import { type HudVisualTelemetry, type VisibleProviderSummary, type WorkbuddySourceId } from './types';
 /** Maximum number of preset provider buttons (excluding Overview keystone). */
-export declare const MAX_DOCK_PRESETS = 6;
+export declare const MAX_DOCK_PRESETS = 8;
 /** Status dot state for a dock button. */
 export type DockStatus = 'ok' | 'warn' | 'cooldown' | 'running';
 /** Dependencies injected by the caller (providerCards / popover renderer). */

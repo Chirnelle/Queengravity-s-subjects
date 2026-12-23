@@ -13,6 +13,7 @@ const types_1 = require("./types");
 const costRouter_1 = require("./costRouter");
 const workbuddyProfiles_1 = require("./workbuddyProfiles");
 const contractV1_1 = require("./contractV1");
+const qoderTraeCli_1 = require("./drivers/qoderTraeCli");
 const DEFAULT_CONFIGS = {
     providers: { version: 1, providers: [] },
     tiers: { version: 1, tiers: {} },
@@ -1075,7 +1076,9 @@ function expandWorkbuddyModelSelector(entry, state, configs, request, startChain
                 return [];
             if (request.visibleProviderIds && !request.visibleProviderIds.has(provider.id))
                 return [];
-            if (request.cliReady === false && provider.driver === 'cli_subagent')
+            if (request.cliReady === false &&
+                provider.driver === 'cli_subagent' &&
+                !(0, qoderTraeCli_1.isQoderTraeProviderId)(provider.id))
                 return [];
         }
         const model = provider.models?.find((m) => m.id === rawModelId);
@@ -1357,7 +1360,8 @@ function buildConfiguredPool(mode, state, configs, request) {
             }
             continue;
         }
-        if (provider.driver !== 'api_agent' && mode !== 'all')
+        const isRoutableCli = provider.driver === 'cli_subagent' && (0, qoderTraeCli_1.isQoderTraeProviderId)(provider.id);
+        if (provider.driver !== 'api_agent' && !isRoutableCli && mode !== 'all')
             continue;
         if (!Array.isArray(provider.models))
             continue;
@@ -1623,7 +1627,9 @@ function gateNode(raw, scope, request, state, now, maxContextPct, skipped, skipp
             return addSkipped('not_visible');
         }
     }
-    if (request.cliReady === false && provider.driver === 'cli_subagent') {
+    if (request.cliReady === false &&
+        provider.driver === 'cli_subagent' &&
+        !(0, qoderTraeCli_1.isQoderTraeProviderId)(provider.id)) {
         return addSkipped('cli_not_configured');
     }
     if (wbSource && !(0, costRouter_1.isWorkbuddySourceEligible)(state, wbSource, provider)) {
@@ -1913,11 +1919,12 @@ function applyArchitectureRoutingPolicy(request, state, configs, scope) {
 function resolveRoutingPlan(request, state, configs) {
     const cfg = configs ?? DEFAULT_CONFIGS;
     const now = request.now ?? Date.now();
-    const resolvedScope = resolveScope(request, state, cfg);
+    const effectiveState = (0, types_1.resolveEffectiveStateForSession)(state, request.sessionId, now);
+    const resolvedScope = resolveScope(request, effectiveState, cfg);
     let scope = resolvedScope.scope;
     const reasonHint = resolvedScope.reasonHint;
     // REQ-005 / REQ-022 — Solo / Custom architecture routing policy.
-    const archAdjustment = applyArchitectureRoutingPolicy(request, state, cfg, scope);
+    const archAdjustment = applyArchitectureRoutingPolicy(request, effectiveState, cfg, scope);
     if (archAdjustment.rejected) {
         const rejected = archAdjustment.rejected;
         return {
@@ -1929,7 +1936,7 @@ function resolveRoutingPlan(request, state, configs) {
     }
     scope = archAdjustment.scope;
     // Target-level disabled precheck (explicit single target / lock sentinel)
-    const disabledLabel = precheckTargetDisabled(request, scope, state, cfg);
+    const disabledLabel = precheckTargetDisabled(request, scope, effectiveState, cfg);
     if (disabledLabel) {
         const reason = `Provider ${disabledLabel} is disabled by user`;
         return {
@@ -1949,10 +1956,10 @@ function resolveRoutingPlan(request, state, configs) {
             candidates: [],
         };
     }
-    let built = buildEligible(scope, request, state, cfg, now);
+    let built = buildEligible(scope, request, effectiveState, cfg, now);
     if (!built.reject && built.pairs.length === 0 && !scope.isExplicitSingleTarget && !scope.isCliSingleLock && !scope.isExplicitLock && (scope.strategy === 'free_first' || scope.strategy === 'free_then_cheap')) {
         const fallbackScope = { ...scope, strategy: 'free_then_cheap', target: 'free_then_cheap', tierId: 'free_then_cheap', isExplicitLock: false };
-        const fallbackBuilt = buildEligible(fallbackScope, request, state, cfg, now);
+        const fallbackBuilt = buildEligible(fallbackScope, request, effectiveState, cfg, now);
         if (!fallbackBuilt.reject && fallbackBuilt.pairs.length > 0) {
             scope = fallbackScope;
             built = fallbackBuilt;
@@ -2015,7 +2022,7 @@ function resolveRoutingPlan(request, state, configs) {
             candidates: [],
         };
     }
-    const ranked = rankCandidates(eligibleNodes, scope.strategy, state);
+    const ranked = rankCandidates(eligibleNodes, scope.strategy, effectiveState);
     const first = ranked[0];
     const reason = buildAllowedReason(reasonHint, scope, first);
     const displayBadge = buildDisplayBadge(scope, first, reasonHint);
@@ -2041,20 +2048,21 @@ function resolveRoutingPlan(request, state, configs) {
 function buildPlanCandidates(request, state, configs) {
     const cfg = configs ?? DEFAULT_CONFIGS;
     const now = request.now ?? Date.now();
-    const { scope: baseScope } = resolveScope(request, state, cfg);
-    const archAdjustment = applyArchitectureRoutingPolicy(request, state, cfg, baseScope);
+    const effectiveState = (0, types_1.resolveEffectiveStateForSession)(state, request.sessionId, now);
+    const { scope: baseScope } = resolveScope(request, effectiveState, cfg);
+    const archAdjustment = applyArchitectureRoutingPolicy(request, effectiveState, cfg, baseScope);
     if (archAdjustment.rejected) {
         return { scope: baseScope, candidates: [], skipped: [], rejectedCode: archAdjustment.rejected.code };
     }
     const scope = archAdjustment.scope;
-    const disabledLabel = precheckTargetDisabled(request, scope, state, cfg);
+    const disabledLabel = precheckTargetDisabled(request, scope, effectiveState, cfg);
     if (disabledLabel) {
         return { scope, candidates: [], skipped: [], rejectedCode: 'POLICY_DISABLED' };
     }
     if (request.channel === 'native_subagent' && scope.isCliSingleLock) {
         return { scope, candidates: [], skipped: [], rejectedCode: 'NO_CANDIDATES' };
     }
-    const built = buildEligible(scope, request, state, cfg, now);
+    const built = buildEligible(scope, request, effectiveState, cfg, now);
     if (built.reject) {
         return {
             scope,

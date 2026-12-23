@@ -247,7 +247,8 @@ function findSystemNodeExecutable(env, platform, existsSync) {
             candidates.push(path.win32.join(pf, 'nodejs', 'node.exe'));
         if (pf86)
             candidates.push(path.win32.join(pf86, 'nodejs', 'node.exe'));
-        candidates.push('C:\\Program Files\\nodejs\\node.exe');
+        const systemDrive = env.SystemDrive || env.SYSTEMDRIVE || 'C:';
+        candidates.push(path.win32.join(systemDrive, 'Program Files', 'nodejs', 'node.exe'));
         if (env.NVM_SYMLINK)
             candidates.push(path.win32.join(env.NVM_SYMLINK, 'node.exe'));
         for (const candidate of candidates) {
@@ -361,8 +362,11 @@ function findWorkbuddyBundledCli(env, platform, existsSync, readdirSync) {
         if (!roots.includes(normalized))
             roots.push(normalized);
     };
-    addRoot(env.ProgramFiles || env.PROGRAMFILES || 'C:\\Program Files');
-    addRoot(env['ProgramFiles(x86)'] || env['PROGRAMFILES(X86)'] || 'C:\\Program Files (x86)');
+    const systemDrive = env.SystemDrive || env.SYSTEMDRIVE || 'C:';
+    addRoot(env.ProgramFiles || env.PROGRAMFILES || path.win32.join(systemDrive, 'Program Files'));
+    addRoot(env['ProgramFiles(x86)'] ||
+        env['PROGRAMFILES(X86)'] ||
+        path.win32.join(systemDrive, 'Program Files (x86)'));
     const localAppData = env.LOCALAPPDATA || env.LocalAppData;
     if (localAppData)
         addRoot(path.win32.join(localAppData, 'Programs'));
@@ -1958,7 +1962,9 @@ function launchWorkbuddySilentLogin(edition = 'cn', options = {}) {
     // harmless existing exe so the CLI never self-opens; the Hub opens the auth
     // URL visibly via options.openExternal instead.
     if (process.platform === 'win32') {
-        const browserCandidate = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'where.exe');
+        const browserCandidate = path.join(process.env.SystemRoot ||
+            process.env.windir ||
+            path.win32.join(process.env.SystemDrive || process.env.SYSTEMDRIVE || 'C:', 'Windows'), 'System32', 'where.exe');
         if (fs.existsSync(browserCandidate)) {
             spawnEnv.BROWSER = browserCandidate;
         }

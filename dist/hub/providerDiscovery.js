@@ -3,6 +3,7 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.discoverProviderModelsForHub = discoverProviderModelsForHub;
 const config_1 = require("./config");
 const modelDiscovery_1 = require("../shared/modelDiscovery");
+const qoderTraeCli_1 = require("./drivers/qoderTraeCli");
 function isApiFormat(value) {
     return value === 'openai' || value === 'anthropic' || value === 'google' || value === 'ollama' || value === 'auto';
 }
@@ -53,6 +54,41 @@ async function discoverProviderModelsForHub(params, deps = {}) {
         if (!provider)
             throw new config_1.HubConfigError('provider_not_found', `Provider not found: ${id}`, 404);
         if (provider.driver === 'cli_subagent') {
+            const qtFamily = (0, qoderTraeCli_1.qoderTraeFamilyOf)(provider.id);
+            if (qtFamily) {
+                const probeEnv = (0, qoderTraeCli_1.buildQoderTraeCliProbeEnv)(qtFamily, provider.id, deps.providerAccounts, deps.env ?? process.env);
+                const probe = (0, qoderTraeCli_1.probeQoderTraeCliModels)(qtFamily, probeEnv);
+                if (!probe.available) {
+                    return {
+                        ok: false,
+                        models: [],
+                        resolvedFormat: 'cli',
+                        hasPricing: false,
+                        error: {
+                            code: probe.errorCode ?? 'cli_not_found',
+                            message: probe.error ??
+                                `${qtFamily} CLI binary not found on PATH or standard install locations`,
+                        },
+                        warnings: [],
+                    };
+                }
+                const discoveredModels = probe.modelDetails.map((m) => ({
+                    id: m.id,
+                    context_window: 200000,
+                    available: m.available,
+                    ...(m.unavailableReason ? { unavailableReason: m.unavailableReason } : {}),
+                }));
+                return {
+                    ok: discoveredModels.length > 0,
+                    resolvedFormat: 'cli',
+                    hasPricing: false,
+                    models: discoveredModels,
+                    warnings: discoveredModels.length === 0 ? ['CLI responded but returned no parseable models'] : [],
+                    ...(discoveredModels.length === 0
+                        ? { error: { code: 'empty_model_list', message: `${qtFamily} CLI returned no models` } }
+                        : {}),
+                };
+            }
             throw new config_1.HubConfigError('unsupported_provider', 'CLI providers do not expose an HTTP model list', 400);
         }
         baseUrl = typeof provider.base_url === 'string' ? provider.base_url.trim() : '';

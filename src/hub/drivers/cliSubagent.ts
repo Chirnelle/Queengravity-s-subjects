@@ -266,7 +266,8 @@ function findSystemNodeExecutable(
     const pf86 = env['ProgramFiles(x86)'] || env['PROGRAMFILES(X86)'];
     if (pf) candidates.push(path.win32.join(pf, 'nodejs', 'node.exe'));
     if (pf86) candidates.push(path.win32.join(pf86, 'nodejs', 'node.exe'));
-    candidates.push('C:\\Program Files\\nodejs\\node.exe');
+    const systemDrive = env.SystemDrive || env.SYSTEMDRIVE || 'C:';
+    candidates.push(path.win32.join(systemDrive, 'Program Files', 'nodejs', 'node.exe'));
     if (env.NVM_SYMLINK) candidates.push(path.win32.join(env.NVM_SYMLINK, 'node.exe'));
     for (const candidate of candidates) {
       if (safeExists(existsSync, candidate)) return candidate;
@@ -384,8 +385,13 @@ function findWorkbuddyBundledCli(
     const normalized = path.win32.join(base, 'WorkBuddyAI');
     if (!roots.includes(normalized)) roots.push(normalized);
   };
-  addRoot(env.ProgramFiles || env.PROGRAMFILES || 'C:\\Program Files');
-  addRoot(env['ProgramFiles(x86)'] || env['PROGRAMFILES(X86)'] || 'C:\\Program Files (x86)');
+  const systemDrive = env.SystemDrive || env.SYSTEMDRIVE || 'C:';
+  addRoot(env.ProgramFiles || env.PROGRAMFILES || path.win32.join(systemDrive, 'Program Files'));
+  addRoot(
+    env['ProgramFiles(x86)'] ||
+      env['PROGRAMFILES(X86)'] ||
+      path.win32.join(systemDrive, 'Program Files (x86)'),
+  );
   const localAppData = env.LOCALAPPDATA || env.LocalAppData;
   if (localAppData) addRoot(path.win32.join(localAppData, 'Programs'));
 
@@ -1331,6 +1337,8 @@ export interface CliSubagentTaskOptions extends CliSubagentProfileOptions {
 
 export interface CliSubagentResult {
   text: string;
+  /** Optional reasoning text when the CLI stream exposes it. */
+  thinking?: string;
   sessionId?: string;
   model?: string;
   usage: CliUsageTotals;
@@ -2474,7 +2482,9 @@ export function launchWorkbuddySilentLogin(
   // URL visibly via options.openExternal instead.
   if (process.platform === 'win32') {
     const browserCandidate = path.join(
-      process.env.SystemRoot || 'C:\\Windows',
+      process.env.SystemRoot ||
+        process.env.windir ||
+        path.win32.join(process.env.SystemDrive || process.env.SYSTEMDRIVE || 'C:', 'Windows'),
       'System32',
       'where.exe',
     );

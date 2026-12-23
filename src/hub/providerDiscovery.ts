@@ -9,10 +9,17 @@ import {
   type RequestFn,
 } from '../shared/modelDiscovery';
 import type { HubStateStore } from './stateStore';
+import type { ProviderAccountStore } from './providers/accounts';
 import type { ApiFormat, ProviderConfig, ProviderModelSpec } from './types';
+import {
+  buildQoderTraeCliProbeEnv,
+  probeQoderTraeCliModels,
+  qoderTraeFamilyOf,
+} from './drivers/qoderTraeCli';
 
 export interface ProviderDiscoveryDeps {
   env?: NodeJS.ProcessEnv;
+  providerAccounts?: ProviderAccountStore;
   requestFn?: RequestFn;
   dnsLookup?: DnsLookup;
   now?: () => number;
@@ -109,6 +116,47 @@ export async function discoverProviderModelsForHub(
       .providers.providers.find((p) => p.id === id || p.id === rawId);
     if (!provider) throw new HubConfigError('provider_not_found', `Provider not found: ${id}`, 404);
     if (provider.driver === 'cli_subagent') {
+      const qtFamily = qoderTraeFamilyOf(provider.id);
+      if (qtFamily) {
+        const probeEnv = buildQoderTraeCliProbeEnv(
+          qtFamily,
+          provider.id,
+          deps.providerAccounts,
+          deps.env ?? process.env,
+        );
+        const probe = probeQoderTraeCliModels(qtFamily, probeEnv);
+        if (!probe.available) {
+          return {
+            ok: false,
+            models: [],
+            resolvedFormat: 'cli',
+            hasPricing: false,
+            error: {
+              code: probe.errorCode ?? 'cli_not_found',
+              message:
+                probe.error ??
+                `${qtFamily} CLI binary not found on PATH or standard install locations`,
+            },
+            warnings: [],
+          };
+        }
+        const discoveredModels: ProviderDiscoveredModel[] = probe.modelDetails.map((m) => ({
+          id: m.id,
+          context_window: 200000,
+          available: m.available,
+          ...(m.unavailableReason ? { unavailableReason: m.unavailableReason } : {}),
+        }));
+        return {
+          ok: discoveredModels.length > 0,
+          resolvedFormat: 'cli',
+          hasPricing: false,
+          models: discoveredModels,
+          warnings: discoveredModels.length === 0 ? ['CLI responded but returned no parseable models'] : [],
+          ...(discoveredModels.length === 0
+            ? { error: { code: 'empty_model_list', message: `${qtFamily} CLI returned no models` } }
+            : {}),
+        };
+      }
       throw new HubConfigError('unsupported_provider', 'CLI providers do not expose an HTTP model list', 400);
     }
     baseUrl = typeof provider.base_url === 'string' ? provider.base_url.trim() : '';

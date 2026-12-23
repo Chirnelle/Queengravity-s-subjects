@@ -6,10 +6,13 @@ import * as http from 'node:http';
 import * as path from 'node:path';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { HubStateStore, removeRuntimeFile, writeRuntimeFile } from './stateStore';
+import { AdvisorCoordinator } from './bridges/advisorCoordinator';
 import { QuotaManager } from './quota/index';
+import { autoRefreshProviderPricingForHub } from './providerPricing';
 import { projectPublicWorkbuddyQuad } from './quota/oauthCredits';
 import { TaskManager } from './taskManager';
 import { WorkbuddyProfileLock } from './workspaceLock';
+import { LocalModelLifecycleManager, normalizeLocalModelIdleConfig } from './localModelLifecycle';
 import { handleHubRequest } from './httpRoutes';
 import {
   createHudVisualStateTracker,
@@ -39,13 +42,10 @@ import { WorkbuddyCheckinScheduler } from './workbuddyCheckinScheduler';
 import type { CheckinFetch } from './workbuddyCheckin';
 import { ProviderCheckinScheduler } from './providers/providerCheckinScheduler';
 import { ProviderAccountStore } from './providers/accounts';
+import { buildProviderCheckinSnapshot } from './providers/providerCheckinSnapshot';
 import {
   ProviderRegistry,
   SCHEDULED_PROVIDER_IDS,
-  providerCapabilities,
-  providerFamilyOf,
-  providerLabel,
-  providerRegionOf,
   type CredentialAdapter,
   type ProviderFetch,
   type ProviderId,
@@ -131,6 +131,28 @@ export interface HubRuntimeOptions {
   openExternal?: (url: string) => Promise<boolean> | boolean;
   /** Optional WorkBuddy model probe injection; returning undefined disables default CLI probe. */
   workbuddyModelsProbe?: (sourceId: WorkbuddySourceId) => WorkbuddyModelsProbeFn | undefined;
+  /** REQ-011 — optional local-model lifecycle dependency overrides (tests). */
+  localModelLifecycle?: {
+    fetch?: typeof fetch;
+    now?: () => number;
+    checkIntervalMs?: number;
+  };
+  /** Optional pricing catalog / dependency overrides for automatic pricing refresh. */
+  pricingCatalog?: import('./pricingCatalog').PricingCatalog;
+  providerPricingDeps?: import('./providerPricing').ProviderPricingDeps;
+  /** Set false to disable automatic pricing refresh at startup/discovery (tests). */
+  autoPricingRefresh?: boolean;
+  /** REQ-010 — optional Gemini-Advisor coordinator overrides (workspace binding, tests). */
+  advisor?: {
+    workspacePath?: string;
+    runtimeFilePath?: string;
+    fetch?: typeof fetch;
+    now?: () => number;
+    allowWriteEdits?: boolean;
+    allowUnattendedExecutor?: boolean;
+    managerStoreFilePath?: string;
+    processedFilePath?: string;
+  };
 }
 
 /**
@@ -182,9 +204,13 @@ export interface HubRuntime {
   readonly providerRegistry?: ProviderRegistry;
   readonly providerCheckinScheduler?: ProviderCheckinScheduler;
   readonly providerAccounts?: ProviderAccountStore;
+  readonly localModelLifecycle?: LocalModelLifecycleManager;
   readonly hubDir: string;
+  readonly pricingCatalog?: import('./pricingCatalog').PricingCatalog;
+  readonly providerPricingDeps?: import('./providerPricing').ProviderPricingDeps;
   readonly workbuddyModelsBySource: Record<WorkbuddySourceId, WorkbuddyModelsManager>;
   readonly server: http.Server;
+  readonly advisorCoordinator: AdvisorCoordinator;
   handleHttpRequest(req: http.IncomingMessage, res: http.ServerResponse): boolean;
   bindRuntimePort(port: number): HubRuntimeInfo;
   getPublicSnapshot(): HubPublicSnapshot;
@@ -340,6 +366,7 @@ function taskTotalTokens(task: TaskSnapshot): number {
 
 function buildTaskSummary(task: TaskSnapshot): HubLiveTaskSummary {
   const out: HubLiveTaskSummary = { taskId: task.taskId, status: task.status };
+  if (task.title !== undefined) out.title = task.title;
   if (task.tool !== undefined) out.tool = task.tool;
   if (task.provider !== undefined) out.provider = task.provider;
   if (task.model !== undefined) out.model = task.model;
@@ -357,6 +384,7 @@ function taskSummaryMatches(task: TaskSnapshot, summary: HubLiveTaskSummary): bo
   return (
     task.taskId === summary.taskId &&
     task.status === summary.status &&
+    task.title === summary.title &&
     task.tool === summary.tool &&
     task.provider === summary.provider &&
     task.model === summary.model &&
@@ -465,13 +493,32 @@ export async function createHubRuntime(options: HubRuntimeOptions): Promise<HubR
   const detectedCli: ResolvedCliBinary | undefined =
     options.cliReady === undefined ? resolveCliBinary({ env: options.env }) : undefined;
   let cliReady = options.cliReady !== undefined ? options.cliReady : Boolean(detectedCli?.available);
+  const providerAccountStore = new ProviderAccountStore({ hubDir });
   const store = new HubStateStore({
     dataDir: options.dataDir,
     ...(options.loadCustomModels ? { loadCustomModels: options.loadCustomModels } : {}),
     ...(options.env ? { env: options.env } : {}),
     cliReady,
+    resolveAccountCliEnv: (providerId, accountKey) =>
+      providerAccountStore.resolveAccountCliEnv(providerId as ProviderId, accountKey),
     ...(options.watch !== undefined ? { watch: options.watch } : {}),
     ...(options.compaction ? { compaction: options.compaction } : {}),
+  });
+  const advisorCoordinator = new AdvisorCoordinator({
+    store,
+    hubDir,
+    instance,
+    ...(options.advisor?.workspacePath ? { workspacePath: options.advisor.workspacePath } : {}),
+    ...(options.env ? { env: options.env } : {}),
+    ...(options.advisor?.fetch ? { fetch: options.advisor.fetch } : {}),
+    ...(options.advisor?.now ? { now: options.advisor.now } : {}),
+    allowWriteEdits: options.advisor?.allowWriteEdits === true,
+    allowUnattendedExecutor: options.advisor?.allowUnattendedExecutor === true,
+    ...(options.advisor?.runtimeFilePath ? { runtimeFilePath: options.advisor.runtimeFilePath } : {}),
+    ...(options.advisor?.managerStoreFilePath
+      ? { managerStoreFilePath: options.advisor.managerStoreFilePath }
+      : {}),
+    ...(options.advisor?.processedFilePath ? { processedFilePath: options.advisor.processedFilePath } : {}),
   });
   const reconcileWorkbuddyAuthSource = (sourceId: WorkbuddySourceId): void => {
     const current = store.getWorkbuddySourceState(sourceId);
@@ -1095,7 +1142,6 @@ export async function createHubRuntime(options: HubRuntimeOptions): Promise<HubR
   for (const driver of Object.values(options.providerCheckinDrivers ?? {})) {
     if (driver) providerRegistry.registerDriver(driver);
   }
-  const providerAccountStore = new ProviderAccountStore({ hubDir });
   const providerCheckinScheduler = new ProviderCheckinScheduler({
     hubDir,
     registry: providerRegistry,
@@ -1235,6 +1281,26 @@ export async function createHubRuntime(options: HubRuntimeOptions): Promise<HubR
     return signals;
   };
   const workbuddyProfileLock = new WorkbuddyProfileLock();
+  const localModelLifecycle = new LocalModelLifecycleManager({
+    config: normalizeLocalModelIdleConfig(store.getState().localModelLifecycle),
+    ...(options.localModelLifecycle?.fetch ? { fetch: options.localModelLifecycle.fetch } : {}),
+    ...(options.localModelLifecycle?.now ? { now: options.localModelLifecycle.now } : {}),
+    ...(options.localModelLifecycle?.checkIntervalMs !== undefined
+      ? { checkIntervalMs: options.localModelLifecycle.checkIntervalMs }
+      : {}),
+    resolveEndpoint: (providerId) => {
+      const provider = store.getVisibleProviders().find((entry) => entry.id === providerId);
+      return provider?.category === 'local' ? provider.baseUrl || provider.endpoint : undefined;
+    },
+    onStateChange: () => {
+      try {
+        if (!hubStopped) scheduleBroadcast();
+      } catch {
+        /* lifecycle state updates must not break the hub */
+      }
+    },
+  });
+  store.setLocalModelStatusProvider(() => localModelLifecycle.getStatus());
   const tasks = new TaskManager({
     store,
     quota,
@@ -1246,6 +1312,20 @@ export async function createHubRuntime(options: HubRuntimeOptions): Promise<HubR
     profileLock: workbuddyProfileLock,
     providerAccounts: providerAccountStore,
     ...(options.onDeepseekUsage ? { onDeepseekUsage: options.onDeepseekUsage } : {}),
+    onLocalModelActivity: (activity) => {
+      try {
+        const provider = store.getVisibleProviders().find((entry) => entry.id === activity.providerId);
+        if (!provider || provider.category !== 'local') return;
+        const endpoint = activity.endpoint || provider.baseUrl || provider.endpoint;
+        if (activity.phase === 'start') {
+          localModelLifecycle.markStart(activity.key, activity.providerId, activity.modelId, endpoint);
+        } else {
+          localModelLifecycle.markEnd(activity.key);
+        }
+      } catch {
+        /* local model lifecycle must never break task execution */
+      }
+    },
     ...(options.loadCustomModels ? { resolveDeps } : {}),
     cliReady,
     ...(detectedCli?.available ? { cliBinary: detectedCli } : {}),
@@ -1412,11 +1492,13 @@ export async function createHubRuntime(options: HubRuntimeOptions): Promise<HubR
       providerAccounts: providerAccountStore,
       broadcastState: () => emitImmediateState(),
       providerRegistry,
+      localModelLifecycle,
       ...(options.openExternal ? { openExternal: options.openExternal } : {}),
       hubDir,
       cliReady,
       token,
       instance,
+      advisorCoordinator,
       telemetry,
       analytics,
       onTelemetryReport,
@@ -1425,6 +1507,8 @@ export async function createHubRuntime(options: HubRuntimeOptions): Promise<HubR
       getCompactionConfig: () => store.getCompactionConfig(),
       ...(options.env ? { env: options.env } : {}),
       ...(options.getDeepseekStats ? { getDeepseekStats: options.getDeepseekStats } : {}),
+      ...(options.pricingCatalog ? { pricingCatalog: options.pricingCatalog } : {}),
+      ...(options.providerPricingDeps ? { providerPricingDeps: options.providerPricingDeps } : {}),
     });
 
   const attachToExternalServer = options.attachToExternalServer === true;
@@ -1467,9 +1551,13 @@ export async function createHubRuntime(options: HubRuntimeOptions): Promise<HubR
     providerRegistry,
     providerCheckinScheduler,
     providerAccounts: providerAccountStore,
+    localModelLifecycle,
     hubDir,
     workbuddyModelsBySource,
     server,
+    advisorCoordinator,
+    ...(options.pricingCatalog ? { pricingCatalog: options.pricingCatalog } : {}),
+    ...(options.providerPricingDeps ? { providerPricingDeps: options.providerPricingDeps } : {}),
     handleHttpRequest,
     bindRuntimePort(port: number): HubRuntimeInfo {
       boundPort = port;
@@ -1483,6 +1571,7 @@ export async function createHubRuntime(options: HubRuntimeOptions): Promise<HubR
       const deepseekStats = options.getDeepseekStats ? options.getDeepseekStats() : undefined;
       const liveDeepseek = extractDeepseekBalanceFromStats(deepseekStats);
       const base = store.getPublicSnapshot(deepseekStats);
+      base.advisor = advisorCoordinator.getSnapshotSummary();
       if (liveDeepseek) {
         const prevState = base.state;
         const prevQuota = prevState.quotas?.deepseek;
@@ -1718,53 +1807,14 @@ export async function createHubRuntime(options: HubRuntimeOptions): Promise<HubR
         };
       }
       base.workbuddyCheckinStates = checkinStates;
-      const providerCheckins: NonNullable<HubPublicSnapshot['providerCheckins']> = {};
-      for (const rec of providerCheckinScheduler.getRecords()) {
-        const driver = providerRegistry.getDriver(rec.providerId);
-        const adapter = providerRegistry.getCredentialAdapter(rec.providerId);
-        let loggedIn = false;
-        try {
-          const mtime = adapter?.getCredentialMtimeMs();
-          loggedIn = typeof mtime === 'number' && Number.isFinite(mtime);
-        } catch {
-          loggedIn = false;
-        }
-        const capabilities = driver?.capabilities ?? providerCapabilities(rec.providerId);
-        providerCheckins[rec.providerId] = {
-          providerId: rec.providerId,
-          accountKey: rec.accountKey,
-          provider: providerFamilyOf(rec.providerId),
-          region: providerRegionOf(rec.providerId),
-          label: providerLabel(rec.providerId),
-          loggedIn,
-          routable: capabilities.routable,
-          capabilities,
-          lastBizDate: rec.lastBizDate,
-          status: rec.status,
-          lastAttemptAt: rec.lastAttemptAt,
-          nextRetryAt: rec.nextRetryAt,
-          retryCountToday: rec.retryCountToday,
-          lastErrorCode: rec.lastErrorCode,
-          running: providerCheckinScheduler.isRunning(rec.providerId),
-          quota: rec.quota ? { ...rec.quota } : null,
-        };
-      }
-      base.providerCheckins = providerCheckins;
-
-      const providerAccountsProjection: NonNullable<HubPublicSnapshot['providerAccounts']> = {};
-      for (const account of providerAccountStore.listAccounts()) {
-        const group = providerAccountsProjection[account.providerId] ??
-          (providerAccountsProjection[account.providerId] = []);
-        const activeKey = providerAccountStore.getActiveAccount(account.providerId)?.accountKey;
-        group.push({
-          accountKey: account.accountKey,
-          providerId: account.providerId,
-          accountId: account.accountId,
-          label: account.label,
-          active: account.accountKey === activeKey,
-        });
-      }
-      base.providerAccounts = providerAccountsProjection;
+      Object.assign(
+        base,
+        buildProviderCheckinSnapshot({
+          providerCheckinScheduler,
+          providerRegistry,
+          providerAccounts: providerAccountStore,
+        }),
+      );
       base.busyChannels = workbuddyProfileLock.listBusy(nowMs);
       const workbuddyQuad =
         quadsBySource[activeSource] ?? quadsBySource[WORKBUDDY_SOURCE_CN];
@@ -1851,6 +1901,19 @@ export async function createHubRuntime(options: HubRuntimeOptions): Promise<HubR
         typeof event.providerId === 'string' && event.providerId ? event.providerId : 'custom';
       const modelId =
         typeof event.modelId === 'string' && event.modelId ? event.modelId : providerId;
+      try {
+        const provider = store.getVisibleProviders().find((entry) => entry.id === providerId);
+        if (provider?.category === 'local') {
+          const endpoint = provider.baseUrl || provider.endpoint;
+          if (phase === 'start') {
+            localModelLifecycle.markStart(`proxy:${event.id}`, providerId, modelId, endpoint);
+          } else if (phase === 'end' || phase === 'error') {
+            localModelLifecycle.markEnd(`proxy:${event.id}`);
+          }
+        }
+      } catch {
+        /* local model lifecycle must never break the proxy path */
+      }
       const cacheHitTokens =
         typeof event.cacheHitTokens === 'number'
           ? event.cacheHitTokens
@@ -2027,6 +2090,8 @@ export async function createHubRuntime(options: HubRuntimeOptions): Promise<HubR
     },
     async stop(): Promise<void> {
       hubStopped = true;
+      advisorCoordinator.stop();
+      localModelLifecycle.stop();
       checkinScheduler.stop();
       providerCheckinScheduler.stop();
       if (hangingTimer) {
@@ -2076,6 +2141,35 @@ export async function createHubRuntime(options: HubRuntimeOptions): Promise<HubR
   }
   checkinScheduler.start();
   providerCheckinScheduler.start();
+  localModelLifecycle.start();
+
+  const autoPricingDeps = {
+    ...(options.env ? { env: options.env } : {}),
+    ...(options.providerPricingDeps ?? {}),
+    ...(options.pricingCatalog ? { pricingCatalog: options.pricingCatalog } : {}),
+    ...(options.autoPricingRefresh === false ? { allowAutoRefresh: false } : {}),
+  };
+  void autoRefreshProviderPricingForHub({ store, hubDir, trigger: 'startup' }, autoPricingDeps)
+    .then((result) => {
+      if (!result.attempted) return;
+      if (result.updatedModels > 0) {
+        try {
+          emitImmediateState();
+        } catch {
+          /* startup pricing broadcast is best-effort */
+        }
+      }
+      if (result.warnings.length > 0) {
+        try {
+          store.emitFlash({ kind: 'warning', text: `pricing: ${result.warnings[0]}`, provider: 'hub' });
+        } catch {
+          /* flash broadcast must not break startup */
+        }
+      }
+    })
+    .catch(() => {
+      /* automatic pricing refresh is best-effort */
+    });
 
   return runtime;
 }

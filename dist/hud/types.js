@@ -47,6 +47,7 @@ exports.formatCountdown = formatCountdown;
 exports.isCoolingDown = isCoolingDown;
 exports.shortName = shortName;
 exports.providerIcon = providerIcon;
+exports.providerDisplayLabel = providerDisplayLabel;
 exports.providerShortLabel = providerShortLabel;
 exports.isPresetDockProvider = isPresetDockProvider;
 exports.hasProviderLoginUrl = hasProviderLoginUrl;
@@ -933,6 +934,8 @@ exports.HUB_CHANNELS = {
     refreshQuota: 'hub:refresh-quota',
     reloadConfig: 'hub:reload-config',
     abortTask: 'hub:abort-task',
+    getTask: 'hub:get-task',
+    sendTaskMessage: 'hub:send-task-message',
     getAnalytics: 'hub:get-analytics',
     abortActivity: 'hub:abort-activity',
     recoverActivity: 'hub:recover-activity',
@@ -950,6 +953,8 @@ exports.HUB_CHANNELS = {
     deleteProvider: 'hub:delete-provider',
     discoverProviderModels: 'hub:discover-provider-models',
     refreshProviderPricing: 'hub:refresh-provider-pricing',
+    setLocalModelIdle: 'hub:set-local-model-idle',
+    unloadLocalModel: 'hub:unload-local-model',
 };
 function hubIpcChannel(name) {
     return `hub:${name}`;
@@ -1047,8 +1052,67 @@ function providerIcon(id) {
             return '\u2601';
         case 'minimax':
             return '\u{1F3B5}';
+        case 'openai':
+            return '\u{1F916}';
+        case 'anthropic':
+            return '\u{1F9E0}';
+        case 'trae':
+        case 'trae-cn':
+        case 'trae-global':
+            return '\u25B6';
+        case 'qoder':
+        case 'qoder-cn':
+        case 'qoder-global':
+            return '\u2B22';
+        case 'ollama':
+            return '\u{1F999}';
         default:
             return '\u{1F50C}';
+    }
+}
+/** REQ-041 — friendly provider label (incl. WorkBuddy/Trae/Qoder source ids) for task rows/detail. */
+function providerDisplayLabel(id, fallback) {
+    const raw = String(id || '').trim();
+    const lower = raw.toLowerCase();
+    if (!raw)
+        return fallback || '\u672A\u77E5\u4F9B\u5E94\u5546';
+    if (isWorkbuddyProviderId(raw))
+        return labelForHudWorkbuddySource(raw);
+    switch (lower) {
+        case 'deepseek':
+            return 'DeepSeek';
+        case 'google_gemini':
+            return 'Gemini';
+        case 'openai':
+            return 'OpenAI';
+        case 'anthropic':
+            return 'Anthropic';
+        case 'openrouter':
+            return 'OpenRouter';
+        case 'openrouter_free':
+            return 'OpenRouter Free';
+        case 'zhipu':
+            return 'Zhipu';
+        case 'dashscope':
+            return 'DashScope';
+        case 'minimax':
+            return 'MiniMax';
+        case 'ollama':
+            return 'Ollama';
+        case 'trae':
+            return 'Trae';
+        case 'trae-cn':
+            return 'Trae CN';
+        case 'trae-global':
+            return 'Trae Global';
+        case 'qoder':
+            return 'Qoder';
+        case 'qoder-cn':
+            return 'Qoder CN';
+        case 'qoder-global':
+            return 'Qoder Global';
+        default:
+            return fallback || raw;
     }
 }
 function providerShortLabel(id, label) {

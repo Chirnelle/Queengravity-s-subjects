@@ -19,6 +19,18 @@ export interface LocalToolContext {
   cwd: string;
   allowShell: boolean;
   modifiedFiles: Set<string>;
+  /** When true, write tools are hidden and rejected; only read-only tools are available. */
+  readOnly?: boolean;
+  /** Optional write domain (relative to cwd). Writes must stay inside this directory. */
+  writeDomain?: string;
+  /** Optional explicit write allowlist (relative to cwd). Writes must match one of these paths. */
+  allowedWritePaths?: string[];
+  /** Optional caller-supplied denylist hook; return true to block read or write. */
+  denyPath?: (rel: string, abs: string, op: 'read' | 'write') => boolean;
+}
+
+export interface LocalToolSpecOptions {
+  readOnly?: boolean;
 }
 
 export interface LocalToolCall {
@@ -42,15 +54,102 @@ export function isShellAuthorized(permissionMode?: string): boolean {
   const m = (permissionMode || '').trim();
   return m === 'bypassPermissions' || m === 'auto' || m === 'dontAsk';
 }
+const FORBIDDEN_LOCAL_PATH_PATTERNS: readonly RegExp[] = [
+  /(^|\/)\.git(\/|$)/i,
+  /(^|\/)\.env($|\.)/i,
+  /(^|\/)\.ag-advisor(\/|$)/i,
+  /(^|\/)runtime\.json$/i,
+  /(^|\/)providers\.json$/i,
+  /(^|\/)mcp_config\.json$/i,
+  /(^|\/)\.agents\/hooks\.json$/i,
+  /\.(pem|key|p12|pfx|jks)$/i,
+];
 
-/** Resolve `targetPath` strictly inside `cwd`; throws on traversal outside `cwd`. */
+function normalizeRelForPolicy(rel: string): string {
+  return rel.replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '');
+}
+
+function isPathWithin(rel: string, allowed: string): boolean {
+  const r = normalizeRelForPolicy(rel);
+  const a = normalizeRelForPolicy(allowed);
+  if (!a || a === '.') return true;
+  return r === a || r.startsWith(`${a}/`);
+}
+
+function isForbiddenLocalPath(rel: string): boolean {
+  const normalized = normalizeRelForPolicy(rel);
+  return FORBIDDEN_LOCAL_PATH_PATTERNS.some((pattern) => pattern.test(normalized));
+}
+
+function assertPathPolicyAllowed(
+  ctx: LocalToolContext,
+  rel: string,
+  abs: string,
+  op: 'read' | 'write',
+): void {
+  const normalized = normalizeRelForPolicy(rel);
+  if (
+    normalized === '.' ||
+    normalized.includes('\0') ||
+    isForbiddenLocalPath(normalized) ||
+    ctx.denyPath?.(normalized, abs, op) === true
+  ) {
+    throw new Error(`Path is forbidden (${op}): ${normalized}`);
+  }
+  if (op === 'write') {
+    if (ctx.readOnly) throw new Error('Write tools are disabled in read-only mode.');
+    const domain = typeof ctx.writeDomain === 'string' ? ctx.writeDomain.trim() : '';
+    if (domain && !isPathWithin(normalized, domain)) {
+      throw new Error(`Path is outside writeDomain "${domain}": ${normalized}`);
+    }
+    const allowList = Array.isArray(ctx.allowedWritePaths)
+      ? ctx.allowedWritePaths.filter((p) => typeof p === 'string' && p.trim())
+      : [];
+    if (allowList.length > 0 && !allowList.some((p) => isPathWithin(normalized, p))) {
+      throw new Error(`Path is outside allowed write paths: ${normalized}`);
+    }
+  }
+}
+
+/** Resolve `targetPath` strictly inside `cwd`; throws on traversal outside `cwd` or symlink escape. */
 export function resolveSafeWorkspacePath(cwd: string, targetPath: string): { abs: string; rel: string } {
   const root = path.resolve(cwd);
   const cleaned = (targetPath || '.').trim();
+  if (cleaned.includes('\0')) throw new Error(`Invalid path "${targetPath}".`);
   const abs = path.isAbsolute(cleaned) ? path.resolve(cleaned) : path.resolve(root, cleaned);
   const rel = path.relative(root, abs);
   if (rel.startsWith('..') || path.isAbsolute(rel)) {
     throw new Error(`Path "${targetPath}" escapes workspace cwd "${root}".`);
+  }
+  let realRoot = root;
+  try {
+    realRoot = fs.realpathSync(root);
+  } catch {
+    realRoot = root;
+  }
+  if (fs.existsSync(abs)) {
+    if (fs.lstatSync(abs).isSymbolicLink()) {
+      throw new Error(`Path "${targetPath}" is a symlink and is rejected.`);
+    }
+    const realAbs = fs.realpathSync(abs);
+    const realRel = path.relative(realRoot, realAbs);
+    if (realRel.startsWith('..') || path.isAbsolute(realRel)) {
+      throw new Error(`Path "${targetPath}" escapes workspace cwd "${root}".`);
+    }
+  } else {
+    let probe = path.dirname(abs);
+    while (!fs.existsSync(probe)) {
+      const parent = path.dirname(probe);
+      if (parent === probe) break;
+      probe = parent;
+    }
+    if (fs.existsSync(probe)) {
+      const realProbe = fs.realpathSync(probe);
+      const relProbe = path.relative(realRoot, realProbe);
+      if (relProbe.startsWith('..') || path.isAbsolute(relProbe)) {
+        throw new Error(`Path "${targetPath}" escapes workspace cwd "${root}".`);
+      }
+    }
   }
   return { abs, rel: rel.replace(/\\/g, '/') || '.' };
 }
@@ -61,7 +160,7 @@ interface ToolSpec {
   parameters: Record<string, unknown>;
 }
 
-function getToolSpecs(allowShell: boolean): ToolSpec[] {
+function getToolSpecs(allowShell: boolean, opts: LocalToolSpecOptions = {}): ToolSpec[] {
   const specs: ToolSpec[] = [
     {
       name: 'list_dir',
@@ -87,34 +186,38 @@ function getToolSpecs(allowShell: boolean): ToolSpec[] {
         required: ['path'],
       },
     },
-    {
-      name: 'edit_file',
-      description: 'Replace an exact text block in an existing file inside cwd.',
-      parameters: {
-        type: 'object',
-        properties: {
-          path: { type: 'string', description: 'File path inside cwd.' },
-          target: { type: 'string', description: 'Exact existing text to replace.' },
-          replacement: { type: 'string', description: 'Replacement text.' },
-          replaceAll: { type: 'boolean', description: 'Replace all occurrences (default false).' },
-        },
-        required: ['path', 'target', 'replacement'],
-      },
-    },
-    {
-      name: 'write_file',
-      description: 'Create or overwrite a file inside cwd (creates parent directories automatically).',
-      parameters: {
-        type: 'object',
-        properties: {
-          path: { type: 'string', description: 'File path inside cwd.' },
-          content: { type: 'string', description: 'Full file contents to write.' },
-        },
-        required: ['path', 'content'],
-      },
-    },
   ];
-  if (allowShell) {
+  if (!opts.readOnly) {
+    specs.push(
+      {
+        name: 'edit_file',
+        description: 'Replace an exact text block in an existing file inside cwd.',
+        parameters: {
+          type: 'object',
+          properties: {
+            path: { type: 'string', description: 'File path inside cwd.' },
+            target: { type: 'string', description: 'Exact existing text to replace.' },
+            replacement: { type: 'string', description: 'Replacement text.' },
+            replaceAll: { type: 'boolean', description: 'Replace all occurrences (default false).' },
+          },
+          required: ['path', 'target', 'replacement'],
+        },
+      },
+      {
+        name: 'write_file',
+        description: 'Create or overwrite a file inside cwd (creates parent directories automatically).',
+        parameters: {
+          type: 'object',
+          properties: {
+            path: { type: 'string', description: 'File path inside cwd.' },
+            content: { type: 'string', description: 'Full file contents to write.' },
+          },
+          required: ['path', 'content'],
+        },
+      },
+    );
+  }
+  if (allowShell && !opts.readOnly) {
     specs.push({
       name: 'run_command',
       description: 'Run a non-interactive shell command inside cwd and return stdout/stderr + exit code.',
@@ -131,8 +234,11 @@ function getToolSpecs(allowShell: boolean): ToolSpec[] {
   return specs;
 }
 
-export function getOpenAiToolSchemas(allowShell: boolean): Array<Record<string, unknown>> {
-  return getToolSpecs(allowShell).map((spec) => ({
+export function getOpenAiToolSchemas(
+  allowShell: boolean,
+  opts: LocalToolSpecOptions = {},
+): Array<Record<string, unknown>> {
+  return getToolSpecs(allowShell, opts).map((spec) => ({
     type: 'function',
     function: {
       name: spec.name,
@@ -142,18 +248,24 @@ export function getOpenAiToolSchemas(allowShell: boolean): Array<Record<string, 
   }));
 }
 
-export function getAnthropicToolSchemas(allowShell: boolean): Array<Record<string, unknown>> {
-  return getToolSpecs(allowShell).map((spec) => ({
+export function getAnthropicToolSchemas(
+  allowShell: boolean,
+  opts: LocalToolSpecOptions = {},
+): Array<Record<string, unknown>> {
+  return getToolSpecs(allowShell, opts).map((spec) => ({
     name: spec.name,
     description: spec.description,
     input_schema: spec.parameters,
   }));
 }
 
-export function getGoogleToolSchemas(allowShell: boolean): Array<Record<string, unknown>> {
+export function getGoogleToolSchemas(
+  allowShell: boolean,
+  opts: LocalToolSpecOptions = {},
+): Array<Record<string, unknown>> {
   return [
     {
-      functionDeclarations: getToolSpecs(allowShell).map((spec) => ({
+      functionDeclarations: getToolSpecs(allowShell, opts).map((spec) => ({
         name: spec.name,
         description: spec.description,
         parameters: spec.parameters,
@@ -162,14 +274,23 @@ export function getGoogleToolSchemas(allowShell: boolean): Array<Record<string, 
   ];
 }
 
-export function buildLocalToolsSystemNote(cwd: string, allowShell: boolean): string {
-  const toolNames = allowShell
-    ? 'list_dir, read_file, edit_file, write_file, run_command'
-    : 'list_dir, read_file, edit_file, write_file';
+export function buildLocalToolsSystemNote(
+  cwd: string,
+  allowShell: boolean,
+  opts: LocalToolSpecOptions = {},
+): string {
+  const toolNames = opts.readOnly
+    ? 'list_dir, read_file'
+    : allowShell
+      ? 'list_dir, read_file, edit_file, write_file, run_command'
+      : 'list_dir, read_file, edit_file, write_file';
+  const instruction = opts.readOnly
+    ? 'This is a read-only plan/analysis task; do not attempt to modify files.'
+    : 'Use edit_file or write_file to apply code changes directly on disk instead of only outputting code blocks. ' +
+      'After editing, summarize the exact modified file paths and changes concisely.';
   return (
     `[Workspace Tools Active] You have direct local workspace tools (${toolNames}) scoped strictly to cwd="${cwd}". ` +
-    'Use edit_file or write_file to apply code changes directly on disk instead of only outputting code blocks. ' +
-    'After editing, summarize the exact modified file paths and changes concisely.'
+    instruction
   );
 }
 
@@ -205,6 +326,12 @@ export async function executeLocalToolCall(
 ): Promise<LocalToolResult> {
   const args = call.args && typeof call.args === 'object' ? call.args : {};
   try {
+    if (
+      ctx.readOnly === true &&
+      (call.name === 'edit_file' || call.name === 'write_file' || call.name === 'run_command')
+    ) {
+      return { ok: false, output: `Error: tool "${call.name}" is disabled in read-only mode.` };
+    }
     switch (call.name) {
       case 'list_dir': {
         const target = typeof args.path === 'string' && args.path.trim() ? args.path : '.';
@@ -229,6 +356,7 @@ export async function executeLocalToolCall(
         const filePath = typeof args.path === 'string' ? args.path : '';
         if (!filePath.trim()) return { ok: false, output: 'Error: path is required.' };
         const { abs, rel } = resolveSafeWorkspacePath(ctx.cwd, filePath);
+        assertPathPolicyAllowed(ctx, rel, abs, 'read');
         if (!fs.existsSync(abs) || fs.statSync(abs).isDirectory()) {
           return { ok: false, output: `Error: file not found or is a directory: ${rel}` };
         }
@@ -255,6 +383,7 @@ export async function executeLocalToolCall(
         if (!filePath.trim()) return { ok: false, output: 'Error: path is required.' };
         if (!target) return { ok: false, output: 'Error: target is required and must be non-empty.' };
         const { abs, rel } = resolveSafeWorkspacePath(ctx.cwd, filePath);
+        assertPathPolicyAllowed(ctx, rel, abs, 'write');
         if (!fs.existsSync(abs)) return { ok: false, output: `Error: file does not exist: ${rel}` };
         const before = fs.readFileSync(abs, 'utf8');
         const firstIdx = before.indexOf(target);
@@ -283,6 +412,7 @@ export async function executeLocalToolCall(
         const content = typeof args.content === 'string' ? args.content : '';
         if (!filePath.trim()) return { ok: false, output: 'Error: path is required.' };
         const { abs, rel } = resolveSafeWorkspacePath(ctx.cwd, filePath);
+        assertPathPolicyAllowed(ctx, rel, abs, 'write');
         fs.mkdirSync(path.dirname(abs), { recursive: true });
         fs.writeFileSync(abs, content, 'utf8');
         ctx.modifiedFiles.add(rel);

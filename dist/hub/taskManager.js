@@ -56,8 +56,20 @@ const workbuddyProfiles_1 = require("./workbuddyProfiles");
 const timezone_1 = require("./timezone");
 const workbuddyFreeQuota_1 = require("./workbuddyFreeQuota");
 const analytics_1 = require("./analytics");
+const taskMetadata_1 = require("./taskMetadata");
 const workspaceLock_1 = require("./workspaceLock");
 const contextCompactor_1 = require("./contextCompactor");
+function pickThinking(source) {
+    if (!source || typeof source !== 'object')
+        return undefined;
+    const record = source;
+    for (const key of ['thinking', 'thinkingText', 'reasoning_content', 'reasoningContent']) {
+        const value = record[key];
+        if (typeof value === 'string' && value.trim())
+            return value;
+    }
+    return undefined;
+}
 class TaskManagerError extends Error {
     constructor(code, message, options = {}) {
         super(message);
@@ -255,6 +267,7 @@ class TaskManager {
         this.telemetry = options.telemetry;
         this.analytics = options.analytics;
         this.onDeepseekUsage = options.onDeepseekUsage;
+        this.onLocalModelActivity = options.onLocalModelActivity;
     }
     /** Contract UI v3.6 §2 — update CLI readiness after a fresh login/re-probe. */
     setCliReady(ready) {
@@ -330,13 +343,23 @@ class TaskManager {
     }
     createTask(tool, request) {
         const now = iso(this.now());
+        const promptInfo = request.prompt
+            ? (0, taskMetadata_1.redactAndBoundTaskText)(request.prompt, taskMetadata_1.TASK_PROMPT_MAX_CHARS)
+            : undefined;
+        const messages = promptInfo?.text
+            ? (0, taskMetadata_1.appendTaskMessage)(undefined, 'user', promptInfo.text, now)
+            : undefined;
         const task = {
             taskId: (0, node_crypto_1.randomUUID)(),
+            title: (0, taskMetadata_1.deriveTaskTitle)({ prompt: request.prompt }),
             tool,
             status: 'queued',
             startedAt: now,
             updatedAt: now,
             logs: [],
+            ...(promptInfo?.text ? { prompt: promptInfo.text } : {}),
+            ...(messages ? { messages } : {}),
+            thinkingUnavailableReason: taskMetadata_1.THINKING_UNAVAILABLE_REASON,
             ...(request.tier ? { tier: request.tier } : {}),
             ...(request.cwd ? { cwd: request.cwd } : {}),
             ...(request.session_id ? { sessionId: request.session_id } : {}),
@@ -490,7 +513,9 @@ class TaskManager {
     }
     async run(tool, request) {
         const initialState = this.store.getState();
-        const architecturePolicy = (0, contractV1_1.resolveArchitecturePolicy)(initialState.architecture);
+        const routingSessionId = request.routing_session_id ?? request.session_id;
+        const effectiveInitialState = (0, types_1.resolveEffectiveStateForSession)(initialState, routingSessionId);
+        const architecturePolicy = (0, contractV1_1.resolveArchitecturePolicy)(effectiveInitialState.architecture);
         const architectureSnippetSuffix = architecturePolicy.customPromptSnippet
             ? (0, contractV1_1.architecturePromptSuffix)(architecturePolicy.customPromptSnippet)
             : '';
@@ -549,6 +574,12 @@ class TaskManager {
                         provider.driver === 'cli_subagent' ||
                         (0, workbuddyProfiles_1.normalizeWorkbuddySourceId)(provider.id) !== null;
                     if (providerIsCli) {
+                        if ((0, qoderTraeCli_1.isQoderTraeProviderId)(provider.id)) {
+                            if (visibleConfigured.size > 0 && visibleConfigured.get(provider.id) === false)
+                                continue;
+                            add(provider.id);
+                            continue;
+                        }
                         if (!this.cliReady)
                             continue;
                         const canonical = sourceId ?? (0, workbuddyProfiles_1.normalizeWorkbuddySourceId)(provider.id) ?? types_1.WORKBUDDY_SOURCE_CN;
@@ -575,7 +606,7 @@ class TaskManager {
             }
         };
         const buildErrorDetails = (extra = {}) => {
-            const state = this.store.getState();
+            const state = (0, types_1.resolveEffectiveStateForSession)(this.store.getState(), routingSessionId);
             const disabled = Array.isArray(state.disabledProviders) ? [...state.disabledProviders] : [];
             return {
                 tried_candidates: [...new Set(triedCandidates)],
@@ -605,7 +636,8 @@ class TaskManager {
         try {
             visibleProviderIds = new Set(this.store
                 .getVisibleProviders()
-                .filter((p) => p.configured || p.driver === 'cli_subagent')
+                .filter((p) => p.configured ||
+                (p.driver === 'cli_subagent' && !(0, qoderTraeCli_1.isQoderTraeProviderId)(p.id)))
                 .map((p) => p.id));
         }
         catch {
@@ -622,6 +654,7 @@ class TaskManager {
             cliReady: this.cliReady,
             ...(initialRoutingModels ? { workbuddyModels: initialRoutingModels } : {}),
             now: initialNow,
+            ...(routingSessionId ? { sessionId: routingSessionId } : {}),
         }, initialState, initialConfigs);
         const decision = plan.decisionMeta;
         for (const entry of plan.decisionMeta.skipped) {
@@ -682,11 +715,34 @@ class TaskManager {
         const explicitSingleTarget = plan.scope.isExplicitSingleTarget;
         const explicitLock = plan.scope.isExplicitLock;
         const cliSingleLock = plan.scope.isCliSingleLock;
-        const task = this.createTask(tool, {
-            ...(request.tier ? { tier: request.tier } : {}),
-            ...(request.cwd ? { cwd: request.cwd } : {}),
-            ...(request.session_id ? { sessionId: request.session_id } : {}),
-        });
+        let task;
+        if (request.resumeTaskId) {
+            const existing = this.store.getState().tasks.find((t) => t.taskId === request.resumeTaskId);
+            if (!existing) {
+                throw new TaskManagerError('TASK_NOT_FOUND', `Task ${request.resumeTaskId} was not found.`, { status: 404 });
+            }
+            if (this.controllers.has(existing.taskId)) {
+                throw new TaskManagerError('TASK_BUSY', 'Task is already running.', { status: 409 });
+            }
+            const resumeNow = iso(this.now());
+            const { endedAt: _endedAt, error: _error, thinking: _thinking, ...rest } = existing;
+            task = {
+                ...rest,
+                status: 'queued',
+                updatedAt: resumeNow,
+                title: (0, taskMetadata_1.deriveTaskTitle)({ explicitTitle: existing.title, prompt: existing.prompt, isFollowUp: true }),
+                thinkingUnavailableReason: taskMetadata_1.THINKING_UNAVAILABLE_REASON,
+            };
+            this.store.upsertTask(task);
+        }
+        else {
+            task = this.createTask(tool, {
+                prompt: effectivePrompt,
+                ...(request.tier ? { tier: request.tier } : {}),
+                ...(request.cwd ? { cwd: request.cwd } : {}),
+                ...(request.session_id ? { sessionId: request.session_id } : {}),
+            });
+        }
         const controller = new AbortController();
         const externalSignal = request.signal;
         const onExternalAbort = () => controller.abort();
@@ -697,13 +753,19 @@ class TaskManager {
                 externalSignal.addEventListener('abort', onExternalAbort, { once: true });
         }
         this.controllers.set(task.taskId, controller);
-        this.patchTask(task.taskId, { status: 'running' });
+        this.patchTask(task.taskId, {
+            status: 'running',
+            ...(decision.providerId ? { provider: decision.providerId } : {}),
+            ...(decision.modelId ? { model: decision.modelId } : {}),
+        });
         this.log(task.taskId, `policy: ${decision.reason} (${decision.displayBadge})`);
         // Telemetry activity id mirrors the task id so abort/recover can be routed.
         const activityId = task.taskId;
         let activityStarted = false;
         let chosenProviderId;
         let chosenModelId;
+        let chosenContextWindow;
+        let lastThinking;
         let lastUsage;
         let lastCostUsd;
         let lastCostCny;
@@ -943,6 +1005,8 @@ class TaskManager {
                     }
                     chosenProviderId = sourceId;
                     chosenModelId = cliModel;
+                    chosenContextWindow = candidateWindow(candidate) || undefined;
+                    this.patchTask(task.taskId, { provider: sourceId, ...(cliModel ? { model: cliModel } : {}) });
                     beginTelemetry(sourceId, cliModel);
                     triedCandidates.push(nodeKey);
                     this.log(task.taskId, `attempt: ${sourceId}:${cliModel} (cli)`);
@@ -1010,6 +1074,7 @@ class TaskManager {
                             ...(cliResult.usage.reasoning > 0 ? { reasoning: cliResult.usage.reasoning } : {}),
                         };
                         lastUsage = usage;
+                        lastThinking = pickThinking(cliResult);
                         const creditsUsed = cliResult.usage.creditsUsed;
                         const quotaWithLedger = this.quota;
                         const ledgerSessionId = cliResult.sessionId || attemptSessionId || request.session_id;
@@ -1394,6 +1459,8 @@ class TaskManager {
                     this.log(task.taskId, `attempt: ${nodeKey} (${family} cli${acquiredSlot.accountKey ? `, account=${acquiredSlot.accountKey}` : ''})`);
                     chosenProviderId = freshProvider.id;
                     chosenModelId = candidate.model.id;
+                    chosenContextWindow = candidateWindow(candidate) || undefined;
+                    this.patchTask(task.taskId, { provider: freshProvider.id, model: candidate.model.id });
                     beginTelemetry(freshProvider.id, candidate.model.id);
                     const qtPermissionMode = (request.permission_mode === 'bypassPermissions' ||
                         request.permission_mode === 'default' ||
@@ -1422,6 +1489,7 @@ class TaskManager {
                             output: qtResult.tokens?.output ?? 0,
                         };
                         lastUsage = usage;
+                        lastThinking = pickThinking(qtResult);
                         const spent = '0';
                         const sessionId = qtResult.sessionId || request.session_id || (0, node_crypto_1.randomUUID)();
                         this.telemetry?.updateActivity(activityId, {
@@ -1484,6 +1552,8 @@ class TaskManager {
                 this.log(task.taskId, `attempt: ${nodeKey}`);
                 chosenProviderId = freshProvider.id;
                 chosenModelId = candidate.model.id;
+                chosenContextWindow = candidateWindow(candidate) || undefined;
+                this.patchTask(task.taskId, { provider: freshProvider.id, model: candidate.model.id });
                 if (candidate.warning) {
                     this.log(task.taskId, `warning: ${candidate.warning} ${nodeKey}`);
                     this.store.emitFlash({
@@ -1495,6 +1565,22 @@ class TaskManager {
                 }
                 beginTelemetry(freshProvider.id, candidate.model.id);
                 const compactionConfig = this.getEffectiveCompaction(request.compaction);
+                const localActivityKey = `task:${task.taskId}:${index}:${freshProvider.id}`;
+                const notifyLocalModelActivity = (phase) => {
+                    try {
+                        this.onLocalModelActivity?.({
+                            phase,
+                            key: localActivityKey,
+                            providerId: freshProvider.id,
+                            ...(candidate.model.id ? { modelId: candidate.model.id } : {}),
+                            ...(freshProvider.base_url ? { endpoint: freshProvider.base_url } : {}),
+                        });
+                    }
+                    catch {
+                        /* local lifecycle notifications must not break task dispatch */
+                    }
+                };
+                notifyLocalModelActivity('start');
                 try {
                     const apiKey = (0, config_1.resolveProviderApiKey)(freshProvider, this.resolveDeps);
                     if (!apiKey)
@@ -1527,6 +1613,7 @@ class TaskManager {
                     }
                     const usage = apiResult.usage ?? { input: 0, output: 0 };
                     lastUsage = usage;
+                    lastThinking = pickThinking(apiResult);
                     const spent = formatSpent(freshProvider.id, candidate.model, usage.input, usage.output);
                     const rawCostUsd = ((candidate.model.price_per_1m_in ?? 0) * usage.input +
                         (candidate.model.price_per_1m_out ?? 0) * usage.output) /
@@ -1656,6 +1743,9 @@ class TaskManager {
                     }
                     throw error;
                 }
+                finally {
+                    notifyLocalModelActivity('end');
+                }
             }
             if (lastError !== undefined) {
                 if (contextFailure && classifyFallbackError(lastError).kind === 'context') {
@@ -1669,6 +1759,18 @@ class TaskManager {
         try {
             const result = request.cwd ? await this.lock.withLock(request.cwd, runBody, { signal: controller.signal }) : await runBody();
             const usage = lastUsage ?? { input: 0, output: 0 };
+            const currentTask = this.store.getState().tasks.find((t) => t.taskId === task.taskId);
+            const contextUsage = (0, taskMetadata_1.buildTaskContextUsage)(usage, chosenContextWindow);
+            const thinkingBounded = lastThinking
+                ? (0, taskMetadata_1.redactAndBoundTaskText)(lastThinking, taskMetadata_1.TASK_THINKING_MAX_CHARS).text
+                : '';
+            this.patchTask(task.taskId, {
+                messages: (0, taskMetadata_1.appendTaskMessage)(currentTask?.messages, 'assistant', result.text, iso(this.now())),
+                ...(thinkingBounded
+                    ? { thinking: thinkingBounded, thinkingUnavailableReason: undefined }
+                    : { thinkingUnavailableReason: taskMetadata_1.THINKING_UNAVAILABLE_REASON }),
+                ...(contextUsage ? { contextUsage } : {}),
+            });
             const cacheHit = typeof usage.cached === 'number' ? usage.cached : undefined;
             const cacheMiss = cacheHit !== undefined ? Math.max(0, usage.input - cacheHit) : undefined;
             const totalTokens = usage.input + usage.output;
@@ -1720,10 +1822,13 @@ class TaskManager {
             const aborted = controller.signal.aborted;
             const message = error instanceof Error ? error.message : String(error);
             const errSessionId = error instanceof cliSubagent_1.CliSubagentError ? error.sessionId : undefined;
+            const failedContextUsage = (0, taskMetadata_1.buildTaskContextUsage)(lastUsage, chosenContextWindow);
             this.patchTask(task.taskId, {
                 status: aborted ? 'aborted' : 'failed',
                 error: message,
                 ...(errSessionId ? { sessionId: errSessionId } : {}),
+                ...(failedContextUsage ? { contextUsage: failedContextUsage } : {}),
+                thinkingUnavailableReason: taskMetadata_1.THINKING_UNAVAILABLE_REASON,
                 endedAt: iso(this.now()),
             });
             this.log(task.taskId, `${aborted ? 'aborted' : 'failed'}: ${message}`);
@@ -1774,6 +1879,142 @@ class TaskManager {
     }
     runDelegate(request) {
         return this.run('delegate_heavy_subagent', request);
+    }
+    resolveResumeTarget(task) {
+        if (!task.sessionId) {
+            return { ok: false, reason: '该任务没有可恢复的会话（sessionId），无法发送后续消息。' };
+        }
+        const providerId = task.provider;
+        if (!providerId) {
+            return { ok: false, reason: '该任务缺少供应商信息，无法恢复会话。' };
+        }
+        if ((0, workbuddyProfiles_1.normalizeWorkbuddySourceId)(providerId) || providerId === 'workbuddy') {
+            return { ok: true, sessionId: task.sessionId };
+        }
+        if ((0, qoderTraeCli_1.isQoderTraeProviderId)(providerId)) {
+            return { ok: true, sessionId: task.sessionId };
+        }
+        let driver;
+        try {
+            const configs = this.store.getConfigs();
+            driver = configs.providers.providers.find((p) => p.id === providerId)?.driver;
+        }
+        catch {
+            driver = undefined;
+        }
+        if (driver === 'cli_subagent') {
+            return { ok: true, sessionId: task.sessionId };
+        }
+        return { ok: false, reason: '该供应商不支持会话恢复（resume），无法发送后续消息。' };
+    }
+    getTaskDetail(taskId) {
+        const raw = this.store.getState().tasks.find((t) => t.taskId === taskId);
+        if (!raw)
+            return undefined;
+        const task = (0, taskMetadata_1.sanitizeTaskForStorage)(raw, { nowIso: iso(this.now()) });
+        const active = task.status === 'queued' || task.status === 'running' || this.controllers.has(task.taskId);
+        const resume = this.resolveResumeTarget(task);
+        const canMessage = !active && resume.ok;
+        const thinkingReason = task.thinking
+            ? ''
+            : task.thinkingUnavailableReason || taskMetadata_1.THINKING_UNAVAILABLE_REASON;
+        return {
+            task,
+            canMessage,
+            ...(canMessage
+                ? {}
+                : {
+                    messageUnsupportedReason: active
+                        ? '任务正在运行，当前供应商不支持实时干预；请先强制停止任务。'
+                        : ('reason' in resume ? resume.reason : '该任务不支持发送后续消息。'),
+                }),
+            thinkingUnavailableReason: thinkingReason,
+        };
+    }
+    async sendTaskMessage(taskId, rawMessage, options = {}) {
+        const task = this.store.getState().tasks.find((t) => t.taskId === taskId);
+        if (!task) {
+            return { ok: false, httpStatus: 404, taskId, code: 'task_not_found', error: '任务不存在。' };
+        }
+        const message = typeof rawMessage === 'string' ? rawMessage.trim() : '';
+        if (!message) {
+            return { ok: false, httpStatus: 400, taskId, code: 'task_message_empty', error: '消息内容不能为空。' };
+        }
+        if (this.controllers.has(taskId) || task.status === 'queued' || task.status === 'running') {
+            return {
+                ok: false,
+                httpStatus: 409,
+                taskId,
+                code: 'task_busy',
+                error: '任务正在运行，当前供应商不支持实时干预；请先强制停止任务。',
+            };
+        }
+        const resume = this.resolveResumeTarget(task);
+        if (!resume.ok) {
+            return {
+                ok: false,
+                httpStatus: 422,
+                taskId,
+                code: 'task_message_unsupported',
+                error: 'reason' in resume ? resume.reason : '该任务不支持发送后续消息。',
+            };
+        }
+        const nowIso = iso(this.now());
+        const { endedAt: _endedAt, error: _error, thinking: _thinking, ...rest } = task;
+        const reserved = {
+            ...rest,
+            status: 'queued',
+            updatedAt: nowIso,
+            title: (0, taskMetadata_1.deriveTaskTitle)({ explicitTitle: task.title, prompt: task.prompt, isFollowUp: true }),
+            messages: (0, taskMetadata_1.appendTaskMessage)(task.messages, 'user', message, nowIso),
+            thinkingUnavailableReason: taskMetadata_1.THINKING_UNAVAILABLE_REASON,
+        };
+        this.store.upsertTask(reserved);
+        const runPromise = this.run(task.tool, {
+            prompt: message,
+            session_id: resume.sessionId,
+            ...(task.provider ? { engine: task.provider } : {}),
+            ...(task.model ? { workbuddy_model: task.model } : {}),
+            ...(task.cwd ? { cwd: task.cwd } : {}),
+            ...(task.tier ? { tier: task.tier } : {}),
+            resumeTaskId: taskId,
+        });
+        runPromise.catch((error) => {
+            const latest = this.store.getState().tasks.find((t) => t.taskId === taskId);
+            if (latest && (latest.status === 'queued' || latest.status === 'running') && !this.controllers.has(taskId)) {
+                const err = error instanceof Error ? error.message : String(error);
+                this.patchTask(taskId, {
+                    status: 'failed',
+                    error: err,
+                    thinkingUnavailableReason: taskMetadata_1.THINKING_UNAVAILABLE_REASON,
+                    endedAt: iso(this.now()),
+                });
+            }
+        });
+        if (options.wait) {
+            try {
+                await runPromise;
+            }
+            catch {
+                /* failure is recorded on the task snapshot */
+            }
+        }
+        const detail = this.getTaskDetail(taskId);
+        return {
+            ok: true,
+            httpStatus: 200,
+            accepted: true,
+            taskId,
+            ...(detail
+                ? {
+                    task: detail.task,
+                    canMessage: detail.canMessage,
+                    ...(detail.messageUnsupportedReason
+                        ? { messageUnsupportedReason: detail.messageUnsupportedReason }
+                        : {}),
+                }
+                : {}),
+        };
     }
     abortTask(taskId) {
         const controller = this.controllers.get(taskId);

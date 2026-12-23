@@ -5,6 +5,7 @@
  * Pure string renderer (no DOM access). Only relative imports allowed.
  */
 import { type AnalyticsMetric, type AnalyticsRange, type AnalyticsSeries, type AgentArchitectureMode, type CapsuleMetricId, type HudMetricRange, type HudVisualTelemetry, type HubPublicSnapshot, type Stats, type SubagentConfig, type VisibleProviderSummary, createDefaultHudCustomRule } from './types';
+import { type HudScopeMode } from './sessionBinding';
 export interface ProviderCardDeps {
     stats: Stats | null;
     snapshot: HubPublicSnapshot | null;
@@ -69,7 +70,56 @@ export interface ProviderCardDeps {
         runningTasks?: number;
     } | null;
     priorityModalOpen?: boolean;
+    /** REQ-029 Slice 29-D — active host sessionId and HUD scope mode. */
+    activeSessionId?: string | null;
+    hudScopeMode?: HudScopeMode;
+    /** REQ-035 — live search filter above provider list. */
+    providerSearchQuery?: string;
+    /** REQ-037 — one-click batch connection check state & failed-provider modal. */
+    connectionCheckBusy?: boolean;
+    connectionCheckModal?: {
+        open: boolean;
+        total: number;
+        okCount: number;
+        failures: Array<{
+            providerId: string;
+            label: string;
+            reason: string;
+        }>;
+    } | null;
+    /** REQ-036 Phase C — HUD multi-select provider group builder state. */
+    groupSelectMode?: boolean;
+    groupSelectedIds?: string[];
+    groupDraftName?: string;
+    groupProbeStatus?: Record<string, string>;
+    /** REQ-046 — blacklist-mode provider group modal state. */
+    groupModalOpen?: boolean;
+    groupModalQuery?: string;
+    groupBatchStatus?: string;
+    freeBatchStatus?: string;
+    /** REQ-045 — per-provider one-click authorization status/message + busy provider. */
+    providerAuthStatus?: Record<string, string>;
+    providerAuthBusy?: string;
 }
+export declare function parseHudFreeBatchKeys(rawText: string): {
+    items: Array<{
+        id: string;
+        label: string;
+        apiFormat: string;
+        baseUrl: string;
+        defaultModel: string;
+        apiKey: string;
+    }>;
+    unmatched: string[];
+};
+/** REQ-035 — 18 built-in free API provider blueprints (self-contained for HUD bundle). */
+export declare const HUD_FREE_BLUEPRINTS: ReadonlyArray<{
+    id: string;
+    label: string;
+    apiFormat: string;
+    baseUrl: string;
+    defaultModel: string;
+}>;
 export type RoutingTierId = 'free_first' | 'cheap_workhorse';
 /** Resolve the active routing tier (legacy `workbuddy_cli` maps to `cheap_workhorse`). */
 export declare function activeRoutingTier(snapshot: HubPublicSnapshot | null): RoutingTierId | null;
@@ -111,17 +161,35 @@ export interface ActiveArchitectureView {
     previousNonSoloMode?: 'demiurge' | 'orchestrator' | 'boss' | 'custom';
     customRule: ReturnType<typeof createDefaultHudCustomRule>;
 }
-export declare function activeArchitectureState(snapshot: HubPublicSnapshot | null): ActiveArchitectureView;
+export interface ArchitectureScopeOpts {
+    activeSessionId?: string | null;
+    hudScopeMode?: 'session' | 'global';
+}
+export declare function activeArchitectureState(snapshot: HubPublicSnapshot | null, opts?: ArchitectureScopeOpts): ActiveArchitectureView;
 /** REQ-005 \u2014 prominent Solo shortcut: switches to Solo and one-click restores the previous non-solo mode. */
-export declare function renderSoloShortcut(snapshot: HubPublicSnapshot | null): string;
+export declare function renderSoloShortcut(snapshot: HubPublicSnapshot | null, opts?: ArchitectureScopeOpts): string;
 /** REQ-022 \u2014 collapsed structured Custom architecture rule editor. */
-export declare function renderCustomArchitectureEditor(snapshot: HubPublicSnapshot | null, mode?: AgentArchitectureMode): string;
+export declare function renderCustomArchitectureEditor(snapshot: HubPublicSnapshot | null, mode?: AgentArchitectureMode, opts?: ArchitectureScopeOpts): string;
 /** REQ-023 \u2014 bounded peer-review toggle; disabled/greyed while Solo is active. */
-export declare function renderPeerReviewRow(snapshot: HubPublicSnapshot | null): string;
+export declare function renderPeerReviewRow(snapshot: HubPublicSnapshot | null, opts?: ArchitectureScopeOpts): string;
 /** REQ-005 / REQ-022 / REQ-023 — compact architecture bar rendered directly above the metrics/stats card. */
 export declare function renderArchitectureBar(snapshotOrDeps: {
     snapshot: HubPublicSnapshot | null;
+    activeSessionId?: string | null;
+    hudScopeMode?: HudScopeMode;
 } | HubPublicSnapshot | null): string;
+/** REQ-010 — compact BOSS · Gemini 主导 status badge (read-only; zero new IPC). */
+export declare function renderBossAdvisorBadge(snapshotOrDeps: {
+    snapshot: HubPublicSnapshot | null;
+    activeSessionId?: string | null;
+    hudScopeMode?: HudScopeMode;
+} | HubPublicSnapshot | null, opts?: ArchitectureScopeOpts): string;
+/** REQ-010 — read-only BOSS manager inbox card (pending directives pushed by Gemini lead). */
+export declare function renderBossManagerCard(snapshotOrDeps: {
+    snapshot: HubPublicSnapshot | null;
+    activeSessionId?: string | null;
+    hudScopeMode?: HudScopeMode;
+} | HubPublicSnapshot | null, opts?: ArchitectureScopeOpts): string;
 /** REQ-015 MVP2+ — read-only MainAgent status strip (mode, owner, context budget, takeover candidates). */
 export declare function renderMainAgentStatus(snapshotOrDeps: {
     snapshot: HubPublicSnapshot | null;
@@ -129,6 +197,17 @@ export declare function renderMainAgentStatus(snapshotOrDeps: {
 /** Fixed panel header: title, active/idle pill, top-right tok/s rate, routing toggle, refresh button. */
 export declare function renderOverviewHeader(deps: ProviderCardDeps): string;
 export declare function formatTokenSpeed(tps: number): string;
+/** REQ-046 — collapsed provider entries shared by the group modal and default selection. */
+export interface OverviewProviderGroupEntry {
+    provider: VisibleProviderSummary;
+    unifiedWorkbuddy?: boolean;
+    unifiedWorkbuddySource?: string;
+    unifiedFamily?: 'qoder' | 'trae';
+}
+/** REQ-046 — default blacklist-mode selection: healthy/enabled providers pre-checked. */
+export declare function computeDefaultGroupSelection(snapshot: HubPublicSnapshot | null, providers: VisibleProviderSummary[], selectedProviderId?: string): string[];
+/** REQ-046 — all visible provider ids in the group modal (unchecked = blacklisted/manual). */
+export declare function computeAllGroupProviderIds(snapshot: HubPublicSnapshot | null, providers: VisibleProviderSummary[], selectedProviderId?: string): string[];
 /** Merge saved priority order with all visible providers (each provider once). */
 export declare function mergeProviderPriorityOrder(providers: VisibleProviderSummary[], savedOrder?: string[]): VisibleProviderSummary[];
 export declare const CAPSULE_METRIC_OPTIONS: ReadonlyArray<{
@@ -136,6 +215,8 @@ export declare const CAPSULE_METRIC_OPTIONS: ReadonlyArray<{
     label: string;
 }>;
 export declare function normalizeCapsuleMetric(value: unknown): CapsuleMetricId;
+/** REQ-011 — compact local-model idle auto-shutdown controls (only shown for local providers). */
+export declare function renderLocalModelIdleCard(snapshot: HubPublicSnapshot | null, now?: number): string;
 /** Full Overview panel body (header is rendered separately by the popover). */
 export declare function renderOverviewPanel(deps: ProviderCardDeps): string;
 /** Right-click context menu for provider rows/headers (rendered outside the panel shell). */

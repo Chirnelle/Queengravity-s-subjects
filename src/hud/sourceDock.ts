@@ -30,7 +30,7 @@ import {
 } from './types';
 
 /** Maximum number of preset provider buttons (excluding Overview keystone). */
-export const MAX_DOCK_PRESETS = 6;
+export const MAX_DOCK_PRESETS = 8;
 
 /** Status dot state for a dock button. */
 export type DockStatus = 'ok' | 'warn' | 'cooldown' | 'running';
@@ -90,11 +90,17 @@ export function selectDockProviders(
   for (const id of pinnedSlots || []) {
     if (typeof id !== 'string' || !id || id === 'overview') continue;
     const isWbPinned = isHudWorkbuddyAlias(id);
+    const isQoderPinned = id === 'qoder' || id === 'qoder-cn' || id === 'qoder-global';
+    const isTraePinned = id === 'trae' || id === 'trae-cn' || id === 'trae-global';
     const sourceId = normalizeHudWorkbuddySourceId(id);
     const seenKey =
       hasPerSourceWorkbuddy && isWbPinned
         ? '__workbuddy_unified__'
-        : (sourceId ?? id);
+        : isQoderPinned
+          ? '__qoder_unified__'
+          : isTraePinned
+            ? '__trae_unified__'
+            : (sourceId ?? id);
     if (seen.has(seenKey)) continue;
     seen.add(seenKey);
     let provider: VisibleProviderSummary | undefined;
@@ -109,6 +115,14 @@ export function selectDockProviders(
         providerList.find((p) => p.id === WORKBUDDY_SOURCE_CN) ??
         providerList.find((p) => p.id === WORKBUDDY_SOURCE_INTL) ??
         providerList.find((p) => isWorkbuddyProviderId(p.id));
+    } else if (isQoderPinned) {
+      provider =
+        byId.get(id) ??
+        providerList.find((p) => p.id === 'qoder-cn' || p.id === 'qoder-global' || p.id === 'qoder');
+    } else if (isTraePinned) {
+      provider =
+        byId.get(id) ??
+        providerList.find((p) => p.id === 'trae-cn' || p.id === 'trae-global' || p.id === 'trae');
     } else {
       provider =
         byId.get(id) ??
@@ -248,7 +262,15 @@ export function renderSourceDock(deps: SourceDockDeps): string {
   const dockProviders = selectDockProviders(providerList, deps.pinnedSlots);
   const dockIds = new Set(dockProviders.map((p) => p.id));
   const activeInDock =
-    dockIds.has(activeId) || dockProviders.some((p) => hudWorkbuddyGroupMatch(p.id, activeId));
+    dockIds.has(activeId) ||
+    dockProviders.some(
+      (p) =>
+        hudWorkbuddyGroupMatch(p.id, activeId) ||
+        ((p.id === 'qoder-cn' || p.id === 'qoder-global') &&
+          (activeId === 'qoder-cn' || activeId === 'qoder-global')) ||
+        ((p.id === 'trae-cn' || p.id === 'trae-global') &&
+          (activeId === 'trae-cn' || activeId === 'trae-global')),
+    );
   const viewingNonPreset = activeId !== 'overview' && !activeInDock;
   const errorCount = Number(deps.errorAgentCount || 0);
   const disabledSet = new Set(deps.disabledProviders || []);

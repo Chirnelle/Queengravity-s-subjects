@@ -1,0 +1,11 @@
+{
+  "antigravity-subagent-hub-daemon-guardian": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "__HUB_GUARDIAN_COMMAND__",
+        "timeout": 5
+      }
+    ]
+  }
+}

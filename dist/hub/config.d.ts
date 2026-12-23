@@ -1,5 +1,6 @@
 import type { ApiFormat, ProviderConfig, ProviderModelSpec, ProvidersConfigFile, ProviderSource, TiersConfigFile, VisibleProviderSummary } from './types';
 import { type ContextCompactionConfig } from './contextCompactor';
+import { type QoderTraeFamily } from './drivers/qoderTraeCli';
 export { createDefaultCompactionConfig, normalizeCompactionConfig } from './contextCompactor';
 export interface CustomModelLike {
     name: string;
@@ -11,6 +12,17 @@ export interface CustomModelLike {
 export interface ResolveDeps {
     env?: NodeJS.ProcessEnv;
     loadCustomModels?: () => CustomModelLike[];
+    /** Managed-account CLI env resolution (profile-aware TRAE_HOME/QODER_CONFIG_DIR). */
+    resolveAccountCliEnv?: (providerId: string, accountKey?: string) => {
+        configDir?: string;
+        traeHome?: string;
+        hasProfileAuth?: boolean;
+        accountKey?: string;
+    };
+    /** Testable binary availability seam; defaults to real CLI lookup. */
+    resolveCliBinary?: (family: QoderTraeFamily, env: NodeJS.ProcessEnv) => {
+        available: boolean;
+    };
 }
 export interface UpdateProviderConfigInput {
     apiKey?: string;
@@ -53,8 +65,19 @@ export declare function setSafeStorageProvider(provider: DpapiSafeStorageLike | 
 export declare function isSafeStorageAvailable(): boolean;
 /** Encrypt an API key into the persisted `apiKeyEnc` format (`dpapi:<base64>`). */
 export declare function encryptApiKey(plainText: string): string | undefined;
-/** Decrypt a persisted `apiKeyEnc` value (`dpapi:<base64>`) via OS safeStorage. */
-export declare function decryptApiKey(encryptedValue: string): string | undefined;
+/**
+ * Headless Windows OS decryption hooks. Production uses PowerShell ProtectedData
+ * (CurrentUser); tests inject a deterministic unprotect function so no real
+ * PowerShell or live key material is ever touched.
+ */
+export interface OsDpapiHooks {
+    /** Raw DPAPI unprotect for the CurrentUser scope; undefined on failure. */
+    unprotect?: (blob: Buffer) => Buffer | undefined;
+}
+/** Inject a headless OS DPAPI decrypt seam (null restores the default PowerShell path). */
+export declare function setOsDpapiHooks(hooks: OsDpapiHooks | null): void;
+/** Decrypt a persisted `apiKeyEnc` value (`dpapi:<base64>`) via OS safeStorage or headless DPAPI. */
+export declare function decryptApiKey(encryptedValue: string, env?: NodeJS.ProcessEnv): string | undefined;
 export declare function createDefaultProvidersConfig(): ProvidersConfigFile;
 export declare function createDefaultTiersConfig(): TiersConfigFile;
 export declare function ensureHubConfigFiles(hubDir: string): {

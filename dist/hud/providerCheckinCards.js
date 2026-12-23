@@ -74,14 +74,38 @@ function quotaText(rec) {
     const base = `Quota: ${quota.remaining} / ${quota.total}`;
     return quota.planName ? `${base} · ${quota.planName}` : base;
 }
-function renderProviderCheckinCard(providerId, snapshot, now) {
+function loginStatusOf(rec) {
+    if (rec.loginStatus === 'logged_in' ||
+        rec.loginStatus === 'expired' ||
+        rec.loginStatus === 'invalid' ||
+        rec.loginStatus === 'missing' ||
+        rec.loginStatus === 'unverified') {
+        return rec.loginStatus;
+    }
+    return rec.loggedIn ? 'logged_in' : 'missing';
+}
+function loginTextOf(rec, loginStatus) {
+    if (rec.loggedIn)
+        return 'Local login detected';
+    if (loginStatus === 'expired')
+        return 'Login expired \u2014 re-authorize';
+    if (loginStatus === 'invalid')
+        return 'Login invalid \u2014 re-authorize';
+    return 'No local login detected';
+}
+function renderProviderCheckinCard(providerId, snapshot, now, options) {
     const rec = snapshot?.providerCheckins?.[providerId] ?? synthesizedCheckinState(providerId);
     const running = rec.running === true;
     const status = running ? 'Signing…' : statusText(rec, now);
-    const login = rec.loggedIn ? 'Local login detected' : 'No local login detected';
+    const loginStatus = loginStatusOf(rec);
+    const login = loginTextOf(rec, loginStatus);
     const disabled = running ? ' disabled' : '';
+    const authBusy = options?.authBusy === rec.providerId;
+    const authDisabled = running || authBusy;
+    const authLabel = rec.loggedIn ? 'Re-login \u2197' : 'Authorize \u2197';
+    const authFlash = options?.authStatus?.[rec.providerId];
     const accounts = snapshot?.providerAccounts?.[rec.providerId];
-    const accountSwitch = Array.isArray(accounts) && accounts.length > 0
+    const accountSwitch = options?.accounts !== false && Array.isArray(accounts) && accounts.length > 0
         ? `<div class="agy-hub-provider-checkin-accounts">` +
             accounts
                 .map((acct) => {
@@ -97,15 +121,21 @@ function renderProviderCheckinCard(providerId, snapshot, now) {
         `<span class="agy-hub-badge agy-hub-provider-checkin-status" data-agy-checkin-status="${(0, types_1.esc)(rec.status)}">${(0, types_1.esc)(status)}</span>` +
         `</div>` +
         `<div class="agy-hub-provider-checkin-meta">${(0, types_1.esc)(quotaText(rec))}</div>` +
-        `<div class="agy-hub-provider-checkin-meta">${(0, types_1.esc)(login)}</div>` +
+        `<div class="agy-hub-provider-checkin-meta" data-agy-login-status="${(0, types_1.esc)(loginStatus)}">${(0, types_1.esc)(login)}</div>` +
         `${accountSwitch}` +
-        `<div class="agy-hub-provider-checkin-actions">` +
-        `<button type="button" class="agy-hub-btn agy-hub-btn--sm" data-agy-hub-control="provider-checkin-claim" data-agy-hub-value="${(0, types_1.esc)(rec.providerId)}"${disabled}>${running ? 'Signing…' : 'Check in'}</button>` +
-        `<button type="button" class="agy-hub-btn agy-hub-btn--sm" data-agy-hub-control="provider-checkin-refresh" data-agy-hub-value="${(0, types_1.esc)(rec.providerId)}"${disabled}>Refresh quota</button>` +
-        `</div>` +
+        (authFlash
+            ? `<div class="agy-hub-provider-checkin-meta agy-hub-provider-checkin-auth-status" role="status">${(0, types_1.esc)(authFlash)}</div>`
+            : '') +
+        (options?.actions !== false
+            ? `<div class="agy-hub-provider-checkin-actions">` +
+                `<button type="button" class="agy-hub-btn agy-hub-btn--sm" data-agy-hub-control="open-login" data-agy-hub-value="${(0, types_1.esc)(rec.providerId)}"${authDisabled ? ' disabled' : ''}>${authBusy ? 'Authorizing…' : authLabel}</button>` +
+                `<button type="button" class="agy-hub-btn agy-hub-btn--sm" data-agy-hub-control="provider-checkin-claim" data-agy-hub-value="${(0, types_1.esc)(rec.providerId)}"${disabled}>${running ? 'Signing…' : 'Check in'}</button>` +
+                `<button type="button" class="agy-hub-btn agy-hub-btn--sm" data-agy-hub-control="provider-checkin-refresh" data-agy-hub-value="${(0, types_1.esc)(rec.providerId)}"${disabled}>Refresh quota</button>` +
+                `</div>`
+            : '') +
         `</div>`);
 }
-function renderProviderCheckinSection(snapshot, now) {
+function renderProviderCheckinSection(snapshot, now, options) {
     const states = snapshot?.providerCheckins;
     if (!states)
         return '';
@@ -116,7 +146,7 @@ function renderProviderCheckinSection(snapshot, now) {
     if (present.length === 0)
         return '';
     const cards = present
-        .map((rec) => renderProviderCheckinCard(rec.providerId, snapshot, now))
+        .map((rec) => renderProviderCheckinCard(rec.providerId, snapshot, now, options))
         .join('');
     return (`<div class="agy-hub-card agy-hub-provider-checkins" data-agy-hub-card="provider-checkins">` +
         `<div class="agy-hub-card-title">Trae / Qoder Check-in</div>` +

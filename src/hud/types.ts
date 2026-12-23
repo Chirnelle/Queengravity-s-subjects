@@ -650,8 +650,27 @@ export interface CooldownEntry {
   retryAfterSec?: number;
 }
 
+export interface TaskMessageView {
+  role: 'user' | 'assistant';
+  text: string;
+  at: string;
+  truncated?: boolean;
+}
+
+export interface TaskContextUsageView {
+  usedTokens?: number;
+  limitTokens?: number;
+  pct?: number;
+  inputTokens?: number;
+  outputTokens?: number;
+  cachedTokens?: number;
+  reasoningTokens?: number;
+}
+
 export interface TaskSnapshot {
   taskId: string;
+  /** REQ-041 — concise human-readable title; never the raw taskId. */
+  title?: string;
   tool: 'offload_fast_task' | 'delegate_heavy_subagent';
   status: 'queued' | 'running' | 'completed' | 'failed' | 'aborted' | 'interrupted';
   tier?: string;
@@ -664,12 +683,30 @@ export interface TaskSnapshot {
   spentCredits?: number;
   tokens?: { input: number; output: number; cached?: number; reasoning?: number };
   sessionId?: string;
+  /** REQ-041 — bounded, redacted task content / reasoning / conversation. */
+  prompt?: string;
+  thinking?: string;
+  thinkingUnavailableReason?: string;
+  messages?: TaskMessageView[];
+  contextUsage?: TaskContextUsageView;
   cwd?: string;
   /** Contract UI v3.6 §1 — context compaction observability. */
   compactionCount?: number;
   savedTokensEst?: number;
   logs: string[];
   error?: string;
+}
+
+export interface TaskDetailPayload {
+  success?: boolean;
+  ok?: boolean;
+  task?: TaskSnapshot;
+  canMessage?: boolean;
+  messageUnsupportedReason?: string;
+  thinkingUnavailableReason?: string;
+  code?: string;
+  error?: string;
+  accepted?: boolean;
 }
 
 export interface ProviderQuotaSnapshot {
@@ -967,6 +1004,8 @@ export interface HubState {
   architecture?: ArchitectureState;
   /** REQ-023 — bounded peer-review policy (optional for legacy persisted state). */
   peerReview?: PeerReviewPolicy;
+  /** REQ-011 — local model idle auto-shutdown config (optional for legacy persisted state). */
+  localModelLifecycle?: LocalModelIdleConfig;
 }
 
 export type CapsuleVisualPhase =
@@ -1086,6 +1125,7 @@ export interface ProviderCheckinStatePublic {
   region: string;
   label: string;
   loggedIn: boolean;
+  loginStatus?: 'logged_in' | 'expired' | 'invalid' | 'missing' | 'unverified';
   routable: boolean;
   capabilities: ProviderCheckinCapabilitiesPublic;
   lastBizDate: string | null;
@@ -1105,6 +1145,103 @@ export interface ProviderAccountPublic {
   accountId: string;
   label: string;
   active: boolean;
+}
+
+export interface LocalModelIdleConfig {
+  enabled: boolean;
+  idleTimeoutMs: number;
+}
+
+export interface LocalModelProviderStatus {
+  providerId: string;
+  endpoint?: string;
+  models: string[];
+  inFlight: number;
+  lastActivityAt: number | null;
+  lastUnloadAt: number | null;
+  lastUnloadReason?: string;
+  lastUnloadError?: string;
+  hasManagedStopper: boolean;
+  nextUnloadAt: number | null;
+}
+
+export interface LocalModelLifecyclePublicSnapshot {
+  config: LocalModelIdleConfig;
+  providers: LocalModelProviderStatus[];
+  updatedAt: number;
+}
+
+export interface AdvisorPublicLeadScope {
+  primarySessionId: string;
+  allowedSessionIds: string[];
+  enteredAt: string;
+  workspaceId: string;
+}
+
+export interface AdvisorPublicManagerCounts {
+  pending: number;
+  claimed: number;
+  terminal: number;
+}
+
+export interface AdvisorPublicManagerItem {
+  itemId: string;
+  directiveId: string;
+  chainId: string;
+  sessionId?: string;
+  workspaceId: string;
+  kind: 'task_packet';
+  objective: string;
+  acceptanceCriteria: string[];
+  writeDomain: string;
+  allowedPaths: string[];
+  permissionMode: 'plan' | 'acceptEdits';
+  snapshotHash: string;
+  hopCount: number;
+  maxHops: number;
+  budget?: { maxCostUsd?: number; maxWallTimeMs?: number };
+  targetDriver?: 'api_agent' | 'cli_subagent';
+  status: 'pending' | 'claimed' | 'completed' | 'failed' | 'aborted';
+  createdAt: string;
+  updatedAt: string;
+  claimedBy: string | null;
+  claimedAt: string | null;
+  factsSha256?: string | null;
+  report?: {
+    status: 'COMPLETED' | 'FAILED' | 'ABORTED';
+    code?: string;
+    summary: string;
+    modifiedPaths?: string[];
+    reportedAt: string;
+  } | null;
+  instructions: string[];
+}
+
+/** REQ-010 — sanitized public projection for Gemini-Advisor bridge / Gemini lead state. */
+export interface AdvisorPublicSnapshot {
+  initialized: boolean;
+  enabled: boolean;
+  connected: boolean;
+  state: 'off' | 'idle' | 'running' | 'paused_kill_switch' | 'paused_circuit_breaker';
+  workspaceId: string | null;
+  allowWriteEdits: boolean;
+  maxHops: number;
+  allowUnattendedExecutor: boolean;
+  managerMode: 'main_agent_required' | 'unattended_executor';
+  consecutiveFailures: number;
+  processedCount: number;
+  activeDirectiveId: string | null;
+  lastError: string | null;
+  lastSnapshotDriftWarning: string | null;
+  lastReport: { directiveId: string; status: string; at: string } | null;
+  lastFactsPushAt: string | null;
+  lastFactsPushError: string | null;
+  facts: { factsId: string; factsSha256: string; generatedAt: string; ttlSec: number } | null;
+  leadActive: boolean;
+  leadScopes: AdvisorPublicLeadScope[];
+  manager: AdvisorPublicManagerCounts;
+  pendingManagerItems: AdvisorPublicManagerItem[];
+  pendingManagerCount: number;
 }
 
 export interface HubPublicSnapshot {
@@ -1140,6 +1277,10 @@ export interface HubPublicSnapshot {
   providerAccounts?: Record<string, ProviderAccountPublic[]>;
   /** Plan A Step 5 — bounded read-only Orchestrator summary. */
   orchestratorSummary?: OrchestratorSummary;
+  /** REQ-011 — local model idle auto-shutdown status (optional for legacy hubs). */
+  localModelsStatus?: LocalModelLifecyclePublicSnapshot;
+  /** REQ-010 — Gemini-Advisor / Gemini-lead bridge summary (optional for legacy hubs). */
+  advisor?: AdvisorPublicSnapshot;
 }
 
 export function isOrchestratorRunSummary(value: unknown): value is OrchestratorRunSummary {
@@ -1765,6 +1906,8 @@ export const HUB_CHANNELS = {
   refreshQuota: 'hub:refresh-quota',
   reloadConfig: 'hub:reload-config',
   abortTask: 'hub:abort-task',
+  getTask: 'hub:get-task',
+  sendTaskMessage: 'hub:send-task-message',
   getAnalytics: 'hub:get-analytics',
   abortActivity: 'hub:abort-activity',
   recoverActivity: 'hub:recover-activity',
@@ -1782,6 +1925,8 @@ export const HUB_CHANNELS = {
   deleteProvider: 'hub:delete-provider',
   discoverProviderModels: 'hub:discover-provider-models',
   refreshProviderPricing: 'hub:refresh-provider-pricing',
+  setLocalModelIdle: 'hub:set-local-model-idle',
+  unloadLocalModel: 'hub:unload-local-model',
 } as const;
 
 /** Every `hub:*` invoke action understood by the HUD. */
@@ -1797,6 +1942,8 @@ export type HubIpcAction =
   | 'refresh-quota'
   | 'reload-config'
   | 'abort-task'
+  | 'get-task'
+  | 'send-task-message'
   | 'get-analytics'
   | 'abort-activity'
   | 'recover-activity'
@@ -1815,7 +1962,9 @@ export type HubIpcAction =
   | 'add-provider'
   | 'delete-provider'
   | 'discover-provider-models'
-  | 'refresh-provider-pricing';
+  | 'refresh-provider-pricing'
+  | 'set-local-model-idle'
+  | 'unload-local-model';
 
 export function hubIpcChannel(name: HubIpcAction): string {
   return `hub:${name}`;
@@ -1913,8 +2062,66 @@ export function providerIcon(id: string): string {
       return '\u2601';
     case 'minimax':
       return '\u{1F3B5}';
+    case 'openai':
+      return '\u{1F916}';
+    case 'anthropic':
+      return '\u{1F9E0}';
+    case 'trae':
+    case 'trae-cn':
+    case 'trae-global':
+      return '\u25B6';
+    case 'qoder':
+    case 'qoder-cn':
+    case 'qoder-global':
+      return '\u2B22';
+    case 'ollama':
+      return '\u{1F999}';
     default:
       return '\u{1F50C}';
+  }
+}
+
+/** REQ-041 — friendly provider label (incl. WorkBuddy/Trae/Qoder source ids) for task rows/detail. */
+export function providerDisplayLabel(id: string | undefined, fallback?: string): string {
+  const raw = String(id || '').trim();
+  const lower = raw.toLowerCase();
+  if (!raw) return fallback || '\u672A\u77E5\u4F9B\u5E94\u5546';
+  if (isWorkbuddyProviderId(raw)) return labelForHudWorkbuddySource(raw);
+  switch (lower) {
+    case 'deepseek':
+      return 'DeepSeek';
+    case 'google_gemini':
+      return 'Gemini';
+    case 'openai':
+      return 'OpenAI';
+    case 'anthropic':
+      return 'Anthropic';
+    case 'openrouter':
+      return 'OpenRouter';
+    case 'openrouter_free':
+      return 'OpenRouter Free';
+    case 'zhipu':
+      return 'Zhipu';
+    case 'dashscope':
+      return 'DashScope';
+    case 'minimax':
+      return 'MiniMax';
+    case 'ollama':
+      return 'Ollama';
+    case 'trae':
+      return 'Trae';
+    case 'trae-cn':
+      return 'Trae CN';
+    case 'trae-global':
+      return 'Trae Global';
+    case 'qoder':
+      return 'Qoder';
+    case 'qoder-cn':
+      return 'Qoder CN';
+    case 'qoder-global':
+      return 'Qoder Global';
+    default:
+      return fallback || raw;
   }
 }
 

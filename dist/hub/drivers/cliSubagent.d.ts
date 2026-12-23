@@ -229,6 +229,8 @@ export interface CliSubagentTaskOptions extends CliSubagentProfileOptions {
 }
 export interface CliSubagentResult {
     text: string;
+    /** Optional reasoning text when the CLI stream exposes it. */
+    thinking?: string;
     sessionId?: string;
     model?: string;
     usage: CliUsageTotals;

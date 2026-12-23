@@ -390,7 +390,7 @@ function defaultDpapiUnprotect(encrypted) {
         }
     });
 }
-async function readDesktopAccount(region, opts) {
+function readDesktopMaterial(region, opts) {
     const paths = resolveQoderPaths(region, opts);
     let blob;
     try {
@@ -401,7 +401,6 @@ async function readDesktopAccount(region, opts) {
     }
     if (!blob.length)
         return null;
-    let finalKey = null;
     try {
         const localState = asObj(JSON.parse(fs.readFileSync(paths.desktopLocalStateFile, 'utf8')));
         const encryptedKeyB64 = str(asObj(localState?.os_crypt)?.encrypted_key);
@@ -410,16 +409,16 @@ async function readDesktopAccount(region, opts) {
         const encryptedKey = Buffer.from(encryptedKeyB64, 'base64');
         if (encryptedKey.length < 6 || encryptedKey.subarray(0, 5).toString('utf8') !== 'DPAPI')
             return null;
-        const unprotect = opts.dpapiUnprotect ?? defaultDpapiUnprotect;
-        const key = await unprotect(encryptedKey.subarray(5));
-        if (!key || key.length !== 32)
-            return null;
-        finalKey = Buffer.from(key);
+        return { blob, encryptedKey: encryptedKey.subarray(5) };
     }
     catch {
         return null;
     }
-    const plain = decryptQoderDesktopAuth(blob, finalKey);
+}
+function parseDesktopPlain(blob, key) {
+    if (!key || key.length !== 32)
+        return null;
+    const plain = decryptQoderDesktopAuth(blob, Buffer.from(key));
     if (!plain)
         return null;
     let parsed;
@@ -430,6 +429,66 @@ async function readDesktopAccount(region, opts) {
         return null;
     }
     return parseQoderAccountRecord(parsed);
+}
+function defaultDpapiUnprotectSync(encrypted) {
+    if (process.platform !== 'win32')
+        return null;
+    try {
+        const res = (0, node_child_process_1.spawnSync)('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', DPAPI_PS_SCRIPT], {
+            input: encrypted.toString('base64'),
+            windowsHide: true,
+            timeout: DPAPI_TIMEOUT_MS,
+            encoding: 'utf8',
+            stdio: ['pipe', 'pipe', 'ignore'],
+        });
+        if (res.status !== 0)
+            return null;
+        const out = (res.stdout || '').trim();
+        if (!out)
+            return null;
+        return Buffer.from(out, 'base64');
+    }
+    catch {
+        return null;
+    }
+}
+function readDesktopAccountSync(region, opts) {
+    const material = readDesktopMaterial(region, opts);
+    if (!material)
+        return null;
+    let key = null;
+    if (opts.dpapiUnprotect) {
+        try {
+            const maybe = opts.dpapiUnprotect(material.encryptedKey);
+            if (maybe && typeof maybe.then !== 'function') {
+                const resolved = maybe;
+                key = resolved && resolved.length === 32 ? Buffer.from(resolved) : null;
+            }
+        }
+        catch {
+            key = null;
+        }
+    }
+    else {
+        key = defaultDpapiUnprotectSync(material.encryptedKey);
+    }
+    if (!key)
+        return null;
+    return parseDesktopPlain(material.blob, key);
+}
+async function readDesktopAccount(region, opts) {
+    const material = readDesktopMaterial(region, opts);
+    if (!material)
+        return null;
+    let key = null;
+    try {
+        const unprotect = opts.dpapiUnprotect ?? defaultDpapiUnprotect;
+        key = await unprotect(material.encryptedKey);
+    }
+    catch {
+        return null;
+    }
+    return parseDesktopPlain(material.blob, key);
 }
 function readCliAccount(region, opts) {
     const paths = resolveQoderPaths(region, opts);
@@ -493,6 +552,27 @@ function statMtime(file) {
     }
 }
 const accounts_1 = require("./accounts");
+function qoderCredentialStatus(credential, nowMs = Date.now()) {
+    const expiresAt = normalizeQoderExpiryMs(credential.expiresAt) ?? credential.expiresAt;
+    const hasExpiry = typeof expiresAt === 'number' && Number.isFinite(expiresAt);
+    if (hasExpiry && expiresAt <= nowMs) {
+        return {
+            loggedIn: false,
+            status: 'expired',
+            expiresAt: expiresAt,
+        };
+    }
+    return {
+        loggedIn: true,
+        status: 'logged_in',
+        ...(hasExpiry ? { expiresAt: expiresAt } : {}),
+    };
+}
+function anyQoderCredentialFileExists(region, opts) {
+    const paths = resolveQoderPaths(region, opts);
+    return (statMtime(paths.desktopAuthFile) !== null ||
+        statMtime(paths.cliAuthFile) !== null);
+}
 function createQoderCredentialAdapter(region, opts = {}) {
     const providerId = qoderProviderId(region);
     const scopedOpts = (profileId) => {
@@ -524,6 +604,27 @@ function createQoderCredentialAdapter(region, opts = {}) {
             }
             const cli = readCliAccount(region, effective);
             return cli ? credentialFromAccount(region, cli, 'cli') : null;
+        },
+        getCredentialStatus(profileId) {
+            const effective = scopedOpts(profileId);
+            if (!effective)
+                return { loggedIn: false, status: 'missing' };
+            const desktop = readDesktopAccountSync(region, effective);
+            if (desktop) {
+                const cred = credentialFromAccount(region, desktop, 'desktop');
+                if (cred)
+                    return qoderCredentialStatus(cred);
+            }
+            const cli = readCliAccount(region, effective);
+            if (cli) {
+                const cred = credentialFromAccount(region, cli, 'cli');
+                if (cred)
+                    return qoderCredentialStatus(cred);
+            }
+            if (anyQoderCredentialFileExists(region, effective)) {
+                return { loggedIn: false, status: 'invalid' };
+            }
+            return { loggedIn: false, status: 'missing' };
         },
         getCredentialMtimeMs(profileId) {
             const effective = scopedOpts(profileId);

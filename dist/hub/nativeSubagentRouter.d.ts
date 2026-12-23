@@ -28,6 +28,8 @@ export interface NativeSubagentResolveInput {
     workbuddyModels?: WorkbuddyRoutingModelsInput;
     /** Override for the broad-tier fallback when no API custom model matched. */
     nativeTierFallbackMode?: 'passthrough_with_warning' | 'block';
+    /** REQ-029 — optional session/conversation scope override. */
+    sessionId?: string;
 }
 export interface NativeSubagentResolveResult {
     allowed: boolean;

@@ -41,6 +41,7 @@ class QuotaManager {
         this.resolveDeps = options.resolveDeps ?? {};
         this.fetchImpl = options.fetchImpl ?? balanceApi_1.nodeFetch;
         this.now = options.now ?? Date.now;
+        this.localOpenCodeUsage5hPct = options.localOpenCodeUsage5hPct;
         this.rateLimits = new rateLimit_1.RateLimitTracker(this.now);
         this.ledger = new localLedger_1.LocalLedger(this.hubDir, this.now);
         const buildDriver = (sourceId) => {
@@ -181,6 +182,16 @@ class QuotaManager {
         let snapshot;
         if (provider.driver === 'cli_subagent') {
             snapshot = this.workbuddySnapshot(provider, this.sourceIdForProvider(provider));
+        }
+        else if ((0, balanceApi_1.isOpenCodeProvider)(provider)) {
+            let localUsedPct;
+            try {
+                localUsedPct = this.localOpenCodeUsage5hPct?.(provider);
+            }
+            catch {
+                localUsedPct = undefined;
+            }
+            snapshot = await (0, balanceApi_1.refreshBalanceApiQuota)(provider, this.apiKey(provider), this.fetchImpl, localUsedPct);
         }
         else if (provider.quota_driver === 'balance_api') {
             snapshot = await (0, balanceApi_1.refreshBalanceApiQuota)(provider, this.apiKey(provider), this.fetchImpl);

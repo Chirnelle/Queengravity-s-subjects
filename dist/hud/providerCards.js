@@ -499,7 +499,11 @@ function renderProviderHeader(deps, provider) {
     const active = isActiveSubagent(deps, provider.id);
     const disabled = isProviderDisabled(deps, provider.id);
     const showBack = !(0, types_1.isPresetDockProvider)(provider.id);
-    const title = isWorkbuddy ? 'WorkBuddy' : provider.label || provider.id;
+    const title = isWorkbuddy
+        ? 'WorkBuddy'
+        : provider.id === 'trae-cn' || provider.id === 'trae-global' || provider.id === 'trae'
+            ? 'Trae'
+            : provider.label || provider.id;
     const rate = (0, overviewPanel_1.formatTokenSpeed)(providerMetrics(deps, provider).tokensPerSec);
     const providerSource = provider.source || ((0, types_1.isPresetDockProvider)(provider.id) || isWorkbuddy ? 'builtin' : 'custom_config');
     const providerDeletable = provider.deletable ?? providerSource === 'custom_config';
@@ -527,11 +531,17 @@ function renderProviderHeader(deps, provider) {
                 ` data-agy-hub-provider-id="${provider.id}"`;
     }
     const loginLabel = isWorkbuddy && wbLoggedIn ? 'Switch Account \u2197' : 'Login \u2197';
-    const loginBtn = kind === 'cli' && !isCheckin
+    const checkinLoggedIn = isCheckin && deps.snapshot?.providerCheckins?.[provider.id]?.loggedIn === true;
+    const checkinLoginLabel = checkinLoggedIn ? 'Re-login \u2197' : 'Authorize \u2197';
+    const loginBtn = kind === 'cli' && isCheckin && !isWorkbuddy
         ? `<button type="button" class="agy-hub-btn agy-hub-btn--sm" ` +
-            `data-agy-hub-control="open-login" data-agy-hub-value="${(0, types_1.esc)(provider.id)}"${loginEditionAttr} ` +
-            `title="Open official login page" aria-label="Login">${loginLabel}</button>`
-        : '';
+            `data-agy-hub-control="open-login" data-agy-hub-value="${(0, types_1.esc)(provider.id)}" ` +
+            `title="One-click authorization" aria-label="Authorize">${checkinLoginLabel}</button>`
+        : kind === 'cli' && !isCheckin
+            ? `<button type="button" class="agy-hub-btn agy-hub-btn--sm" ` +
+                `data-agy-hub-control="open-login" data-agy-hub-value="${(0, types_1.esc)(provider.id)}"${loginEditionAttr} ` +
+                `title="Open official login page" aria-label="Login">${loginLabel}</button>`
+            : '';
     const disableBtn = `<button type="button" class="agy-hub-btn agy-hub-btn--sm${disabled ? ' agy-hub-btn--danger' : ''}" ` +
         `data-agy-hub-control="toggle-provider-disabled" data-agy-hub-value="${(0, types_1.esc)(provider.id)}" ` +
         `title="${disabled ? 'Enable provider' : 'Disable provider'}" ` +
@@ -575,7 +585,13 @@ function renderModelSelect(provider, selectedModel, control) {
         .map((m) => {
         const sel = m.id === selectedModel ? ' selected' : '';
         const price = (0, pricingFormat_1.formatModelPriceShort)(m);
-        return `<option value="${(0, types_1.esc)(m.id)}"${sel}>${(0, types_1.esc)(m.id)}${(0, types_1.esc)(price)}</option>`;
+        const ext = m;
+        const unavailable = ext.available === false;
+        const disabledAttr = unavailable ? ' disabled' : '';
+        const unavailSuffix = unavailable
+            ? ` [${ext.unavailableReason || 'Unavailable'}]`
+            : '';
+        return `<option value="${(0, types_1.esc)(m.id)}"${sel}${disabledAttr}>${(0, types_1.esc)(m.id)}${(0, types_1.esc)(price)}${(0, types_1.esc)(unavailSuffix)}</option>`;
     })
         .join('');
     return (`<select class="agy-hub-select" data-agy-hub-control="${(0, types_1.esc)(control)}" ` +
@@ -739,6 +755,48 @@ function renderConnectionCard(deps, provider) {
     const kind = providerKind(provider);
     const id = (0, types_1.esc)(provider.id);
     if (kind === 'cli') {
+        if ((0, types_1.isProviderCheckinId)(provider.id)) {
+            const rec = deps.snapshot?.providerCheckins?.[provider.id];
+            const loggedIn = rec?.loggedIn === true;
+            const loginStatus = rec?.loginStatus ?? (loggedIn ? 'logged_in' : 'missing');
+            const cliMissing = deps.snapshot?.cliReady !== true;
+            const cliReady = !cliMissing;
+            const source = provider.quota_driver || 'provider_checkin';
+            const acctList = deps.snapshot?.providerAccounts?.[provider.id];
+            const activeAcct = Array.isArray(acctList)
+                ? acctList.find((a) => a.active) ?? acctList[0]
+                : undefined;
+            const activeUsername = activeAcct?.label || activeAcct?.accountId || '';
+            const statusLabel = loggedIn
+                ? 'Logged in'
+                : loginStatus === 'expired'
+                    ? 'Login expired'
+                    : loginStatus === 'invalid'
+                        ? 'Login invalid'
+                        : loginStatus === 'unverified'
+                            ? 'Login unverified'
+                            : 'Not logged in';
+            const accountDisplay = activeUsername ? `${statusLabel} (${activeUsername})` : statusLabel;
+            const loginLabel = loggedIn
+                ? 'Re-login \u2197'
+                : loginStatus === 'expired' || loginStatus === 'invalid'
+                    ? 'Re-authorize \u2197'
+                    : 'Authorize \u2197';
+            return (`<div class="agy-hub-card agy-hub-connection-card" data-agy-provider-kind="cli" data-agy-login-status="${(0, types_1.esc)(loginStatus)}">` +
+                `<div class="agy-hub-card-title">Connection</div>` +
+                `<div class="agy-hub-ctrl-grid">` +
+                `<div class="agy-hub-ctrl-field"><span class="agy-hub-ctrl-label">CLI</span>` +
+                `<span class="agy-hub-connection-val">${cliReady ? 'CLI Ready' : 'CLI Missing'}</span></div>` +
+                `<div class="agy-hub-ctrl-field"><span class="agy-hub-ctrl-label">Account</span>` +
+                `<span class="agy-hub-connection-val${loggedIn ? ' agy-hub-conn-logged-in' : ''}" data-agy-login-state="${(0, types_1.esc)(loginStatus)}" data-agy-logged-in="${loggedIn ? 'true' : 'false'}">${(0, types_1.esc)(accountDisplay)}</span></div>` +
+                `<div class="agy-hub-ctrl-field"><span class="agy-hub-ctrl-label">Quota Source</span>` +
+                `<span class="agy-hub-connection-val">${(0, types_1.esc)(source)}</span></div>` +
+                `</div>` +
+                `<div class="agy-hub-conn-actions">` +
+                `<button type="button" class="agy-hub-btn agy-hub-btn--sm" data-agy-hub-control="open-login" data-agy-hub-value="${id}" title="One-click authorization" aria-label="Authorize">${loginLabel}</button>` +
+                `</div>` +
+                `</div>`);
+        }
         const isWorkbuddyCli = (0, types_1.isWorkbuddyProviderId)(provider.id);
         const wbView = isWorkbuddyCli
             ? resolveWorkbuddySourceView(deps, provider.id)
@@ -763,8 +821,12 @@ function renderConnectionCard(deps, provider) {
         const authState = resolveWorkbuddyAuthState(wbView ? wbView.auth : cliState?.auth, loggedIn);
         const authLabel = workbuddyAuthLabel(authState);
         const authVerified = authState === 'connected_verified';
+        const acctList = deps.snapshot?.providerAccounts?.[provider.id];
+        const activeAcct = Array.isArray(acctList) ? acctList.find((a) => a.active) ?? acctList[0] : undefined;
+        const activeUsername = activeAcct?.label || activeAcct?.accountId || '';
+        const accountDisplay = activeUsername ? `${authLabel} (${activeUsername})` : authLabel;
         const accountVal = `<span class="agy-hub-connection-val${authVerified ? ' agy-hub-conn-logged-in' : ''}" data-agy-wb-auth-state="${authState}" data-agy-wb-logged-in="${loggedIn ? 'true' : 'false'}">` +
-            `${authVerified ? '\u2713 ' : ''}${(0, types_1.esc)(authLabel)}</span>`;
+            `${authVerified ? '\u2713 ' : ''}${(0, types_1.esc)(accountDisplay)}</span>`;
         const loginLabel = loggedIn ? 'Switch Account \u2197' : 'Login \u2197';
         return (`<div class="agy-hub-card agy-hub-connection-card" data-agy-provider-kind="cli"${sourceAttrs}>` +
             `<div class="agy-hub-card-title">Connection</div>` +
@@ -1355,29 +1417,38 @@ function renderWorkbuddyModelPicker(deps, view, fallbackSelected) {
 function renderCliRegionSwitch(family, activeProviderId, cnId = `${family}-cn`, globalId = `${family}-global`) {
     const isCn = activeProviderId === cnId;
     const title = `${family.charAt(0).toUpperCase()}${family.slice(1)} Region`;
-    return (`<div class="agy-hub-wb-switch" role="group" aria-label="${(0, types_1.esc)(title)}" data-agy-region-switch="${(0, types_1.esc)(family)}" data-agy-region-active="${isCn ? 'cn' : 'global'}">` +
-        `<span class="agy-hub-wb-switch-thumb" style="transform:translateX(${isCn ? '0' : '100%'})" aria-hidden="true"></span>` +
-        `<button type="button" class="agy-hub-wb-switch-opt${isCn ? ' agy-hub-active' : ''}" ` +
+    return (`<div class="agy-hub-wb-switch" role="group" aria-label="${(0, types_1.esc)(title)}" data-agy-region-switch="${(0, types_1.esc)(family)}" data-agy-region-active="${isCn ? 'cn' : 'global'}" style="margin:2px 0 4px;padding:2px;min-height:28px;">` +
+        `<span class="agy-hub-wb-switch-thumb" style="transform:translateX(${isCn ? '0' : '100%'});z-index:0;pointer-events:none;" aria-hidden="true"></span>` +
+        `<button type="button" class="agy-hub-wb-switch-opt${isCn ? ' agy-hub-active' : ''}" style="position:relative;z-index:1;padding:4px 8px;line-height:1.2;" ` +
         `data-agy-hub-control="select-provider" data-agy-hub-value="${(0, types_1.esc)(cnId)}" aria-pressed="${isCn ? 'true' : 'false'}">国内版 CN</button>` +
-        `<button type="button" class="agy-hub-wb-switch-opt${!isCn ? ' agy-hub-active' : ''}" ` +
+        `<button type="button" class="agy-hub-wb-switch-opt${!isCn ? ' agy-hub-active' : ''}" style="position:relative;z-index:1;padding:4px 8px;line-height:1.2;" ` +
         `data-agy-hub-control="select-provider" data-agy-hub-value="${(0, types_1.esc)(globalId)}" aria-pressed="${!isCn ? 'true' : 'false'}">国际版 Global</button>` +
         `</div>`);
 }
 /** Detect if a CLI provider belongs to a dual-region (CN + Global/INTL) pair. */
 function resolveDualRegionCliPair(providerId, providers) {
+    const lower = providerId.toLowerCase();
+    if (lower === 'trae') {
+        return { family: 'trae', cnId: 'trae-cn', globalId: 'trae-global' };
+    }
+    if (lower === 'qoder') {
+        return { family: 'qoder', cnId: 'qoder-cn', globalId: 'qoder-global' };
+    }
     const m = /^([a-z0-9_]+)-(cn|global|intl)$/i.exec(providerId);
     if (!m)
         return null;
     const family = m[1].toLowerCase();
     const cnId = `${family}-cn`;
-    const hasIntl = providers.some((p) => p.id === `${family}-intl`);
+    const hasIntl = family !== 'trae' && providers.some((p) => p.id === `${family}-intl`);
     const globalId = hasIntl ? `${family}-intl` : `${family}-global`;
     const hasCn = providers.some((p) => p.id === cnId) || providerId === cnId;
     const hasGlobal = providers.some((p) => p.id === globalId) || providerId === globalId;
     if (hasCn && hasGlobal)
         return { family, cnId, globalId };
-    if (family === 'qoder' || family === 'trae')
-        return { family, cnId: `${family}-cn`, globalId: `${family}-global` };
+    if (family === 'qoder')
+        return { family, cnId: 'qoder-cn', globalId: 'qoder-global' };
+    if (family === 'trae')
+        return { family, cnId: 'trae-cn', globalId: 'trae-global' };
     return null;
 }
 function renderCliAccountCard(deps, provider) {
@@ -1387,7 +1458,11 @@ function renderCliAccountCard(deps, provider) {
     const accountOptions = accounts
         .map((a) => `<option value="${(0, types_1.esc)(a.accountKey)}"${a.active ? ' selected' : ''}>${(0, types_1.esc)(a.label || a.accountId)}</option>`)
         .join('');
-    const regionLabel = provider.id.endsWith('-cn') ? 'CN' : provider.id.endsWith('-global') || provider.id.endsWith('-intl') ? 'Global' : 'CLI';
+    const regionLabel = provider.id.endsWith('-cn')
+        ? 'CN'
+        : provider.id.endsWith('-global') || provider.id.endsWith('-intl')
+            ? 'Global'
+            : 'CLI';
     return (`<div class="agy-hub-card agy-hub-qt-card" data-agy-qt-family="${(0, types_1.esc)(family)}" data-agy-qt-provider="${(0, types_1.esc)(provider.id)}">` +
         `<div class="agy-hub-ctrl-row">` +
         `<span class="agy-hub-ctrl-label">${(0, types_1.esc)(provider.label || provider.id)} · ${regionLabel}</span>` +
@@ -1400,6 +1475,7 @@ function renderCliAccountCard(deps, provider) {
         `<div class="agy-hub-price-actions">` +
         `<button type="button" class="agy-hub-btn agy-hub-btn--sm" data-agy-hub-control="provider-import-local" data-agy-hub-value="${(0, types_1.esc)(provider.id)}">Import Local Login</button>` +
         `<button type="button" class="agy-hub-btn agy-hub-btn--sm" data-agy-hub-control="provider-checkin" data-agy-hub-value="${(0, types_1.esc)(provider.id)}">Daily Check-in</button>` +
+        `<button type="button" class="agy-hub-btn agy-hub-btn--sm" data-agy-hub-control="provider-fetch-models" data-agy-hub-value="${(0, types_1.esc)(provider.id)}">Refresh Models</button>` +
         `<button type="button" class="agy-hub-btn agy-hub-btn--sm" data-agy-hub-control="provider-cli-probe" data-agy-hub-value="${(0, types_1.esc)(provider.id)}">Probe CLI</button>` +
         `</div>` +
         `</div>`);
@@ -1465,13 +1541,112 @@ function renderCapabilityCard(deps, taskDrawerHtml) {
                 : deps.snapshot
                     ? (0, taskDrawer_1.renderTaskDrawer)(deps.snapshot, deps.now, provider.id)
                     : '';
+        const cliQuota = deps.snapshot?.state?.quotas?.[provider.id];
+        const checkinRec = deps.snapshot?.providerCheckins?.[provider.id];
+        const checkinQuota = checkinRec?.quota;
+        let cliQuotaValue = '—';
+        let cliQuotaSub = 'Quota / Balance';
+        if (checkinQuota && typeof checkinQuota.remaining === 'number') {
+            cliQuotaValue =
+                typeof checkinQuota.total === 'number' && checkinQuota.total > 0
+                    ? `${checkinQuota.remaining} / ${checkinQuota.total}`
+                    : String(checkinQuota.remaining);
+            if (checkinQuota.planName)
+                cliQuotaSub = checkinQuota.planName;
+        }
+        else if (typeof cliQuota?.balance === 'number') {
+            cliQuotaValue = `${(0, types_1.currencySymbol)(cliQuota.currency)}${cliQuota.balance.toFixed(2)}`;
+        }
+        else if (cliQuota?.freeQuota && typeof cliQuota.freeQuota.remaining === 'number') {
+            const fq = cliQuota.freeQuota;
+            cliQuotaValue =
+                typeof fq.total === 'number' && fq.total > 0
+                    ? `${fq.remaining} / ${fq.total} ${fq.unit || 'credits'}`
+                    : `${fq.remaining} ${fq.unit || 'credits'}`;
+        }
+        const accounts = deps.snapshot?.providerAccounts?.[provider.id] ?? [];
+        const activeAcc = accounts.find((a) => a.active) ?? accounts[0];
+        const accountName = activeAcc ? activeAcc.label || activeAcc.accountId : 'local default';
+        const settings = deps.snapshot?.state?.providerSettings?.[provider.id] || {};
+        const selectedModel = settings.selectedModel || provider.models?.[0]?.id || '';
+        const thinking = settings.thinkingLevel || 'off';
+        const checkinStatus = checkinRec?.running === true ? 'running' : checkinRec?.status;
+        const checkinStatusText = checkinStatus === 'running'
+            ? '签到中…'
+            : checkinStatus === 'signed' || checkinStatus === 'already_signed' || checkinStatus === 'checked_in'
+                ? '今日已签到'
+                : checkinStatus === 'auth_required'
+                    ? '需登录'
+                    : checkinStatus === 'retry_waiting'
+                        ? '等待重试'
+                        : checkinStatus === 'unsupported'
+                            ? '不支持签到'
+                            : checkinStatus === 'fatal' || checkinStatus === 'error'
+                                ? '签到异常'
+                                : '今日未签到';
+        const cliReady = provider.configured === true;
+        const healthDotCls = cliReady ? 'agy-hub-dot--ok' : 'agy-hub-dot--warn';
+        const cliStats = deps.snapshot?.providerStats?.[provider.id];
+        const todayTokensText = cliStats ? (0, types_1.formatTokens)(cliStats.todayTokens ?? 0) : '0';
+        const accountOptions = accounts
+            .map((a) => `<option value="${(0, types_1.esc)(a.accountKey)}"${a.active ? ' selected' : ''}>${(0, types_1.esc)(a.label || a.accountId)}</option>`)
+            .join('');
+        const checkinDetailCard = (0, types_1.isProviderCheckinId)(provider.id)
+            ? (0, providerCheckinCards_1.renderProviderCheckinCard)(provider.id, deps.snapshot, deps.now, { actions: false, accounts: false })
+            : '';
+        // Exact WorkBuddy UI template (.agy-hub-wb-card + .agy-hub-wb-quad-bar/.agy-hub-wb-quad-item + .agy-hub-ctrl-grid + .agy-hub-hero-pills)
+        const unifiedCliCard = `<div class="agy-hub-card agy-hub-wb-card" data-agy-cli-quota-hero="true" data-agy-wb-template-cli="${(0, types_1.esc)(provider.id)}">` +
+            `<div class="agy-hub-wb-quad-bar">` +
+            `<div class="agy-hub-wb-quad-item" data-agy-wb-quad="credits">` +
+            `<span class="agy-hub-wb-quad-lbl">Quota / Balance</span>` +
+            `<span class="agy-hub-wb-quad-val agy-hub-tabular">${(0, types_1.esc)(cliQuotaValue)}</span>` +
+            `<span class="agy-hub-wb-quad-sub">${(0, types_1.esc)(cliQuotaSub)}</span>` +
+            `</div>` +
+            `<div class="agy-hub-wb-quad-item">` +
+            `<span class="agy-hub-wb-quad-lbl">Today Tokens</span>` +
+            `<span class="agy-hub-wb-quad-val agy-hub-tabular">${(0, types_1.esc)(todayTokensText)}</span>` +
+            `<span class="agy-hub-wb-quad-sub">${(0, types_1.esc)(provider.quota_driver || 'cli')}</span>` +
+            `</div>` +
+            `<div class="agy-hub-wb-quad-item">` +
+            `<span class="agy-hub-wb-quad-lbl">Check-in</span>` +
+            `<span class="agy-hub-wb-quad-val">${(0, types_1.esc)(checkinStatusText)}</span>` +
+            `<span class="agy-hub-wb-quad-actions">` +
+            `<button type="button" class="agy-hub-btn agy-hub-btn--xs" data-agy-hub-control="provider-checkin" data-agy-hub-value="${(0, types_1.esc)(provider.id)}">立即签到</button>` +
+            `<button type="button" class="agy-hub-btn agy-hub-btn--xs" data-agy-hub-control="provider-checkin-refresh" data-agy-hub-value="${(0, types_1.esc)(provider.id)}">刷新额度</button>` +
+            `</span>` +
+            `</div>` +
+            `<div class="agy-hub-wb-quad-item" data-agy-wb-quad="health">` +
+            `<span class="agy-hub-wb-quad-lbl">Health</span>` +
+            `<span class="agy-hub-wb-quad-val"><span class="agy-hub-dot ${healthDotCls}" aria-hidden="true"></span> ${cliReady ? 'ready' : 'missing'}</span>` +
+            `<span class="agy-hub-wb-quad-sub">${(0, types_1.esc)(accountName)}</span>` +
+            `<button type="button" class="agy-hub-btn agy-hub-btn--xs" data-agy-hub-control="provider-import-local" data-agy-hub-value="${(0, types_1.esc)(provider.id)}">导入本地登录</button>` +
+            `<button type="button" class="agy-hub-btn agy-hub-btn--xs" data-agy-hub-control="provider-cli-probe" data-agy-hub-value="${(0, types_1.esc)(provider.id)}">探测 CLI</button>` +
+            `</div>` +
+            `</div>` +
+            checkinDetailCard +
+            `<div class="agy-hub-ctrl-grid" style="margin-top:8px;align-items:end;">` +
+            `<label class="agy-hub-ctrl-field"><span class="agy-hub-ctrl-label">Model (Provider Only)</span>` +
+            renderModelSelect(provider, selectedModel, 'provider-model') +
+            `</label>` +
+            `<label class="agy-hub-ctrl-field"><span class="agy-hub-ctrl-label">Thinking</span>` +
+            renderThinkingSelect(provider, thinking, 'provider-thinking') +
+            `</label>` +
+            `<button type="button" class="agy-hub-btn agy-hub-btn--sm" data-agy-hub-control="provider-fetch-models" data-agy-hub-value="${(0, types_1.esc)(provider.id)}" title="Refresh models">\u21bb Refresh</button>` +
+            `</div>` +
+            `<div class="agy-hub-hero-pills">` +
+            `<span class="agy-hub-pill agy-hub-pill--sub agy-hub-wb-cli-pill" data-agy-wb-cli="${cliReady ? 'ready' : 'missing'}">${cliReady ? 'CLI Ready' : 'CLI Missing'}</span>` +
+            `<span class="agy-hub-pill agy-hub-pill--sub agy-hub-wb-source-pill">Source: ${(0, types_1.esc)(provider.quota_driver || 'cli')}</span>` +
+            `</div>` +
+            (accounts.length > 0
+                ? `<label class="agy-hub-ctrl-field" style="margin-top:6px;"><span class="agy-hub-ctrl-label">Account</span>` +
+                    `<select class="agy-hub-select" data-agy-hub-control="provider-account-select" data-agy-hub-provider="${(0, types_1.esc)(provider.id)}">${accountOptions}</select></label>`
+                : '') +
+            `</div>`;
         return (renderProviderHeader(deps, provider) +
             `<div class="agy-hub-panel-body" data-agy-cli-template="true">` +
             (dual ? renderCliRegionSwitch(dual.family, provider.id, dual.cnId, dual.globalId) : '') +
             renderDisabledBanner(deps, provider.id) +
-            ((0, types_1.isProviderCheckinId)(provider.id) ? (0, providerCheckinCards_1.renderProviderCheckinCard)(provider.id, deps.snapshot, deps.now) : '') +
-            renderCliAccountCard(deps, provider) +
-            renderControlCard(deps, provider) +
+            unifiedCliCard +
             renderProviderMetricsCard(deps, provider) +
             cliDrawer +
             renderConnectionCard(deps, provider) +
@@ -1521,7 +1696,6 @@ function renderCapabilityCard(deps, taskDrawerHtml) {
     const wbSelectedModel = wbView?.selectedModel || wb?.selectedModel || wbModelOptions[0]?.id || '';
     const wbExtras = isWorkbuddy && wbView && wb
         ? `<div class="agy-hub-card agy-hub-wb-card"${wbSourceAttrs}>` +
-            `<div class="agy-hub-card-title">WorkBuddy</div>` +
             renderWorkbuddyQuadBar(wbView) +
             renderWorkbuddyModelPicker(deps, wbView, wbSelectedModel) +
             `<div class="agy-hub-hero-pills">` +
@@ -1529,12 +1703,6 @@ function renderCapabilityCard(deps, taskDrawerHtml) {
             `<span class="agy-hub-pill agy-hub-pill--sub agy-hub-wb-source-pill"${wbSourceAttrs}>Source: ${(0, types_1.esc)(wbSource)}</span>` +
             `</div>` +
             `<div class="agy-hub-ctrl-grid">` +
-            `<label class="agy-hub-ctrl-field"><span class="agy-hub-ctrl-label">Model</span>` +
-            `<select class="agy-hub-select" data-agy-hub-control="wb-model" data-agy-hub-value="${(0, types_1.esc)(provider.id)}"${wbSourceAttrs}>` +
-            wbModelOptions
-                .map((m) => `<option value="${(0, types_1.esc)(m.id)}"${m.id === wbSelectedModel ? ' selected' : ''}>${(0, types_1.esc)(m.id)}</option>`)
-                .join('') +
-            `</select></label>` +
             `<label class="agy-hub-ctrl-field"><span class="agy-hub-ctrl-label">Auto Switch</span>` +
             `<select class="agy-hub-select" data-agy-hub-control="wb-auto" data-agy-hub-value="${(0, types_1.esc)(provider.id)}"${wbSourceAttrs}>` +
             `<option value="true"${wb.allowAutoModelSwitch ? ' selected' : ''}>on</option>` +

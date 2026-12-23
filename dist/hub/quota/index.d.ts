@@ -34,6 +34,8 @@ export interface QuotaManagerOptions {
     onMultiplierDrift?: (modelId: string, creditsUsed: number) => void;
     /** Optional per-source reset timezone overrides (defaults: CN Asia/Shanghai, INTL UTC). */
     resetTimezones?: Partial<Record<WorkbuddySourceId, string>>;
+    /** Optional real local 5h usage provider (pct 0-100); undefined means unavailable. */
+    localOpenCodeUsage5hPct?: (provider: ProviderConfig) => number | undefined;
 }
 export declare class QuotaManager {
     private readonly store;
@@ -41,6 +43,7 @@ export declare class QuotaManager {
     private readonly resolveDeps;
     private readonly fetchImpl;
     private readonly now;
+    private readonly localOpenCodeUsage5hPct?;
     readonly rateLimits: RateLimitTracker;
     readonly ledger: LocalLedger;
     /** Legacy CN/back-compat WorkBuddy credits driver (maps to `workbuddy-cn`). */

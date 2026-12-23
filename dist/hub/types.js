@@ -1,6 +1,6 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.THINKING_LEVELS = exports.HUB_LIVE_DELTA_CHANNEL = exports.MAX_CUSTOM_PROMPT_SNIPPET_LENGTH = exports.PEER_REVIEW_ON_EXHAUSTED = exports.PEER_REVIEW_STRATEGIES = exports.DEFAULT_ARCHITECTURE_MODE = exports.AGENT_ARCHITECTURE_MODES = exports.WORKBUDDY_LOW_COST_MAX_MULTIPLIER = exports.WORKBUDDY_PERMISSION_MODES = exports.WORKBUDDY_SOURCE_IDS = exports.WORKBUDDY_SOURCE_INTL = exports.WORKBUDDY_SOURCE_CN = exports.WORKBUDDY_EDITIONS = void 0;
+exports.THINKING_LEVELS = exports.HUB_LIVE_DELTA_CHANNEL = exports.MAX_SESSION_SETTINGS_ENTRIES = exports.SESSION_SETTINGS_TTL_MS = exports.MAX_SESSION_ID_LENGTH = exports.MAX_CUSTOM_PROMPT_SNIPPET_LENGTH = exports.PEER_REVIEW_ON_EXHAUSTED = exports.PEER_REVIEW_STRATEGIES = exports.DEFAULT_ARCHITECTURE_MODE = exports.AGENT_ARCHITECTURE_MODES = exports.WORKBUDDY_LOW_COST_MAX_MULTIPLIER = exports.WORKBUDDY_PERMISSION_MODES = exports.WORKBUDDY_SOURCE_IDS = exports.WORKBUDDY_SOURCE_INTL = exports.WORKBUDDY_SOURCE_CN = exports.WORKBUDDY_EDITIONS = void 0;
 exports.normalizeWorkbuddyEdition = normalizeWorkbuddyEdition;
 exports.normalizeRoutingTarget = normalizeRoutingTarget;
 exports.parseRoutingTargetInput = parseRoutingTargetInput;
@@ -12,6 +12,8 @@ exports.createDefaultCustomArchitectureRule = createDefaultCustomArchitectureRul
 exports.normalizeCustomArchitectureRule = normalizeCustomArchitectureRule;
 exports.createDefaultArchitectureState = createDefaultArchitectureState;
 exports.normalizeArchitectureState = normalizeArchitectureState;
+exports.normalizeSessionId = normalizeSessionId;
+exports.resolveEffectiveStateForSession = resolveEffectiveStateForSession;
 exports.createDefaultPeerReviewPolicy = createDefaultPeerReviewPolicy;
 exports.normalizePeerReviewPolicy = normalizePeerReviewPolicy;
 exports.nodeKey = nodeKey;
@@ -285,6 +287,94 @@ function normalizeArchitectureState(raw, base) {
     }
     if (mode === 'custom' && !out.customRule)
         out.customRule = createDefaultCustomArchitectureRule();
+    return out;
+}
+exports.MAX_SESSION_ID_LENGTH = 128;
+exports.SESSION_SETTINGS_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+exports.MAX_SESSION_SETTINGS_ENTRIES = 64;
+const RESERVED_SESSION_IDS = new Set(['__proto__', 'constructor', 'prototype']);
+/** REQ-029 — normalize a conversation/session identifier; null when invalid. */
+function normalizeSessionId(value) {
+    if (typeof value !== 'string')
+        return null;
+    const trimmed = value.trim();
+    if (!trimmed || trimmed.length > exports.MAX_SESSION_ID_LENGTH)
+        return null;
+    if (RESERVED_SESSION_IDS.has(trimmed))
+        return null;
+    if (/[\u0000-\u001f\u007f]/.test(trimmed))
+        return null;
+    return trimmed;
+}
+/** REQ-029 — pure session overlay resolver: missing/invalid session returns global state unchanged. */
+function resolveEffectiveStateForSession(state, sessionId, now) {
+    const sessionKey = normalizeSessionId(sessionId);
+    if (!sessionKey)
+        return state;
+    const entries = state.sessionSettings;
+    if (!entries || typeof entries !== 'object' || Array.isArray(entries))
+        return state;
+    if (!Object.prototype.hasOwnProperty.call(entries, sessionKey))
+        return state;
+    const entry = entries[sessionKey];
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry))
+        return state;
+    const updatedAt = typeof entry.updatedAt === 'number' && Number.isFinite(entry.updatedAt) ? entry.updatedAt : 0;
+    if (updatedAt <= 0)
+        return state;
+    if (now !== undefined && now - updatedAt > exports.SESSION_SETTINGS_TTL_MS)
+        return state;
+    const hasArch = entry.architecture !== undefined &&
+        entry.architecture !== null &&
+        typeof entry.architecture === 'object' &&
+        !Array.isArray(entry.architecture);
+    const hasRouting = entry.routing !== undefined &&
+        entry.routing !== null &&
+        typeof entry.routing === 'object' &&
+        !Array.isArray(entry.routing);
+    const hasDisabled = Array.isArray(entry.disabledProviders);
+    const hasPriority = entry.providerPriority !== undefined &&
+        entry.providerPriority !== null &&
+        typeof entry.providerPriority === 'object' &&
+        !Array.isArray(entry.providerPriority);
+    if (!hasArch && !hasRouting && !hasDisabled && !hasPriority)
+        return state;
+    const out = { ...state };
+    if (hasArch) {
+        out.architecture = normalizeArchitectureState(entry.architecture, normalizeArchitectureState(state.architecture));
+    }
+    if (hasRouting) {
+        const routing = entry.routing;
+        const merged = { ...state.routing };
+        if (typeof routing.allowAgentPickEngine === 'boolean') {
+            merged.allowAgentPickEngine = routing.allowAgentPickEngine;
+        }
+        if (typeof routing.lockedTarget === 'string') {
+            merged.lockedTarget = routing.lockedTarget;
+        }
+        if (routing.paidFamilyOrder === 'workbuddy_first' || routing.paidFamilyOrder === 'api_first') {
+            merged.paidFamilyOrder = routing.paidFamilyOrder;
+        }
+        if (routing.nativeTierFallbackMode === 'passthrough_with_warning' ||
+            routing.nativeTierFallbackMode === 'block') {
+            merged.nativeTierFallbackMode = routing.nativeTierFallbackMode;
+        }
+        out.routing = merged;
+    }
+    if (hasDisabled) {
+        out.disabledProviders = Array.from(new Set(entry.disabledProviders
+            .filter((v) => typeof v === 'string' && v.trim().length > 0)
+            .map((v) => v.trim()))).sort();
+    }
+    if (hasPriority) {
+        const p = entry.providerPriority;
+        out.providerPriority = {
+            enabled: p.enabled === true,
+            order: Array.isArray(p.order)
+                ? Array.from(new Set(p.order.filter((v) => typeof v === 'string' && v.trim().length > 0)))
+                : [],
+        };
+    }
     return out;
 }
 function createDefaultPeerReviewPolicy() {

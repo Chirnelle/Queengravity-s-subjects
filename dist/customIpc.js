@@ -44,6 +44,7 @@ const modelActions_1 = require("./modelActions");
 const iconResolver_1 = require("./hub/iconResolver");
 const cliSubagent_1 = require("./hub/drivers/cliSubagent");
 const qoderTraeCli_1 = require("./hub/drivers/qoderTraeCli");
+const providerGroups_1 = require("./hub/providerGroups");
 const workbuddyProfiles_1 = require("./hub/workbuddyProfiles");
 const types_1 = require("./hub/providers/types");
 const providerDelete_1 = require("./hub/providerDelete");
@@ -299,6 +300,26 @@ function registerCustomModelHandlers(hubOrGetter) {
             }
         });
     };
+    const extractIpcSessionId = (payload, allowString = false) => {
+        const candidates = [];
+        if (allowString && typeof payload === 'string') {
+            candidates.push(payload);
+        }
+        else if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
+            const obj = payload;
+            candidates.push(obj.sessionId, obj.session_id, obj.conversationId, obj.conversation_id);
+        }
+        for (const candidate of candidates) {
+            if (candidate === undefined || candidate === null)
+                continue;
+            if (typeof candidate === 'string') {
+                const trimmed = candidate.trim();
+                return { provided: true, sessionId: trimmed || null };
+            }
+            return { provided: true, sessionId: null };
+        }
+        return { provided: false, sessionId: null };
+    };
     for (const [channel, action] of Object.entries((0, modelActions_1.createModelActions)(manager)))
         handle(channel, action);
     electron_1.ipcMain.handle('deepseek:get-stats', (event) => {
@@ -379,16 +400,25 @@ function registerCustomModelHandlers(hubOrGetter) {
             };
         }
     };
-    handle('hub:get-state', () => {
+    handle('hub:get-state', (payload) => {
         const hub = getHub();
         if (!hub)
             return hubUnavailable;
+        const sessionLookup = extractIpcSessionId(payload, true);
+        const scopedSession = sessionLookup.provided ? sessionLookup.sessionId : null;
         const snapshot = hub.getPublicSnapshot
             ? hub.getPublicSnapshot()
             : hub.store.getPublicSnapshot((0, deepseekMonitor_1.getDeepseekStats)());
-        if (!snapshot || typeof snapshot !== 'object' || snapshot.visualState)
-            return snapshot;
-        return { ...snapshot, visualState: deriveFallbackVisualState(snapshot) };
+        let result = snapshot;
+        if (scopedSession && result && typeof result === 'object' && typeof hub.store.getEffectiveState === 'function') {
+            const effective = hub.store.getEffectiveState(scopedSession);
+            if (effective !== hub.store.getState()) {
+                result = { ...result, state: effective };
+            }
+        }
+        if (!result || typeof result !== 'object' || result.visualState)
+            return result;
+        return { ...result, visualState: deriveFallbackVisualState(result) };
     });
     handle('hub:set-routing', (patch) => {
         const hub = getHub();
@@ -425,7 +455,47 @@ function registerCustomModelHandlers(hubOrGetter) {
             patch.nativeTierFallbackMode === 'block') {
             routingPatch.nativeTierFallbackMode = patch.nativeTierFallbackMode;
         }
+        const sessionLookup = extractIpcSessionId(patch, false);
+        if (sessionLookup.provided && !sessionLookup.sessionId) {
+            return {
+                success: false,
+                error: 'invalid_session_id',
+                hint: 'Provide a valid sessionId (1-128 chars).',
+            };
+        }
         try {
+            if (sessionLookup.sessionId &&
+                patch.clearSessionOverride === true &&
+                typeof hub.store.clearSessionSettings === 'function') {
+                const cleared = hub.store.clearSessionSettings(sessionLookup.sessionId);
+                if (typeof hub.broadcastState === 'function')
+                    hub.broadcastState(true);
+                const state = hub.store.getState();
+                return {
+                    success: true,
+                    cleared,
+                    sessionId: sessionLookup.sessionId,
+                    state,
+                    routing: state.routing,
+                };
+            }
+            if (sessionLookup.sessionId) {
+                const state = hub.store.setSessionSettings(sessionLookup.sessionId, { routing: routingPatch });
+                if (typeof hub.broadcastState === 'function')
+                    hub.broadcastState(true);
+                const effective = typeof hub.store.getEffectiveState === 'function'
+                    ? hub.store.getEffectiveState(sessionLookup.sessionId)
+                    : state;
+                return {
+                    success: true,
+                    state,
+                    sessionId: sessionLookup.sessionId,
+                    routing: effective.routing,
+                    sessionSettings: typeof hub.store.getSessionSettings === 'function'
+                        ? hub.store.getSessionSettings(sessionLookup.sessionId) ?? null
+                        : null,
+                };
+            }
             const state = hub.store.setRouting(routingPatch);
             return { success: true, state };
         }
@@ -443,6 +513,14 @@ function registerCustomModelHandlers(hubOrGetter) {
         const hub = getHub();
         if (!hub)
             return hubUnavailable;
+        const sessionLookup = extractIpcSessionId(payload, false);
+        if (sessionLookup.provided && !sessionLookup.sessionId) {
+            return {
+                success: false,
+                error: 'invalid_session_id',
+                hint: 'Provide a valid sessionId (1-128 chars).',
+            };
+        }
         let mode;
         let restorePrevious;
         let customRule;
@@ -480,6 +558,51 @@ function registerCustomModelHandlers(hubOrGetter) {
             };
         }
         try {
+            if (sessionLookup.sessionId &&
+                typeof payload === 'object' &&
+                payload !== null &&
+                payload.clearSessionOverride === true &&
+                typeof hub.store.clearSessionSettings === 'function') {
+                const cleared = hub.store.clearSessionSettings(sessionLookup.sessionId);
+                if (typeof hub.broadcastState === 'function')
+                    hub.broadcastState(true);
+                const state = hub.store.getState();
+                return {
+                    success: true,
+                    cleared,
+                    sessionId: sessionLookup.sessionId,
+                    state,
+                    architecture: state.architecture,
+                    peerReview: state.peerReview,
+                };
+            }
+            if (sessionLookup.sessionId) {
+                const architecturePatch = {};
+                if (mode !== undefined)
+                    architecturePatch.mode = mode;
+                if (restorePrevious !== undefined)
+                    architecturePatch.restorePrevious = restorePrevious;
+                if (customRule !== undefined)
+                    architecturePatch.customRule = customRule;
+                const state = hub.store.setSessionSettings(sessionLookup.sessionId, {
+                    architecture: architecturePatch,
+                });
+                if (typeof hub.broadcastState === 'function')
+                    hub.broadcastState(true);
+                const effective = typeof hub.store.getEffectiveState === 'function'
+                    ? hub.store.getEffectiveState(sessionLookup.sessionId)
+                    : state;
+                return {
+                    success: true,
+                    state,
+                    sessionId: sessionLookup.sessionId,
+                    architecture: effective.architecture,
+                    peerReview: effective.peerReview,
+                    sessionSettings: typeof hub.store.getSessionSettings === 'function'
+                        ? hub.store.getSessionSettings(sessionLookup.sessionId) ?? null
+                        : null,
+                };
+            }
             const state = setRuleOnly && customRule
                 ? hub.store.setCustomArchitectureRule(customRule)
                 : hub.store.setArchitectureMode(mode, {
@@ -599,10 +722,85 @@ function registerCustomModelHandlers(hubOrGetter) {
         const state = hub.store.setCapsuleMetric(metric);
         return { success: true, state };
     });
-    handle('hub:refresh-quota', async () => {
+    handle('hub:refresh-quota', async (input) => {
         const hub = getHub();
         if (!hub)
             return hubUnavailable;
+        const req = input && typeof input === 'object' ? input : null;
+        if (req && req.checkAllConnections === true) {
+            const visible = hub.store.getVisibleProviders();
+            const targetIds = Array.isArray(req.providerIds)
+                ? new Set(req.providerIds.filter((x) => typeof x === 'string'))
+                : null;
+            const targets = targetIds ? visible.filter((p) => targetIds.has(p.id)) : visible;
+            const probeOne = async (p) => {
+                const label = p.label ||
+                    (p.id === 'trae-cn' ? 'Trae CN' : p.id === 'trae-global' ? 'Trae Global' : p.id);
+                try {
+                    if (p.id === 'workbuddy-cn' || p.id === 'workbuddy-intl' || p.id === 'workbuddy') {
+                        const sid = normalizeWbSourceId(p.id) ?? 'workbuddy-cn';
+                        const wbAuth = hub.workbuddyAuth;
+                        if (typeof wbAuth?.probe === 'function') {
+                            const res = await wbAuth.probe(sid);
+                            const ok = Boolean(res?.authenticated || res?.cliReady || res?.ok);
+                            return {
+                                providerId: p.id,
+                                label,
+                                ok,
+                                reason: ok ? 'Connected' : String(res?.error || res?.message || 'WorkBuddy CLI not ready or not logged in'),
+                            };
+                        }
+                        const ok = Boolean(p.configured);
+                        return { providerId: p.id, label, ok, reason: ok ? 'Connected' : 'WorkBuddy CLI not configured' };
+                    }
+                    const qtFamily = (0, qoderTraeCli_1.qoderTraeFamilyOf)(p.id);
+                    if (qtFamily) {
+                        const bin = (0, qoderTraeCli_1.resolveQoderTraeCliBinary)(qtFamily);
+                        if (!bin.available) {
+                            return { providerId: p.id, label, ok: false, reason: `${qtFamily} CLI binary not found` };
+                        }
+                        const accounts = hub.providerAccounts?.listAccounts?.()?.filter((a) => a.providerId === p.id) ?? [];
+                        const checkin = hub.providerCheckinScheduler?.getSnapshot?.()?.[p.id];
+                        const hasAuth = accounts.length > 0 || Boolean(checkin?.quota) || Boolean(p.configured);
+                        return {
+                            providerId: p.id,
+                            label,
+                            ok: hasAuth,
+                            reason: hasAuth ? `CLI ready (${bin.command})` : `CLI found (${bin.command}) but no local login/account detected`,
+                        };
+                    }
+                    if (!p.configured && p.category !== 'local') {
+                        return { providerId: p.id, label, ok: false, reason: 'Not configured / missing API key' };
+                    }
+                    if (p.source === 'custom_models') {
+                        return { providerId: p.id, label, ok: Boolean(p.configured), reason: p.configured ? 'Configured' : 'Not configured' };
+                    }
+                    const disc = await (0, providerDiscovery_1.discoverProviderModelsForHub)({ store: hub.store, providerId: p.id }, {
+                        ...(hub.providerDiscoveryDeps ?? {}),
+                        ...(hub.providerAccounts ? { providerAccounts: hub.providerAccounts } : {}),
+                    });
+                    if (disc.ok) {
+                        return { providerId: p.id, label, ok: true, reason: `Connected (${disc.models.length} models)` };
+                    }
+                    return {
+                        providerId: p.id,
+                        label,
+                        ok: false,
+                        reason: disc.error?.message || disc.warnings[0] || 'Endpoint probe failed',
+                    };
+                }
+                catch (err) {
+                    return {
+                        providerId: p.id,
+                        label,
+                        ok: false,
+                        reason: err instanceof Error ? err.message : String(err || 'Connection probe failed'),
+                    };
+                }
+            };
+            const results = await Promise.all(targets.map((p) => probeOne(p)));
+            return { success: true, ok: true, results };
+        }
         let snapshot;
         try {
             snapshot = await (0, deepseekMonitor_1.refreshDeepseekBalance)({ force: true });
@@ -627,6 +825,21 @@ function registerCustomModelHandlers(hubOrGetter) {
             return hubUnavailable;
         const status = hub.tasks.abortTask(taskId);
         return { success: Boolean(status), ...(status ? { status } : {}) };
+    });
+    handle('hub:get-task', (taskId) => {
+        const hub = getHub();
+        if (!hub)
+            return hubUnavailable;
+        const detail = hub.tasks.getTaskDetail(String(taskId ?? ''));
+        if (!detail)
+            return { success: false, code: 'task_not_found', error: 'task_not_found' };
+        return { success: true, ...detail };
+    });
+    handle('hub:send-task-message', (taskId, message) => {
+        const hub = getHub();
+        if (!hub)
+            return hubUnavailable;
+        return hub.tasks.sendTaskMessage(String(taskId ?? ''), String(message ?? ''));
     });
     // --- Hub channels (Contract v2 §5) ---
     handle('hub:get-analytics', (providerId, range) => {
@@ -669,12 +882,12 @@ function registerCustomModelHandlers(hubOrGetter) {
                 };
             }
         }
-        else if (lockRouting === true || modelId) {
+        else if (lockRouting === true) {
             const lockedTarget = modelId ? `${providerId}:${modelId}` : providerId;
             try {
                 hub.store.setRouting({
                     lockedTarget,
-                    ...(lockRouting !== undefined ? { allowAgentPickEngine: !lockRouting } : {}),
+                    allowAgentPickEngine: false,
                 });
             }
             catch (error) {
@@ -728,30 +941,113 @@ function registerCustomModelHandlers(hubOrGetter) {
         const dataUrl = await iconResolver.resolve(providerId, endpoint, theme);
         return { success: true, providerId, dataUrl };
     });
-    handle('hub:set-provider-disabled', (providerId, disabled) => {
+    handle('hub:set-provider-disabled', (providerId, disabled, sessionId) => {
         const hub = getHub();
         if (!hub)
             return hubUnavailable;
         const targetProviderId = normalizeWbSourceId(providerId) ?? providerId;
-        const state = hub.store.setProviderDisabled(targetProviderId, Boolean(disabled));
-        return { success: true, state };
+        const sid = typeof sessionId === 'string' && sessionId.trim() ? sessionId.trim() : undefined;
+        const state = hub.store.setProviderDisabled(targetProviderId, Boolean(disabled), sid);
+        if (typeof hub.broadcastState === 'function')
+            hub.broadcastState(true);
+        return { success: true, state: sid ? hub.store.getEffectiveState(sid) : state };
     });
-    handle('hub:set-provider-priority', (payload) => {
+    handle('hub:set-provider-priority', async (payload) => {
         const hub = getHub();
         if (!hub)
             return hubUnavailable;
         const raw = payload && typeof payload === 'object' ? payload : {};
+        if (typeof raw.groupAction === 'string') {
+            const action = raw.groupAction.trim().toLowerCase();
+            const mgr = new providerGroups_1.ProviderGroupManager(hub.store.getProviderGroups());
+            if (action === 'list') {
+                return { ok: true, success: true, groups: mgr.listGroups() };
+            }
+            if (action === 'upsert') {
+                const group = mgr.upsertGroup({
+                    id: typeof raw.id === 'string' ? raw.id : 'free-pool',
+                    name: typeof raw.name === 'string' ? raw.name : 'Free Pool',
+                    providerIds: Array.isArray(raw.providerIds) ? raw.providerIds.filter((v) => typeof v === 'string') : [],
+                    enabled: raw.enabled !== false,
+                    maxConcurrencyPerProvider: typeof raw.maxConcurrencyPerProvider === 'number' ? raw.maxConcurrencyPerProvider : 2,
+                    autoBalance: raw.autoBalance !== false,
+                });
+                const state = hub.store.setProviderGroups(mgr.toRecord());
+                if (typeof hub.broadcastState === 'function')
+                    hub.broadcastState(true);
+                return { ok: true, success: true, group, groups: mgr.listGroups(), state };
+            }
+            if (action === 'delete') {
+                const deleted = mgr.deleteGroup(typeof raw.id === 'string' ? raw.id : '');
+                const state = hub.store.setProviderGroups(mgr.toRecord());
+                if (typeof hub.broadcastState === 'function')
+                    hub.broadcastState(true);
+                return { ok: true, success: true, deleted, groups: mgr.listGroups(), state };
+            }
+            if (action === 'probe') {
+                const persistedGroupId = typeof raw.id === 'string' ? raw.id : '';
+                const adHocIds = Array.isArray(raw.providerIds)
+                    ? raw.providerIds.filter((v) => typeof v === 'string' && v.trim().length > 0)
+                    : [];
+                let groupId = persistedGroupId;
+                const visibleList = hub.store.getVisibleProviders();
+                const visibleById = new Map(visibleList.map((p) => [p.id, p]));
+                const probeFn = async (pid) => {
+                    const p = visibleById.get(pid);
+                    if (!p)
+                        return { ok: false, error: 'Provider not found' };
+                    const qtFamily = (0, qoderTraeCli_1.qoderTraeFamilyOf)(pid);
+                    if (qtFamily) {
+                        const bin = (0, qoderTraeCli_1.resolveQoderTraeCliBinary)(qtFamily);
+                        return bin.available ? { ok: true } : { ok: false, error: `${qtFamily} CLI not found` };
+                    }
+                    if (!p.configured && p.category !== 'local') {
+                        return { ok: false, error: 'Not configured' };
+                    }
+                    try {
+                        const disc = await (0, providerDiscovery_1.discoverProviderModelsForHub)({ store: hub.store, providerId: pid }, {
+                            ...(hub.providerDiscoveryDeps ?? {}),
+                            ...(hub.providerAccounts ? { providerAccounts: hub.providerAccounts } : {}),
+                        });
+                        return disc.ok
+                            ? { ok: true }
+                            : { ok: false, error: disc.error?.message || 'Probe failed' };
+                    }
+                    catch (err) {
+                        return { ok: false, error: err instanceof Error ? err.message : 'Probe failed' };
+                    }
+                };
+                let status;
+                if (adHocIds.length > 0) {
+                    groupId = '__adhoc__';
+                    status = await (0, providerGroups_1.probeAdHocGroup)(adHocIds, probeFn, hub.store.getState());
+                }
+                else {
+                    status = await mgr.probeGroup(groupId, probeFn, hub.store.getState());
+                }
+                const results = (status?.members ?? []).map((m) => ({
+                    providerId: m.providerId,
+                    ok: m.status === 'ok',
+                    status: m.status,
+                    error: m.lastError,
+                }));
+                return { ok: true, success: true, groupId, status, results, groups: mgr.listGroups() };
+            }
+            return { ok: false, success: false, error: 'invalid_group_action' };
+        }
         const patch = {};
         if (typeof raw.enabled === 'boolean')
             patch.enabled = raw.enabled;
         if (Array.isArray(raw.order))
             patch.order = raw.order.filter((v) => typeof v === 'string');
-        const state = hub.store.setProviderPriority(patch);
+        const sid = typeof raw.sessionId === 'string' && raw.sessionId.trim() ? raw.sessionId.trim() : undefined;
+        const state = hub.store.setProviderPriority(patch, sid);
+        const effective = sid ? hub.store.getEffectiveState(sid) : state;
         if (typeof hub.broadcastState === 'function')
             hub.broadcastState(true);
-        return { ok: true, success: true, providerPriority: state.providerPriority, state };
+        return { ok: true, success: true, providerPriority: effective.providerPriority, state: effective };
     });
-    handle('hub:update-provider-config', (providerIdOrPayload, patchArg) => {
+    handle('hub:update-provider-config', async (providerIdOrPayload, patchArg) => {
         const hub = getHub();
         if (!hub)
             return hubUnavailable;
@@ -782,15 +1078,97 @@ function registerCustomModelHandlers(hubOrGetter) {
             return { success: false, error: 'provider_id_required' };
         providerId = normalizeWbSourceId(providerId) ?? providerId;
         const snapshot = hub.store.updateProviderConfig(providerId, patch ?? {});
+        let pricingRefresh;
+        if (patch && patch.models !== undefined && hub.hubDir && typeof providerPricing_1.autoRefreshProviderPricingForHub === 'function') {
+            try {
+                const auto = await (0, providerPricing_1.autoRefreshProviderPricingForHub)({ store: hub.store, hubDir: hub.hubDir, providerId, trigger: 'models_update' }, {
+                    ...(hub.pricingCatalog ? { pricingCatalog: hub.pricingCatalog } : {}),
+                    ...(hub.providerPricingDeps ?? {}),
+                    ...(hub.providerDiscoveryDeps?.requestFn ? { requestFn: hub.providerDiscoveryDeps.requestFn } : {}),
+                    ...(hub.providerDiscoveryDeps?.dnsLookup ? { dnsLookup: hub.providerDiscoveryDeps.dnsLookup } : {}),
+                });
+                if (auto.attempted)
+                    pricingRefresh = auto;
+                if (auto.updatedModels > 0 && typeof hub.broadcastState === 'function')
+                    hub.broadcastState(true);
+            }
+            catch {
+                /* best-effort pricing refresh must not fail config update */
+            }
+        }
         return {
             success: true,
             snapshot: typeof hub.getPublicSnapshot === 'function' ? hub.getPublicSnapshot() : snapshot,
+            ...(pricingRefresh ? { pricingRefresh } : {}),
         };
     });
     handle('hub:add-provider', (input) => {
         const hub = getHub();
         if (!hub)
             return hubUnavailable;
+        if (input && input.batchFreeImport === true && Array.isArray(input.items)) {
+            const existingIds = new Set(hub.store.getVisibleProviders().map((p) => p.id));
+            const importedIds = [];
+            const updatedIds = [];
+            const failed = [];
+            for (const rawItem of input.items) {
+                const id = typeof rawItem?.id === 'string' ? rawItem.id.trim() : '';
+                const apiKey = typeof rawItem?.apiKey === 'string' ? rawItem.apiKey.trim() : '';
+                if (!id || !apiKey)
+                    continue;
+                try {
+                    if (existingIds.has(id)) {
+                        hub.store.updateProviderConfig(id, { apiKey });
+                        updatedIds.push(id);
+                    }
+                    else {
+                        const defaultModel = typeof rawItem.defaultModel === 'string' ? rawItem.defaultModel.trim() : '';
+                        hub.store.addProvider({
+                            id,
+                            name: typeof rawItem.label === 'string' && rawItem.label.trim() ? rawItem.label.trim() : id,
+                            kind: 'api',
+                            baseUrl: typeof rawItem.baseUrl === 'string' ? rawItem.baseUrl.trim() : '',
+                            apiFormat: typeof rawItem.apiFormat === 'string' ? rawItem.apiFormat.trim() : 'openai',
+                            defaultModel,
+                            models: defaultModel ? [{ id: defaultModel, context_window: 131072, is_free: true }] : [],
+                            apiKey,
+                        });
+                        existingIds.add(id);
+                        importedIds.push(id);
+                    }
+                }
+                catch (err) {
+                    failed.push({
+                        id,
+                        reason: err instanceof Error ? err.message : String(err || 'Import failed'),
+                    });
+                }
+            }
+            const allSuccessIds = [...importedIds, ...updatedIds];
+            if (input.addToFreePool !== false && allSuccessIds.length > 0) {
+                try {
+                    const mgr = new providerGroups_1.ProviderGroupManager(hub.store.getProviderGroups());
+                    const existingGroup = mgr.getGroup('free-pool');
+                    const mergedIds = Array.from(new Set([...(existingGroup?.providerIds ?? []), ...allSuccessIds]));
+                    mgr.upsertGroup({
+                        id: 'free-pool',
+                        name: existingGroup?.name || 'Free Pool',
+                        providerIds: mergedIds,
+                        enabled: true,
+                        autoBalance: true,
+                        maxConcurrencyPerProvider: existingGroup?.maxConcurrencyPerProvider ?? 2,
+                    });
+                    hub.store.setProviderGroups(mgr.toRecord());
+                }
+                catch {
+                    /* best-effort group assignment */
+                }
+            }
+            if (typeof hub.broadcastState === 'function')
+                hub.broadcastState(true);
+            const snapshot = typeof hub.getPublicSnapshot === 'function' ? hub.getPublicSnapshot() : hub.store.getPublicSnapshot();
+            return { success: true, importedIds, updatedIds, failed, snapshot };
+        }
         const snapshot = hub.store.addProvider(input);
         return { success: true, snapshot: typeof hub.getPublicSnapshot === 'function' ? hub.getPublicSnapshot() : snapshot };
     });
@@ -826,6 +1204,21 @@ function registerCustomModelHandlers(hubOrGetter) {
         const hub = getHub();
         if (!hub)
             return hubUnavailable;
+        const runAutoPricing = async (providerId) => {
+            if (typeof providerPricing_1.autoRefreshProviderPricingForHub !== 'function' || !hub.hubDir)
+                return undefined;
+            try {
+                return await (0, providerPricing_1.autoRefreshProviderPricingForHub)({ store: hub.store, hubDir: hub.hubDir, providerId, trigger: 'discovery' }, {
+                    ...(hub.pricingCatalog ? { pricingCatalog: hub.pricingCatalog } : {}),
+                    ...(hub.providerPricingDeps ?? {}),
+                    ...(hub.providerDiscoveryDeps?.requestFn ? { requestFn: hub.providerDiscoveryDeps.requestFn } : {}),
+                    ...(hub.providerDiscoveryDeps?.dnsLookup ? { dnsLookup: hub.providerDiscoveryDeps.dnsLookup } : {}),
+                });
+            }
+            catch {
+                return undefined;
+            }
+        };
         const raw = typeof input === 'string'
             ? { providerId: input }
             : input && typeof input === 'object'
@@ -842,8 +1235,11 @@ function registerCustomModelHandlers(hubOrGetter) {
             ...(raw.kind === 'api' || raw.kind === 'local' ? { kind: raw.kind } : {}),
             ...(typeof raw.allowLan === 'boolean' ? { allowLan: raw.allowLan } : {}),
             ...(typeof raw.providerHint === 'string' ? { providerHint: raw.providerHint } : {}),
-        }, { ...(hub.providerDiscoveryDeps ?? {}) });
-        return { success: result.ok, ...result };
+        }, { ...(hub.providerDiscoveryDeps ?? {}), ...(hub.providerAccounts ? { providerAccounts: hub.providerAccounts } : {}) });
+        const autoPricing = providerId && result.ok ? await runAutoPricing(providerId) : undefined;
+        if (autoPricing && autoPricing.updatedModels > 0 && typeof hub.broadcastState === 'function')
+            hub.broadcastState(true);
+        return { success: result.ok, ...result, ...(autoPricing?.attempted ? { pricingRefresh: autoPricing } : {}) };
     });
     handle('hub:refresh-provider-pricing', async (input) => {
         const hub = getHub();
@@ -1219,6 +1615,74 @@ function registerCustomModelHandlers(hubOrGetter) {
                     ...(result.message ? { message: result.message } : {}),
                 };
             }
+        }
+        const checkinProviderId = (0, types_1.parseProviderId)(rawProviderId);
+        if (checkinProviderId === 'trae-cn' ||
+            checkinProviderId === 'trae-global' ||
+            checkinProviderId === 'qoder-cn' ||
+            checkinProviderId === 'qoder-global') {
+            const registry = hub.providerRegistry;
+            const adapter = registry?.getCredentialAdapter(checkinProviderId) ?? null;
+            const scheduler = hub.providerCheckinScheduler;
+            const rawMode = payloadObj?.mode ??
+                (optionsOrEdition && typeof optionsOrEdition === 'object'
+                    ? optionsOrEdition.mode
+                    : undefined);
+            const mode = rawMode === 'cli' || rawMode === 'browser' ? rawMode : 'auto';
+            const result = await (0, qoderTraeCli_1.launchQoderTraeOneClickAuth)({ providerId: checkinProviderId, mode }, {
+                env: process.env,
+                resolveBinary: qoderTraeCli_1.resolveQoderTraeCliBinary,
+                openExternal: (url) => electron_1.shell.openExternal(url),
+                checkCredential: async () => {
+                    if (!adapter)
+                        return { loggedIn: false, status: 'missing' };
+                    try {
+                        if (typeof adapter.getCredentialStatus === 'function') {
+                            const st = adapter.getCredentialStatus();
+                            return {
+                                loggedIn: st.loggedIn === true && st.status === 'logged_in',
+                                status: st.status,
+                            };
+                        }
+                        const cred = await adapter.getAccessCredential();
+                        if (!cred)
+                            return { loggedIn: false, status: 'missing' };
+                        if (typeof cred.expiresAt === 'number' &&
+                            Number.isFinite(cred.expiresAt) &&
+                            cred.expiresAt <= Date.now()) {
+                            return { loggedIn: false, status: 'expired' };
+                        }
+                        return { loggedIn: true, status: 'logged_in' };
+                    }
+                    catch {
+                        return { loggedIn: false, status: 'missing' };
+                    }
+                },
+                verifyLogin: async () => {
+                    if (!scheduler || typeof scheduler.refreshQuota !== 'function') {
+                        return { ok: false, error: 'probe_unavailable' };
+                    }
+                    try {
+                        const refreshed = await scheduler.refreshQuota(checkinProviderId);
+                        if (refreshed?.ok)
+                            return { ok: true };
+                        return { ok: false, error: refreshed?.code || 'probe_failed' };
+                    }
+                    catch {
+                        return { ok: false, error: 'probe_failed' };
+                    }
+                },
+            });
+            if (result.ok) {
+                try {
+                    if (typeof hub.broadcastState === 'function')
+                        hub.broadcastState(true);
+                }
+                catch {
+                    /* state broadcast is best-effort */
+                }
+            }
+            return result;
         }
         const url = (0, iconResolver_1.getProviderLoginUrl)(rawProviderId, edition);
         if (!url || !url.startsWith('https://')) {
@@ -1631,10 +2095,48 @@ function registerCustomModelHandlers(hubOrGetter) {
             accountAction === 'cli-probe') {
             if (accountAction === 'cli-probe') {
                 const p = payload && typeof payload === 'object' ? payload : {};
-                const family = (0, qoderTraeCli_1.qoderTraeFamilyOf)(typeof p.providerId === 'string' ? p.providerId : typeof p.family === 'string' ? p.family : '');
+                const rawPid = typeof p.providerId === 'string' ? p.providerId : typeof p.family === 'string' ? p.family : '';
+                const providerId = (0, types_1.parseProviderId)(rawPid);
+                const family = (0, qoderTraeCli_1.qoderTraeFamilyOf)(providerId ?? rawPid);
                 if (!family)
                     return { success: false, ok: false, error: 'invalid_provider' };
-                return { success: true, ok: true, family, ...(0, qoderTraeCli_1.probeQoderTraeCliModels)(family) };
+                const probeEnv = (0, qoderTraeCli_1.buildQoderTraeCliProbeEnv)(family, providerId ?? rawPid, hub.providerAccounts);
+                const probe = (0, qoderTraeCli_1.probeQoderTraeCliModels)(family, probeEnv);
+                if (!probe.available || probe.modelDetails.length === 0) {
+                    return {
+                        success: false,
+                        ok: false,
+                        family,
+                        ...probe,
+                        error: probe.error ?? `${family} CLI returned no models`,
+                    };
+                }
+                const targetId = providerId ?? rawPid;
+                if (targetId) {
+                    try {
+                        hub.store.updateProviderConfig(targetId, {
+                            models: probe.modelDetails.map((m) => ({
+                                id: m.id,
+                                context_window: 200000,
+                                available: m.available,
+                                ...(m.unavailableReason ? { unavailableReason: m.unavailableReason } : {}),
+                            })),
+                            mergeMode: 'merge_preserve_manual',
+                        });
+                        if (typeof hub.broadcastState === 'function')
+                            hub.broadcastState(true);
+                    }
+                    catch (err) {
+                        return {
+                            success: false,
+                            ok: false,
+                            family,
+                            ...probe,
+                            error: err instanceof Error ? err.message : String(err || 'config_update_failed'),
+                        };
+                    }
+                }
+                return { success: true, ok: true, family, ...probe };
             }
             const store = hub.providerAccounts;
             if (!store) {
@@ -1831,6 +2333,173 @@ function registerCustomModelHandlers(hubOrGetter) {
             };
         }
         return { success: false, ok: false, error: `Unknown provider checkin action: ${String(action)}` };
+    });
+    // --- REQ-011 local model idle shutdown controls ---
+    handle('hub:set-local-model-idle', (payload) => {
+        const hub = getHub();
+        if (!hub)
+            return hubUnavailable;
+        try {
+            let patch = {};
+            if (typeof payload === 'boolean') {
+                patch = { enabled: payload };
+            }
+            else if (typeof payload === 'number') {
+                if (!Number.isFinite(payload) || payload <= 0) {
+                    return {
+                        success: false,
+                        ok: false,
+                        error: 'invalid_idle_timeout',
+                        hint: 'Provide a positive timeout in minutes.',
+                    };
+                }
+                patch = { idleTimeoutMs: Math.round(payload * 60000) };
+            }
+            else if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
+                const obj = payload;
+                if (obj.enabled !== undefined) {
+                    if (typeof obj.enabled !== 'boolean') {
+                        return {
+                            success: false,
+                            ok: false,
+                            error: 'invalid_enabled',
+                            hint: 'enabled must be a boolean.',
+                        };
+                    }
+                    patch.enabled = obj.enabled;
+                }
+                if (obj.idleTimeoutMinutes !== undefined) {
+                    const minutes = Number(obj.idleTimeoutMinutes);
+                    if (!Number.isFinite(minutes) || minutes <= 0) {
+                        return {
+                            success: false,
+                            ok: false,
+                            error: 'invalid_idle_timeout',
+                            hint: 'idleTimeoutMinutes must be a positive number.',
+                        };
+                    }
+                    patch.idleTimeoutMs = Math.round(minutes * 60000);
+                }
+                else if (obj.idleTimeoutMs !== undefined) {
+                    const ms = Number(obj.idleTimeoutMs);
+                    if (!Number.isFinite(ms) || ms <= 0) {
+                        return {
+                            success: false,
+                            ok: false,
+                            error: 'invalid_idle_timeout',
+                            hint: 'idleTimeoutMs must be a positive number.',
+                        };
+                    }
+                    patch.idleTimeoutMs = Math.round(ms);
+                }
+            }
+            else {
+                return {
+                    success: false,
+                    ok: false,
+                    error: 'invalid_local_model_config',
+                    hint: 'Provide { enabled?, idleTimeoutMs?, idleTimeoutMinutes? }.',
+                };
+            }
+            const state = hub.store.setLocalModelLifecycleConfig(patch);
+            const config = state.localModelLifecycle;
+            if (hub.localModelLifecycle && typeof hub.localModelLifecycle.setConfig === 'function') {
+                hub.localModelLifecycle.setConfig(config);
+            }
+            try {
+                if (typeof hub.broadcastState === 'function')
+                    hub.broadcastState(true);
+            }
+            catch {
+                /* best-effort broadcast */
+            }
+            return {
+                success: true,
+                ok: true,
+                config,
+                localModelsStatus: hub.localModelLifecycle && typeof hub.localModelLifecycle.getStatus === 'function'
+                    ? hub.localModelLifecycle.getStatus()
+                    : undefined,
+                state,
+            };
+        }
+        catch (error) {
+            const routeError = error;
+            return {
+                success: false,
+                ok: false,
+                error: routeError.code ?? 'invalid_local_model_config',
+                ...(routeError.hint ? { hint: routeError.hint } : {}),
+                ...(routeError.message ? { message: routeError.message } : {}),
+            };
+        }
+    });
+    handle('hub:unload-local-model', async (payload) => {
+        const hub = getHub();
+        if (!hub)
+            return hubUnavailable;
+        const lifecycle = hub.localModelLifecycle;
+        if (!lifecycle || typeof lifecycle.unloadNow !== 'function') {
+            return {
+                success: false,
+                ok: false,
+                error: 'local_model_lifecycle_unavailable',
+                hint: 'Local model lifecycle manager is not available in this runtime.',
+            };
+        }
+        let providerId;
+        let modelId;
+        if (typeof payload === 'string' && payload.trim()) {
+            providerId = payload.trim();
+        }
+        else if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
+            const obj = payload;
+            const providerRaw = obj.providerId ?? obj.provider_id;
+            const modelRaw = obj.modelId ?? obj.model_id;
+            if (providerRaw !== undefined && (typeof providerRaw !== 'string' || !providerRaw.trim())) {
+                return {
+                    success: false,
+                    ok: false,
+                    error: 'invalid_provider_id',
+                    hint: 'providerId must be a non-empty string.',
+                };
+            }
+            if (modelRaw !== undefined && (typeof modelRaw !== 'string' || !modelRaw.trim())) {
+                return {
+                    success: false,
+                    ok: false,
+                    error: 'invalid_model_id',
+                    hint: 'modelId must be a non-empty string.',
+                };
+            }
+            providerId = typeof providerRaw === 'string' ? providerRaw.trim() : undefined;
+            modelId = typeof modelRaw === 'string' ? modelRaw.trim() : undefined;
+        }
+        try {
+            const results = await lifecycle.unloadNow(providerId, modelId);
+            try {
+                if (typeof hub.broadcastState === 'function')
+                    hub.broadcastState(true);
+            }
+            catch {
+                /* best-effort broadcast */
+            }
+            return {
+                success: true,
+                ok: true,
+                results,
+                localModelsStatus: typeof lifecycle.getStatus === 'function' ? lifecycle.getStatus() : undefined,
+            };
+        }
+        catch (error) {
+            const routeError = error;
+            return {
+                success: false,
+                ok: false,
+                error: routeError.code ?? 'local_model_unload_failed',
+                ...(routeError.message ? { message: routeError.message } : {}),
+            };
+        }
     });
 }
 //# sourceMappingURL=customIpc.js.map

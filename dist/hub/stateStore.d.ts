@@ -1,5 +1,6 @@
-import { createDefaultProvidersConfig, createDefaultTiersConfig, type AddProviderInput, type CustomModelLike, type DeleteProviderOptions, type UpdateProviderConfigInput } from './config';
-import type { AgentArchitectureMode, ArchitectureState, CapsuleMetricId, CooldownEntry, CustomArchitectureRule, HubFlashEvent, HubPublicSnapshot, HubRuntimeInfo, HubState, MainAgentPublicSnapshot, MainAgentState, PeerReviewPolicy, ProviderPriorityConfig, ProviderQuotaSnapshot, ProvidersConfigFile, SubagentDefaultPolicy, SubagentOverridePolicy, TaskSnapshot, ThinkingLevel, TiersConfigFile, VisibleProviderSummary, WorkbuddySourceId, WorkbuddySourceState } from './types';
+import { createDefaultProvidersConfig, createDefaultTiersConfig, type AddProviderInput, type CustomModelLike, type DeleteProviderOptions, type ResolveDeps, type UpdateProviderConfigInput } from './config';
+import { type LocalModelIdleConfig, type LocalModelLifecyclePublicSnapshot } from './localModelLifecycle';
+import type { AgentArchitectureMode, ArchitectureState, CapsuleMetricId, CooldownEntry, CustomArchitectureRule, HubFlashEvent, HubPublicSnapshot, HubRuntimeInfo, HubState, MainAgentPublicSnapshot, MainAgentState, PeerReviewPolicy, ProviderPriorityConfig, ProviderQuotaSnapshot, ProvidersConfigFile, SessionOverrideSettings, SessionSettingsPatch, SubagentDefaultPolicy, SubagentOverridePolicy, TaskSnapshot, ThinkingLevel, TiersConfigFile, VisibleProviderSummary, WorkbuddySourceId, WorkbuddySourceState } from './types';
 import { type ContextCompactionConfig } from './contextCompactor';
 import { type SubagentReport, type TaskPacket } from './contractV1';
 import type { MainAgentCandidateView, MainAgentIdentity, MainAgentOperatingMode, MainAgentPermissions } from './types';
@@ -68,13 +69,16 @@ export declare function buildMainAgentCompactReturn(input: {
     blind?: boolean;
 }): MainAgentCompactReturn;
 /** Contract UI v3.4 §2.3 — maximum pinned favorite providers (excluding Hub keystone). */
-export declare const MAX_PINNED_SLOTS = 6;
+export declare const MAX_PINNED_SLOTS = 8;
 export interface HubStateStoreOptions {
     dataDir: string;
     now?: () => number;
     loadCustomModels?: () => CustomModelLike[];
     env?: NodeJS.ProcessEnv;
     cliReady?: boolean;
+    /** Profile-aware CLI capability projection (Trae/Qoder binary readiness). */
+    resolveAccountCliEnv?: ResolveDeps['resolveAccountCliEnv'];
+    resolveCliBinary?: ResolveDeps['resolveCliBinary'];
     watch?: boolean;
     /** Contract UI v3.6 §1 — optional runtime compaction overrides. */
     compaction?: Partial<ContextCompactionConfig>;
@@ -103,6 +107,8 @@ export declare class HubStateStore {
     private readonly now;
     private readonly loadCustomModels?;
     private readonly env?;
+    private readonly resolveAccountCliEnv?;
+    private readonly resolveCliBinary?;
     private cliReady;
     private state;
     private configs;
@@ -114,6 +120,7 @@ export declare class HubStateStore {
     private stateListeners;
     private schemaListeners;
     private flashListeners;
+    private localModelStatusProvider?;
     private watcher;
     private disposed;
     constructor(options: HubStateStoreOptions);
@@ -124,6 +131,25 @@ export declare class HubStateStore {
     /** Emit state + schema-dirty notifications synchronously to all listeners. */
     private flush;
     getState(): HubState;
+    /** REQ-029 — list non-expired session override entries (newest first). */
+    listSessionSettings(nowMs?: number): Array<{
+        sessionId: string;
+        settings: SessionOverrideSettings;
+    }>;
+    getSessionSettings(sessionIdInput?: string | null, nowMs?: number): SessionOverrideSettings | undefined;
+    /** REQ-029 — effective state for a session (global values remain fallback). */
+    getEffectiveState(sessionIdInput?: string | null): HubState;
+    /** REQ-029 — update per-session architecture and/or routing overrides. */
+    setSessionSettings(sessionIdInput: string, patch: SessionSettingsPatch): HubState;
+    /** REQ-029 — drop one session's overrides so it falls back to global defaults. */
+    getProviderGroups(): NonNullable<HubState['providerGroups']>;
+    setProviderGroups(groups: NonNullable<HubState['providerGroups']>): HubState;
+    clearSessionSettings(sessionIdInput: string): HubState;
+    /**
+     * REQ-010 — set or clear ONLY one session's architecture override.
+     * Preserves routing/disabledProviders/providerPriority overrides and never touches global state.
+     */
+    setSessionArchitectureOverride(sessionIdInput: string, architectureInput?: ArchitectureState | null): HubState;
     getConfigs(): {
         providers: ProvidersConfigFile;
         tiers: TiersConfigFile;
@@ -162,6 +188,9 @@ export declare class HubStateStore {
     }): HubState;
     setPinnedSlots(slots: string[]): HubState;
     setCapsuleMetric(metric: CapsuleMetricId | string): HubState;
+    getLocalModelLifecycleConfig(): LocalModelIdleConfig;
+    setLocalModelLifecycleConfig(patch: Partial<LocalModelIdleConfig> | Record<string, unknown>): HubState;
+    setLocalModelStatusProvider(provider: (() => LocalModelLifecyclePublicSnapshot | undefined) | undefined): void;
     /** REQ-022 — switch main-agent architecture; Solo remembers the previous non-solo mode for one-click restore. */
     setArchitectureMode(modeInput?: AgentArchitectureMode | string | null, opts?: {
         restorePrevious?: boolean;
@@ -201,10 +230,10 @@ export declare class HubStateStore {
      * coded errors raised by `deleteProviderFromConfigFile` before any state mutation.
      */
     deleteProvider(providerId: string, opts?: DeleteProviderOptions): HubPublicSnapshot;
-    /** Enable or disable a provider, maintaining a deduplicated sorted list. */
-    setProviderDisabled(providerId: string, disabled: boolean): HubState;
-    /** Update the user-defined subagent provider priority order and enabled flag. */
-    setProviderPriority(patch: Partial<ProviderPriorityConfig>): HubState;
+    /** Enable or disable a provider (globally or scoped to a single session per REQ-039). */
+    setProviderDisabled(providerId: string, disabled: boolean, sessionIdInput?: string | null): HubState;
+    /** Update the user-defined subagent provider priority order and enabled flag (global or per-session REQ-039). */
+    setProviderPriority(patch: Partial<ProviderPriorityConfig>, sessionIdInput?: string | null): HubState;
     /** Set or clear a per-subagent model override policy. */
     setSubagentOverride(subagentKey: string, policy: SubagentOverridePolicy | null): HubState;
     /** Set or clear a per-subagent default routing strategy. */
@@ -216,6 +245,7 @@ export declare class HubStateStore {
     /** Contract UI v3.6 §2 — atomically sync live DeepSeek balance into state + quotas. */
     syncDeepseekBalance(balanceCny: number | null, patch?: Partial<ProviderQuotaSnapshot>): HubState;
     upsertTask(task: TaskSnapshot): HubState;
+    findTask(taskId: string): TaskSnapshot | undefined;
     appendTaskLog(taskId: string, line: string): void;
     emitFlash(event: Omit<HubFlashEvent, 'timestamp'>): HubFlashEvent;
     /** Reload config files from disk into memory without emitting events. */

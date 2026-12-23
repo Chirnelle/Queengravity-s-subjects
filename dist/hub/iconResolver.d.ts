@@ -36,6 +36,10 @@ export interface IconResolver {
     resolve(providerId: string, endpoint?: string, theme?: IconTheme): Promise<string | null>;
     clearCache(): void;
 }
+/** REQ-031 — Trusted AI icon directory (`https://appicons.co/ai-icons`). */
+export declare const APPICONS_AI_BASE = "https://appicons.co/ai-icons";
+export declare function resolveAppIconsAiPageUrl(providerId: string): string | null;
+export declare function extractAppIconsImageUrl(html: string, pageUrl: string): string | null;
 /** Returns the ordered list of trusted CDN mirror URLs for a preset icon slug. */
 export declare function resolvePresetIconUrls(slug: string): string[];
 /**

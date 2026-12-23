@@ -4,8 +4,10 @@
  */
 import * as http from 'node:http';
 import { HubStateStore } from './stateStore';
+import { AdvisorCoordinator } from './bridges/advisorCoordinator';
 import { QuotaManager } from './quota/index';
 import { TaskManager } from './taskManager';
+import { LocalModelLifecycleManager } from './localModelLifecycle';
 export { createHudVisualStateTracker, createHudVisualTracker, deriveHudVisualTelemetry, HudVisualStateTracker, } from './hudVisualState';
 export type { CapsuleVisualPhase, HudVisualTelemetry } from './hudVisualState';
 import { HubAnalyticsStore } from './analytics';
@@ -57,6 +59,28 @@ export interface HubRuntimeOptions {
     openExternal?: (url: string) => Promise<boolean> | boolean;
     /** Optional WorkBuddy model probe injection; returning undefined disables default CLI probe. */
     workbuddyModelsProbe?: (sourceId: WorkbuddySourceId) => WorkbuddyModelsProbeFn | undefined;
+    /** REQ-011 — optional local-model lifecycle dependency overrides (tests). */
+    localModelLifecycle?: {
+        fetch?: typeof fetch;
+        now?: () => number;
+        checkIntervalMs?: number;
+    };
+    /** Optional pricing catalog / dependency overrides for automatic pricing refresh. */
+    pricingCatalog?: import('./pricingCatalog').PricingCatalog;
+    providerPricingDeps?: import('./providerPricing').ProviderPricingDeps;
+    /** Set false to disable automatic pricing refresh at startup/discovery (tests). */
+    autoPricingRefresh?: boolean;
+    /** REQ-010 — optional Gemini-Advisor coordinator overrides (workspace binding, tests). */
+    advisor?: {
+        workspacePath?: string;
+        runtimeFilePath?: string;
+        fetch?: typeof fetch;
+        now?: () => number;
+        allowWriteEdits?: boolean;
+        allowUnattendedExecutor?: boolean;
+        managerStoreFilePath?: string;
+        processedFilePath?: string;
+    };
 }
 /**
  * Proxy/customRequest activity event consumed by `handleProxyActivity`.
@@ -112,9 +136,13 @@ export interface HubRuntime {
     readonly providerRegistry?: ProviderRegistry;
     readonly providerCheckinScheduler?: ProviderCheckinScheduler;
     readonly providerAccounts?: ProviderAccountStore;
+    readonly localModelLifecycle?: LocalModelLifecycleManager;
     readonly hubDir: string;
+    readonly pricingCatalog?: import('./pricingCatalog').PricingCatalog;
+    readonly providerPricingDeps?: import('./providerPricing').ProviderPricingDeps;
     readonly workbuddyModelsBySource: Record<WorkbuddySourceId, WorkbuddyModelsManager>;
     readonly server: http.Server;
+    readonly advisorCoordinator: AdvisorCoordinator;
     handleHttpRequest(req: http.IncomingMessage, res: http.ServerResponse): boolean;
     bindRuntimePort(port: number): HubRuntimeInfo;
     getPublicSnapshot(): HubPublicSnapshot;

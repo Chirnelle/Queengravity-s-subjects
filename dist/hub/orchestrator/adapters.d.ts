@@ -35,8 +35,8 @@ export interface BuildWorkerSlotsOptions {
 }
 /**
  * Derive tiered worker slots from the live routing plan, preserving free_first
- * ordering and user provider priority. Trae/Qoder non-routable providers are
- * naturally excluded by the routing gate.
+ * ordering and user provider priority. Configured Trae/Qoder CLI providers
+ * are routable and enter the pool; unconfigured ones are filtered out.
  *
  * Plan A Step 5 multi-source extensions:
  *  - WorkBuddy CN/INTL map to `wb-cn:<account>` / `wb-intl:<account>` slots
@@ -103,7 +103,7 @@ export interface OrchestratorCapabilities {
         };
     };
     workers: WorkerSlot[];
-    /** Trae/Qoder metadata stays non-routable and appears only in capabilities. */
+    /** Providers that remain non-routable (currently none; kept for schema compatibility). */
     nonRoutableWorkers: OrchestratorNonRoutableWorker[];
     tiers: Record<WorkerTier, number>;
     workerCount: number;
@@ -200,7 +200,7 @@ export declare class OrchestratorService {
     private nonRoutableWorkerMetadata;
     /** Plan A Step 5 — bounded read-only summary for HUD/telemetry snapshots. */
     getSummary(): OrchestratorSummary;
-    getCapabilities(): OrchestratorCapabilities;
+    getCapabilities(sessionId?: string): OrchestratorCapabilities;
     readManifest(runId: string, taskId: string): {
         ok: true;
         runId: string;

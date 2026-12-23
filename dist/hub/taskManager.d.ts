@@ -7,7 +7,7 @@ import type { WorkbuddyModelsManager } from './workbuddyModels';
 import type { HubStateStore } from './stateStore';
 import { type HubAnalyticsStore } from './analytics';
 import type { SubagentTelemetry } from './telemetry';
-import type { ThinkingLevel } from './types';
+import type { TaskDetailView, TaskSnapshot, ThinkingLevel } from './types';
 import { WorkspaceLock, WorkbuddyProfileLock, type BusyChannelInfo } from './workspaceLock';
 import type { ProviderAccountStore } from './providers/accounts';
 import { type ContextCompactionConfig, type ContextMessage, type SemanticSummarizer } from './contextCompactor';
@@ -18,6 +18,13 @@ export interface DeepseekUsageEvent {
     cacheHitTokens?: number;
     cacheMissTokens?: number;
     reasoningTokens?: number;
+}
+export interface LocalModelActivityEvent {
+    phase: 'start' | 'end';
+    key: string;
+    providerId: string;
+    modelId?: string;
+    endpoint?: string;
 }
 export interface TaskManagerOptions {
     store: HubStateStore;
@@ -38,6 +45,8 @@ export interface TaskManagerOptions {
     telemetry?: SubagentTelemetry;
     analytics?: HubAnalyticsStore;
     onDeepseekUsage?: (usage: DeepseekUsageEvent) => void;
+    /** REQ-011 — notify the Hub when a local-model API request starts/ends. */
+    onLocalModelActivity?: (event: LocalModelActivityEvent) => void;
     /** Contract UI v3.6 §1 — context compaction config overrides. */
     compaction?: Partial<ContextCompactionConfig>;
     summarize?: SemanticSummarizer;
@@ -99,6 +108,18 @@ export interface TaskResult {
     /** Contract UI v3.6 §1 — context compaction observability. */
     compactionCount?: number;
     savedTokensEst?: number;
+    thinking?: string;
+}
+export interface TaskSendMessageResult {
+    ok: boolean;
+    httpStatus: number;
+    taskId: string;
+    code?: string;
+    error?: string;
+    accepted?: boolean;
+    task?: TaskSnapshot;
+    canMessage?: boolean;
+    messageUnsupportedReason?: string;
 }
 export declare class TaskManagerError extends Error {
     readonly code: string;
@@ -128,6 +149,7 @@ export declare class TaskManager {
     private readonly telemetry?;
     private readonly analytics?;
     private readonly onDeepseekUsage?;
+    private readonly onLocalModelActivity?;
     private readonly compaction?;
     private readonly summarize?;
     private readonly controllers;
@@ -165,6 +187,11 @@ export declare class TaskManager {
     private run;
     runOffload(request: OffloadRequest): Promise<TaskResult>;
     runDelegate(request: DelegateRequest): Promise<TaskResult>;
+    private resolveResumeTarget;
+    getTaskDetail(taskId: string): TaskDetailView | undefined;
+    sendTaskMessage(taskId: string, rawMessage: string, options?: {
+        wait?: boolean;
+    }): Promise<TaskSendMessageResult>;
     abortTask(taskId: string): {
         ok: boolean;
         taskId: string;

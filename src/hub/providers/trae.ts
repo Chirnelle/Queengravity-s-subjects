@@ -8,6 +8,7 @@ import {
   providerCapabilities,
   providerFamilyOf,
   type CredentialAdapter,
+  type CredentialStatus,
   type EphemeralCredential,
   type ProviderCheckinResult,
   type ProviderFetch,
@@ -476,6 +477,40 @@ function credentialFromRecord(
   };
 }
 
+function resolveTraeCredentialState(
+  region: ProviderRegion,
+  opts: TraeCredentialAdapterOptions,
+  nowMs: number = Date.now(),
+): { credential: EphemeralCredential | null; status: CredentialStatus } {
+  const source = resolveStorageSource(region, opts);
+  if (!source) {
+    return { credential: null, status: { loggedIn: false, status: 'missing' } };
+  }
+  if (!source.record) {
+    return { credential: null, status: { loggedIn: false, status: 'invalid' } };
+  }
+  const credential = credentialFromRecord(region, source.record);
+  if (!credential) {
+    return { credential: null, status: { loggedIn: false, status: 'invalid' } };
+  }
+  const expiresAt = credential.expiresAt;
+  const hasExpiry = typeof expiresAt === 'number' && Number.isFinite(expiresAt);
+  if (hasExpiry && (expiresAt as number) <= nowMs) {
+    return {
+      credential,
+      status: { loggedIn: false, status: 'expired', expiresAt: expiresAt as number },
+    };
+  }
+  return {
+    credential,
+    status: {
+      loggedIn: true,
+      status: 'logged_in',
+      ...(hasExpiry ? { expiresAt: expiresAt as number } : {}),
+    },
+  };
+}
+
 export function createTraeCredentialAdapter(
   region: ProviderRegion,
   opts: TraeCredentialAdapterOptions = {},
@@ -501,9 +536,12 @@ export function createTraeCredentialAdapter(
     async getAccessCredential(profileId?: string): Promise<EphemeralCredential | null> {
       const effectiveOpts = scopedOpts(profileId);
       if (!effectiveOpts) return null;
-      const source = resolveStorageSource(region, effectiveOpts);
-      if (!source?.record) return null;
-      return credentialFromRecord(region, source.record);
+      return resolveTraeCredentialState(region, effectiveOpts).credential;
+    },
+    getCredentialStatus(profileId?: string): CredentialStatus {
+      const effectiveOpts = scopedOpts(profileId);
+      if (!effectiveOpts) return { loggedIn: false, status: 'missing' };
+      return resolveTraeCredentialState(region, effectiveOpts, Date.now()).status;
     },
     getCredentialMtimeMs(profileId?: string): number | null {
       const effectiveOpts = scopedOpts(profileId);

@@ -7,12 +7,13 @@ import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { configureHubPlugin } from './hub-plugin-install.mjs';
+import { HUB_ORCHESTRATOR_TOOL_NAMES, HUB_TOOL_NAMES } from './hub-mcp-schema.mjs';
 
 const KEY = 'subagent-hub';
 const SCRIPT = fileURLToPath(new URL('./hub-mcp-server.mjs', import.meta.url));
 const MAX_BYTES = 4 * 1024 * 1024;
 const HASH = /^[a-f0-9]{64}$/;
-const ENABLED_TOOLS = ['offload_fast_task', 'delegate_heavy_subagent', 'abort_subagent'];
+const ENABLED_TOOLS = [...HUB_TOOL_NAMES, ...HUB_ORCHESTRATOR_TOOL_NAMES];
 
 function fail(code, message) { throw Object.assign(new Error(`${code}: ${message}`), { code }); }
 function exists(filename) {
@@ -171,9 +172,9 @@ function edit(source, tree, key, raw) {
 export function serverConfig(dataDir, command = process.execPath, script = SCRIPT) {
   return {
     command,
-    args: [script, '--data-dir', dataDir],
+    args: [script, '--data-dir', dataDir, '--profile', 'all'],
     enabledTools: [...ENABLED_TOOLS],
-    tools: { offload_fast_task: { eager: true }, delegate_heavy_subagent: { eager: true } },
+    tools: Object.fromEntries(ENABLED_TOOLS.map((name) => [name, { eager: true }])),
   };
 }
 function current(config) {
@@ -205,13 +206,14 @@ function loadState(config, names) {
   return { ...state, backup };
 }
 
-function syncPlugin(action, config, skipPlugin) {
+function syncPlugin(action, config, skipPlugin, dataDir) {
   if (skipPlugin === true) return undefined;
   const configDir = path.dirname(config);
-  if (action === 'status') return configureHubPlugin({ action: 'status', configDir });
-  if (action === 'apply') return configureHubPlugin({ action: 'apply', configDir });
+  const pluginOptions = dataDir ? { configDir, dataDir } : { configDir };
+  if (action === 'status') return configureHubPlugin({ action: 'status', ...pluginOptions });
+  if (action === 'apply') return configureHubPlugin({ action: 'apply', ...pluginOptions });
   // restore: never fail MCP restore because of an unmanaged plugin directory.
-  const status = configureHubPlugin({ action: 'status', configDir });
+  const status = configureHubPlugin({ action: 'status', ...pluginOptions });
   if (status.status === 'unmanaged') return status;
   return configureHubPlugin({ action: 'restore', configDir });
 }
@@ -229,7 +231,7 @@ export function configureHubMcp(options = {}) {
   const matches = () => state && isDeepStrictEqual(now.server, state.server);
   if (action === 'status') {
     const result = { ...summary, applied: Boolean(state && state.status !== 'restored' && matches()), status: !state || state.status === 'restored' ? (now.entry ? 'unmanaged' : 'unconfigured') : matches() ? 'configured' : 'conflict' };
-    const plugin = syncPlugin('status', config, options.skipPlugin);
+    const plugin = syncPlugin('status', config, options.skipPlugin, summary.dataDir);
     return plugin === undefined ? result : { ...result, plugin };
   }
   noLinks(directory);
@@ -260,7 +262,7 @@ export function configureHubMcp(options = {}) {
         atomic(names.state, stateBytes({ ...state, status: 'restored' }));
         result = { ...summary, applied: false, status: 'restored', preservedOtherEdits: !exact };
       }
-      const plugin = syncPlugin('restore', config, options.skipPlugin);
+      const plugin = syncPlugin('restore', config, options.skipPlugin, summary.dataDir);
       return plugin === undefined ? result : { ...result, plugin };
     }
     const server = serverConfig(dataDir);
@@ -269,7 +271,7 @@ export function configureHubMcp(options = {}) {
       if (matches()) {
         if (state.status === 'prepared') atomic(names.state, stateBytes({ ...state, status: 'active' }));
         const result = { ...summary, applied: true, status: 'unchanged' };
-        const plugin = syncPlugin('apply', config, options.skipPlugin);
+        const plugin = syncPlugin('apply', config, options.skipPlugin, dataDir);
         return plugin === undefined ? result : { ...result, plugin };
       }
       if (state.status !== 'prepared' || !originalUnchanged()) fail('CONFIG_CONFLICT', 'The managed MCP server was changed outside this installer.');
@@ -286,7 +288,7 @@ export function configureHubMcp(options = {}) {
     atomic(config, patched);
     atomic(names.state, stateBytes({ ...manifest, status: 'active' }));
     const result = { ...summary, dataDir, applied: true, status: 'configured' };
-    const plugin = syncPlugin('apply', config, options.skipPlugin);
+    const plugin = syncPlugin('apply', config, options.skipPlugin, dataDir);
     return plugin === undefined ? result : { ...result, plugin };
   } finally { fs.closeSync(lock); fs.unlinkSync(names.lock); }
 }

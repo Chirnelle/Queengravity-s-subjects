@@ -31,6 +31,8 @@ export interface RoutingPlanRequest {
     workbuddyModels?: WorkbuddyRoutingModelsInput;
     now?: number;
     nativeTierFallbackMode?: 'passthrough_with_warning' | 'block';
+    /** REQ-029 — optional session/conversation scope override. */
+    sessionId?: string;
 }
 export interface ScopeDecision {
     source: RoutingScopeSource;

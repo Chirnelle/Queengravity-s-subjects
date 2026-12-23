@@ -64,12 +64,14 @@ const node_crypto_1 = require("node:crypto");
 const config_1 = require("./config");
 Object.defineProperty(exports, "createDefaultProvidersConfig", { enumerable: true, get: function () { return config_1.createDefaultProvidersConfig; } });
 Object.defineProperty(exports, "createDefaultTiersConfig", { enumerable: true, get: function () { return config_1.createDefaultTiersConfig; } });
+const localModelLifecycle_1 = require("./localModelLifecycle");
 const types_1 = require("./types");
 const cliSubagent_1 = require("./drivers/cliSubagent");
 const workbuddyProfiles_1 = require("./workbuddyProfiles");
 const timezone_1 = require("./timezone");
 const contextCompactor_1 = require("./contextCompactor");
 const contextCompactor_2 = require("./contextCompactor");
+const taskMetadata_1 = require("./taskMetadata");
 const contractV1_1 = require("./contractV1");
 const types_2 = require("./types");
 exports.MAIN_AGENT_STATE_VERSION = 1;
@@ -1054,8 +1056,9 @@ function buildMainAgentCompactReturn(input) {
 }
 const MAX_TASKS = 50;
 const MAX_LOGS_PER_TASK = 200;
+const MAX_TASK_LOG_CHARS = 32000;
 /** Contract UI v3.4 §2.3 — maximum pinned favorite providers (excluding Hub keystone). */
-exports.MAX_PINNED_SLOTS = 6;
+exports.MAX_PINNED_SLOTS = 8;
 function iso(ms) {
     return new Date(ms).toISOString();
 }
@@ -1102,6 +1105,7 @@ function createDefaultState(now) {
         providerPriority: { enabled: false, order: [] },
         architecture: (0, types_1.createDefaultArchitectureState)(),
         peerReview: (0, types_1.createDefaultPeerReviewPolicy)(),
+        localModelLifecycle: { ...localModelLifecycle_1.DEFAULT_LOCAL_MODEL_IDLE_CONFIG },
     };
 }
 function isObject(value) {
@@ -1432,6 +1436,84 @@ function getWorkbuddySourceState(state, sourceId) {
         createDefaultWorkbuddySourceState(workbuddyProfiles_1.WORKBUDDY_SOURCE_INTL));
 }
 /** Merge a persisted (possibly older) state document onto defaults. */
+function sanitizeSessionRouting(raw, base, targetCtx) {
+    if (!isObject(raw))
+        return undefined;
+    const out = {
+        allowAgentPickEngine: base.allowAgentPickEngine,
+        lockedTarget: base.lockedTarget,
+        ...(base.paidFamilyOrder ? { paidFamilyOrder: base.paidFamilyOrder } : {}),
+        ...(base.nativeTierFallbackMode ? { nativeTierFallbackMode: base.nativeTierFallbackMode } : {}),
+    };
+    if (typeof raw.allowAgentPickEngine === 'boolean') {
+        out.allowAgentPickEngine = raw.allowAgentPickEngine;
+    }
+    if (typeof raw.lockedTarget === 'string') {
+        const parsed = (0, types_1.validateRoutingTargetInput)(raw.lockedTarget, targetCtx);
+        if (parsed.ok) {
+            out.lockedTarget = parsed.canonical;
+        }
+        else {
+            out.lockedTarget = 'auto';
+            if (typeof raw.allowAgentPickEngine !== 'boolean')
+                out.allowAgentPickEngine = true;
+        }
+    }
+    if (raw.paidFamilyOrder === 'workbuddy_first' || raw.paidFamilyOrder === 'api_first') {
+        out.paidFamilyOrder = raw.paidFamilyOrder;
+    }
+    if (raw.nativeTierFallbackMode === 'passthrough_with_warning' ||
+        raw.nativeTierFallbackMode === 'block') {
+        out.nativeTierFallbackMode = raw.nativeTierFallbackMode;
+    }
+    return out;
+}
+function sanitizeSessionSettings(raw, now, targetCtx, baseRouting) {
+    if (!isObject(raw))
+        return undefined;
+    const fallbackRouting = baseRouting ?? { allowAgentPickEngine: true, lockedTarget: 'auto' };
+    const entries = [];
+    for (const [rawKey, rawEntry] of Object.entries(raw)) {
+        const sessionId = (0, types_1.normalizeSessionId)(rawKey);
+        if (!sessionId || !isObject(rawEntry))
+            continue;
+        const updatedAt = typeof rawEntry.updatedAt === 'number' && Number.isFinite(rawEntry.updatedAt)
+            ? rawEntry.updatedAt
+            : 0;
+        if (updatedAt <= 0 || now - updatedAt > types_1.SESSION_SETTINGS_TTL_MS)
+            continue;
+        const entry = { updatedAt };
+        if (rawEntry.architecture !== undefined && rawEntry.architecture !== null) {
+            if (isObject(rawEntry.architecture)) {
+                entry.architecture = (0, types_1.normalizeArchitectureState)(rawEntry.architecture);
+            }
+        }
+        if (rawEntry.routing !== undefined && rawEntry.routing !== null) {
+            const routing = sanitizeSessionRouting(rawEntry.routing, fallbackRouting, targetCtx);
+            if (routing)
+                entry.routing = routing;
+        }
+        if (Array.isArray(rawEntry.disabledProviders)) {
+            entry.disabledProviders = Array.from(new Set(rawEntry.disabledProviders
+                .filter((v) => typeof v === 'string' && v.trim().length > 0)
+                .map((v) => v.trim()))).sort();
+        }
+        if (rawEntry.providerPriority !== undefined && rawEntry.providerPriority !== null && isObject(rawEntry.providerPriority)) {
+            entry.providerPriority = sanitizeProviderPriority(rawEntry.providerPriority);
+        }
+        if (!entry.architecture && !entry.routing && !entry.disabledProviders && !entry.providerPriority)
+            continue;
+        entries.push([sessionId, entry]);
+    }
+    if (entries.length === 0)
+        return undefined;
+    entries.sort((a, b) => b[1].updatedAt - a[1].updatedAt);
+    const out = {};
+    for (const [sessionId, entry] of entries.slice(0, types_1.MAX_SESSION_SETTINGS_ENTRIES)) {
+        out[sessionId] = entry;
+    }
+    return out;
+}
 function migrateState(raw, now, targetCtx) {
     const base = createDefaultState(now);
     if (!isObject(raw))
@@ -1522,8 +1604,11 @@ function migrateState(raw, now, targetCtx) {
                 recoveredOrphan = true;
                 recovered = { ...task, status: 'interrupted', updatedAt: iso(now), endedAt: iso(now) };
             }
-            // Zero-body history guard for previously persisted records.
-            return (0, contextCompactor_1.sanitizeZeroBodyPayload)(recovered);
+            // Zero-body history guard + bounded/reducted metadata + legacy-safe fallbacks.
+            const sanitizedTask = (0, taskMetadata_1.sanitizeTaskForStorage)(recovered, { nowIso: iso(now) });
+            return Array.isArray(sanitizedTask.logs)
+                ? { ...sanitizedTask, logs: boundTaskLogs(sanitizedTask.logs) }
+                : sanitizedTask;
         })
             .slice(-MAX_TASKS);
         // Crashed tasks must not leave stale deducted credits behind.
@@ -1567,6 +1652,12 @@ function migrateState(raw, now, targetCtx) {
     state.providerPriority = sanitizeProviderPriority(raw.providerPriority);
     state.architecture = (0, types_1.normalizeArchitectureState)(raw.architecture);
     state.peerReview = (0, types_1.normalizePeerReviewPolicy)(raw.peerReview);
+    state.localModelLifecycle = (0, localModelLifecycle_1.normalizeLocalModelIdleConfig)(raw.localModelLifecycle);
+    const migratedSessionSettings = sanitizeSessionSettings(raw.sessionSettings, now, targetCtx, state.routing);
+    if (migratedSessionSettings)
+        state.sessionSettings = migratedSessionSettings;
+    else
+        delete state.sessionSettings;
     const migratedMainAgent = normalizeMainAgentState(raw.mainAgent);
     if (migratedMainAgent)
         state.mainAgent = migratedMainAgent;
@@ -1575,11 +1666,30 @@ function migrateState(raw, now, targetCtx) {
     state.updatedAt = iso(now);
     return state;
 }
+function boundTaskLogs(logs) {
+    if (!Array.isArray(logs))
+        return [];
+    const lines = logs.filter((line) => typeof line === 'string');
+    const bounded = lines.slice(-MAX_LOGS_PER_TASK);
+    const kept = [];
+    let chars = 0;
+    for (let i = bounded.length - 1; i >= 0; i -= 1) {
+        const line = bounded[i];
+        if (kept.length > 0 && chars + line.length > MAX_TASK_LOG_CHARS)
+            break;
+        const clipped = line.length > MAX_TASK_LOG_CHARS ? line.slice(-MAX_TASK_LOG_CHARS) : line;
+        kept.push(clipped);
+        chars += clipped.length;
+    }
+    return kept.reverse();
+}
 function writeJsonAtomic(file, value) {
     fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
     const temporary = `${file}.${process.pid}.${Date.now()}.tmp`;
     try {
-        fs.writeFileSync(temporary, JSON.stringify(value, null, 2) + '\n', { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+        // Persist compact JSON: hub-state.json is internal machine state and can be
+        // written on every task/log update, so indentation only adds CPU/disk I/O.
+        fs.writeFileSync(temporary, JSON.stringify(value) + '\n', { encoding: 'utf8', mode: 0o600, flag: 'wx' });
         fs.renameSync(temporary, file);
     }
     finally {
@@ -1723,6 +1833,8 @@ class HubStateStore {
         this.now = options.now ?? Date.now;
         this.loadCustomModels = options.loadCustomModels;
         this.env = options.env;
+        this.resolveAccountCliEnv = options.resolveAccountCliEnv;
+        this.resolveCliBinary = options.resolveCliBinary;
         this.cliReady = options.cliReady === true;
         this.compactionOverride = options.compaction;
         (0, config_1.ensureHubConfigFiles)(this.hubDir);
@@ -1769,11 +1881,21 @@ class HubStateStore {
             env: this.env,
             loadCustomModels: this.loadCustomModels,
             cliReady: this.cliReady,
+            ...(this.resolveAccountCliEnv ? { resolveAccountCliEnv: this.resolveAccountCliEnv } : {}),
+            ...(this.resolveCliBinary ? { resolveCliBinary: this.resolveCliBinary } : {}),
         });
     }
     commit(mutate) {
         mutate(this.state);
-        this.state.updatedAt = iso(this.now());
+        const nowMs = this.now();
+        if (isObject(this.state.sessionSettings)) {
+            const pruned = sanitizeSessionSettings(this.state.sessionSettings, nowMs, { providers: this.configs.providers.providers, tiers: this.configs.tiers.tiers }, this.state.routing);
+            if (pruned)
+                this.state.sessionSettings = pruned;
+            else
+                delete this.state.sessionSettings;
+        }
+        this.state.updatedAt = iso(nowMs);
         this.persist(this.state);
         this.flush();
         return this.state;
@@ -1807,6 +1929,271 @@ class HubStateStore {
     }
     getState() {
         return this.state;
+    }
+    /** REQ-029 — list non-expired session override entries (newest first). */
+    listSessionSettings(nowMs = this.now()) {
+        const entries = this.state.sessionSettings;
+        if (!isObject(entries))
+            return [];
+        const out = [];
+        for (const [sessionId, entry] of Object.entries(entries)) {
+            if (!(0, types_1.normalizeSessionId)(sessionId) || !isObject(entry))
+                continue;
+            const updatedAt = typeof entry.updatedAt === 'number' && Number.isFinite(entry.updatedAt) ? entry.updatedAt : 0;
+            if (updatedAt <= 0 || nowMs - updatedAt > types_1.SESSION_SETTINGS_TTL_MS)
+                continue;
+            out.push({ sessionId, settings: entry });
+        }
+        out.sort((a, b) => b.settings.updatedAt - a.settings.updatedAt);
+        return out;
+    }
+    getSessionSettings(sessionIdInput, nowMs = this.now()) {
+        const sessionId = (0, types_1.normalizeSessionId)(sessionIdInput);
+        if (!sessionId)
+            return undefined;
+        const entries = this.state.sessionSettings;
+        if (!isObject(entries) || !Object.prototype.hasOwnProperty.call(entries, sessionId))
+            return undefined;
+        const entry = entries[sessionId];
+        if (!isObject(entry))
+            return undefined;
+        const updatedAt = typeof entry.updatedAt === 'number' && Number.isFinite(entry.updatedAt) ? entry.updatedAt : 0;
+        if (updatedAt <= 0 || nowMs - updatedAt > types_1.SESSION_SETTINGS_TTL_MS)
+            return undefined;
+        return entry;
+    }
+    /** REQ-029 — effective state for a session (global values remain fallback). */
+    getEffectiveState(sessionIdInput) {
+        const sessionId = (0, types_1.normalizeSessionId)(sessionIdInput);
+        if (!sessionId)
+            return this.state;
+        const entry = this.getSessionSettings(sessionId);
+        if (!entry)
+            return this.state;
+        return (0, types_1.resolveEffectiveStateForSession)(this.state, sessionId);
+    }
+    /** REQ-029 — update per-session architecture and/or routing overrides. */
+    setSessionSettings(sessionIdInput, patch) {
+        const sessionId = (0, types_1.normalizeSessionId)(sessionIdInput);
+        if (!sessionId) {
+            throwStateError('invalid_session_id', 'Invalid session id', 'Provide a non-empty sessionId up to 128 characters without control characters or reserved keys.');
+        }
+        if (!isObject(patch)) {
+            throwStateError('invalid_session_settings', 'Session settings patch must be an object');
+        }
+        const hasArchitecture = patch.architecture !== undefined;
+        const hasRouting = patch.routing !== undefined;
+        if (!hasArchitecture && !hasRouting) {
+            throwStateError('session_settings_fields_required', 'Session settings patch is empty', 'Provide architecture and/or routing overrides.');
+        }
+        const targetCtx = { providers: this.configs.providers.providers, tiers: this.configs.tiers.tiers };
+        let nextArchitecture;
+        if (hasArchitecture) {
+            if (!isObject(patch.architecture)) {
+                throwStateError('invalid_architecture', 'architecture must be an object');
+            }
+            const archPatch = patch.architecture;
+            const hasMode = archPatch.mode !== undefined &&
+                archPatch.mode !== null &&
+                String(archPatch.mode).trim() !== '';
+            const parsedMode = hasMode ? (0, types_1.normalizeAgentArchitectureMode)(archPatch.mode) : null;
+            if (hasMode && !parsedMode) {
+                throwStateError('invalid_architecture_mode', `Unknown architecture mode: ${String(archPatch.mode)}`, 'Use one of: solo, demiurge, orchestrator, boss, custom.');
+            }
+            if (archPatch.restorePrevious !== undefined && typeof archPatch.restorePrevious !== 'boolean') {
+                throwStateError('invalid_restore_previous', 'restorePrevious must be a boolean');
+            }
+            const restorePrevious = archPatch.restorePrevious === true;
+            const rulePatch = archPatch.customRule !== undefined
+                ? validateCustomArchitectureRulePatch(archPatch.customRule)
+                : undefined;
+            if (!parsedMode && !restorePrevious && rulePatch === undefined) {
+                throwStateError('architecture_mode_required', 'Architecture mode is required', 'Provide mode (solo|demiurge|orchestrator|boss|custom), restorePrevious: true, or customRule.');
+            }
+            const existing = this.getSessionSettings(sessionId);
+            const current = (0, types_1.normalizeArchitectureState)(existing?.architecture ?? this.state.architecture);
+            let nextMode = current.mode;
+            if (restorePrevious) {
+                nextMode =
+                    current.mode === 'solo' ? current.previousNonSoloMode ?? 'demiurge' : parsedMode ?? current.mode;
+            }
+            else if (parsedMode) {
+                nextMode = parsedMode;
+            }
+            if (nextMode === 'solo') {
+                if (current.mode !== 'solo') {
+                    current.previousNonSoloMode = current.mode;
+                }
+                else if (!current.previousNonSoloMode) {
+                    current.previousNonSoloMode = 'demiurge';
+                }
+            }
+            else {
+                delete current.previousNonSoloMode;
+            }
+            current.mode = nextMode;
+            if (rulePatch !== undefined) {
+                const baseRule = (0, types_1.normalizeCustomArchitectureRule)(current.customRule, (0, types_1.createDefaultCustomArchitectureRule)());
+                current.customRule = (0, types_1.normalizeCustomArchitectureRule)(rulePatch, baseRule);
+            }
+            else if (nextMode === 'custom' && !current.customRule) {
+                current.customRule = (0, types_1.createDefaultCustomArchitectureRule)();
+            }
+            nextArchitecture = current;
+        }
+        let routingPatch;
+        let parsedLock;
+        if (hasRouting) {
+            if (!isObject(patch.routing)) {
+                throwStateError('invalid_routing', 'routing must be an object');
+            }
+            const rp = patch.routing;
+            const hasAllow = rp.allowAgentPickEngine !== undefined;
+            const hasLock = rp.lockedTarget !== undefined;
+            const hasPaid = rp.paidFamilyOrder !== undefined;
+            const hasNative = rp.nativeTierFallbackMode !== undefined;
+            if (hasAllow && typeof rp.allowAgentPickEngine !== 'boolean') {
+                throwStateError('invalid_allow_agent_pick_engine', 'allowAgentPickEngine must be a boolean');
+            }
+            if (hasLock) {
+                if (rp.lockedTarget !== null && typeof rp.lockedTarget !== 'string') {
+                    throwStateError('invalid_locked_target', 'lockedTarget must be a string or null', 'Use null, "", or "auto" to unlock routing.');
+                }
+                parsedLock = (0, types_1.validateRoutingTargetInput)(rp.lockedTarget, targetCtx);
+                if (!parsedLock.ok) {
+                    const error = new Error(parsedLock.hint ?? parsedLock.error ?? 'invalid_locked_target');
+                    error.code = parsedLock.error ?? 'invalid_locked_target';
+                    error.hint = parsedLock.hint;
+                    throw error;
+                }
+            }
+            if (hasPaid && rp.paidFamilyOrder !== 'workbuddy_first' && rp.paidFamilyOrder !== 'api_first') {
+                throwStateError('invalid_paid_family_order', 'paidFamilyOrder must be workbuddy_first or api_first');
+            }
+            if (hasNative &&
+                rp.nativeTierFallbackMode !== 'passthrough_with_warning' &&
+                rp.nativeTierFallbackMode !== 'block') {
+                throwStateError('invalid_native_tier_fallback_mode', 'nativeTierFallbackMode must be passthrough_with_warning or block');
+            }
+            if (!hasAllow && !hasLock && !hasPaid && !hasNative) {
+                throwStateError('routing_fields_required', 'Routing patch is empty', 'Provide allowAgentPickEngine, lockedTarget, paidFamilyOrder, or nativeTierFallbackMode.');
+            }
+            routingPatch = rp;
+        }
+        const nowMs = this.now();
+        return this.commit((state) => {
+            const entries = isObject(state.sessionSettings) ? state.sessionSettings : {};
+            const existing = entries[sessionId];
+            const entry = {
+                ...(isObject(existing) ? existing : {}),
+                updatedAt: nowMs,
+            };
+            if (nextArchitecture)
+                entry.architecture = nextArchitecture;
+            if (routingPatch) {
+                const baseRouting = isObject(existing) && isObject(existing.routing) ? existing.routing : state.routing;
+                const nextRouting = {
+                    allowAgentPickEngine: baseRouting.allowAgentPickEngine,
+                    lockedTarget: baseRouting.lockedTarget,
+                    ...(baseRouting.paidFamilyOrder ? { paidFamilyOrder: baseRouting.paidFamilyOrder } : {}),
+                    ...(baseRouting.nativeTierFallbackMode
+                        ? { nativeTierFallbackMode: baseRouting.nativeTierFallbackMode }
+                        : {}),
+                };
+                if (typeof routingPatch.allowAgentPickEngine === 'boolean') {
+                    nextRouting.allowAgentPickEngine = routingPatch.allowAgentPickEngine;
+                }
+                if (parsedLock) {
+                    nextRouting.lockedTarget = parsedLock.canonical;
+                    if (parsedLock.isUnlock && typeof routingPatch.allowAgentPickEngine !== 'boolean') {
+                        nextRouting.allowAgentPickEngine = true;
+                    }
+                }
+                if (routingPatch.paidFamilyOrder === 'workbuddy_first' || routingPatch.paidFamilyOrder === 'api_first') {
+                    nextRouting.paidFamilyOrder = routingPatch.paidFamilyOrder;
+                }
+                if (routingPatch.nativeTierFallbackMode === 'passthrough_with_warning' ||
+                    routingPatch.nativeTierFallbackMode === 'block') {
+                    nextRouting.nativeTierFallbackMode = routingPatch.nativeTierFallbackMode;
+                }
+                entry.routing = nextRouting;
+            }
+            if (!isObject(state.sessionSettings))
+                state.sessionSettings = {};
+            state.sessionSettings[sessionId] = entry;
+        });
+    }
+    /** REQ-029 — drop one session's overrides so it falls back to global defaults. */
+    getProviderGroups() {
+        return this.state.providerGroups ? { ...this.state.providerGroups } : {};
+    }
+    setProviderGroups(groups) {
+        return this.commit((s) => {
+            s.providerGroups = { ...groups };
+        });
+    }
+    clearSessionSettings(sessionIdInput) {
+        const sessionId = (0, types_1.normalizeSessionId)(sessionIdInput);
+        if (!sessionId) {
+            throwStateError('invalid_session_id', 'Invalid session id');
+        }
+        return this.commit((state) => {
+            const entries = state.sessionSettings;
+            if (!isObject(entries))
+                return;
+            if (Object.prototype.hasOwnProperty.call(entries, sessionId))
+                delete entries[sessionId];
+            if (Object.keys(entries).length === 0)
+                delete state.sessionSettings;
+        });
+    }
+    /**
+     * REQ-010 — set or clear ONLY one session's architecture override.
+     * Preserves routing/disabledProviders/providerPriority overrides and never touches global state.
+     */
+    setSessionArchitectureOverride(sessionIdInput, architectureInput) {
+        const sessionId = (0, types_1.normalizeSessionId)(sessionIdInput);
+        if (!sessionId) {
+            throwStateError('invalid_session_id', 'Invalid session id');
+        }
+        const nowMs = this.now();
+        if (architectureInput === undefined || architectureInput === null) {
+            return this.commit((state) => {
+                const entries = state.sessionSettings;
+                if (!isObject(entries) || !Object.prototype.hasOwnProperty.call(entries, sessionId))
+                    return;
+                const raw = entries[sessionId];
+                if (!isObject(raw))
+                    return;
+                const entry = raw;
+                if (entry.architecture !== undefined)
+                    delete entry.architecture;
+                const hasRouting = entry.routing !== undefined && entry.routing !== null;
+                const hasDisabled = Array.isArray(entry.disabledProviders);
+                const hasPriority = entry.providerPriority !== undefined && entry.providerPriority !== null;
+                if (!hasRouting && !hasDisabled && !hasPriority) {
+                    delete entries[sessionId];
+                    if (Object.keys(entries).length === 0)
+                        delete state.sessionSettings;
+                }
+                else {
+                    entry.updatedAt = nowMs;
+                }
+            });
+        }
+        const nextArchitecture = (0, types_1.normalizeArchitectureState)(architectureInput);
+        return this.commit((state) => {
+            const entries = isObject(state.sessionSettings) ? state.sessionSettings : {};
+            const existing = entries[sessionId];
+            const entry = {
+                ...(isObject(existing) ? existing : {}),
+                updatedAt: nowMs,
+                architecture: nextArchitecture,
+            };
+            if (!isObject(state.sessionSettings))
+                state.sessionSettings = {};
+            state.sessionSettings[sessionId] = entry;
+        });
     }
     getConfigs() {
         return this.configs;
@@ -1860,7 +2247,9 @@ class HubStateStore {
         };
     }
     getPublicSnapshot(deepseekStats) {
+        const localModelsStatus = this.localModelStatusProvider?.();
         return {
+            ...(localModelsStatus ? { localModelsStatus } : {}),
             version: 1,
             revision: this.revision,
             state: this.state,
@@ -2054,6 +2443,17 @@ class HubStateStore {
             state.ui.capsuleMetric = normalizeCapsuleMetric(metric);
         });
     }
+    getLocalModelLifecycleConfig() {
+        return (0, localModelLifecycle_1.normalizeLocalModelIdleConfig)(this.state.localModelLifecycle);
+    }
+    setLocalModelLifecycleConfig(patch) {
+        return this.commit((state) => {
+            state.localModelLifecycle = (0, localModelLifecycle_1.normalizeLocalModelIdleConfig)(patch, (0, localModelLifecycle_1.normalizeLocalModelIdleConfig)(state.localModelLifecycle));
+        });
+    }
+    setLocalModelStatusProvider(provider) {
+        this.localModelStatusProvider = provider;
+    }
     /** REQ-022 — switch main-agent architecture; Solo remembers the previous non-solo mode for one-click restore. */
     setArchitectureMode(modeInput, opts = {}) {
         const hasMode = modeInput !== undefined && modeInput !== null && String(modeInput).trim() !== '';
@@ -2199,11 +2599,35 @@ class HubStateStore {
         });
         return this.getPublicSnapshot();
     }
-    /** Enable or disable a provider, maintaining a deduplicated sorted list. */
-    setProviderDisabled(providerId, disabled) {
+    /** Enable or disable a provider (globally or scoped to a single session per REQ-039). */
+    setProviderDisabled(providerId, disabled, sessionIdInput) {
         const id = typeof providerId === 'string' ? providerId.trim() : '';
         if (!id)
             return this.state;
+        const sessionId = (0, types_1.normalizeSessionId)(sessionIdInput);
+        if (sessionId) {
+            const nowMs = this.now();
+            return this.commit((state) => {
+                if (!isObject(state.sessionSettings))
+                    state.sessionSettings = {};
+                const existing = isObject(state.sessionSettings[sessionId])
+                    ? state.sessionSettings[sessionId]
+                    : undefined;
+                const baseList = existing && Array.isArray(existing.disabledProviders)
+                    ? existing.disabledProviders
+                    : (state.disabledProviders ?? []);
+                const set = new Set(baseList);
+                if (disabled)
+                    set.add(id);
+                else
+                    set.delete(id);
+                state.sessionSettings[sessionId] = {
+                    ...(existing ?? {}),
+                    disabledProviders: [...set].sort(),
+                    updatedAt: nowMs,
+                };
+            });
+        }
         return this.commit((state) => {
             const set = new Set(state.disabledProviders ?? []);
             if (disabled)
@@ -2213,8 +2637,27 @@ class HubStateStore {
             state.disabledProviders = [...set].sort();
         });
     }
-    /** Update the user-defined subagent provider priority order and enabled flag. */
-    setProviderPriority(patch) {
+    /** Update the user-defined subagent provider priority order and enabled flag (global or per-session REQ-039). */
+    setProviderPriority(patch, sessionIdInput) {
+        const sessionId = (0, types_1.normalizeSessionId)(sessionIdInput);
+        if (sessionId) {
+            const nowMs = this.now();
+            return this.commit((state) => {
+                if (!isObject(state.sessionSettings))
+                    state.sessionSettings = {};
+                const existing = isObject(state.sessionSettings[sessionId])
+                    ? state.sessionSettings[sessionId]
+                    : undefined;
+                const current = sanitizeProviderPriority(existing?.providerPriority ?? state.providerPriority);
+                const nextEnabled = typeof patch.enabled === 'boolean' ? patch.enabled : current.enabled;
+                const nextOrder = patch.order !== undefined ? sanitizeProviderPriorityOrder(patch.order) : current.order;
+                state.sessionSettings[sessionId] = {
+                    ...(existing ?? {}),
+                    providerPriority: { enabled: nextEnabled, order: nextOrder },
+                    updatedAt: nowMs,
+                };
+            });
+        }
         return this.commit((state) => {
             const current = sanitizeProviderPriority(state.providerPriority);
             const nextEnabled = typeof patch.enabled === 'boolean' ? patch.enabled : current.enabled;
@@ -2348,16 +2791,9 @@ class HubStateStore {
     upsertTask(task) {
         return this.commit((state) => {
             const index = state.tasks.findIndex((t) => t.taskId === task.taskId);
-            // Contract UI v3.6 §1 zero-body history guard: omit messages, raw tool
-            // outputs and oversized stream-json chunks from persisted task history.
-            const sanitized = (0, contextCompactor_1.sanitizeZeroBodyPayload)(task);
-            const logs = Array.isArray(sanitized.logs)
-                ? sanitized.logs
-                    .map((line) => (0, contextCompactor_1.sanitizeHistoryLogLine)(line))
-                    .filter((line) => line !== null)
-                    .slice(-MAX_LOGS_PER_TASK)
-                : [];
-            const trimmed = { ...sanitized, logs };
+            // Zero-body guard + bounded/redacted prompt/thinking/messages for persistence.
+            const sanitized = (0, taskMetadata_1.sanitizeTaskForStorage)(task, { nowIso: iso(this.now()) });
+            const trimmed = { ...sanitized, logs: boundTaskLogs(sanitized.logs) };
             if (index < 0)
                 state.tasks.push(trimmed);
             else
@@ -2366,6 +2802,10 @@ class HubStateStore {
                 state.tasks = state.tasks.slice(-MAX_TASKS);
         });
     }
+    findTask(taskId) {
+        const task = this.state.tasks.find((t) => t.taskId === taskId);
+        return task ? (0, taskMetadata_1.sanitizeTaskForStorage)(task, { nowIso: iso(this.now()) }) : undefined;
+    }
     appendTaskLog(taskId, line) {
         const task = this.state.tasks.find((t) => t.taskId === taskId);
         if (!task)
@@ -2373,9 +2813,7 @@ class HubStateStore {
         const sanitizedLine = (0, contextCompactor_1.sanitizeHistoryLogLine)(line);
         if (sanitizedLine === null)
             return;
-        task.logs.push(sanitizedLine);
-        if (task.logs.length > MAX_LOGS_PER_TASK)
-            task.logs = task.logs.slice(-MAX_LOGS_PER_TASK);
+        task.logs = boundTaskLogs([...task.logs, sanitizedLine]);
         task.updatedAt = iso(this.now());
         this.persist(this.state);
         this.flush();

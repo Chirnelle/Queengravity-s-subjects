@@ -1,8 +1,10 @@
 import { type DnsLookup, type RequestFn } from '../shared/modelDiscovery';
 import type { HubStateStore } from './stateStore';
+import type { ProviderAccountStore } from './providers/accounts';
 import type { ProviderModelSpec } from './types';
 export interface ProviderDiscoveryDeps {
     env?: NodeJS.ProcessEnv;
+    providerAccounts?: ProviderAccountStore;
     requestFn?: RequestFn;
     dnsLookup?: DnsLookup;
     now?: () => number;

@@ -93,9 +93,9 @@ function providerCapabilities(id) {
     if (id.startsWith('workbuddy')) {
         return { supportsQuota: true, supportsCheckin: true, routable: true, engineKind: 'cli' };
     }
-    // Trae/Qoder local client credentials are IDE-only (no verified official headless CLI),
-    // so they are quota/check-in sources only and never enter the subagent routing pool.
-    return { supportsQuota: true, supportsCheckin: true, routable: false, engineKind: 'none' };
+    // Trae/Qoder execute via the headless CLI driver (`runQoderTraeTask`), so they
+    // are routable CLI engines as well as quota/check-in sources.
+    return { supportsQuota: true, supportsCheckin: true, routable: true, engineKind: 'cli' };
 }
 /** Canonicalize user/API input (`trae`, `wb-cn`, `qoder:global`, account keys) to a ProviderId. */
 function parseProviderId(raw) {

@@ -1,11 +1,23 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.refreshProviderPricingForHub = refreshProviderPricingForHub;
+exports.autoRefreshProviderPricingForHub = autoRefreshProviderPricingForHub;
 const config_1 = require("./config");
 const modelDiscovery_1 = require("../shared/modelDiscovery");
 const pricingCatalog_1 = require("./pricingCatalog");
 const catalogCache = new Map();
 const loadedCatalogs = new WeakSet();
+const AUTO_PRICING_TIMEOUT_MS = 3000;
+function hasMissingPricing(provider) {
+    const models = Array.isArray(provider.models) ? provider.models : [];
+    if (models.length === 0)
+        return false;
+    return models.some((model) => {
+        if (model.price_source === 'manual' || model.price_source === 'provider_api')
+            return false;
+        return typeof model.price_per_1m_in !== 'number' || typeof model.price_per_1m_out !== 'number';
+    });
+}
 async function ensureCatalog(hubDir, deps) {
     let catalog = deps.pricingCatalog;
     if (!catalog) {
@@ -74,6 +86,137 @@ async function refreshProviderPricingForHub(params, deps = {}) {
         catalog: catalogResult,
         ...(catalogResult.error ? { error: { ...catalogResult.error, message: (0, modelDiscovery_1.redactSecrets)(catalogResult.error.message, secrets) } } : {}),
         snapshot,
+    };
+}
+/**
+ * Best-effort automatic pricing refresh (TTL-aware via force:false). Never throws
+ * and never blocks unit tests without an injected offline seam.
+ */
+async function autoRefreshProviderPricingForHub(params, deps = {}) {
+    const skipped = (reason) => ({
+        attempted: false,
+        ok: true,
+        updatedModels: 0,
+        stale: false,
+        warnings: [],
+        providerIds: [],
+        skipped: reason,
+    });
+    const hubDir = typeof params.hubDir === 'string' ? params.hubDir.trim() : '';
+    if (!hubDir)
+        return skipped('hub_dir_unavailable');
+    const env = deps.env ?? process.env;
+    if (env.AGY_DISABLE_PRICING_AUTO_REFRESH === '1')
+        return skipped('disabled_by_env');
+    if (deps.allowAutoRefresh === false)
+        return skipped('disabled');
+    const hasOfflineSeam = Boolean(deps.requestFn || deps.pricingCatalog || deps.dnsLookup);
+    if (env.NODE_ENV === 'test' && deps.allowAutoRefresh !== true && !hasOfflineSeam)
+        return skipped('test_guard');
+    let catalog;
+    try {
+        catalog = await ensureCatalog(hubDir, deps);
+    }
+    catch (error) {
+        return {
+            attempted: true,
+            ok: false,
+            updatedModels: 0,
+            stale: true,
+            warnings: [pricingCatalog_1.PRICING_STALE_WARNING],
+            providerIds: [],
+            error: (0, modelDiscovery_1.redactSecrets)(error instanceof Error ? error.message : String(error), []),
+        };
+    }
+    const normalizeId = (raw) => raw === 'workbuddy' || raw === 'workbuddy_cli' || raw === 'workbuddy:active' ? 'workbuddy-cn' : raw;
+    const allProviders = params.store.getConfigs().providers.providers;
+    const requestedId = typeof params.providerId === 'string' ? params.providerId.trim() : '';
+    const candidates = requestedId
+        ? allProviders.filter((p) => p.id === normalizeId(requestedId) || p.id === requestedId)
+        : allProviders;
+    const staleCatalog = catalog.getState().stale === true;
+    const eligible = candidates.filter((provider) => {
+        if (provider.driver === 'cli_subagent')
+            return false;
+        const key = (0, config_1.resolveProviderApiKey)(provider, deps.env ? { env: deps.env } : {});
+        if (!key && provider.category !== 'local')
+            return false;
+        if (!hasMissingPricing(provider) && !staleCatalog)
+            return false;
+        return true;
+    });
+    if (eligible.length === 0)
+        return skipped('no_missing_or_stale_pricing');
+    const providerIds = [];
+    const warnings = [];
+    let updatedModels = 0;
+    let ok = true;
+    let stale = false;
+    let error;
+    const run = async () => {
+        for (const provider of eligible) {
+            try {
+                const result = await refreshProviderPricingForHub({ store: params.store, hubDir, providerId: provider.id, force: false }, deps);
+                providerIds.push(provider.id);
+                updatedModels += result.updatedModels;
+                if (!result.ok)
+                    ok = false;
+                if (result.stale)
+                    stale = true;
+                for (const warning of result.warnings ?? [])
+                    warnings.push(warning);
+                if (result.error && !error)
+                    error = result.error.message;
+            }
+            catch (err) {
+                providerIds.push(provider.id);
+                const status = err?.status;
+                if (status === 403 || status === 404)
+                    continue;
+                ok = false;
+                stale = true;
+                if (!error) {
+                    const secret = (0, config_1.resolveProviderApiKey)(provider, deps.env ? { env: deps.env } : {});
+                    error = (0, modelDiscovery_1.redactSecrets)(err instanceof Error ? err.message : String(err), [secret]);
+                }
+            }
+        }
+    };
+    const timeoutMs = typeof deps.timeoutMs === 'number' && deps.timeoutMs > 0 ? deps.timeoutMs : AUTO_PRICING_TIMEOUT_MS;
+    let timer;
+    try {
+        const raced = await Promise.race([
+            run().then(() => 'done'),
+            new Promise((resolve) => {
+                timer = setTimeout(() => resolve('timeout'), timeoutMs);
+                timer.unref?.();
+            }),
+        ]);
+        if (raced === 'timeout') {
+            ok = false;
+            stale = true;
+            error = error ?? 'pricing_refresh_timeout';
+            warnings.push(pricingCatalog_1.PRICING_STALE_WARNING);
+        }
+    }
+    catch (err) {
+        ok = false;
+        stale = true;
+        error = error ?? (0, modelDiscovery_1.redactSecrets)(err instanceof Error ? err.message : String(err), []);
+        warnings.push(pricingCatalog_1.PRICING_STALE_WARNING);
+    }
+    finally {
+        if (timer)
+            clearTimeout(timer);
+    }
+    return {
+        attempted: true,
+        ok,
+        updatedModels,
+        stale,
+        warnings: Array.from(new Set(warnings)),
+        providerIds,
+        ...(error ? { error } : {}),
     };
 }
 //# sourceMappingURL=providerPricing.js.map

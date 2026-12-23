@@ -5,6 +5,8 @@
  */
 import * as http from 'node:http';
 import type { HubStateStore } from './stateStore';
+import type { AdvisorCoordinator } from './bridges/advisorCoordinator';
+import { type LocalModelLifecycleManager } from './localModelLifecycle';
 import type { TaskManager } from './taskManager';
 import type { QuotaManager } from './quota';
 import type { WorkbuddyModelsManager } from './workbuddyModels';
@@ -48,6 +50,8 @@ export interface HubRoutesOptions {
     getCompactionConfig?: () => ContextCompactionConfig;
     compaction?: ContextCompactionConfig;
     providerAccounts?: import('./providers/accounts').ProviderAccountStore;
+    localModelLifecycle?: LocalModelLifecycleManager;
+    advisorCoordinator?: AdvisorCoordinator;
     allowDeepseekWorker?: boolean;
     accountKeysByProvider?: Record<string, string[]>;
     broadcastState?: () => void;

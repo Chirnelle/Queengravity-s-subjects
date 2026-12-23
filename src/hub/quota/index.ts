@@ -8,7 +8,7 @@ import { resolveProviderApiKey, type ResolveDeps } from '../config';
 import type { HubState, ProviderConfig, ProviderModelSpec, ProviderQuotaSnapshot } from '../types';
 import { normalizeRoutingTarget } from '../types';
 import type { HubStateStore } from '../stateStore';
-import { refreshBalanceApiQuota, nodeFetch, type FetchLike } from './balanceApi';
+import { refreshBalanceApiQuota, isOpenCodeProvider, nodeFetch, type FetchLike } from './balanceApi';
 import { RateLimitTracker, computeRateLimitCooldown, parseRateLimitHeaders, rateLimitSnapshot } from './rateLimit';
 import { LocalLedger } from './localLedger';
 import {
@@ -74,6 +74,8 @@ export interface QuotaManagerOptions {
   onMultiplierDrift?: (modelId: string, creditsUsed: number) => void;
   /** Optional per-source reset timezone overrides (defaults: CN Asia/Shanghai, INTL UTC). */
   resetTimezones?: Partial<Record<WorkbuddySourceId, string>>;
+  /** Optional real local 5h usage provider (pct 0-100); undefined means unavailable. */
+  localOpenCodeUsage5hPct?: (provider: ProviderConfig) => number | undefined;
 }
 
 export class QuotaManager {
@@ -82,6 +84,7 @@ export class QuotaManager {
   private readonly resolveDeps: ResolveDeps;
   private readonly fetchImpl: FetchLike;
   private readonly now: () => number;
+  private readonly localOpenCodeUsage5hPct?: (provider: ProviderConfig) => number | undefined;
   readonly rateLimits: RateLimitTracker;
   readonly ledger: LocalLedger;
   /** Legacy CN/back-compat WorkBuddy credits driver (maps to `workbuddy-cn`). */
@@ -95,6 +98,7 @@ export class QuotaManager {
     this.resolveDeps = options.resolveDeps ?? {};
     this.fetchImpl = options.fetchImpl ?? nodeFetch;
     this.now = options.now ?? Date.now;
+    this.localOpenCodeUsage5hPct = options.localOpenCodeUsage5hPct;
     this.rateLimits = new RateLimitTracker(this.now);
     this.ledger = new LocalLedger(this.hubDir, this.now);
     const buildDriver = (sourceId: WorkbuddySourceId): OAuthCreditsQuota => {
@@ -255,6 +259,14 @@ export class QuotaManager {
     let snapshot: ProviderQuotaSnapshot;
     if (provider.driver === 'cli_subagent') {
       snapshot = this.workbuddySnapshot(provider, this.sourceIdForProvider(provider));
+    } else if (isOpenCodeProvider(provider)) {
+      let localUsedPct: number | undefined;
+      try {
+        localUsedPct = this.localOpenCodeUsage5hPct?.(provider);
+      } catch {
+        localUsedPct = undefined;
+      }
+      snapshot = await refreshBalanceApiQuota(provider, this.apiKey(provider), this.fetchImpl, localUsedPct);
     } else if (provider.quota_driver === 'balance_api') {
       snapshot = await refreshBalanceApiQuota(provider, this.apiKey(provider), this.fetchImpl);
     } else if (provider.quota_driver === 'rate_limit') {

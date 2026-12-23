@@ -468,6 +468,35 @@ function credentialFromRecord(region, record) {
         },
     };
 }
+function resolveTraeCredentialState(region, opts, nowMs = Date.now()) {
+    const source = resolveStorageSource(region, opts);
+    if (!source) {
+        return { credential: null, status: { loggedIn: false, status: 'missing' } };
+    }
+    if (!source.record) {
+        return { credential: null, status: { loggedIn: false, status: 'invalid' } };
+    }
+    const credential = credentialFromRecord(region, source.record);
+    if (!credential) {
+        return { credential: null, status: { loggedIn: false, status: 'invalid' } };
+    }
+    const expiresAt = credential.expiresAt;
+    const hasExpiry = typeof expiresAt === 'number' && Number.isFinite(expiresAt);
+    if (hasExpiry && expiresAt <= nowMs) {
+        return {
+            credential,
+            status: { loggedIn: false, status: 'expired', expiresAt: expiresAt },
+        };
+    }
+    return {
+        credential,
+        status: {
+            loggedIn: true,
+            status: 'logged_in',
+            ...(hasExpiry ? { expiresAt: expiresAt } : {}),
+        },
+    };
+}
 function createTraeCredentialAdapter(region, opts = {}) {
     const providerId = traeProviderId(region);
     // A non-empty profileId is always sandboxed: never fall back to host storage.json.
@@ -493,10 +522,13 @@ function createTraeCredentialAdapter(region, opts = {}) {
             const effectiveOpts = scopedOpts(profileId);
             if (!effectiveOpts)
                 return null;
-            const source = resolveStorageSource(region, effectiveOpts);
-            if (!source?.record)
-                return null;
-            return credentialFromRecord(region, source.record);
+            return resolveTraeCredentialState(region, effectiveOpts).credential;
+        },
+        getCredentialStatus(profileId) {
+            const effectiveOpts = scopedOpts(profileId);
+            if (!effectiveOpts)
+                return { loggedIn: false, status: 'missing' };
+            return resolveTraeCredentialState(region, effectiveOpts, Date.now()).status;
         },
         getCredentialMtimeMs(profileId) {
             const effectiveOpts = scopedOpts(profileId);

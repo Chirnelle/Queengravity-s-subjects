@@ -8,13 +8,16 @@ exports.isQoderProviderId = isQoderProviderId;
 exports.isTraeProviderId = isTraeProviderId;
 exports.isQoderTraeProviderId = isQoderTraeProviderId;
 exports.qoderTraeFamilyOf = qoderTraeFamilyOf;
+exports.buildQoderTraeCliProbeEnv = buildQoderTraeCliProbeEnv;
 exports.resolveQoderTraeCliBinary = resolveQoderTraeCliBinary;
 exports.buildQoderCliArgs = buildQoderCliArgs;
 exports.buildTraeCliArgs = buildTraeCliArgs;
 exports.parseQoderTraeOutput = parseQoderTraeOutput;
 exports.classifyQoderTraeCliError = classifyQoderTraeCliError;
 exports.runQoderTraeCliTask = runQoderTraeCliTask;
+exports.parseQoderTraeModelList = parseQoderTraeModelList;
 exports.probeQoderTraeCliModels = probeQoderTraeCliModels;
+exports.launchQoderTraeOneClickAuth = launchQoderTraeOneClickAuth;
 /**
  * REQ-025 — Real non-interactive CLI subagent driver for Qoder (`qodercli`)
  * and Trae (`trae-cli exec`), with per-account isolated auth/config dirs.
@@ -25,6 +28,9 @@ const node_child_process_1 = require("node:child_process");
 const node_fs_1 = __importDefault(require("node:fs"));
 const node_os_1 = __importDefault(require("node:os"));
 const node_path_1 = __importDefault(require("node:path"));
+const types_1 = require("../providers/types");
+const trae_1 = require("../providers/trae");
+const qoder_1 = require("../providers/qoder");
 class QoderTraeCliError extends Error {
     constructor(code, message, opts = {}) {
         super(message);
@@ -58,6 +64,30 @@ function qoderTraeFamilyOf(id) {
     if (isTraeProviderId(id))
         return 'trae';
     return null;
+}
+/**
+ * Build a CLI probe environment from the same managed-account profile resolution
+ * used by task execution (`resolveAccountCliEnv`), so `traex models --json` sees
+ * the isolated logged-in `TRAE_HOME` (and qoder sees its `QODER_CONFIG_DIR`).
+ */
+function buildQoderTraeCliProbeEnv(family, providerId, accounts, baseEnv = process.env) {
+    const env = { ...baseEnv };
+    try {
+        const normalized = (0, types_1.parseProviderId)(providerId) ?? `${family}-cn`;
+        const profile = accounts?.resolveAccountCliEnv?.(normalized);
+        if (family === 'trae' && profile?.traeHome && profile.traeHome.trim()) {
+            const traeHome = profile.traeHome.trim();
+            env.TRAE_HOME = traeHome;
+            env.TRAECLI_HOME = traeHome;
+        }
+        if (family === 'qoder' && profile?.configDir && profile.configDir.trim()) {
+            env.QODER_CONFIG_DIR = profile.configDir.trim();
+        }
+    }
+    catch {
+        /* fall back to the base environment */
+    }
+    return env;
 }
 function findOnPath(names, env) {
     const pathEnv = env.PATH || env.Path || '';
@@ -97,6 +127,7 @@ function resolveQoderTraeCliBinary(family, env = process.env, override) {
             node_path_1.default.join(home, '.qoder-cn', 'bin', 'qodercli', process.platform === 'win32' ? 'qodercli.exe' : 'qodercli'),
         ]
         : [
+            node_path_1.default.join(localAppData, 'Programs', 'TraeCLI', 'bin', process.platform === 'win32' ? 'traex.exe' : 'traex'),
             node_path_1.default.join(localAppData, 'Programs', 'TraeCLI', 'bin', process.platform === 'win32' ? 'trae-cli.cmd' : 'trae-cli'),
             node_path_1.default.join(localAppData, 'Programs', 'TraeCLI', 'bin', process.platform === 'win32' ? 'traecli.exe' : 'traecli'),
         ];
@@ -110,7 +141,7 @@ function resolveQoderTraeCliBinary(family, env = process.env, override) {
             /* continue */
         }
     }
-    const onPath = findOnPath(family === 'qoder' ? ['qodercli', 'qoder'] : ['trae-cli', 'traecli'], env);
+    const onPath = findOnPath(family === 'qoder' ? ['qodercli', 'qoder'] : ['traex', 'trae-cli', 'traecli'], env);
     if (onPath) {
         return { family, command: onPath, argsPrefix: [], available: true, source: 'path' };
     }
@@ -136,16 +167,6 @@ function mapQoderPermissionMode(mode) {
         case 'acceptEdits':
         default:
             return 'accept_edits';
-    }
-}
-function mapTraePermissionMode(mode) {
-    switch (mode) {
-        case 'bypassPermissions':
-            return 'bypass_permissions';
-        case 'auto':
-            return 'auto';
-        default:
-            return 'default';
     }
 }
 function buildQoderCliArgs(opts) {
@@ -174,8 +195,18 @@ function buildTraeCliArgs(opts) {
     if (opts.model && opts.model.trim() && opts.model !== 'trae-default') {
         args.push('-m', opts.model.trim());
     }
-    args.push('--permission-mode', mapTraePermissionMode(opts.permissionMode));
-    args.push('-s', opts.mode === 'offload' ? 'read-only' : 'workspace-write');
+    // Verified `traex exec --help`: sandbox `-s` and `--permission-mode` are
+    // mutually exclusive. Native permission modes bypass_permissions/auto are
+    // passed directly; all other modes fall back to the sandbox flag only.
+    if (opts.permissionMode === 'bypassPermissions') {
+        args.push('--permission-mode', 'bypass_permissions');
+    }
+    else if (opts.permissionMode === 'auto') {
+        args.push('--permission-mode', 'auto');
+    }
+    else {
+        args.push('-s', opts.mode === 'offload' ? 'read-only' : 'workspace-write');
+    }
     args.push('-');
     return args;
 }
@@ -355,40 +386,489 @@ async function runQoderTraeCliTask(options) {
         }
     });
 }
+const UNAVAILABLE_LINE_RE = /\b(locked|unavailable|disabled|upgrade|pro[\s_-]*only|enterprise[\s_-]*only|plan[\s_-]*required|not[\s_-]*included|no[\s_-]*access)\b|🔒|✗|不可用|需升级|套餐不支持/i;
+function parseQoderTraeModelList(stdout) {
+    const trimmed = (stdout || '').trim();
+    if (!trimmed)
+        return [];
+    // 1. Try JSON array or { models: [...] } / { data: [...] }
+    if (trimmed.startsWith('[') || trimmed.startsWith('{')) {
+        try {
+            const parsed = JSON.parse(trimmed);
+            const arr = Array.isArray(parsed)
+                ? parsed
+                : parsed && typeof parsed === 'object'
+                    ? (parsed.models ?? parsed.data)
+                    : null;
+            if (Array.isArray(arr)) {
+                const out = [];
+                const seen = new Set();
+                for (const item of arr) {
+                    if (typeof item === 'string' && item.trim()) {
+                        const id = item.trim();
+                        if (!seen.has(id)) {
+                            seen.add(id);
+                            out.push({ id, available: true });
+                        }
+                    }
+                    else if (item && typeof item === 'object') {
+                        const rec = item;
+                        const id = String(rec.id ?? rec.name ?? rec.model ?? '').trim();
+                        if (!id || seen.has(id))
+                            continue;
+                        seen.add(id);
+                        const explicitlyUnavailable = rec.available === false ||
+                            rec.enabled === false ||
+                            rec.locked === true ||
+                            rec.planRestricted === true;
+                        const reason = typeof rec.unavailableReason === 'string' && rec.unavailableReason.trim()
+                            ? rec.unavailableReason.trim()
+                            : typeof rec.reason === 'string' && rec.reason.trim()
+                                ? rec.reason.trim()
+                                : explicitlyUnavailable
+                                    ? 'plan_restricted'
+                                    : undefined;
+                        out.push({
+                            id,
+                            available: !explicitlyUnavailable,
+                            ...(reason ? { unavailableReason: reason } : {}),
+                        });
+                    }
+                }
+                if (out.length > 0)
+                    return out;
+            }
+        }
+        catch {
+            // Not valid JSON; fall through to text/help parser.
+        }
+    }
+    // 2. Try --help `--model` choices pattern
+    const choicesMatch = /--model[^\n]*\(choices:\s*([^)]+)\)/i.exec(trimmed);
+    if (choicesMatch?.[1]) {
+        const out = [];
+        const seen = new Set();
+        for (const part of choicesMatch[1].split(',')) {
+            const id = part.trim().replace(/^['"`]|['"`]$/g, '');
+            if (id && /^[A-Za-z0-9._:/-]{2,80}$/.test(id) && !seen.has(id)) {
+                seen.add(id);
+                out.push({ id, available: true });
+            }
+        }
+        if (out.length > 0)
+            return out;
+    }
+    // 3. Plain line/table output with optional unavailable/locked markers
+    const out = [];
+    const seen = new Set();
+    for (const rawLine of trimmed.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line || /^[-=]+$/.test(line) || /^(?:model|name|available|id|usage|options|commands)\b/i.test(line)) {
+            continue;
+        }
+        const cleaned = line.replace(/^[-*•✓✗🔒]\s*/, '');
+        const token = cleaned.split(/[\s|,]+/)[0]?.trim();
+        if (!token || !/^[A-Za-z0-9._:/-]{2,80}$/.test(token) || seen.has(token))
+            continue;
+        // Skip CLI flags like --help
+        if (token.startsWith('-'))
+            continue;
+        seen.add(token);
+        const unavailable = UNAVAILABLE_LINE_RE.test(line);
+        out.push({
+            id: token,
+            available: !unavailable,
+            ...(unavailable ? { unavailableReason: 'plan_restricted' } : {}),
+        });
+    }
+    return out;
+}
 function probeQoderTraeCliModels(family, env = process.env, override) {
     const bin = resolveQoderTraeCliBinary(family, env, override);
-    const fallback = family === 'qoder'
-        ? ['qoder-default', 'auto']
-        : ['trae-default', 'auto'];
+    const cliName = family === 'qoder' ? 'qodercli' : 'trae-cli';
     if (!bin.available) {
-        return { available: false, binaryPath: bin.command, models: fallback };
+        return {
+            available: false,
+            binaryPath: bin.command,
+            models: [],
+            modelDetails: [],
+            error: `${family} CLI binary not found (${cliName}). Install the official CLI and log in first.`,
+            errorCode: 'cli_not_found',
+        };
     }
-    const args = family === 'qoder' ? ['--list-models'] : ['models'];
+    const probeCommands = family === 'qoder'
+        ? [['--list-models'], ['models', '--json'], ['models'], ['model', 'list'], ['--help']]
+        : [['models', '--json'], ['models'], ['model', 'list'], ['exec', '--help'], ['--help']];
     const useShell = process.platform === 'win32' && /\.(?:cmd|bat)$/i.test(bin.command);
-    const res = (0, node_child_process_1.spawnSync)(bin.command, args, {
-        encoding: 'utf8',
-        timeout: 8000,
-        windowsHide: true,
-        shell: useShell,
-        env,
-    });
-    if (res.status !== 0 || !res.stdout) {
-        return { available: true, binaryPath: bin.command, models: fallback };
-    }
-    const models = [];
-    for (const rawLine of res.stdout.split(/\r?\n/)) {
-        const line = rawLine.trim();
-        if (!line || /^[-=]+$/.test(line) || /^(?:model|name|available|id)\b/i.test(line))
+    let sawSuccessfulCommand = false;
+    for (const args of probeCommands) {
+        const res = (0, node_child_process_1.spawnSync)(bin.command, args, {
+            encoding: 'utf8',
+            timeout: 8000,
+            windowsHide: true,
+            shell: useShell,
+            env,
+        });
+        if (res.error || res.status !== 0 || !res.stdout)
             continue;
-        const token = line.replace(/^[-*•]\s*/, '').split(/\s+/)[0]?.trim();
-        if (token && /^[A-Za-z0-9._:/-]{2,80}$/.test(token) && !models.includes(token)) {
-            models.push(token);
+        sawSuccessfulCommand = true;
+        const parsed = parseQoderTraeModelList(res.stdout);
+        if (parsed.length > 0) {
+            return {
+                available: true,
+                binaryPath: bin.command,
+                models: parsed.map((m) => m.id),
+                modelDetails: parsed,
+            };
         }
     }
     return {
-        available: true,
+        available: false,
         binaryPath: bin.command,
-        models: models.length > 0 ? models : fallback,
+        models: [],
+        modelDetails: [],
+        error: sawSuccessfulCommand
+            ? `${family} CLI returned no parseable models`
+            : `${family} CLI model probe failed (${cliName} did not return a model list)`,
+        errorCode: sawSuccessfulCommand ? 'empty_model_list' : 'probe_failed',
     };
+}
+const SUPPORTED_PROVIDERS = ['trae-cn', 'trae-global', 'qoder-cn', 'qoder-global'];
+function sanitizeMessage(value, fallback) {
+    if (typeof value !== 'string' || !value.trim())
+        return fallback;
+    const cleaned = value
+        .replace(/[A-Za-z]:\\[^\s"'<>|]+/g, '<path>')
+        .replace(/\/(?:Users|home|root)\/[^\s"'<>|]+/g, '<path>')
+        .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+        .trim();
+    return (cleaned || fallback).slice(0, 240);
+}
+function needsShell(cmd) {
+    return process.platform === 'win32' && /\.(cmd|bat)$/i.test(cmd);
+}
+function defaultProbeCliLoginHelp(cmd, env) {
+    try {
+        const res = (0, node_child_process_1.spawnSync)(cmd, ['--help'], {
+            env,
+            shell: needsShell(cmd),
+            windowsHide: true,
+            timeout: 8000,
+            encoding: 'utf8',
+            stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        if (res.error)
+            return false;
+        const output = `${res.stdout || ''}\n${res.stderr || ''}`;
+        return /\blogin\b/i.test(output);
+    }
+    catch {
+        return false;
+    }
+}
+function defaultSpawnLogin(cmd, args, opts) {
+    let exitResolve = () => { };
+    const exitPromise = new Promise((resolve) => {
+        exitResolve = resolve;
+    });
+    let child;
+    try {
+        child = (0, node_child_process_1.spawn)(cmd, args, {
+            shell: opts.shell,
+            env: opts.env,
+            windowsHide: true,
+            stdio: ['ignore', 'ignore', 'ignore'],
+        });
+    }
+    catch (error) {
+        return {
+            ok: false,
+            error: error instanceof Error ? error.message : 'spawn_failed',
+            waitExit: async () => null,
+            cancel: () => { },
+        };
+    }
+    let settled = false;
+    const finish = (code) => {
+        if (settled)
+            return;
+        settled = true;
+        exitResolve(code);
+    };
+    child.once('error', () => finish(null));
+    child.once('close', (code) => finish(typeof code === 'number' ? code : null));
+    return {
+        ok: true,
+        waitExit: () => exitPromise,
+        cancel: () => {
+            try {
+                child.kill();
+            }
+            catch {
+                /* ignore */
+            }
+        },
+    };
+}
+async function waitForExitBounded(waitExit, timeoutMs) {
+    let timer;
+    try {
+        return await Promise.race([
+            waitExit().catch(() => null),
+            new Promise((resolve) => {
+                timer = setTimeout(() => resolve('timeout'), timeoutMs);
+                timer.unref?.();
+            }),
+        ]);
+    }
+    finally {
+        if (timer)
+            clearTimeout(timer);
+    }
+}
+const defaultSleep = (ms) => new Promise((resolve) => {
+    const t = setTimeout(resolve, ms);
+    t.unref?.();
+});
+async function launchQoderTraeOneClickAuth(input, deps) {
+    const providerId = typeof input?.providerId === 'string' ? input.providerId.trim().toLowerCase() : '';
+    if (!SUPPORTED_PROVIDERS.includes(providerId)) {
+        return {
+            ok: false,
+            error: 'unsupported_provider',
+            message: 'One-click authorization is only available for trae-cn, trae-global, qoder-cn, qoder-global.',
+        };
+    }
+    const family = providerId.startsWith('trae') ? 'trae' : 'qoder';
+    const region = providerId.endsWith('-global') ? 'global' : 'cn';
+    const label = `${family === 'trae' ? 'Trae' : 'Qoder'} ${region === 'global' ? 'Global' : 'CN'}`;
+    const env = deps.env ?? process.env;
+    const resolveBinaryImpl = deps.resolveBinary ?? resolveQoderTraeCliBinary;
+    const spawnLoginImpl = deps.spawnLogin ?? defaultSpawnLogin;
+    const probeHelp = deps.probeCliLoginHelp ?? defaultProbeCliLoginHelp;
+    const sleep = deps.sleep ?? defaultSleep;
+    const now = deps.now ?? Date.now;
+    const timeoutMs = typeof deps.timeoutMs === 'number' && deps.timeoutMs >= 0 ? deps.timeoutMs : 120000;
+    const pollMs = typeof deps.pollMs === 'number' && deps.pollMs > 0 ? deps.pollMs : 2000;
+    const requestedMode = input.mode === 'cli' || input.mode === 'browser' ? input.mode : 'auto';
+    const officialUrl = family === 'trae' ? trae_1.TRAE_REGION_PROFILES[region].website : qoder_1.QODER_REGION_PROFILES[region].website;
+    const canBrowser = typeof deps.openExternal === 'function' &&
+        typeof officialUrl === 'string' &&
+        officialUrl.startsWith('https://');
+    const emit = (status, message) => {
+        try {
+            deps.onStatus?.({ status, message });
+        }
+        catch {
+            /* status callbacks are best-effort */
+        }
+    };
+    const readCredential = async () => {
+        if (typeof deps.checkCredential !== 'function')
+            return { loggedIn: false, status: 'missing' };
+        try {
+            const res = await deps.checkCredential();
+            if (res && typeof res === 'object')
+                return { loggedIn: res.loggedIn === true, status: String(res.status || 'missing') };
+        }
+        catch {
+            /* treat as absent */
+        }
+        return { loggedIn: false, status: 'missing' };
+    };
+    const fail = (error, message, mode) => {
+        emit('error', message);
+        return {
+            ok: false,
+            providerId,
+            family,
+            region,
+            ...(mode ? { mode } : {}),
+            loggedIn: false,
+            error,
+            message,
+        };
+    };
+    emit('starting', `Preparing ${label} authorization…`);
+    let binary = null;
+    try {
+        binary = resolveBinaryImpl(family, env);
+    }
+    catch {
+        binary = null;
+    }
+    const cliAvailable = Boolean(binary && binary.available && binary.command);
+    const cliSupportsLogin = requestedMode !== 'browser' &&
+        cliAvailable &&
+        (() => {
+            try {
+                return probeHelp(binary.command, env) === true;
+            }
+            catch {
+                return false;
+            }
+        })();
+    // When a stale/expired credential exists, best-effort logout via the CLI
+    // before starting a new login. Desktop client files are never touched.
+    let launch = null;
+    let launchFailed = false;
+    let launchError;
+    let exited = false;
+    let exitCode = null;
+    let mode = null;
+    let browserOpened = false;
+    try {
+        if (cliSupportsLogin) {
+            const initial = await readCredential();
+            if (initial.status === 'expired' || initial.status === 'invalid') {
+                try {
+                    const args = [...(binary?.argsPrefix ?? []), 'logout'];
+                    const logout = spawnLoginImpl(binary.command, args, {
+                        shell: needsShell(binary.command),
+                        env,
+                    });
+                    if (logout && logout.ok) {
+                        const outcome = await waitForExitBounded(logout.waitExit, 5000);
+                        if (outcome === 'timeout') {
+                            try {
+                                logout.cancel();
+                            }
+                            catch {
+                                /* ignore */
+                            }
+                        }
+                    }
+                }
+                catch {
+                    /* logout is best-effort */
+                }
+            }
+        }
+        if (requestedMode !== 'browser' && cliSupportsLogin) {
+            try {
+                const res = spawnLoginImpl(binary.command, [...(binary?.argsPrefix ?? []), 'login'], { shell: needsShell(binary.command), env });
+                if (res && res.ok) {
+                    launch = res;
+                    mode = 'cli_login';
+                    void res.waitExit().then((code) => {
+                        exited = true;
+                        exitCode = code;
+                    }, () => {
+                        exited = true;
+                        exitCode = null;
+                    });
+                }
+                else {
+                    launchFailed = true;
+                    launchError = res?.error;
+                }
+            }
+            catch (error) {
+                launchFailed = true;
+                launchError = error instanceof Error ? error.message : 'spawn_failed';
+            }
+            if (launchFailed && launchError && /cancel/i.test(launchError)) {
+                return fail('login_cancelled', `${label} authorization was cancelled.`);
+            }
+        }
+        if (!mode) {
+            if (canBrowser) {
+                try {
+                    await deps.openExternal(officialUrl);
+                    mode = 'browser';
+                    browserOpened = true;
+                }
+                catch (error) {
+                    return fail(cliAvailable ? 'login_command_failed' : 'cli_missing', `${label} authorization failed: ${sanitizeMessage(error instanceof Error ? error.message : error, 'could not open the official login page')}.`);
+                }
+            }
+            else {
+                return fail(cliAvailable ? 'login_command_failed' : 'cli_missing', cliAvailable
+                    ? `The ${label} CLI login command failed and no browser fallback is available.`
+                    : `The ${label} CLI was not found and no browser fallback is available.`);
+            }
+        }
+        emit('waiting', mode === 'cli_login'
+            ? `Waiting for ${label} CLI login to complete…`
+            : `Complete the ${label} login in your browser…`);
+        const start = now();
+        const maxIterations = Math.max(1, Math.ceil(timeoutMs / pollMs)) + 2;
+        let sawLoggedIn = false;
+        let probeError;
+        for (let i = 0; i < maxIterations; i += 1) {
+            if (launch && exited && mode === 'cli_login' && exitCode !== 0) {
+                if (canBrowser && !browserOpened) {
+                    try {
+                        await deps.openExternal(officialUrl);
+                        mode = 'browser';
+                        browserOpened = true;
+                        emit('waiting', `Complete the ${label} login in your browser…`);
+                    }
+                    catch {
+                        return fail('login_command_failed', `The ${label} CLI login failed and the browser fallback could not open.`, mode);
+                    }
+                }
+                else if (!browserOpened) {
+                    return fail('login_command_failed', `The ${label} CLI login exited before completing.`, mode);
+                }
+            }
+            const cred = await readCredential();
+            const credUsable = cred.loggedIn === true && cred.status !== 'expired' && cred.status !== 'invalid';
+            if (credUsable) {
+                sawLoggedIn = true;
+                emit('verifying', `Verifying ${label} login…`);
+                let probe = { ok: false, error: 'probe_failed' };
+                if (typeof deps.verifyLogin === 'function') {
+                    try {
+                        probe = await deps.verifyLogin();
+                    }
+                    catch (error) {
+                        probe = { ok: false, error: error instanceof Error ? error.message : 'probe_failed' };
+                    }
+                }
+                if (probe && probe.ok === true) {
+                    const finalCred = await readCredential();
+                    if (finalCred.loggedIn === true &&
+                        finalCred.status !== 'expired' &&
+                        finalCred.status !== 'invalid') {
+                        const message = `${label} authorization complete.`;
+                        emit('success', message);
+                        return {
+                            ok: true,
+                            providerId,
+                            family,
+                            region,
+                            mode,
+                            loggedIn: true,
+                            message,
+                        };
+                    }
+                }
+                else {
+                    probeError = sanitizeMessage(probe?.error, 'probe_failed');
+                }
+            }
+            const elapsed = now() - start;
+            if (elapsed >= timeoutMs)
+                break;
+            const remaining = timeoutMs - elapsed;
+            await sleep(Math.max(0, Math.min(pollMs, remaining)));
+        }
+        if (sawLoggedIn) {
+            const message = `A local ${label} credential was found but API verification failed${probeError ? ` (${probeError})` : ''}.`;
+            return fail('probe_failed', message, mode);
+        }
+        return fail('login_timeout', `Timed out waiting for ${label} login to complete.`, mode);
+    }
+    finally {
+        if (launch) {
+            try {
+                launch.cancel();
+            }
+            catch {
+                /* ignore */
+            }
+        }
+    }
 }
 //# sourceMappingURL=qoderTraeCli.js.map

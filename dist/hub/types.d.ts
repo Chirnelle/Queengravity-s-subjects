@@ -5,6 +5,7 @@
 import type { HudDegradedReason, HudVisualSignals, HudVisualTelemetry } from './hudVisualState';
 import type { ContextCompactionConfig } from './contextCompactor';
 import type { ProviderCheckinStatePublic } from './providers/types';
+import type { LocalModelIdleConfig, LocalModelLifecyclePublicSnapshot } from './localModelLifecycle';
 export type { CapsuleVisualPhase, HudDegradedReason, HudVisualSignals, HudVisualTelemetry, } from './hudVisualState';
 export type { ContextCompactionConfig } from './contextCompactor';
 export type ThinkingLevel = 'off' | 'low' | 'medium' | 'high';
@@ -41,6 +42,9 @@ export interface ProviderModelSpec {
     price_source?: PriceSource;
     price_source_url?: string;
     price_updated_at?: string;
+    /** REQ-032 — false when CLI reports the model is unavailable on current plan. */
+    available?: boolean;
+    unavailableReason?: string;
 }
 export type ProviderDriver = 'api_agent' | 'cli_subagent';
 export type QuotaDriver = 'balance_api' | 'rate_limit' | 'local_ledger' | 'oauth_credits';
@@ -93,8 +97,25 @@ export interface CooldownEntry {
 }
 export type TaskStatus = 'queued' | 'running' | 'completed' | 'failed' | 'aborted' | 'interrupted';
 export type HubToolName = 'offload_fast_task' | 'delegate_heavy_subagent';
+export interface TaskMessage {
+    role: 'user' | 'assistant';
+    text: string;
+    at: string;
+    truncated?: boolean;
+}
+export interface TaskContextUsage {
+    usedTokens?: number;
+    limitTokens?: number;
+    pct?: number;
+    inputTokens?: number;
+    outputTokens?: number;
+    cachedTokens?: number;
+    reasoningTokens?: number;
+}
 export interface TaskSnapshot {
     taskId: string;
+    /** Concise human-readable title; never the raw taskId. */
+    title?: string;
     tool: HubToolName;
     status: TaskStatus;
     tier?: string;
@@ -112,6 +133,15 @@ export interface TaskSnapshot {
         reasoning?: number;
     };
     sessionId?: string;
+    /** Bounded, redacted task content as received by the subagent. */
+    prompt?: string;
+    /** Bounded, redacted reasoning text when the provider exposes it. */
+    thinking?: string;
+    /** Explicit note when the provider/driver did not return reasoning. */
+    thinkingUnavailableReason?: string;
+    /** Bounded, redacted user/assistant conversation history. */
+    messages?: TaskMessage[];
+    contextUsage?: TaskContextUsage;
     /** WorkBuddy credit accounting source for this task (P1 §3). */
     creditSource?: 'jsonl_ledger' | 'jsonl_missing' | 'stream_json';
     cwd?: string;
@@ -186,7 +216,7 @@ export declare function normalizeLockedTarget(target: string): string;
 export interface ProviderQuotaSnapshot {
     providerId: string;
     driver: string;
-    status: 'ok' | 'warn' | 'cooldown' | 'unconfigured' | 'cli_missing';
+    status: 'ok' | 'warn' | 'cooldown' | 'unconfigured' | 'cli_missing' | 'unavailable';
     source: string;
     balance?: number;
     currency?: string;
@@ -338,6 +368,39 @@ export declare function createDefaultCustomArchitectureRule(): CustomArchitectur
 export declare function normalizeCustomArchitectureRule(raw: unknown, base?: CustomArchitectureRule): CustomArchitectureRule;
 export declare function createDefaultArchitectureState(): ArchitectureState;
 export declare function normalizeArchitectureState(raw: unknown, base?: ArchitectureState): ArchitectureState;
+export declare const MAX_SESSION_ID_LENGTH = 128;
+export declare const SESSION_SETTINGS_TTL_MS: number;
+export declare const MAX_SESSION_SETTINGS_ENTRIES = 64;
+/** REQ-029 — normalize a conversation/session identifier; null when invalid. */
+export declare function normalizeSessionId(value: unknown): string | null;
+export interface SessionOverrideSettings {
+    architecture?: ArchitectureState;
+    routing?: HubState['routing'];
+    /** REQ-039 — per-session disabled providers override (replaces global list when present). */
+    disabledProviders?: string[];
+    /** REQ-039 — per-session provider selection priority override. */
+    providerPriority?: ProviderPriorityConfig;
+    updatedAt: number;
+}
+export interface SessionArchitecturePatch {
+    mode?: AgentArchitectureMode | string | null;
+    restorePrevious?: boolean;
+    customRule?: Record<string, unknown>;
+}
+export interface SessionRoutingPatch {
+    allowAgentPickEngine?: boolean;
+    lockedTarget?: string | null;
+    paidFamilyOrder?: 'workbuddy_first' | 'api_first';
+    nativeTierFallbackMode?: 'passthrough_with_warning' | 'block';
+}
+export interface SessionSettingsPatch {
+    architecture?: SessionArchitecturePatch;
+    routing?: SessionRoutingPatch;
+    disabledProviders?: string[];
+    providerPriority?: Partial<ProviderPriorityConfig>;
+}
+/** REQ-029 — pure session overlay resolver: missing/invalid session returns global state unchanged. */
+export declare function resolveEffectiveStateForSession(state: HubState, sessionId?: string | null, now?: number): HubState;
 export declare function createDefaultPeerReviewPolicy(): PeerReviewPolicy;
 export declare function normalizePeerReviewPolicy(raw: unknown, base?: PeerReviewPolicy): PeerReviewPolicy;
 export type MainAgentOperatingMode = 'direct' | 'packet_only';
@@ -478,6 +541,23 @@ export interface HubState {
     peerReview?: PeerReviewPolicy;
     /** REQ-015 MVP2+ — unified MainAgent identity, takeover and packet-only state (optional). */
     mainAgent?: MainAgentState;
+    /** REQ-011 — local model idle auto-unload config (optional for legacy persisted state). */
+    localModelLifecycle?: LocalModelIdleConfig;
+    /** REQ-029 — per-session architecture/routing overrides; global values remain fallback. */
+    sessionSettings?: Record<string, SessionOverrideSettings>;
+    /** REQ-036 — AI-managed provider groups for free-quota concurrent dispatch (no raw keys). */
+    providerGroups?: Record<string, {
+        id: string;
+        name: string;
+        providerIds: string[];
+        enabled: boolean;
+        taskScope: 'simple_only' | 'readonly_and_simple' | 'all_non_critical';
+        maxConcurrencyPerProvider: number;
+        maxGroupConcurrency: number;
+        autoBalance: boolean;
+        reconnectBackoffSec: number[];
+        updatedAt: number;
+    }>;
 }
 export interface VisibleProviderSummary {
     id: string;
@@ -558,6 +638,87 @@ export interface ProviderAccountPublic {
     label: string;
     active: boolean;
 }
+/** REQ-010 — sanitized public projection for Gemini-Advisor bridge / Gemini-lead state. */
+export interface AdvisorPublicLeadScope {
+    primarySessionId: string;
+    allowedSessionIds: string[];
+    enteredAt: string;
+    workspaceId: string;
+}
+export interface AdvisorPublicManagerCounts {
+    pending: number;
+    claimed: number;
+    terminal: number;
+}
+export interface AdvisorPublicManagerItem {
+    itemId: string;
+    directiveId: string;
+    chainId: string;
+    sessionId?: string;
+    workspaceId: string;
+    kind: 'task_packet';
+    objective: string;
+    acceptanceCriteria: string[];
+    writeDomain: string;
+    allowedPaths: string[];
+    permissionMode: 'plan' | 'acceptEdits';
+    snapshotHash: string;
+    hopCount: number;
+    maxHops: number;
+    budget?: {
+        maxCostUsd?: number;
+        maxWallTimeMs?: number;
+    };
+    targetDriver?: 'api_agent' | 'cli_subagent';
+    status: 'pending' | 'claimed' | 'completed' | 'failed' | 'aborted';
+    createdAt: string;
+    updatedAt: string;
+    claimedBy: string | null;
+    claimedAt: string | null;
+    factsSha256?: string | null;
+    report?: {
+        status: 'COMPLETED' | 'FAILED' | 'ABORTED';
+        code?: string;
+        summary: string;
+        modifiedPaths?: string[];
+        reportedAt: string;
+    } | null;
+    instructions: string[];
+}
+export interface AdvisorPublicSnapshot {
+    initialized: boolean;
+    enabled: boolean;
+    connected: boolean;
+    state: 'off' | 'idle' | 'running' | 'paused_kill_switch' | 'paused_circuit_breaker';
+    workspaceId: string | null;
+    allowWriteEdits: boolean;
+    maxHops: number;
+    allowUnattendedExecutor: boolean;
+    managerMode: 'main_agent_required' | 'unattended_executor';
+    consecutiveFailures: number;
+    processedCount: number;
+    activeDirectiveId: string | null;
+    lastError: string | null;
+    lastSnapshotDriftWarning: string | null;
+    lastReport: {
+        directiveId: string;
+        status: string;
+        at: string;
+    } | null;
+    lastFactsPushAt: string | null;
+    lastFactsPushError: string | null;
+    facts: {
+        factsId: string;
+        factsSha256: string;
+        generatedAt: string;
+        ttlSec: number;
+    } | null;
+    leadActive: boolean;
+    leadScopes: AdvisorPublicLeadScope[];
+    manager: AdvisorPublicManagerCounts;
+    pendingManagerItems: AdvisorPublicManagerItem[];
+    pendingManagerCount: number;
+}
 export interface HubPublicSnapshot {
     version: 1;
     /** Monotonic snapshot revision for push-driven HUD render deduplication (v28). */
@@ -607,6 +768,10 @@ export interface HubPublicSnapshot {
         accountKey?: string;
         retryAfterMs?: number;
     }>;
+    /** REQ-011 — read-only local model idle lifecycle status (config, activity, unload countdown). */
+    localModelsStatus?: LocalModelLifecyclePublicSnapshot;
+    /** REQ-010 — Gemini-Advisor bridge / Gemini-lead sanitized status (nil until wired). */
+    advisor?: AdvisorPublicSnapshot;
 }
 /** IPC channel for the lightweight live-delta channel (additive; `hub:state` stays authoritative). */
 export declare const HUB_LIVE_DELTA_CHANNEL = "hub:live-delta";
@@ -614,6 +779,7 @@ export declare const HUB_LIVE_DELTA_CHANNEL = "hub:live-delta";
 export interface HubLiveTaskSummary {
     taskId: string;
     status: string;
+    title?: string;
     tool?: string;
     provider?: string;
     model?: string;
@@ -624,6 +790,12 @@ export interface HubLiveTaskSummary {
     spent?: string;
     spentCredits?: number;
     error?: string;
+}
+export interface TaskDetailView {
+    task: TaskSnapshot;
+    canMessage: boolean;
+    messageUnsupportedReason?: string;
+    thinkingUnavailableReason: string;
 }
 /** Live token/cost/balance/cooldown counters projected for the HUD leaves. */
 export interface HubLiveTokenCounters {

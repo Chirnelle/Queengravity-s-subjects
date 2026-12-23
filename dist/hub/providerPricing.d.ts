@@ -30,5 +30,31 @@ export interface RefreshProviderPricingResult {
     };
     snapshot: HubPublicSnapshot;
 }
+export interface AutoRefreshProviderPricingParams {
+    store: HubStateStore;
+    hubDir?: string;
+    providerId?: string;
+    trigger: 'startup' | 'discovery' | 'models_update';
+}
+export interface AutoRefreshProviderPricingDeps extends ProviderPricingDeps {
+    timeoutMs?: number;
+    /** Explicit opt-in/opt-out for background pricing refresh (tests inject offline seams). */
+    allowAutoRefresh?: boolean;
+}
+export interface AutoRefreshProviderPricingResult {
+    attempted: boolean;
+    ok: boolean;
+    updatedModels: number;
+    stale: boolean;
+    warnings: string[];
+    providerIds: string[];
+    skipped?: string;
+    error?: string;
+}
 export declare function refreshProviderPricingForHub(params: RefreshProviderPricingParams, deps?: ProviderPricingDeps): Promise<RefreshProviderPricingResult>;
+/**
+ * Best-effort automatic pricing refresh (TTL-aware via force:false). Never throws
+ * and never blocks unit tests without an injected offline seam.
+ */
+export declare function autoRefreshProviderPricingForHub(params: AutoRefreshProviderPricingParams, deps?: AutoRefreshProviderPricingDeps): Promise<AutoRefreshProviderPricingResult>;
 //# sourceMappingURL=providerPricing.d.ts.map

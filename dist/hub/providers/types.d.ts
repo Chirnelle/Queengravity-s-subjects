@@ -32,6 +32,13 @@ export interface EphemeralCredential {
     /** Provider-specific ephemeral metadata (e.g. Trae device/JWT hints). Never persisted/exported. */
     readonly meta?: Readonly<Record<string, string>>;
 }
+export type CredentialLoginStatus = 'logged_in' | 'expired' | 'invalid' | 'missing';
+export interface CredentialStatus {
+    loggedIn: boolean;
+    status: CredentialLoginStatus;
+    /** Epoch milliseconds when known from the credential record/JWT. Never exposed publicly. */
+    expiresAt?: number;
+}
 export interface CredentialAdapter {
     readonly providerId: ProviderId;
     readonly region: ProviderRegion;
@@ -40,6 +47,8 @@ export interface CredentialAdapter {
     refreshCredential?(profileId?: string): Promise<EphemeralCredential | null>;
     /** mtime of the backing credential source (used to re-arm manual action after re-login). */
     getCredentialMtimeMs(profileId?: string): number | null;
+    /** Synchronous real login-state check (expiry/token validity) without network probes. */
+    getCredentialStatus?(profileId?: string): CredentialStatus;
 }
 export interface ProviderFetchResponse {
     status: number;
@@ -106,6 +115,8 @@ export interface ProviderCheckinStatePublic {
     region: ProviderRegion;
     label: string;
     loggedIn: boolean;
+    /** Derived real login state (sanitized; never includes token/uid/expiresAt). */
+    loginStatus?: CredentialLoginStatus | 'unverified';
     routable: boolean;
     capabilities: ProviderCapabilities;
     lastBizDate: string | null;
