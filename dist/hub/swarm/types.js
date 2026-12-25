@@ -28,7 +28,7 @@ class SwarmError extends Error {
     }
 }
 exports.SwarmError = SwarmError;
-exports.SWARM_EXCLUDED_DRIVERS = new Set(['ide_cdp']);
+exports.SWARM_EXCLUDED_DRIVERS = new Set(['ide', 'ide_cdp']);
 /** IDE-type subagents execute in external IDEs and are excluded from Swarm mode. */
 function isSwarmExcludedDriver(driver, category) {
     if (typeof driver === 'string' && exports.SWARM_EXCLUDED_DRIVERS.has(driver.trim().toLowerCase())) {

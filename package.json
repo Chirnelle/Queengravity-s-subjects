@@ -37,7 +37,9 @@
     "auto:install": "node scripts/auto-adapt.mjs --install",
     "auto:uninstall": "node scripts/auto-adapt.mjs --uninstall",
     "adapt:live": "node scripts/adapt-live.mjs",
-    "adapt:apply": "node scripts/adapt-live.mjs --apply"
+    "adapt:apply": "node scripts/adapt-live.mjs --apply",
+    "trae:cli": "node scripts/trae-cdp-cli.mjs",
+    "trae:mcp": "node scripts/trae-cdp-cli.mjs --mcp"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.1",

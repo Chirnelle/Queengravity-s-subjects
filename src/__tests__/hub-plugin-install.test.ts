@@ -5,7 +5,14 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { configureHubPlugin, defaultPluginsDir, parseHubPluginArgs } from '../../scripts/hub-plugin-install.mjs';
+import {
+  configureHubPlugin,
+  defaultPluginsDir,
+  guardianHookCommand,
+  parseHubPluginArgs,
+  renderHooks,
+  resolveNodeBinary,
+} from '../../scripts/hub-plugin-install.mjs';
 import { configureHubMcp } from '../../scripts/hub-mcp-install.mjs';
 
 const REPO_ROOT = fileURLToPath(new URL('../..', import.meta.url));
@@ -144,19 +151,75 @@ describe('generated daemon guardian hook', () => {
     const pluginsDir = path.join(tmp, 'plugins');
     const dataDir = path.join(tmp, "custom data's dir");
     const guardianScript = path.join(tmp, "script dir", 'hub-daemon-guardian.mjs');
-    const nodePath = 'C:\\Program Files\\nodejs\\node.exe';
+    const nodeDir = path.join(tmp, 'Program Files', 'nodejs');
+    fs.mkdirSync(nodeDir, { recursive: true });
+    const nodePath = path.join(nodeDir, process.platform === 'win32' ? 'node.exe' : 'node');
+    fs.writeFileSync(nodePath, '');
     const options = { pluginsDir, dataDir, guardianScript, nodePath };
     const applied = configureHubPlugin({ action: 'apply', ...options });
     expect(applied.status).toBe('configured');
     const hooks = JSON.parse(fs.readFileSync(path.join(pluginsDir, PLUGIN_NAME, 'hooks.json'), 'utf8'));
-    const command: string = hooks['antigravity-subagent-hub-daemon-guardian'].SessionStart[0].command;
+    const entry = hooks['antigravity-subagent-hub-daemon-guardian'].SessionStart[0];
+    expect(entry.type).toBe('command');
+    expect(entry.timeout).toBe(5);
+    const command: string = entry.command;
     expect(command).toContain('--hook');
     expect(command).toContain('--data-dir');
     expect(command).toContain(guardianScript);
     expect(command).toContain(dataDir);
-    if (process.platform === 'win32') expect(command).toContain('"C:\\Program Files\\nodejs\\node.exe"');
+    if (process.platform === 'win32') {
+      expect(command).toContain(`"${nodePath}"`);
+      expect(command).toContain(`"${guardianScript}"`);
+      expect(command).toContain(`"${dataDir}"`);
+    }
     expect(configureHubPlugin({ action: 'status', ...options }).status).toBe('configured');
     expect(configureHubPlugin({ action: 'status', pluginsDir, dataDir: path.join(tmp, 'other-data') }).status).toBe('outdated');
+  });
+
+  it('never emits missing node.exe or Electron binaries and falls back to portable node', () => {
+    const missingNode = path.join(tmp, 'missing', 'node.exe');
+    const electronBin = path.join(tmp, 'Antigravity', 'Antigravity.exe');
+    fs.mkdirSync(path.dirname(electronBin), { recursive: true });
+    fs.writeFileSync(electronBin, '');
+
+    expect(resolveNodeBinary({ nodePath: missingNode, execPath: electronBin })).toBe('node');
+    expect(resolveNodeBinary({ nodePath: electronBin, execPath: electronBin })).toBe('node');
+    expect(resolveNodeBinary({ nodePath: 'node', execPath: process.execPath })).toBe('node');
+
+    const template = fs.readFileSync(path.join(SOURCE_DIR, 'hooks.template.json'));
+    const dataDir = path.join(tmp, 'spaced data dir');
+    const guardianScript = path.join(tmp, 'spaced scripts', 'hub-daemon-guardian.mjs');
+    const renderedBuf = renderHooks(template, {
+      nodePath: missingNode,
+      execPath: electronBin,
+      guardianScript,
+      dataDir,
+      platform: 'win32',
+    });
+    const rendered = JSON.parse(renderedBuf.toString('utf8'));
+    const sessionStart = rendered['antigravity-subagent-hub-daemon-guardian']?.SessionStart;
+    expect(Array.isArray(sessionStart)).toBe(true);
+    expect(sessionStart[0]).toMatchObject({ type: 'command', timeout: 5 });
+    expect(sessionStart[0].command.startsWith('node ')).toBe(true);
+    expect(sessionStart[0].command).not.toContain(missingNode);
+    expect(sessionStart[0].command).not.toContain('Antigravity.exe');
+    expect(sessionStart[0].command).toContain(`"${path.resolve(guardianScript)}"`);
+    expect(sessionStart[0].command).toContain(`"${path.resolve(dataDir)}"`);
+
+    const pluginsDir = path.join(tmp, 'plugins-fallback');
+    const applied = configureHubPlugin({
+      action: 'apply',
+      pluginsDir,
+      dataDir,
+      nodePath: missingNode,
+      execPath: electronBin,
+    });
+    expect(applied.status).toBe('configured');
+    const installedHooks = JSON.parse(fs.readFileSync(path.join(pluginsDir, PLUGIN_NAME, 'hooks.json'), 'utf8'));
+    const installedCmd: string = installedHooks['antigravity-subagent-hub-daemon-guardian'].SessionStart[0].command;
+    expect(installedCmd.startsWith('node ')).toBe(true);
+    expect(installedCmd).not.toContain(missingNode);
+    expect(guardianHookCommand({ nodePath: 'node', guardianScript, dataDir, platform: 'win32' }).startsWith('node ')).toBe(true);
   });
 
   it('upgrades a legacy manifest without hooks.json in place', () => {

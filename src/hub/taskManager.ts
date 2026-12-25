@@ -260,6 +260,12 @@ export interface OffloadRequest {
   pinnedProviderId?: string;
   /** REQ-054 — internal: prevent cross-provider failover inside TaskManager. */
   disableInternalFailover?: boolean;
+  /** REQ-059 — internal: Swarm board bridge injected into API/CLI workers. */
+  swarm?: import('./drivers/apiAgentTools').LocalToolSwarmBridge;
+  /** REQ-059 — internal: exclude IDE-type providers from candidate routing. */
+  excludeIdeProviders?: boolean;
+  readOnly?: boolean;
+  writeDomain?: string;
 }
 
 export interface DelegateRequest {
@@ -289,6 +295,12 @@ export interface DelegateRequest {
   pinnedProviderId?: string;
   /** REQ-054 — internal: prevent cross-provider failover inside TaskManager. */
   disableInternalFailover?: boolean;
+  /** REQ-059 — internal: Swarm board bridge injected into API/CLI workers. */
+  swarm?: import('./drivers/apiAgentTools').LocalToolSwarmBridge;
+  /** REQ-059 — internal: exclude IDE-type providers from candidate routing. */
+  excludeIdeProviders?: boolean;
+  readOnly?: boolean;
+  writeDomain?: string;
 }
 
 export interface TaskResult {
@@ -1201,7 +1213,7 @@ export class TaskManager {
 
   private async run(
     tool: HubToolName,
-    request: { prompt: string; context?: string; files?: string[]; tier?: string; engine?: string; thinking_level?: ThinkingLevel; permission_mode?: string; cwd?: string; workbuddy_model?: string; session_id?: string; routing_session_id?: string; messages?: ContextMessage[]; compaction?: Partial<ContextCompactionConfig>; maxTurns?: number; architecturePromptApplied?: boolean; signal?: AbortSignal; resumeTaskId?: string; allowedPaths?: string[]; deadlineMs?: number; stallTimeoutMs?: number; acknowledgeDirty?: boolean; pinnedProviderId?: string; disableInternalFailover?: boolean },
+    request: { prompt: string; context?: string; files?: string[]; tier?: string; engine?: string; thinking_level?: ThinkingLevel; permission_mode?: string; cwd?: string; workbuddy_model?: string; session_id?: string; routing_session_id?: string; messages?: ContextMessage[]; compaction?: Partial<ContextCompactionConfig>; maxTurns?: number; architecturePromptApplied?: boolean; signal?: AbortSignal; resumeTaskId?: string; allowedPaths?: string[]; deadlineMs?: number; stallTimeoutMs?: number; acknowledgeDirty?: boolean; pinnedProviderId?: string; disableInternalFailover?: boolean; swarm?: import('./drivers/apiAgentTools').LocalToolSwarmBridge; excludeIdeProviders?: boolean; readOnly?: boolean; writeDomain?: string },
   ): Promise<TaskResult> {
     const initialState = this.store.getState();
     const pinnedProviderId =
@@ -2579,6 +2591,19 @@ export class TaskManager {
 
         // ---- IDE worker candidate branch (REQ-056: TRAE desktop CDP + MCP callback) ----
         if (freshProvider.driver === 'ide') {
+          if (request.swarm || request.excludeIdeProviders) {
+            const reason = `skipped: ${nodeKey} (swarm_ide_excluded)`;
+            this.log(task.taskId, reason);
+            skippedReasons.push(reason);
+            if (explicitSingleTarget) {
+              throw new TaskManagerError(
+                'SWARM_IDE_EXCLUDED',
+                `Provider "${freshProvider.id}" is an IDE-type subagent and is excluded from Swarm mode.`,
+                { status: 400, details: buildErrorDetails({ failed_candidate: nodeKey }) },
+              );
+            }
+            continue;
+          }
           const ideWorker = this.traeWorker;
           if (!ideWorker) {
             const unavailable = new TaskManagerError(
@@ -2750,11 +2775,15 @@ export class TaskManager {
             ...(this.summarize ? { summarize: this.summarize } : {}),
             injectReturnDirective: true,
             ...(request.thinking_level ? { thinkingLevel: request.thinking_level } : {}),
-            ...(tool === 'delegate_heavy_subagent' && request.cwd
+            ...((tool === 'delegate_heavy_subagent' && request.cwd) || request.swarm
               ? {
                   enableLocalTools: true,
-                  cwd: request.cwd,
+                  cwd: request.cwd ?? process.cwd(),
                   permissionMode: request.permission_mode ?? 'acceptEdits',
+                  ...(request.readOnly ? { readOnly: true } : {}),
+                  ...(request.writeDomain ? { writeDomain: request.writeDomain } : {}),
+                  ...(request.allowedPaths?.length ? { allowedWritePaths: request.allowedPaths } : {}),
+                  ...(request.swarm ? { swarm: request.swarm } : {}),
                   ...(effectiveMaxTurns !== undefined ? { maxTurns: effectiveMaxTurns } : {}),
                 }
               : {}),

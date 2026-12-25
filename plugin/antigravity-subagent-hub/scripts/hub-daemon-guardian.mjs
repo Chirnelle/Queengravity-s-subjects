@@ -20,6 +20,7 @@ const DAEMON_SCRIPT = fileURLToPath(new URL('./hub-daemon.mjs', import.meta.url)
 const DEFAULT_DATA_DIR = path.join(os.homedir(), '.gemini', 'antigravity');
 const DEFAULT_CHECK_INTERVAL_MS = 5_000;
 const DEFAULT_RESTART_COOLDOWN_MS = 15_000;
+const DEFAULT_STATE_REFRESH_MS = 60_000;
 const HEALTH_TIMEOUT_MS = 1_500;
 const MAX_RUNTIME_BYTES = 8_192;
 const TOKEN = /^[a-f0-9]{64}$/;
@@ -194,15 +195,58 @@ export function probeDaemonHealth(runtime, options = {}) {
   });
 }
 
-function spawnDetached(scriptPath, args, deps = {}) {
+function isNodeBinaryName(candidate) {
+  if (typeof candidate !== 'string') return false;
+  const trimmed = candidate.trim();
+  if (!trimmed) return false;
+  const base = trimmed.split(/[\\/]/).pop().toLowerCase();
+  return base === 'node' || base === 'node.exe';
+}
+
+function recordSpawnError(hubDir, message, state = null) {
+  if (!hubDir) return;
+  if (state) {
+    state.lastError = message;
+    writeGuardianState(hubDir, state);
+    return;
+  }
+  let existing = null;
+  try {
+    existing = JSON.parse(fs.readFileSync(path.join(hubDir, 'guardian-state.json'), 'utf8'));
+  } catch {
+    existing = null;
+  }
+  writeGuardianState(hubDir, {
+    pid: existing?.pid ?? process.pid,
+    startedAt: existing?.startedAt ?? new Date().toISOString(),
+    restarts: existing?.restarts ?? 0,
+    lastRestartAt: existing?.lastRestartAt ?? null,
+    lastError: message,
+  });
+}
+
+export function spawnDetached(scriptPath, args, deps = {}) {
   const spawnFn = deps.spawnFn || spawn;
   const nodePath = deps.nodePath || process.execPath;
+  const env = { ...(deps.env || process.env) };
+  if (!isNodeBinaryName(nodePath)) {
+    env.ELECTRON_RUN_AS_NODE = '1';
+  }
   const child = spawnFn(nodePath, [scriptPath, ...args], {
     detached: true,
     stdio: 'ignore',
     windowsHide: true,
     cwd: deps.cwd || path.dirname(scriptPath),
-    env: deps.env || { ...process.env },
+    env,
+  });
+  child?.on?.('error', (err) => {
+    const message = err?.message || String(err);
+    if (typeof deps.onError === 'function') {
+      deps.onError(err, message);
+    }
+    if (deps.hubDir) {
+      recordSpawnError(deps.hubDir, message, deps.state);
+    }
   });
   child?.unref?.();
   return child?.pid ?? null;
@@ -211,33 +255,41 @@ function spawnDetached(scriptPath, args, deps = {}) {
 export function spawnGuardianDetached(options = {}, deps = {}) {
   const guardianScript = path.resolve(options.guardianScript || deps.guardianScript || SCRIPT_PATH);
   const dataDir = path.resolve(options.dataDir || DEFAULT_DATA_DIR);
-  return spawnDetached(guardianScript, ['--guardian', '--data-dir', dataDir], { ...deps, cwd: path.dirname(guardianScript) });
+  const hubDir = deps.hubDir || path.join(dataDir, 'hub');
+  return spawnDetached(guardianScript, ['--guardian', '--data-dir', dataDir], {
+    ...deps,
+    hubDir,
+    cwd: path.dirname(guardianScript),
+  });
 }
 
 export function spawnDaemonDetached(options = {}, deps = {}) {
   const daemonScript = path.resolve(options.daemonScript || deps.daemonScript || DAEMON_SCRIPT);
   const dataDir = path.resolve(options.dataDir || DEFAULT_DATA_DIR);
+  const hubDir = deps.hubDir || path.join(dataDir, 'hub');
   const env = { ...(deps.env || process.env), AGY_HUB_MANAGED_BY_GUARDIAN: '1' };
   return spawnDetached(
     daemonScript,
     ['--data-dir', dataDir, '--idle-timeout-ms', '0'],
-    { ...deps, env, cwd: path.dirname(daemonScript) },
+    { ...deps, hubDir, env, cwd: path.dirname(daemonScript) },
   );
 }
 
 export function runHook(options = {}, deps = {}) {
   const dataDir = path.resolve(options.dataDir || DEFAULT_DATA_DIR);
+  const hubDir = path.join(dataDir, 'hub');
   try {
-    const hubDir = path.join(dataDir, 'hub');
     const existing = readPidFile(path.join(hubDir, 'guardian.lock'));
     if (existing && isPidAlive(existing.pid)) return { started: false, guardianPid: existing.pid };
     const pid = spawnGuardianDetached(
       { dataDir, guardianScript: deps.guardianScript },
-      { spawnFn: deps.spawnFn, nodePath: deps.nodePath, env: deps.env },
+      { spawnFn: deps.spawnFn, nodePath: deps.nodePath, env: deps.env, hubDir, onError: deps.onError },
     );
     return { started: true, pid };
   } catch (err) {
-    return { started: false, error: err?.message || String(err) };
+    const message = err?.message || String(err);
+    recordSpawnError(hubDir, message);
+    return { started: false, error: message };
   }
 }
 
@@ -298,7 +350,7 @@ export async function reconcileOnce(params = {}) {
     return { action: 'cooldown', healthy: false, retryInMs: cooldownMs - (now - lastRestartAt) };
   }
 
-  const spawnFn = spawnDaemon || ((opts) => spawnDaemonDetached(opts));
+  const spawnFn = spawnDaemon || ((opts) => spawnDaemonDetached(opts, { hubDir, state }));
   let pid = null;
   let error = null;
   try {
@@ -322,15 +374,22 @@ export async function reconcileOnce(params = {}) {
   };
 }
 
-function writeGuardianState(hubDir, state) {
+function writeGuardianState(hubDir, state, nowMs = Date.now()) {
   try {
+    fs.mkdirSync(hubDir, { recursive: true, mode: 0o700 });
+    const lastRestartAt =
+      typeof state.lastRestartAt === 'string'
+        ? state.lastRestartAt
+        : state.lastRestartAt
+          ? new Date(state.lastRestartAt).toISOString()
+          : null;
     const payload = {
       pid: state.pid,
       startedAt: state.startedAt,
       restarts: state.restarts || 0,
-      lastRestartAt: state.lastRestartAt ? new Date(state.lastRestartAt).toISOString() : null,
+      lastRestartAt,
       lastError: state.lastError || null,
-      updatedAt: new Date().toISOString(),
+      updatedAt: new Date(nowMs).toISOString(),
     };
     fs.writeFileSync(path.join(hubDir, 'guardian-state.json'), JSON.stringify(payload, null, 2) + '\n', {
       mode: 0o600,
@@ -352,20 +411,27 @@ export async function runGuardian(options = {}, deps = {}) {
     typeof options.restartCooldownMs === 'number' && options.restartCooldownMs >= 0
       ? options.restartCooldownMs
       : DEFAULT_RESTART_COOLDOWN_MS;
+  const stateRefreshMs =
+    typeof options.stateRefreshIntervalMs === 'number' && options.stateRefreshIntervalMs >= 0
+      ? options.stateRefreshIntervalMs
+      : DEFAULT_STATE_REFRESH_MS;
   const daemonScript = path.resolve(options.daemonScript || DAEMON_SCRIPT);
+  const getNow = typeof deps.now === 'function' ? deps.now : () => Date.now();
+  const startNow = getNow();
   const state = {
     pid: process.pid,
-    startedAt: new Date().toISOString(),
+    startedAt: new Date(startNow).toISOString(),
     restarts: 0,
     lastRestartAt: 0,
     lastError: null,
   };
-  writeGuardianState(hubDir, state);
+  writeGuardianState(hubDir, state, startNow);
 
   let stopped = false;
   let ticking = false;
   let timer = null;
   let lastAction = null;
+  let lastStateWriteAt = startNow;
   const onSignal = () => stop();
   const stop = () => {
     if (stopped) return;
@@ -380,24 +446,34 @@ export async function runGuardian(options = {}, deps = {}) {
     if (stopped || ticking) return;
     ticking = true;
     try {
+      const now = getNow();
       const result = await reconcileOnce({
         hubDir,
         dataDir,
         daemonScript,
         cooldownMs,
-        now: typeof deps.now === 'function' ? deps.now() : Date.now(),
+        now,
         state,
         probe: deps.probe,
         spawnDaemon: deps.spawnDaemon,
       });
       if (stopped) return;
-      if (result.action !== lastAction || result.action === 'spawned' || result.action === 'spawn_error') {
-        writeGuardianState(hubDir, state);
+      const refreshDue = now - lastStateWriteAt >= stateRefreshMs;
+      if (
+        result.action !== lastAction ||
+        result.action === 'spawned' ||
+        result.action === 'spawn_error' ||
+        refreshDue
+      ) {
+        writeGuardianState(hubDir, state, now);
+        lastStateWriteAt = now;
         lastAction = result.action;
       }
     } catch (err) {
+      const now = getNow();
       state.lastError = err?.message || String(err);
-      writeGuardianState(hubDir, state);
+      writeGuardianState(hubDir, state, now);
+      lastStateWriteAt = now;
     } finally {
       ticking = false;
     }
@@ -447,8 +523,13 @@ export async function guardianStatus(options = {}, deps = {}) {
 export function runGuardianCli(args = process.argv.slice(2)) {
   const options = parseGuardianArgs(args);
   if (options.mode === 'hook') {
-    runHook(options);
+    try {
+      runHook(options);
+    } catch {
+      /* SessionStart hook must stay non-blocking and exit 0 */
+    }
     process.stdout.write('{}\n');
+    process.exitCode = 0;
     return Promise.resolve();
   }
   if (options.mode === 'guardian') {

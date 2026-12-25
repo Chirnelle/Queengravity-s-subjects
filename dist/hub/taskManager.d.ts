@@ -85,6 +85,12 @@ export interface OffloadRequest {
     pinnedProviderId?: string;
     /** REQ-054 — internal: prevent cross-provider failover inside TaskManager. */
     disableInternalFailover?: boolean;
+    /** REQ-059 — internal: Swarm board bridge injected into API/CLI workers. */
+    swarm?: import('./drivers/apiAgentTools').LocalToolSwarmBridge;
+    /** REQ-059 — internal: exclude IDE-type providers from candidate routing. */
+    excludeIdeProviders?: boolean;
+    readOnly?: boolean;
+    writeDomain?: string;
 }
 export interface DelegateRequest {
     prompt: string;
@@ -113,6 +119,12 @@ export interface DelegateRequest {
     pinnedProviderId?: string;
     /** REQ-054 — internal: prevent cross-provider failover inside TaskManager. */
     disableInternalFailover?: boolean;
+    /** REQ-059 — internal: Swarm board bridge injected into API/CLI workers. */
+    swarm?: import('./drivers/apiAgentTools').LocalToolSwarmBridge;
+    /** REQ-059 — internal: exclude IDE-type providers from candidate routing. */
+    excludeIdeProviders?: boolean;
+    readOnly?: boolean;
+    writeDomain?: string;
 }
 export interface TaskResult {
     taskId: string;

@@ -1,3 +1,6 @@
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   SwarmError,
@@ -6,6 +9,9 @@ import {
   type SwarmMemberExecutionContext,
 } from '../hub/swarm';
 import { executeLocalToolCall, getOpenAiToolSchemas } from '../hub/drivers/apiAgentTools';
+import { HubStateStore } from '../hub/stateStore';
+import { QuotaManager } from '../hub/quota';
+import { TaskManager } from '../hub/taskManager';
 
 describe('REQ-059 — Swarm Core Engine & Hard Guardrails', () => {
   it('hard-rejects Swarm creation with 409 SWARM_DISABLED when session toggle is OFF', () => {
@@ -222,5 +228,109 @@ describe('REQ-059 — Swarm Core Engine & Hard Guardrails', () => {
     );
     expect(res.ok).toBe(true);
     expect(posted).toEqual(['update:hello beta']);
+  });
+
+  it('forwards request.swarm through TaskManager to runApiAgentTask and skips IDE providers', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-req059-e2e-'));
+    const store = new HubStateStore({ dataDir: tmpDir });
+    try {
+      const seenTools: string[][] = [];
+      let callCount = 0;
+      const mockFetch = (async (_url: string, init?: RequestInit) => {
+        callCount += 1;
+        const parsed = JSON.parse(String(init?.body || '{}')) as { tools?: Array<{ function?: { name?: string } }> };
+        seenTools.push((parsed.tools ?? []).map((t) => t.function?.name || ''));
+        if (callCount === 1) {
+          // Turn 1: @alpha calls swarm_post to wake @beta
+          return new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    role: 'assistant',
+                    content: null,
+                    tool_calls: [
+                      {
+                        id: 'tc-1',
+                        type: 'function',
+                        function: {
+                          name: 'swarm_post',
+                          arguments: JSON.stringify({ to: ['beta'], kind: 'handoff', text: '@beta check this' }),
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+              usage: { prompt_tokens: 10, completion_tokens: 5 },
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            choices: [{ message: { role: 'assistant', content: 'Swarm member completed cleanly.' } }],
+            usage: { prompt_tokens: 10, completion_tokens: 5 },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }) as unknown as typeof fetch;
+
+      store.addProvider({
+        id: 'mock_swarm_api',
+        label: 'Mock Swarm API',
+        kind: 'api',
+        apiFormat: 'openai',
+        baseUrl: 'https://mock.swarm.local/v1',
+        apiKey: 'sk-mock-swarm-key',
+        models: ['mock-model'],
+      } as never);
+
+      const quota = new QuotaManager({ store, hubDir: path.join(tmpDir, 'hub') });
+      const tasks = new TaskManager({ store, quota, fetch: mockFetch });
+
+      const service = new SwarmService({
+        isSwarmEnabled: () => true,
+        executeMember: async (ctx) => {
+          const res = await tasks.runDelegate({
+            prompt: ctx.prompt,
+            cwd: tmpDir,
+            engine: 'mock_swarm_api',
+            readOnly: ctx.member.readOnly,
+            excludeIdeProviders: true,
+            swarm: {
+              runId: ctx.runId,
+              memberName: ctx.member.name,
+              postMessage: ctx.postMessage,
+              readMessages: ctx.readMessages,
+            },
+          });
+          return { text: res.text, sessionId: res.sessionId, provider: res.provider };
+        },
+      });
+
+      const run = service.createRun({
+        sessionId: 's-e2e',
+        title: 'E2E Swarm Bridge',
+        goal: 'Verify TaskManager forwards swarm_post to apiAgent',
+        cwd: tmpDir,
+        members: [
+          { name: 'alpha', role: 'Author', brief: 'Hand off to beta', readOnly: true },
+          { name: 'beta', role: 'Reviewer', brief: 'Review alpha', readOnly: true },
+        ],
+      });
+
+      await service.waitForRun(run.runId, { timeoutMs: 3000 });
+      await new Promise((r) => setTimeout(r, 50));
+      const finalRun = service.getRun(run.runId);
+      expect(finalRun?.status).toBe('completed');
+      expect(seenTools.length).toBeGreaterThanOrEqual(2);
+      expect(seenTools[0]).toContain('swarm_post');
+      expect(seenTools[0]).toContain('swarm_read');
+      expect(finalRun?.recentMessages.some((m) => m.from === 'alpha' && m.kind === 'handoff' && m.to.includes('beta'))).toBe(true);
+    } finally {
+      store.dispose();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

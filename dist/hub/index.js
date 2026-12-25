@@ -1562,6 +1562,7 @@ async function createHubRuntime(options) {
                 ...(ctx.member.writeDomain ? { writeDomain: ctx.member.writeDomain } : {}),
                 ...(ctx.member.allowedPaths.length > 0 ? { allowedPaths: ctx.member.allowedPaths } : {}),
                 ...(ctx.member.readOnly ? { readOnly: true } : { permissionMode: 'acceptEdits' }),
+                excludeIdeProviders: true,
                 swarm: {
                     runId: ctx.runId,
                     memberName: ctx.member.name,

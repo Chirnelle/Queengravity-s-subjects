@@ -63,12 +63,39 @@ function quoteCommandArg(value, platform = process.platform) {
   if (platform !== 'win32') {
     return /^[A-Za-z0-9_./:@%+=,-]+$/.test(arg) ? arg : `'${arg.replace(/'/g, `'\\''`)}'`;
   }
-  if (arg.length > 0 && !/[\s"]/.test(arg)) return arg;
+  if (arg.length > 0 && !/[\s"&|<>^()]/.test(arg)) return arg;
   const escaped = arg.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1');
   return `"${escaped}"`;
 }
+function isNodeBinaryName(candidate) {
+  if (typeof candidate !== 'string') return false;
+  const trimmed = candidate.trim();
+  if (!trimmed) return false;
+  const base = trimmed.split(/[\\/]/).pop().toLowerCase();
+  return base === 'node' || base === 'node.exe';
+}
+function isExistingFile(filename) {
+  try {
+    return fs.statSync(filename).isFile();
+  } catch {
+    return false;
+  }
+}
+export function resolveNodeBinary(options = {}) {
+  const checkExists = typeof options.existsFn === 'function' ? options.existsFn : isExistingFile;
+  const execPath = typeof options.execPath === 'string' ? options.execPath : process.execPath;
+  if (typeof options.nodePath === 'string' && options.nodePath.trim()) {
+    const explicit = options.nodePath.trim();
+    if (explicit === 'node' || explicit === 'node.exe') return 'node';
+    if (isNodeBinaryName(explicit) && checkExists(explicit)) return explicit;
+  }
+  if (execPath && isNodeBinaryName(execPath) && checkExists(execPath)) {
+    return execPath;
+  }
+  return 'node';
+}
 export function guardianHookCommand(options = {}) {
-  const nodePath = options.nodePath || process.execPath;
+  const nodePath = resolveNodeBinary(options);
   const guardianScript = path.resolve(options.guardianScript || DEFAULT_GUARDIAN_SCRIPT);
   const dataDir = path.resolve(options.dataDir || DEFAULT_DATA_DIR);
   const platform = options.platform || process.platform;
@@ -76,7 +103,7 @@ export function guardianHookCommand(options = {}) {
     .map((arg) => quoteCommandArg(arg, platform))
     .join(' ');
 }
-function renderHooks(template, options) {
+export function renderHooks(template, options) {
   let parsed;
   try { parsed = JSON.parse(template.toString('utf8')); } catch { fail('INVALID_SOURCE', 'Bundled hooks template is not valid JSON.'); }
   const command = guardianHookCommand(options);

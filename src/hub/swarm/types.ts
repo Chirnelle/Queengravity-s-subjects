@@ -171,7 +171,7 @@ export class SwarmError extends Error {
   }
 }
 
-export const SWARM_EXCLUDED_DRIVERS: ReadonlySet<string> = new Set(['ide_cdp']);
+export const SWARM_EXCLUDED_DRIVERS: ReadonlySet<string> = new Set(['ide', 'ide_cdp']);
 
 /** IDE-type subagents execute in external IDEs and are excluded from Swarm mode. */
 export function isSwarmExcludedDriver(driver?: string, category?: string): boolean {

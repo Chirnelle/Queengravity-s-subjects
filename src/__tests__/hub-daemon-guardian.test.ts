@@ -5,6 +5,7 @@ import path from 'node:path';
 import http from 'node:http';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { EventEmitter } from 'node:events';
 import {
   acquireGuardianLock,
   guardianStatus,
@@ -15,6 +16,7 @@ import {
   runGuardian,
   runHook,
   spawnDaemonDetached,
+  spawnDetached,
 } from '../../plugin/antigravity-subagent-hub/scripts/hub-daemon-guardian.mjs';
 import { bootstrapGuardian as daemonBootstrapGuardian } from '../../plugin/antigravity-subagent-hub/scripts/hub-daemon.mjs';
 
@@ -114,6 +116,35 @@ describe('runHook', () => {
     const result = runHook({ dataDir: tmp }, { spawnFn: () => ({ pid: 4243, unref() {} }) });
     expect(result).toEqual({ started: true, pid: 4243 });
   });
+
+  it('--hook CLI outputs valid JSON and exits 0 quickly', async () => {
+    const hubDir = path.join(tmp, 'hub');
+    writeLock(hubDir, 'guardian.lock', process.pid);
+    const guardianScript = fileURLToPath(
+      new URL('../../plugin/antigravity-subagent-hub/scripts/hub-daemon-guardian.mjs', import.meta.url),
+    );
+    const child = spawn(process.execPath, [guardianScript, '--hook', '--data-dir', tmp], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (chunk) => { stdout += chunk; });
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    const exitCode = await new Promise<number | null>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        child.kill();
+        reject(new Error('--hook CLI did not exit promptly'));
+      }, 5_000);
+      child.once('error', (err) => { clearTimeout(timer); reject(err); });
+      child.once('exit', (code) => { clearTimeout(timer); resolve(code); });
+    });
+    expect(exitCode).toBe(0);
+    expect(stderr).toBe('');
+    expect(JSON.parse(stdout.trim())).toEqual({});
+  });
 });
 
 describe('spawnDaemonDetached', () => {
@@ -129,6 +160,7 @@ describe('spawnDaemonDetached', () => {
           return { pid: 5151, unref() { unreffed = true; } };
         },
         nodePath: 'C:\\node\\node.exe',
+        env: {},
       },
     );
     expect(pid).toBe(5151);
@@ -137,6 +169,37 @@ describe('spawnDaemonDetached', () => {
     expect(calls[0].args).toEqual([daemonScript, '--data-dir', path.resolve(tmp), '--idle-timeout-ms', '0']);
     expect(calls[0].options).toMatchObject({ detached: true, stdio: 'ignore', windowsHide: true });
     expect(calls[0].options.env.AGY_HUB_MANAGED_BY_GUARDIAN).toBe('1');
+    expect(calls[0].options.env.ELECTRON_RUN_AS_NODE).toBeUndefined();
+  });
+
+  it('sets ELECTRON_RUN_AS_NODE=1 when spawning via an Electron executable and records child errors', () => {
+    const hubDir = path.join(tmp, 'hub');
+    const calls: any[] = [];
+    const emitter = new EventEmitter() as EventEmitter & { pid?: number; unref?: () => void };
+    emitter.pid = 6262;
+    emitter.unref = () => {};
+
+    const pid = spawnDetached(
+      path.join(tmp, 'scripts', 'hub-daemon-guardian.mjs'),
+      ['--guardian', '--data-dir', tmp],
+      {
+        spawnFn: (cmd: string, args: string[], options: any) => {
+          calls.push({ cmd, args, options });
+          return emitter;
+        },
+        nodePath: 'C:\\Program Files\\Antigravity\\Antigravity.exe',
+        env: { PATH: 'C:\\Windows' },
+        hubDir,
+      },
+    );
+    expect(pid).toBe(6262);
+    expect(calls[0].options.env.ELECTRON_RUN_AS_NODE).toBe('1');
+
+    // Emit an async child error and verify it is caught and persisted to guardian-state.json.
+    expect(() => emitter.emit('error', new Error('spawn ENOENT'))).not.toThrow();
+    const persisted = JSON.parse(fs.readFileSync(path.join(hubDir, 'guardian-state.json'), 'utf8'));
+    expect(persisted.lastError).toBe('spawn ENOENT');
+    expect(typeof persisted.updatedAt).toBe('string');
   });
 });
 
@@ -321,6 +384,42 @@ describe('runGuardian and guardianStatus', () => {
       handle.stop();
     }
     expect(fs.existsSync(path.join(tmp, 'hub', 'guardian.lock'))).toBe(false);
+  });
+
+  it('writes guardian-state.json on startup and refreshes updatedAt periodically while healthy', async () => {
+    const hubDir = path.join(tmp, 'hub');
+    writeRuntime(hubDir);
+    let currentNow = Date.parse('2026-01-01T00:00:00.000Z');
+    const handle = await runGuardian(
+      { dataDir: tmp, checkIntervalMs: 60_000, stateRefreshIntervalMs: 60_000 },
+      {
+        probe: async () => true,
+        spawnDaemon: () => { throw new Error('should not spawn while healthy'); },
+        now: () => currentNow,
+      },
+    );
+    expect(handle.started).toBe(true);
+    try {
+      const statePath = path.join(hubDir, 'guardian-state.json');
+      const initial = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+      expect(initial.pid).toBe(process.pid);
+      expect(initial.updatedAt).toBe('2026-01-01T00:00:00.000Z');
+
+      // Advance 30s (below 60s refresh interval) while healthy: first tick records action transition, second does not rewrite.
+      await handle.tick();
+      currentNow += 30_000;
+      await handle.tick();
+      const mid = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+      expect(mid.updatedAt).toBe('2026-01-01T00:00:00.000Z');
+
+      // Advance past 60s while still healthy: updatedAt must refresh.
+      currentNow += 35_000;
+      await handle.tick();
+      const refreshed = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+      expect(refreshed.updatedAt).toBe(new Date(currentNow).toISOString());
+    } finally {
+      handle.stop();
+    }
   });
 
   it('reports status without exposing the runtime token', async () => {
