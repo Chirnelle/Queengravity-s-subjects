@@ -181,9 +181,16 @@ describe('Batch 1 — HUD architecture bar rendering', () => {
     expect(html).toContain('data-agy-hub-control="toggle-solo"');
     expect(html).toContain('aria-pressed="false"');
     expect(html).toContain('>Solo<');
-    for (const mode of ['solo', 'demiurge', 'orchestrator', 'boss', 'custom']) {
+    // No duplicate Solo mode button; 3 primary architectures sit beside Solo, Custom sits inside the dropdown.
+    expect(html).not.toContain('data-agy-hub-control="architecture-mode" data-agy-hub-value="solo"');
+    for (const mode of ['demiurge', 'orchestrator', 'boss', 'custom']) {
       expect(html).toContain(`data-agy-hub-control="architecture-mode" data-agy-hub-value="${mode}"`);
     }
+    const dropdownPos = html.indexOf('data-agy-arch-dropdown="true"');
+    expect(dropdownPos).toBeGreaterThan(html.indexOf('data-agy-hub-value="boss"'));
+    expect(html.indexOf('data-agy-hub-value="custom"')).toBeGreaterThan(dropdownPos);
+    expect(html.indexOf('data-agy-hub-control="peer-review-toggle"')).toBeGreaterThan(dropdownPos);
+    expect(html.indexOf('data-agy-hub-arch-custom="demiurge"')).toBeGreaterThan(dropdownPos);
     const activeBtn = html.match(/class="agy-hub-arch-mode-btn agy-hub-active"[^>]*data-agy-hub-value="demiurge"/);
     expect(activeBtn).toBeTruthy();
     expect(html).toContain('data-agy-hub-arch-custom="demiurge"');
@@ -202,6 +209,40 @@ describe('Batch 1 — HUD architecture bar rendering', () => {
     expect(HUD_CSS).toContain('.agy-hub-solo-btn--active');
     expect(HUD_CSS).toContain('.agy-hub-arch-mode-btn{');
     expect(HUD_CSS).toContain('.agy-hub-pr-switch:disabled');
+  });
+
+  it('honors session-scoped architecture overrides and falls back to global mode in global/raw scope', () => {
+    const base = makeSnapshot();
+    const snapshot = makeSnapshot({
+      state: {
+        ...base.state,
+        architecture: { mode: 'demiurge' },
+        sessionSettings: {
+          'sess-boss-1': { architecture: { mode: 'boss' } },
+        },
+      } as HubPublicSnapshot['state'],
+    } as Partial<HubPublicSnapshot>);
+
+    const sessionOpts = { activeSessionId: 'sess-boss-1', hudScopeMode: 'session' as const };
+    expect(activeArchitectureState(snapshot, sessionOpts).mode).toBe('boss');
+    expect(activeArchitectureState(snapshot, { activeSessionId: 'sess-boss-1', hudScopeMode: 'global' }).mode).toBe(
+      'demiurge',
+    );
+
+    const sessionBar = renderArchitectureBar({ snapshot, ...sessionOpts });
+    expect(sessionBar).toContain('data-agy-arch-mode="boss"');
+    expect(sessionBar).toContain('data-agy-arch-current="boss"');
+
+    const globalBar = renderArchitectureBar({
+      snapshot,
+      activeSessionId: 'sess-boss-1',
+      hudScopeMode: 'global',
+    });
+    expect(globalBar).toContain('data-agy-arch-mode="demiurge"');
+    expect(globalBar).toContain('data-agy-arch-current="demiurge"');
+
+    const rawBar = renderArchitectureBar(snapshot);
+    expect(rawBar).toContain('data-agy-arch-mode="demiurge"');
   });
 
   it('renders Solo state highlighted with one-click restore label and disabled peer review', () => {
@@ -264,14 +305,19 @@ describe('Batch 1 — HUD architecture bar rendering', () => {
     expect(html).toContain('data-agy-hub-input="arch-blind-main" checked');
   });
 
-  it('injects the global architecture bar at the top of Overview, DeepSeek and provider panels', () => {
+  it('places the compact architecture bar only in Overview directly above the metrics/stats card (omitted in single-provider panels)', () => {
     const snapshot = makeSnapshot();
-    for (const selectedId of ['overview', 'deepseek', 'workbuddy']) {
+    const overviewHtml = renderHubPanel(makeDeps(snapshot, 'overview'));
+    const headerPos = overviewHtml.indexOf('class="agy-hub-panel-head');
+    const barPos = overviewHtml.indexOf('data-agy-arch-bar="true"');
+    const metricsPos = overviewHtml.indexOf('agy-hub-metrics-card');
+    expect(headerPos).toBeGreaterThanOrEqual(0);
+    expect(barPos).toBeGreaterThan(headerPos);
+    expect(metricsPos).toBeGreaterThan(barPos);
+
+    for (const selectedId of ['deepseek', 'workbuddy']) {
       const html = renderHubPanel(makeDeps(snapshot, selectedId));
-      const barPos = html.indexOf('data-agy-arch-bar="true"');
-      const headerPos = html.indexOf('class="agy-hub-panel-head');
-      expect(barPos).toBeGreaterThanOrEqual(0);
-      expect(headerPos).toBeGreaterThan(barPos);
+      expect(html).not.toContain('data-agy-arch-bar="true"');
     }
   });
 });
@@ -424,12 +470,12 @@ describe('Batch 1 — floatingHub architecture control dispatch', () => {
       },
     });
     let current = base;
-    const { dom, hub, flush } = makeHub({ 'hub:get-state': () => current });
+    const { dom, hub, flush, openOverview } = makeHub({ 'hub:get-state': () => current });
     await flush();
-    const popover = dom.window.document.getElementById('agy-deepseek-popover')!;
     const badge = dom.window.document.getElementById('agy-deepseek-hud') as HTMLElement;
     badge.click();
     await flush();
+    const popover = await openOverview();
     expect(popover.classList.contains('agy-ds-pop-open')).toBe(true);
     expect(popover.querySelector('[data-agy-arch-bar]')?.getAttribute('data-agy-arch-mode')).toBe('demiurge');
 

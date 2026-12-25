@@ -21,7 +21,7 @@ export declare function getProviderLoginUrl(providerId: string, edition?: unknow
 export type IconTheme = 'light' | 'dark';
 /** Ordered LobeHub slugs for WorkBuddy before falling back to Tencent Cloud. */
 export declare const WORKBUDDY_ICON_SLUGS: readonly ["workbuddy-color", "work-buddy-color", "tencentcloud-color"];
-/** LobeHub colored slug for Subagent Hub / Overview icon. */
+/** LobeHub colored slug for Subject Harness / Overview icon. */
 export declare const OVERVIEW_ICON_SLUG = "antigravity-color";
 export interface IconResolverOptions {
     fetchFn?: typeof fetch;

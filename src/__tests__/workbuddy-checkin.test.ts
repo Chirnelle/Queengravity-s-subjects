@@ -17,27 +17,39 @@ afterEach(() => {
   while (dirs.length) fs.rmSync(dirs.pop()!, { recursive: true, force: true });
 });
 
-function mockFetch(routes: Record<string, { status?: number; body: unknown }>): { fn: CheckinFetch; calls: string[] } {
+function mockFetch(
+  routes: Record<string, { status?: number; body: unknown | (() => unknown) }>,
+): { fn: CheckinFetch; calls: string[] } {
   const calls: string[] = [];
   const fn: CheckinFetch = async (url, init) => {
     const key = url.split('/v2/billing/meter/')[1];
     calls.push(`${url}|${init.method}|${init.headers.Authorization}`);
     const r = routes[key] ?? { status: 404, body: {} };
-    return { status: r.status ?? 200, text: async () => JSON.stringify(r.body) };
+    const body = typeof r.body === 'function' ? (r.body as () => unknown)() : r.body;
+    return { status: r.status ?? 200, text: async () => JSON.stringify(body) };
   };
   return { fn, calls };
 }
 
 describe('workbuddy check-in', () => {
   it('submits daily-checkin when status says not checked in (CN base, Bearer + headers)', async () => {
+    const state = { today_checked_in: false };
     const { fn, calls } = mockFetch({
-      'checkin-activity-status': { body: { code: 0, data: { today_checked_in: false, daily_credit: 5 } } },
-      'daily-checkin': { body: { code: 0, data: {} } },
+      'checkin-activity-status': {
+        body: () => ({ code: 0, data: { today_checked_in: state.today_checked_in, daily_credit: 5 } }),
+      },
+      'daily-checkin': {
+        body: () => {
+          state.today_checked_in = true;
+          return { code: 0, data: {} };
+        },
+      },
     });
     const r = await performWorkbuddyCheckin('cn', cred, fn);
     expect(r).toMatchObject({ ok: true, outcome: 'checked_in_now', dailyCredit: 5 });
     expect(calls[0]).toContain('https://www.codebuddy.cn/v2/billing/meter/checkin-activity-status|POST|Bearer tok');
     expect(calls[1]).toContain('/daily-checkin');
+    expect(calls[2]).toContain('/checkin-activity-status');
   });
 
   it('treats server-reported already-checked-in as success without posting', async () => {

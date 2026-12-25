@@ -114,14 +114,16 @@ function killChildTreeBestEffort(child, killTreeImpl) {
                 }
             }
             else {
-                try {
-                    cp.execFileSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
-                        stdio: 'ignore',
-                        timeout: 5000,
-                    });
-                }
-                catch {
-                    /* ignore */
+                if (process.platform === 'win32') {
+                    try {
+                        const killer = cp.execFile('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, timeout: 5000 }, () => {
+                            /* best-effort async process-tree kill */
+                        });
+                        killer?.unref?.();
+                    }
+                    catch {
+                        /* ignore */
+                    }
                 }
                 try {
                     child.kill?.('SIGKILL');
@@ -630,7 +632,7 @@ async function probeWorkbuddyAcp(options) {
             ok: false,
             outcome: 'cli_unavailable',
             timedOut: false,
-            error: 'WorkBuddy CLI 不可用',
+            error: 'WorkBuddy CLI unavailable',
             durationMs: duration(),
         };
     }
@@ -651,7 +653,7 @@ async function probeWorkbuddyAcp(options) {
             ok: false,
             outcome: 'error',
             timedOut: false,
-            error: 'WorkBuddy 环境准备失败',
+            error: 'WorkBuddy environment setup failed',
             durationMs: duration(),
         };
     }
@@ -729,7 +731,7 @@ async function probeWorkbuddyAcp(options) {
                         outcome: classified.outcome,
                         timedOut: false,
                         durationMs: duration(),
-                        error: text || 'WorkBuddy 初始化失败',
+                        error: text || 'WorkBuddy initialization failed',
                         ...(classified.errorCode !== undefined
                             ? { errorCode: classified.errorCode }
                             : {}),
@@ -753,7 +755,7 @@ async function probeWorkbuddyAcp(options) {
                         outcome: classified.outcome,
                         timedOut: false,
                         durationMs: duration(),
-                        error: text || 'WorkBuddy 会话创建失败',
+                        error: text || 'WorkBuddy session creation failed',
                         ...(classified.errorCode !== undefined
                             ? { errorCode: classified.errorCode }
                             : {}),
@@ -786,7 +788,7 @@ async function probeWorkbuddyAcp(options) {
                     ok: false,
                     outcome: 'error',
                     timedOut: false,
-                    error: 'WorkBuddy CLI 未返回有效响应',
+                    error: 'WorkBuddy CLI returned no valid response',
                     durationMs: duration(),
                     exitCode: code,
                 });
@@ -877,7 +879,7 @@ async function probeWorkbuddyAcp(options) {
                     outcome,
                     timedOut: false,
                     durationMs: duration(),
-                    error: sanitizeAuthError(err?.message ?? err ?? 'WorkBuddy CLI 启动失败'),
+                    error: sanitizeAuthError(err?.message ?? err ?? 'WorkBuddy CLI failed to start'),
                     ...(code ? { errorCode: code } : {}),
                 });
             });
@@ -908,7 +910,7 @@ async function probeWorkbuddyAcp(options) {
                 ok: false,
                 outcome: 'timeout',
                 timedOut: true,
-                error: 'WorkBuddy 验证超时',
+                error: 'WorkBuddy verification timed out',
                 durationMs: duration(),
             });
         }, timeoutMs);
@@ -1384,7 +1386,7 @@ async function authRunStagingLogin(options, edition, sourceId, stagingDir, lease
             catch {
                 /* ignore */
             }
-            finish(false, 'WorkBuddy 登录超时');
+            finish(false, 'WorkBuddy sign-in timed out');
         }, timeoutMs);
         const effectiveOpenExternal = opts.openExternal ?? options.openExternal;
         let result;
@@ -1400,12 +1402,12 @@ async function authRunStagingLogin(options, edition, sourceId, stagingDir, lease
                 ...(effectiveOpenExternal ? { openExternal: effectiveOpenExternal } : {}),
                 onStatus: (info) => {
                     if (info.status === 'error') {
-                        finish(false, info.message || 'WorkBuddy 登录失败或已取消');
+                        finish(false, info.message || 'WorkBuddy sign-in failed or was cancelled');
                     }
                 },
                 onComplete: (info) => {
                     if (info.loggedIn === false)
-                        finish(false, 'WorkBuddy 登录失败或已取消');
+                        finish(false, 'WorkBuddy sign-in failed or was cancelled');
                     else
                         finish(true);
                 },
@@ -1424,7 +1426,7 @@ async function authRunStagingLogin(options, edition, sourceId, stagingDir, lease
             catch {
                 /* ignore */
             }
-            finish(false, 'WorkBuddy 登录已取消');
+            finish(false, 'WorkBuddy sign-in was cancelled');
         };
         if (!settled) {
             if (result &&
@@ -1432,7 +1434,7 @@ async function authRunStagingLogin(options, edition, sourceId, stagingDir, lease
                     result.alreadyLoggedIn ||
                     result.deduped ||
                     result.mode === 'browser_fallback')) {
-                finish(false, result.message || 'WorkBuddy 登录失败或已取消');
+                finish(false, result.message || 'WorkBuddy sign-in failed or was cancelled');
             }
         }
     });
@@ -1448,7 +1450,7 @@ async function authLogin(options, sourceId, opts = {}) {
             ok: true,
             mode: 'cli_silent',
             deduped: true,
-            message: 'WorkBuddy 登录正在进行中',
+            message: 'WorkBuddy sign-in is in progress',
             sourceId: canonical,
             edition,
         };
@@ -1642,7 +1644,7 @@ async function authLogout(options, sourceId = workbuddyProfiles_1.WORKBUDDY_SOUR
             sourceId: canonical,
             edition,
             error: 'login_in_progress',
-            message: 'WorkBuddy 登录正在进行中',
+            message: 'WorkBuddy sign-in is in progress',
         };
     }
     if (activeLogoutSources.has(canonical)) {
@@ -1651,7 +1653,7 @@ async function authLogout(options, sourceId = workbuddyProfiles_1.WORKBUDDY_SOUR
             sourceId: canonical,
             edition,
             error: 'logout_in_progress',
-            message: 'WorkBuddy 登出正在进行中',
+            message: 'WorkBuddy sign-out is in progress',
         };
     }
     activeLogoutSources.add(canonical);

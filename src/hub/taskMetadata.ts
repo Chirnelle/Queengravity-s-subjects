@@ -10,7 +10,7 @@ export const TASK_PROMPT_MAX_CHARS = 4000;
 export const TASK_THINKING_MAX_CHARS = 4000;
 export const TASK_MESSAGE_MAX_CHARS = 2000;
 export const MAX_TASK_MESSAGES = 20;
-export const THINKING_UNAVAILABLE_REASON = '该供应商未返回思考过程';
+export const THINKING_UNAVAILABLE_REASON = 'Thinking process not returned by this provider';
 
 function clipText(text: string, maxChars: number): { text: string; truncated: boolean } {
   if (text.length <= maxChars) return { text, truncated: false };
@@ -91,7 +91,7 @@ export function deriveTaskTitle(input: {
   }
   if (!title) {
     const fallback = typeof input.fallback === 'string' ? redactTaskText(input.fallback).trim() : '';
-    title = fallback || '未命名任务';
+    title = fallback || 'Untitled task';
   }
   if (input.isFollowUp && !/^Re:\s*/i.test(title)) {
     title = truncateTitle(`Re: ${title}`);
@@ -265,7 +265,7 @@ export function sanitizeTaskForStorage(task: TaskSnapshot, opts: { nowIso?: stri
   const zeroed = sanitizeZeroBodyPayload(task) as TaskSnapshot;
   const out: TaskSnapshot = { ...zeroed };
   out.taskId = typeof task.taskId === 'string' && task.taskId ? task.taskId : randomUUID();
-  out.title = normalized.title ?? '未命名任务';
+  out.title = normalized.title ?? 'Untitled task';
   if (normalized.prompt !== undefined) out.prompt = normalized.prompt;
   else delete out.prompt;
   if (normalized.thinking !== undefined) out.thinking = normalized.thinking;

@@ -11,6 +11,7 @@
  * Also provides `OrchestratorService`, the asynchronous run registry used by
  * `/_hub/orchestrator/*` HTTP routes and the long-poll MCP gateway.
  */
+import * as fs from 'node:fs';
 import * as path from 'node:path';
 import type { HubStateStore } from '../stateStore';
 import type { TaskManager, TaskResult } from '../taskManager';
@@ -89,6 +90,7 @@ export interface OrchestratorTaskBridge {
 
 export interface CreateWorkerExecutorOptions {
   tasks: OrchestratorTaskBridge | TaskManager;
+  cwd?: string;
   onRawOutput?: (runId: string, taskId: string, rawText: string, summary: string) => void;
 }
 
@@ -232,10 +234,39 @@ export function createTaskManagerWorkerExecutor(
     if (ctx.signal?.aborted) throw abortError();
     const prompt = buildWorkerPrompt(task, ctx);
     const engine = taskManagerEngineForWorker(worker);
+    const isWrite = task.allowedPaths.length > 0;
+    const resolveExistingDir = (candidate?: string): string | undefined => {
+      if (!candidate || typeof candidate !== 'string') return undefined;
+      const trimmed = candidate.trim();
+      if (!trimmed || /^[a-z]+:\/\//i.test(trimmed)) return undefined;
+      try {
+        const resolved = path.resolve(trimmed);
+        if (fs.existsSync(resolved) && fs.statSync(resolved).isDirectory()) return resolved;
+      } catch {
+        /* ignore invalid path */
+      }
+      return undefined;
+    };
+    const localInputFiles = task.inputUris.filter((uri) => {
+      if (typeof uri !== 'string' || !uri.trim() || /^[a-z]+:\/\//i.test(uri)) return false;
+      try {
+        return path.isAbsolute(uri) && fs.existsSync(uri) && fs.statSync(uri).isFile();
+      } catch {
+        return false;
+      }
+    });
+    const effectiveCwd =
+      resolveExistingDir(options.cwd) ??
+      resolveExistingDir(task.writeDomain) ??
+      (localInputFiles.length > 0 ? resolveExistingDir(path.dirname(localInputFiles[0])) : undefined);
     const baseRequest: Record<string, unknown> = {
       prompt,
       signal: ctx.signal,
       ...(engine ? { engine } : {}),
+      ...(effectiveCwd ? { cwd: effectiveCwd } : {}),
+      ...(localInputFiles.length > 0 ? { files: localInputFiles } : {}),
+      ...(task.writeDomain && task.writeDomain.trim() ? { writeDomain: task.writeDomain.trim() } : {}),
+      ...(isWrite ? { allowedPaths: [...task.allowedPaths], permissionMode: 'acceptEdits' } : { readOnly: true }),
     };
     const fn = task.tier === 'tier_fast' ? tasks.runOffload : tasks.runDelegate;
     if (typeof fn !== 'function') {
@@ -246,8 +277,13 @@ export function createTaskManagerWorkerExecutor(
     const raw = typeof result?.text === 'string' ? result.text : '';
     const clean = sanitizeContractText(raw).trim();
     const summary = clean || `Task ${task.taskId} completed`;
-    const changedPaths = extractChangedPathsFromText(clean, task);
-    const isWrite = task.allowedPaths.length > 0;
+    const extractedPaths = extractChangedPathsFromText(clean, task);
+    const resultModified = Array.isArray((result as { modifiedFiles?: unknown })?.modifiedFiles)
+      ? ((result as { modifiedFiles?: unknown[] }).modifiedFiles ?? []).filter(
+          (p): p is string => typeof p === 'string' && p.trim().length > 0,
+        )
+      : [];
+    const changedPaths = [...new Set([...extractedPaths, ...resultModified])];
     const diffHash = isWrite
       ? computeDiffHash(clean || `${task.taskId}:${result?.sessionId ?? ''}`)
       : undefined;

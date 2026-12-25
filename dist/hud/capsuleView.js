@@ -735,7 +735,7 @@ function flashLabel(event) {
     if (event.kind === 'fuse')
         return `\u{1F6A8} ${event.text}`;
     if (event.kind === 'login_success')
-        return event.message || event.text || '\u2713 WorkBuddy 登录成功';
+        return event.message || event.text || '\u2713 WorkBuddy signed in';
     if (event.kind === 'login_status')
         return event.message || event.text;
     return `\u26A0 ${event.text}`;

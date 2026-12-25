@@ -647,6 +647,10 @@ function loadCustomIpc(options: {
       reconcileWorkbuddyAuthForProfile,
     },
     './hub/providers/types': { parseProviderId },
+    './hub/drivers/qoderTraeCli': {
+      probeQoderTraeCliModels: () => ({ family: 'qoder', available: false, cli: null, models: [] }),
+      qoderTraeFamilyOf: () => undefined,
+    },
     './hub/providerDelete': { deleteProviderForHub: vi.fn() },
     './hub/providerDiscovery': { discoverProviderModelsForHub: vi.fn() },
     './hub/providerPricing': { refreshProviderPricingForHub: vi.fn() },

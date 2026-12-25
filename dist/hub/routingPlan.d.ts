@@ -16,7 +16,7 @@ export interface RoutingConfigs {
 export type RoutingPlanChannel = 'hub_mcp' | 'native_subagent';
 export type RoutingScopeSource = 'global_lock' | 'subagent_lock' | 'agent_explicit' | 'subagent_default' | 'global_default';
 export type RoutingStrategy = 'single_target' | 'free_first' | 'free_then_cheap' | 'cheap_workhorse' | 'workbuddy_or_workhorse' | 'custom_tier';
-export type RoutingRejectedCode = 'POLICY_DISABLED' | 'NO_CANDIDATES' | 'CLI_NOT_CONFIGURED' | 'CONTEXT_TOO_LARGE' | 'LOCKED_TARGET_COOLDOWN' | 'SOLO_MODE_ACTIVE' | 'ARCHITECTURE_MODE_BLOCKED' | 'ARCHITECTURE_TIER_NOT_ALLOWED';
+export type RoutingRejectedCode = 'POLICY_DISABLED' | 'NO_CANDIDATES' | 'CLI_NOT_CONFIGURED' | 'CONTEXT_TOO_LARGE' | 'LOCKED_TARGET_COOLDOWN' | 'SOLO_MODE_ACTIVE' | 'ARCHITECTURE_MODE_BLOCKED' | 'ARCHITECTURE_TIER_NOT_ALLOWED' | 'DEEPSEEK_SUBAGENT_FORBIDDEN';
 export interface RoutingPlanRequest {
     channel: RoutingPlanChannel;
     tool?: HubToolName | 'research' | (string & {});
@@ -33,6 +33,10 @@ export interface RoutingPlanRequest {
     nativeTierFallbackMode?: 'passthrough_with_warning' | 'block';
     /** REQ-029 — optional session/conversation scope override. */
     sessionId?: string;
+    /** REQ-054 — internal pinned single-provider dispatch for ProviderGroupScheduler. */
+    pinnedProviderId?: string;
+    /** REQ-054 — internal: disables cross-provider failover inside TaskManager. */
+    disableInternalFailover?: boolean;
 }
 export interface ScopeDecision {
     source: RoutingScopeSource;

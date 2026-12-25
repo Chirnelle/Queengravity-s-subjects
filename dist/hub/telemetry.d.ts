@@ -49,6 +49,14 @@ export interface EndActivityOutcome {
     tokensPerSec?: number;
     errorMessage?: string;
 }
+export interface DemiurgeTelemetryMetrics {
+    rejectedTooBroad: number;
+    rejectedPathLocked: number;
+    rejectedSaturated: number;
+    stallAborts: number;
+    circuitOpens: number;
+    soloFallbacks: number;
+}
 export interface TelemetrySnapshot {
     activeSubagents: SubagentActivity[];
     errorAgentCount: number;
@@ -62,6 +70,8 @@ export interface TelemetrySnapshot {
     };
     /** REQ-006 — aggregated orchestrator interaction cost metrics. */
     orchestrator?: OrchestratorTelemetryStats;
+    /** Demiurge admission/path-lock/stall/circuit counters (monotonic, sanitized). */
+    demiurgeMetrics?: DemiurgeTelemetryMetrics;
     /** Plan A Step 5 — bounded read-only orchestrator summary for HUD snapshots. */
     orchestratorSummary?: OrchestratorSummary;
 }
@@ -213,6 +223,8 @@ export declare class SubagentTelemetry {
     private readonly scratchSorted;
     private readonly orchestratorStats;
     private hasOrchestratorStats;
+    private readonly demiurgeStats;
+    private hasDemiurgeStats;
     constructor(options?: SubagentTelemetryOptions);
     /** Plan A Step 5 — allow the orchestrator service to intercept HUD Abort by runId. */
     registerAbortHandler(handler: (id: string) => boolean | void): () => void;
@@ -243,5 +255,7 @@ export declare class SubagentTelemetry {
     getSnapshot(now?: number): TelemetrySnapshot;
     /** REQ-006 — record the bounded per-run orchestrator telemetry counters. */
     recordOrchestratorRun(stats?: Partial<Pick<OrchestratorTelemetryStats, 'mainWakeups' | 'rpcRounds' | 'bytesReturnedToMain' | 'savedTokensEst'>>): void;
+    /** Demiurge — record admission/path-lock/stall/circuit counters without timers. */
+    recordDemiurgeMetric(metric: keyof DemiurgeTelemetryMetrics, delta?: number): void;
 }
 //# sourceMappingURL=telemetry.d.ts.map

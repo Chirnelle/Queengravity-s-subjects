@@ -5,6 +5,10 @@ export interface TraeRegionProfile {
     website: string;
     timezone: string;
     dataDirs: readonly string[];
+    userAgent: string;
+    packageType: string;
+    userRegion: string;
+    acceptLanguage: string;
 }
 export declare const TRAE_REGION_PROFILES: Record<ProviderRegion, TraeRegionProfile>;
 export declare const TRAE_API_PATHS: {
@@ -33,11 +37,13 @@ export declare function parseTraeJwt(raw: string): TraeJwtInfo;
 /** Deterministic byte stream: SHA256("<salt>:<seed>" || u32be(counter)) concatenated. */
 export declare function traeSeededStream(seed: string, salt: string, nbytes: number): Buffer;
 export declare function isTraeClientDeviceId(value: string): boolean;
-export declare function deriveTraeDeviceEntry(uid: string, clientDeviceId?: string | null): {
+export interface TraeDeviceEntry {
     deviceId: string;
+    deviceIdSource: 'client' | 'derived';
     marketUserId: string;
     sessionId: string;
-};
+}
+export declare function deriveTraeDeviceEntry(uid: string, clientDeviceId?: string | null): TraeDeviceEntry;
 export interface TraeCredentialAdapterOptions {
     env?: NodeJS.ProcessEnv;
     /** Explicit storage.json path override per region (tests / advanced diagnostics). */
@@ -52,9 +58,12 @@ export interface TraeCredentialRecord {
 }
 export declare function parseTraeCloudideJson(plain: string): TraeCredentialRecord | null;
 export declare function createTraeCredentialAdapter(region: ProviderRegion, opts?: TraeCredentialAdapterOptions): CredentialAdapter;
-export declare function buildTraeHeaders(cred: Pick<EphemeralCredential, 'accessToken' | 'meta'>, opts?: {
+export declare function buildTraeHeaders(cred: Pick<EphemeralCredential, 'accessToken' | 'meta'> & {
+    region?: ProviderRegion;
+}, opts?: {
     requestId?: string;
     traceId?: string;
+    region?: ProviderRegion;
 }): Record<string, string>;
 export declare function parseTraeQuota(payload: Record<string, unknown>, nowMs?: number): ProviderQuota;
 export declare function createTraeDriver(region: ProviderRegion): QuotaCheckinDriver;

@@ -224,6 +224,7 @@ function buildBody(format, modelId, prompt, context) {
     }
     return {
         model: modelId,
+        max_tokens: 4096,
         messages: [{ role: 'user', content: userText }],
     };
 }
@@ -303,6 +304,7 @@ function buildMessagesBody(format, modelId, messages) {
     }
     return {
         model: modelId,
+        max_tokens: 4096,
         messages: messages.map(toWireMessage),
     };
 }
@@ -518,13 +520,17 @@ async function runApiAgentTask(options) {
             ...(options.writeDomain ? { writeDomain: options.writeDomain } : {}),
             ...(options.allowedWritePaths ? { allowedWritePaths: options.allowedWritePaths } : {}),
             ...(options.denyPath ? { denyPath: options.denyPath } : {}),
+            ...(options.swarm ? { swarm: options.swarm } : {}),
         }
         : null;
     const maxToolTurns = localToolsActive
         ? Math.max(1, Math.min(30, typeof options.maxTurns === 'number' && options.maxTurns >= 1 ? Math.floor(options.maxTurns) : 12))
         : 1;
     if (localToolsActive && toolCtx) {
-        const toolOpts = readOnly ? { readOnly: true } : {};
+        const toolOpts = {
+            ...(readOnly ? { readOnly: true } : {}),
+            ...(options.swarm ? { swarmEnabled: true, swarmAllowSpawn: Boolean(options.swarm.spawnHelper) } : {}),
+        };
         const sysNote = (0, apiAgentTools_1.buildLocalToolsSystemNote)(toolCtx.cwd, allowShell, toolOpts);
         if (format === 'anthropic') {
             body.tools = (0, apiAgentTools_1.getAnthropicToolSchemas)(allowShell, toolOpts);

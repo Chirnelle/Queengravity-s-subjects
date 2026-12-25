@@ -1,3 +1,38 @@
+export interface LocalToolSwarmBridge {
+    runId: string;
+    memberName: string;
+    postMessage: (input: {
+        to: string[];
+        kind: 'update' | 'question' | 'handoff' | 'review' | 'blocker' | 'done';
+        text: string;
+        artifacts?: string[];
+    }) => {
+        seq: number;
+        from: string;
+        to: string[];
+        kind: string;
+        text: string;
+    };
+    readMessages: (sinceSeq?: number, limit?: number) => Array<{
+        seq: number;
+        from: string;
+        to: string[];
+        kind: string;
+        text: string;
+    }>;
+    spawnHelper?: (spec: {
+        name: string;
+        role: string;
+        brief: string;
+        readOnly?: boolean;
+        writeDomain?: string;
+        allowedPaths?: string[];
+    }) => {
+        name: string;
+        role: string;
+        status: string;
+    };
+}
 export interface LocalToolContext {
     cwd: string;
     allowShell: boolean;
@@ -10,9 +45,13 @@ export interface LocalToolContext {
     allowedWritePaths?: string[];
     /** Optional caller-supplied denylist hook; return true to block read or write. */
     denyPath?: (rel: string, abs: string, op: 'read' | 'write') => boolean;
+    /** REQ-059: Active Swarm board bridge (only present when Swarm is enabled for this run). */
+    swarm?: LocalToolSwarmBridge;
 }
 export interface LocalToolSpecOptions {
     readOnly?: boolean;
+    swarmEnabled?: boolean;
+    swarmAllowSpawn?: boolean;
 }
 export interface LocalToolCall {
     name: string;

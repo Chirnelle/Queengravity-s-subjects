@@ -5,6 +5,9 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   ANTIGRAVITY_241_PROBE,
+  ANTIGRAVITY_242_PROBE,
+  ANTIGRAVITY_CAPABILITY_PROBE,
+  ANTIGRAVITY_CURRENT_PROBE,
   buildDispatcherSystemPrompt,
   DISPATCHER_ALLOWED_TOOLS,
   DISPATCHER_BLIND_CONTROL_CONFIG,
@@ -119,7 +122,7 @@ interface HookRunResult {
 function runHook(
   command: string,
   input: string,
-  options: { guard?: boolean; cwd?: string } = {},
+  options: { guard?: boolean; cwd?: string; hubStatePath?: string } = {},
 ): HookRunResult {
   const env = { ...process.env };
   if (options.guard) {
@@ -127,6 +130,7 @@ function runHook(
   } else {
     delete env.AGY_DISPATCHER_GUARD;
   }
+  env.AGY_HUB_STATE_PATH = options.hubStatePath ?? path.join(repoRoot, '.agents', '__missing_hub_state__.json');
   const res = spawnSync(command, {
     shell: true,
     input,
@@ -224,21 +228,49 @@ describe('dispatcher blind-control prompt and 2.41.x probe', () => {
     expect(ANTIGRAVITY_241_PROBE.degradationPlan.length).toBeGreaterThanOrEqual(3);
     expect(ANTIGRAVITY_241_PROBE.degradationPlan.join('\n')).toContain('.agents/hooks.json');
   });
+
+  it('records read-only 2.42.0 findings including app.asar preload/scriptJail compatibility', () => {
+    expect(ANTIGRAVITY_CURRENT_PROBE).toBe(ANTIGRAVITY_242_PROBE);
+    expect(ANTIGRAVITY_242_PROBE.targetVersion).toMatch(/^2\.42\./);
+    expect(ANTIGRAVITY_242_PROBE.probeMode).toBe('read-only');
+    expect(ANTIGRAVITY_242_PROBE.probedAt).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+    expect(ANTIGRAVITY_242_PROBE.findings.length).toBeGreaterThanOrEqual(5);
+    const preloadFinding = ANTIGRAVITY_242_PROBE.findings.find((f) =>
+      f.feature.includes('scriptJailLockdown'),
+    );
+    expect(preloadFinding?.verdict).toBe('supported');
+    expect(preloadFinding?.evidencePath).toContain('app.asar');
+    expect(preloadFinding?.detail).toContain('dist/preload.js');
+    expect(ANTIGRAVITY_242_PROBE.degradationPlan.length).toBeGreaterThanOrEqual(3);
+    expect(ANTIGRAVITY_CAPABILITY_PROBE.targetVersion).toBe('>=2.41');
+    expect(ANTIGRAVITY_CAPABILITY_PROBE.findings.length).toBeGreaterThanOrEqual(5);
+  });
 });
 
 describe('workspace .agents/hooks.json guards', () => {
   it('declares node-only Windows hooks with expected matchers and bounded timeouts', () => {
     const hooksFile = readHooks();
-    expect(Object.keys(hooksFile).sort()).toEqual(['deny_direct_io', 'truncate_result']);
+    expect(Object.keys(hooksFile).sort()).toEqual([
+      'block_adhoc_hub_wrapper',
+      'deny_direct_io',
+      'truncate_read_file',
+      'truncate_result',
+    ]);
     const deny = hooksFile.deny_direct_io as HookEventConfig;
     const truncate = hooksFile.truncate_result as HookEventConfig;
+    const block = hooksFile.block_adhoc_hub_wrapper as HookEventConfig;
+    const readTruncate = hooksFile.truncate_read_file as HookEventConfig;
     expect(deny.enabled).toBe(true);
     expect(truncate.enabled).toBe(true);
+    expect(block.enabled).toBe(true);
+    expect(readTruncate.enabled).toBe(true);
     expect(deny.PreToolUse).toHaveLength(1);
     expect(truncate.PostToolUse).toHaveLength(1);
+    expect(block.PreToolUse).toHaveLength(1);
+    expect(readTruncate.PostToolUse).toHaveLength(1);
 
     const preGroup = deny.PreToolUse![0] as HookGroup;
-    expect(preGroup.matcher).toBe('read_file|edit_file|write_file|run_command');
+    expect(preGroup.matcher).toBe('read_file|edit_file|write_file|run_command|run_workflow|agy[-_]?fast[-_]?fast');
     expect(preGroup.hooks).toHaveLength(1);
     const preHook = preGroup.hooks[0] as HookCommand;
     expect(preHook.type).toBe('command');
@@ -252,6 +284,9 @@ describe('workspace .agents/hooks.json guards', () => {
       expect(preMatcher.test(tool)).toBe(true);
     }
     expect(preMatcher.test('call_mcp_tool')).toBe(false);
+    expect(preMatcher.test('mcp_agy-fast_fast_apply_edits')).toBe(true);
+    expect(preMatcher.test('run_workflow')).toBe(true);
+    expect(preMatcher.test('mcp_subagent-hub_offload_fast_task')).toBe(false);
 
     const postGroup = truncate.PostToolUse![0] as HookGroup;
     expect(postGroup.matcher).toBe('call_mcp_tool|mcp__.*|run_command');
@@ -270,9 +305,36 @@ describe('workspace .agents/hooks.json guards', () => {
       expect(postMatcher.test(tool)).toBe(true);
     }
     expect(postMatcher.test('read_file')).toBe(false);
+
+    const blockGroup = block.PreToolUse![0] as HookGroup;
+    expect(blockGroup.matcher).toBe('run_command|write_file|edit_file');
+    expect(blockGroup.hooks).toHaveLength(1);
+    const blockHook = blockGroup.hooks[0] as HookCommand;
+    expect(blockHook.type).toBe('command');
+    expect(blockHook.timeout).toBeGreaterThan(0);
+    expect(blockHook.timeout).toBeLessThanOrEqual(30);
+    expect(blockHook.command).toMatch(/^node\s+-e\s+"/);
+    expect(blockHook.command).toContain('Anti-adhoc guard');
+    const blockMatcher = new RegExp(blockGroup.matcher);
+    for (const tool of ['run_command', 'write_file', 'edit_file']) {
+      expect(blockMatcher.test(tool)).toBe(true);
+    }
+    expect(blockMatcher.test('read_file')).toBe(false);
+
+    const readGroup = readTruncate.PostToolUse![0] as HookGroup;
+    expect(readGroup.matcher).toBe('read_file');
+    expect(readGroup.hooks).toHaveLength(1);
+    const readHook = readGroup.hooks[0] as HookCommand;
+    expect(readHook.type).toBe('command');
+    expect(readHook.timeout).toBeGreaterThan(0);
+    expect(readHook.timeout).toBeLessThanOrEqual(30);
+    expect(readHook.command).toMatch(/^node\s+-e\s+"/);
+    for (const needle of ['overwriteResult', '.orchestrator', 'overflow', '12000', '500']) {
+      expect(readHook.command).toContain(needle);
+    }
   });
 
-  it('PreToolUse denies direct I/O only when AGY_DISPATCHER_GUARD=1 and fails closed', () => {
+  it('PreToolUse denies direct I/O when AGY_DISPATCHER_GUARD=1 and fails closed', () => {
     const { pre } = hookCommands();
     expect(pre.length).toBeGreaterThan(0);
     const dir = tmp();
@@ -303,6 +365,34 @@ describe('workspace .agents/hooks.json guards', () => {
     const failOpenOff = runHook(pre, 'not-json{{', { guard: false, cwd: dir });
     expect(failOpenOff.status).toBe(0);
     expect(failOpenOff.parsed.decision).toBe('allow');
+  });
+
+  it('denies direct I/O in Demiurge mode only while Hub runtime is active', () => {
+    const { pre } = hookCommands();
+    const dir = tmp();
+    const statePath = path.join(dir, 'hub-state.json');
+    const runtimePath = path.join(dir, 'runtime.json');
+    const payload = JSON.stringify({
+      toolCall: { id: 'pre-2', name: 'edit_file', args: { Path: 'src/x.ts' } },
+      stepIdx: 1,
+      cwd: dir,
+    });
+    fs.writeFileSync(statePath, JSON.stringify({ architecture: { mode: 'demiurge' } }), 'utf8');
+    fs.writeFileSync(runtimePath, JSON.stringify({ port: 1 }), 'utf8');
+    const denied = runHook(pre, payload, { guard: false, cwd: dir, hubStatePath: statePath });
+    expect(denied.status).toBe(0);
+    expect(denied.parsed.decision).toBe('deny');
+    expect(String(denied.parsed.reason)).toContain('Demiurge mandatory tool-use guard');
+    expect(String(denied.parsed.reason)).toContain('Hub MCP tools');
+
+    fs.writeFileSync(statePath, JSON.stringify({ architecture: { mode: 'solo' } }), 'utf8');
+    const solo = runHook(pre, payload, { guard: false, cwd: dir, hubStatePath: statePath });
+    expect(solo.parsed.decision).toBe('allow');
+
+    fs.writeFileSync(statePath, JSON.stringify({ architecture: { mode: 'demiurge' } }), 'utf8');
+    fs.unlinkSync(runtimePath);
+    const stopped = runHook(pre, payload, { guard: false, cwd: dir, hubStatePath: statePath });
+    expect(stopped.parsed.decision).toBe('allow');
   });
 
   it('PostToolUse redacts and spills >3000 chars to overflow while short results stay untouched', () => {
@@ -372,5 +462,114 @@ describe('workspace .agents/hooks.json guards', () => {
     expect(
       fs.existsSync(path.join(workspaceDir, '.orchestrator', 'overflow', '7.txt')),
     ).toBe(true);
+  });
+
+  it('PreToolUse blocks ad-hoc Hub HTTP/MCP wrapper scripts but allows normal test commands and source edits', () => {
+    const blockCmd =
+      readHooks().block_adhoc_hub_wrapper?.PreToolUse?.[0]?.hooks?.[0]?.command ?? '';
+    expect(blockCmd.length).toBeGreaterThan(0);
+    const dir = tmp();
+    const hubCall = ['hub', 'call'].join('_');
+    const deniedShell = runHook(
+      blockCmd,
+      JSON.stringify({
+        toolCall: {
+          id: 'block-1',
+          name: 'run_command',
+          args: { command: `node -e "write ${hubCall} wrapper"` },
+        },
+        cwd: dir,
+      }),
+      { cwd: dir },
+    );
+    expect(deniedShell.status).toBe(0);
+    expect(deniedShell.parsed.decision).toBe('deny');
+    expect(String(deniedShell.parsed.reason)).toContain('Anti-adhoc guard');
+
+    const allowedShell = runHook(
+      blockCmd,
+      JSON.stringify({
+        toolCall: {
+          id: 'block-2',
+          name: 'run_command',
+          args: { command: 'npx vitest run src/__tests__/demiurge-policy-guards.test.ts' },
+        },
+        cwd: dir,
+      }),
+      { cwd: dir },
+    );
+    expect(allowedShell.parsed.decision).toBe('allow');
+
+    const deniedWrite = runHook(
+      blockCmd,
+      JSON.stringify({
+        toolCall: {
+          id: 'block-3',
+          name: 'write_file',
+          args: {
+            path: path.join(dir, 'scratch', 'hub_call.mjs'),
+            content: `fetch('http://127.0.0.1:1/_hub/${'delegate'}')`,
+          },
+        },
+        cwd: dir,
+      }),
+      { cwd: dir },
+    );
+    expect(deniedWrite.parsed.decision).toBe('deny');
+
+    const allowedSourceWrite = runHook(
+      blockCmd,
+      JSON.stringify({
+        toolCall: {
+          id: 'block-4',
+          name: 'write_file',
+          args: {
+            path: 'src/__tests__/dummy.test.ts',
+            content: `const route = '/_hub/${'delegate'}'; const name = '${hubCall}';`,
+          },
+        },
+        cwd: dir,
+      }),
+      { cwd: dir },
+    );
+    expect(allowedSourceWrite.parsed.decision).toBe('allow');
+  });
+
+  it('PostToolUse caps read_file overflow above 12000 chars and leaves boundary content untouched', () => {
+    const readCmd = readHooks().truncate_read_file?.PostToolUse?.[0]?.hooks?.[0]?.command ?? '';
+    expect(readCmd.length).toBeGreaterThan(0);
+    const dir = tmp();
+    const keyName = ['api', 'key'].join('_');
+    const rawSecret = 'S'.repeat(24);
+    const longResult = `${keyName}=${rawSecret} ` + 'R'.repeat(12100) + ' TAIL';
+    const longRun = runHook(
+      readCmd,
+      JSON.stringify({
+        toolCall: { id: 'read/long-1', name: 'read_file' },
+        cwd: dir,
+        result: longResult,
+      }),
+      { cwd: dir },
+    );
+    expect(longRun.status).toBe(0);
+    expect(Object.keys(longRun.parsed)).toEqual(['overwriteResult']);
+    const overwritten = String(longRun.parsed.overwriteResult);
+    expect(overwritten.startsWith('[已落盘，禁直读，头500字: ')).toBe(true);
+    expect(overwritten).not.toContain(rawSecret);
+    const overflowPath = path.join(dir, '.orchestrator', 'overflow', 'read_long-1.txt');
+    expect(fs.existsSync(overflowPath)).toBe(true);
+    expect(fs.readFileSync(overflowPath, 'utf8')).not.toContain(rawSecret);
+
+    const boundary = runHook(
+      readCmd,
+      JSON.stringify({
+        toolCall: { id: 'read-boundary', name: 'read_file' },
+        cwd: dir,
+        result: 'B'.repeat(12000),
+      }),
+      { cwd: dir },
+    );
+    expect(boundary.parsed).toEqual({});
+    expect(fs.existsSync(path.join(dir, '.orchestrator', 'overflow', 'read-boundary.txt'))).toBe(false);
   });
 });

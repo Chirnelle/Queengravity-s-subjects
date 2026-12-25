@@ -3,11 +3,11 @@
     "enabled": true,
     "PreToolUse": [
       {
-        "matcher": "read_file|edit_file|write_file|run_command",
+        "matcher": "read_file|edit_file|write_file|run_command|run_workflow|agy[-_]?fast[-_]?fast",
         "hooks": [
           {
             "type": "command",
-            "command": "node -e \"try{JSON.parse(require('fs').readFileSync(0,'utf8')||'{}');if(process.env.AGY_DISPATCHER_GUARD==='1'){process.stdout.write(JSON.stringify({decision:'deny',reason:'Dispatcher blind guard: direct I/O is blocked; use orchestrator MCP tools'}))}else{process.stdout.write(JSON.stringify({decision:'allow'}))}}catch(e){var on=process.env.AGY_DISPATCHER_GUARD==='1';process.stdout.write(JSON.stringify({decision:on?'deny':'allow',reason:'Dispatcher guard fail-closed: '+String((e&&e.message)||e)}))}\"",
+            "command": "node -e \"const fs=require('fs'),os=require('os'),path=require('path');try{JSON.parse(fs.readFileSync(0,'utf8')||'{}');var why='';if(process.env.AGY_DISPATCHER_GUARD==='1'){why='Dispatcher blind guard: direct I/O is blocked; use orchestrator MCP tools (Hub MCP) instead'}else{var sp=process.env.AGY_HUB_STATE_PATH||path.join(os.homedir(),'.gemini','antigravity','hub','hub-state.json'),rp=path.join(path.dirname(sp),'runtime.json');try{if(fs.existsSync(rp)){var st=JSON.parse(fs.readFileSync(sp,'utf8')||'{}');var mode=(st&&st.architecture&&st.architecture.mode)||'demiurge';if(mode==='demiurge'){why='Demiurge mandatory tool-use guard: direct I/O is blocked; call Hub MCP tools first (offload_fast_task / delegate_heavy_subagent / submit_and_wait)'}}}catch(e){}}process.stdout.write(JSON.stringify(why?{decision:'deny',reason:why}:{decision:'allow'}))}catch(e){var on=process.env.AGY_DISPATCHER_GUARD==='1';process.stdout.write(JSON.stringify({decision:on?'deny':'allow',reason:'Dispatcher guard fail-closed: '+String((e&&e.message)||e)}))}\"",
             "timeout": 10
           }
         ]
@@ -23,6 +23,36 @@
           {
             "type": "command",
             "command": "node -e \"try{var fs=require('fs'),p=require('path'),s=fs.readFileSync(0,'utf8'),x=s.trim()?JSON.parse(s):{},r=x.result==null?'':typeof x.result==='string'?x.result:JSON.stringify(x.result);if(r.length>3000){r=r.replace(/Bearer\\s+[A-Za-z0-9._-]+/gi,'Bearer [REDACTED]').replace(/(api[_-]?key|token|secret|password|authorization)\\s*[:=]\\s*[^\\s,;]+/gi,function(m,k){return k+'=[REDACTED]'}).replace(/eyJ[A-Za-z0-9._-]{20,}/g,'[REDACTED_JWT]');var root=typeof x.cwd==='string'&&x.cwd?x.cwd:(p.basename(process.cwd())==='.agents'?p.dirname(process.cwd()):process.cwd());var id=String((x.toolCall&&x.toolCall.id)||x.stepIdx||'result').replace(/[^A-Za-z0-9._-]/g,'_').slice(0,120)||'result';var dir=p.join(root,'.orchestrator','overflow'),file=p.join(dir,id+'.txt');fs.mkdirSync(dir,{recursive:true});fs.writeFileSync(file,r,'utf8');process.stdout.write(JSON.stringify({overwriteResult:'[已落盘，禁直读，头500字: '+r.slice(0,500)+']'}))}else{process.stdout.write('{}')}}catch(e){process.stdout.write('{}')}\"",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  },
+  "block_adhoc_hub_wrapper": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": "run_command|write_file|edit_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node -e \"try{var fs=require('fs'),s=fs.readFileSync(0,'utf8')||'{}',x=s.trim()?JSON.parse(s):{},tc=x.toolCall||{},name=String(x.tool_name||x.toolName||tc.name||''),a=x.tool_input||x.toolInput||x.input||x.arguments||tc.args||{};if(typeof a==='string')a={command:a};var cmd=String(a.command||a.CommandLine||a.cmd||''),file=String(a.path||a.Path||a.file_path||a.filePath||''),content=String(a.content||a.Content||''),hay=cmd+'\\n'+file+'\\n'+content,adhoc=/hub_call|hub-call|hub_wrapper|hub-wrapper/i.test(hay)||/\\/_hub\\/(?:offload|delegate|abort|orchestrator|state|events|advisor)/i.test(hay)||/hub[\\\\/](?:runtime\\.json|hub-state)/i.test(hay)||/hub-mcp-server\\.m?js/i.test(hay),writeTool=/write_file|edit_file/i.test(name),shellTool=/run_command/i.test(name),ro=/^\\s*(?:git\\s+(?:grep|status|diff)|rg\\b|grep\\b|Select-String|Get-Content|type\\b)/i.test(cmd),testCmd=/^\\s*(?:npx\\s+vitest|npm\\s+(?:test|run\\s+build)|npx\\s+tsc|tsc\\b)/i.test(cmd),p=file.replace(/\\\\/g,'/'),srcAllowed=/^(?:src|dist|plugin|scripts\\/hub-mcp-server\\.m?js|\\.agents\\/hooks)/i.test(p),scriptExt=/\\.(?:py|ps1|sh|cmd|bat|cjs)$/i.test(p),scratchLike=/(?:^|\\/)(?:scratch|tmp|temp|hub[-_]?(?:call|wrapper))/i.test(p)||/\\.(?:m?js)$/i.test(p),writeBad=(writeTool&&adhoc&&scratchLike&&(srcAllowed===false))||(scriptExt&&adhoc&&(srcAllowed===false)),shellBad=shellTool&&adhoc&&(ro===false)&&(testCmd===false);if(writeBad||shellBad){process.stdout.write(JSON.stringify({decision:'deny',reason:'Anti-adhoc guard: do not create or run shell/Node/Python Hub HTTP or MCP wrappers (hub_call, /_hub/*, runtime.json, hub-mcp-server). Call Hub MCP tools directly (offload_fast_task, delegate_heavy_subagent, submit_and_wait).'}))}else{process.stdout.write(JSON.stringify({decision:'allow'}))}}catch(e){process.stdout.write(JSON.stringify({decision:'allow',reason:'Anti-adhoc guard parse fallback: '+String((e&&e.message)||e)}))}\"",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  },
+  "truncate_read_file": {
+    "enabled": true,
+    "PostToolUse": [
+      {
+        "matcher": "read_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node -e \"try{var fs=require('fs'),p=require('path'),s=fs.readFileSync(0,'utf8'),x=s.trim()?JSON.parse(s):{},r=x.result==null?'':typeof x.result==='string'?x.result:JSON.stringify(x.result);if(r.length>12000){r=r.replace(/Bearer\\s+[A-Za-z0-9._-]+/gi,'Bearer [REDACTED]').replace(/(api[_-]?key|token|secret|password|authorization)\\s*[:=]\\s*[^\\s,;]+/gi,function(m,k){return k+'=[REDACTED]'}).replace(/eyJ[A-Za-z0-9._-]{20,}/g,'[REDACTED_JWT]');var root=typeof x.cwd==='string'&&x.cwd?x.cwd:(p.basename(process.cwd())==='.agents'?p.dirname(process.cwd()):process.cwd());var id=String((x.toolCall&&x.toolCall.id)||x.stepIdx||'read').replace(/[^A-Za-z0-9._-]/g,'_').slice(0,120)||'read';var dir=p.join(root,'.orchestrator','overflow'),file=p.join(dir,id+'.txt');fs.mkdirSync(dir,{recursive:true});fs.writeFileSync(file,r,'utf8');process.stdout.write(JSON.stringify({overwriteResult:'[已落盘，禁直读，头500字: '+r.slice(0,500)+']'}))}else{process.stdout.write('{}')}}catch(e){process.stdout.write('{}')}\"",
             "timeout": 10
           }
         ]

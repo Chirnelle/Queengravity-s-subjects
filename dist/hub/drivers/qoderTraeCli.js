@@ -17,6 +17,7 @@ exports.classifyQoderTraeCliError = classifyQoderTraeCliError;
 exports.runQoderTraeCliTask = runQoderTraeCliTask;
 exports.parseQoderTraeModelList = parseQoderTraeModelList;
 exports.probeQoderTraeCliModels = probeQoderTraeCliModels;
+exports.prepareQoderRegionConfigDir = prepareQoderRegionConfigDir;
 exports.launchQoderTraeOneClickAuth = launchQoderTraeOneClickAuth;
 /**
  * REQ-025 — Real non-interactive CLI subagent driver for Qoder (`qodercli`)
@@ -346,8 +347,24 @@ async function runQoderTraeCliTask(options) {
         }, timeoutMs);
         timer.unref?.();
         options.signal?.addEventListener('abort', onAbort, { once: true });
-        child.stdout?.on('data', (chunk) => stdoutChunks.push(chunk));
-        child.stderr?.on('data', (chunk) => stderrChunks.push(chunk));
+        child.stdout?.on('data', (chunk) => {
+            stdoutChunks.push(chunk);
+            try {
+                options.onProgress?.({ bytes: chunk.length, stream: 'stdout' });
+            }
+            catch {
+                /* ignore progress callback errors */
+            }
+        });
+        child.stderr?.on('data', (chunk) => {
+            stderrChunks.push(chunk);
+            try {
+                options.onProgress?.({ bytes: chunk.length, stream: 'stderr' });
+            }
+            catch {
+                /* ignore progress callback errors */
+            }
+        });
         child.on('error', (err) => {
             if (settled)
                 return;
@@ -533,6 +550,52 @@ function probeQoderTraeCliModels(family, env = process.env, override) {
         errorCode: sawSuccessfulCommand ? 'empty_model_list' : 'probe_failed',
     };
 }
+function prepareQoderRegionConfigDir(region, env) {
+    const home = env.USERPROFILE?.trim() || env.HOME?.trim() || node_os_1.default.homedir();
+    const dirName = region === 'global' ? '.qoder' : '.qoder-cn';
+    const desiredRegion = region === 'global' ? 'global' : 'cn';
+    const dir = node_path_1.default.join(home, dirName);
+    node_fs_1.default.mkdirSync(dir, { recursive: true });
+    const settingsFile = node_path_1.default.join(dir, 'settings.json');
+    let root = {};
+    try {
+        const parsed = JSON.parse(node_fs_1.default.readFileSync(settingsFile, 'utf8'));
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            root = parsed;
+        }
+    }
+    catch {
+        root = {};
+    }
+    const existingSecurity = root.security;
+    const security = existingSecurity && typeof existingSecurity === 'object' && !Array.isArray(existingSecurity)
+        ? { ...existingSecurity }
+        : {};
+    const existingAuth = security.auth;
+    const auth = existingAuth && typeof existingAuth === 'object' && !Array.isArray(existingAuth)
+        ? { ...existingAuth }
+        : {};
+    if (auth.qoderRegion !== desiredRegion) {
+        auth.qoderRegion = desiredRegion;
+        security.auth = auth;
+        root.security = security;
+        const tmpFile = `${settingsFile}.${process.pid}.tmp`;
+        node_fs_1.default.writeFileSync(tmpFile, JSON.stringify(root, null, 2), 'utf8');
+        try {
+            node_fs_1.default.renameSync(tmpFile, settingsFile);
+        }
+        catch (error) {
+            try {
+                node_fs_1.default.rmSync(tmpFile, { force: true });
+            }
+            catch {
+                /* ignore cleanup failure */
+            }
+            throw error;
+        }
+    }
+    return dir;
+}
 const SUPPORTED_PROVIDERS = ['trae-cn', 'trae-global', 'qoder-cn', 'qoder-global'];
 function sanitizeMessage(value, fallback) {
     if (typeof value !== 'string' || !value.trim())
@@ -717,15 +780,25 @@ async function launchQoderTraeOneClickAuth(input, deps) {
     let exitCode = null;
     let mode = null;
     let browserOpened = false;
+    let qoderConfigDir = null;
+    let qoderSpawnEnv = env;
+    if (family === 'qoder' && cliSupportsLogin) {
+        qoderConfigDir = prepareQoderRegionConfigDir(region, env);
+        qoderSpawnEnv = { ...env, QODER_CONFIG_DIR: qoderConfigDir };
+    }
     try {
         if (cliSupportsLogin) {
             const initial = await readCredential();
             if (initial.status === 'expired' || initial.status === 'invalid') {
                 try {
-                    const args = [...(binary?.argsPrefix ?? []), 'logout'];
+                    const args = [
+                        ...(binary?.argsPrefix ?? []),
+                        ...(qoderConfigDir ? ['--config-dir', qoderConfigDir] : []),
+                        'logout',
+                    ];
                     const logout = spawnLoginImpl(binary.command, args, {
                         shell: needsShell(binary.command),
-                        env,
+                        env: qoderConfigDir ? qoderSpawnEnv : env,
                     });
                     if (logout && logout.ok) {
                         const outcome = await waitForExitBounded(logout.waitExit, 5000);
@@ -746,7 +819,14 @@ async function launchQoderTraeOneClickAuth(input, deps) {
         }
         if (requestedMode !== 'browser' && cliSupportsLogin) {
             try {
-                const res = spawnLoginImpl(binary.command, [...(binary?.argsPrefix ?? []), 'login'], { shell: needsShell(binary.command), env });
+                const res = spawnLoginImpl(binary.command, [
+                    ...(binary?.argsPrefix ?? []),
+                    ...(qoderConfigDir ? ['--config-dir', qoderConfigDir] : []),
+                    'login',
+                ], {
+                    shell: needsShell(binary.command),
+                    env: qoderConfigDir ? qoderSpawnEnv : env,
+                });
                 if (res && res.ok) {
                     launch = res;
                     mode = 'cli_login';

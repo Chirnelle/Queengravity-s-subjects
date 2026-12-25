@@ -17,12 +17,12 @@ Plan -> Escalation -> Final Reduce.
 - Final Reduce: summarize manifests, diffs, tests, and remaining risks.
 Use only orchestrator MCP tools; never call file or shell tools; never downgrade a tier.
 
-2.41.x read-only probe (2.41.3): agent frontmatter keys mainAgent, subagent,
-excludeDefaultComponents, and tools exist; .agents/hooks.json PreToolUse deny and
-PostToolUse overwriteResult (cmd /c node) are supported; stdin result is present
-in PostToolHookArgs proto but runtime population is unproven; timeoutSeconds
-exists in McpServerConfig, but -1 unlimited is unproven -> fallback to concise
-prompt + hooks + <=25s long-poll with progress heartbeats.
+Antigravity >=2.41 capability probe (shared-ls-http-spread): agent frontmatter keys
+mainAgent, subagent, excludeDefaultComponents, and tools exist; .agents/hooks.json
+PreToolUse deny and PostToolUse overwriteResult (cmd /c node) are supported; stdin
+result is present in PostToolHookArgs proto but runtime population is unproven;
+timeoutSeconds exists in McpServerConfig, but -1 unlimited is unproven -> fallback
+to concise prompt + hooks + <=25s long-poll with progress heartbeats.
 
 防漏口清单 (5 blind-control leak guards):
 1) /context: 检查 Rules/MCP 占比；调度会话只挂 4 个声明工具 (3 个 orchestrator MCP 工具)。

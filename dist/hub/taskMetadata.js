@@ -14,7 +14,7 @@ exports.TASK_PROMPT_MAX_CHARS = 4000;
 exports.TASK_THINKING_MAX_CHARS = 4000;
 exports.TASK_MESSAGE_MAX_CHARS = 2000;
 exports.MAX_TASK_MESSAGES = 20;
-exports.THINKING_UNAVAILABLE_REASON = '该供应商未返回思考过程';
+exports.THINKING_UNAVAILABLE_REASON = 'Thinking process not returned by this provider';
 function clipText(text, maxChars) {
     if (text.length <= maxChars)
         return { text, truncated: false };
@@ -82,7 +82,7 @@ function deriveTaskTitle(input) {
     }
     if (!title) {
         const fallback = typeof input.fallback === 'string' ? redactTaskText(input.fallback).trim() : '';
-        title = fallback || '未命名任务';
+        title = fallback || 'Untitled task';
     }
     if (input.isFollowUp && !/^Re:\s*/i.test(title)) {
         title = truncateTitle(`Re: ${title}`);
@@ -253,7 +253,7 @@ function sanitizeTaskForStorage(task, opts = {}) {
     const zeroed = (0, contextCompactor_1.sanitizeZeroBodyPayload)(task);
     const out = { ...zeroed };
     out.taskId = typeof task.taskId === 'string' && task.taskId ? task.taskId : (0, node_crypto_1.randomUUID)();
-    out.title = normalized.title ?? '未命名任务';
+    out.title = normalized.title ?? 'Untitled task';
     if (normalized.prompt !== undefined)
         out.prompt = normalized.prompt;
     else

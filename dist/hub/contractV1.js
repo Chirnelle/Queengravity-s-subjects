@@ -277,9 +277,29 @@ function resolveArchitecturePolicy(architecture) {
             ...(customPromptSnippet ? { customPromptSnippet } : {}),
         };
     }
-    // Demiurge and Orchestrator (or legacy states without architecture) are permissive.
+    // Demiurge is a controlled "subagents as a tool" mode with deterministic write gates.
+    // Orchestrator and legacy states remain permissive for DAG/backward compatibility.
+    const resolvedMode = mode === 'orchestrator' ? 'orchestrator' : 'demiurge';
+    if (resolvedMode === 'demiurge') {
+        return {
+            mode: resolvedMode,
+            allowSubagents: true,
+            allowDagOrchestrator: true,
+            blindMainAgent: false,
+            dispatchOnly: false,
+            canImplement: true,
+            requiresPacket: false,
+            verificationRequired: false,
+            requiresPacketForWrite: true,
+            maxAllowedPaths: 3,
+            maxTurnsCap: 10,
+            maxDeadlineMs: 180000,
+            requireVerifyCriteria: true,
+            allowWildcardWrite: false,
+        };
+    }
     return {
-        mode: mode === 'orchestrator' ? 'orchestrator' : 'demiurge',
+        mode: resolvedMode,
         allowSubagents: true,
         allowDagOrchestrator: true,
         blindMainAgent: false,
@@ -325,6 +345,43 @@ function applyArchitecturePolicyToPacket(packet, architecture) {
     let effective = { ...packet };
     let derivedTier;
     let derivedMaxTurns;
+    if (policy.mode === 'demiurge' &&
+        policy.requiresPacketForWrite === true &&
+        effective.tool === 'delegate_heavy_subagent') {
+        const maxPaths = policy.maxAllowedPaths ?? 3;
+        const wildcard = effective.allowedPaths.filter((p) => p === '.' || /[*?]/.test(p) || p.includes('..') || p.trim() === '');
+        if (wildcard.length > 0 && policy.allowWildcardWrite !== true) {
+            throw new ContractViolationError('WILDCARD_WRITE_FORBIDDEN', `Wildcard or directory-wide allowedPaths are forbidden in Demiurge mode: ${wildcard.join(', ')}`, 422, {
+                allowedPaths: wildcard,
+                splitHint: 'Use 1-3 explicit repo-relative file paths inside writeDomain.',
+            });
+        }
+        if (effective.allowedPaths.length === 0) {
+            throw new ContractViolationError('MISSING_ALLOWED_PATHS', 'Demiurge write dispatches require explicit allowedPaths (1-3 files).', 422, { splitHint: 'Set allowedPaths to 1-3 concrete files inside writeDomain.' });
+        }
+        if (effective.allowedPaths.length > maxPaths) {
+            throw new ContractViolationError('PACKET_TOO_BROAD', `Demiurge write packet covers ${effective.allowedPaths.length} files; the limit is ${maxPaths}. Split into atomic packets or use Orchestrator submit_and_wait.`, 422, {
+                allowedPaths: effective.allowedPaths,
+                limit: maxPaths,
+                splitHint: `Split into ${Math.ceil(effective.allowedPaths.length / maxPaths)} packets with <=${maxPaths} files each, or switch to orchestrator submit_and_wait.`,
+            });
+        }
+        if (policy.requireVerifyCriteria !== false) {
+            const onlyDefault = effective.acceptanceCriteria.length === 0 ||
+                (effective.acceptanceCriteria.length === 1 && effective.acceptanceCriteria[0] === DEFAULT_ACCEPTANCE);
+            if (onlyDefault && !effective.verify) {
+                throw new ContractViolationError('VERIFY_REQUIRED', 'Demiurge write packets require explicit acceptanceCriteria or a verify command.', 422, { splitHint: 'Add acceptanceCriteria and/or verify (for example "npx vitest run src/__tests__/foo.test.ts").' });
+            }
+        }
+        const maxTurnsCap = policy.maxTurnsCap ?? 10;
+        if (typeof effective.maxTurns === 'number' && effective.maxTurns > maxTurnsCap) {
+            throw new ContractViolationError('MAX_TURNS_EXCEEDED', `maxTurns ${effective.maxTurns} exceeds the Demiurge cap ${maxTurnsCap}.`, 422, { maxTurns: effective.maxTurns, limit: maxTurnsCap });
+        }
+        const maxDeadline = policy.maxDeadlineMs ?? 180000;
+        if (typeof effective.deadlineMs === 'number' && effective.deadlineMs > maxDeadline) {
+            throw new ContractViolationError('DEADLINE_EXCEEDED', `deadlineMs ${effective.deadlineMs} exceeds the Demiurge cap ${maxDeadline}.`, 422, { deadlineMs: effective.deadlineMs, limit: maxDeadline });
+        }
+    }
     const allowedTiers = (policy.allowedTiers ?? []).map((tier) => tier.trim()).filter(Boolean);
     if (allowedTiers.length > 0) {
         const explicitTier = typeof effective.tier === 'string' ? effective.tier.trim() : '';
@@ -488,6 +545,16 @@ function parseTaskPacket(raw, options = {}) {
         else
             add('INVALID_MAX_TURNS', 'maxTurns', 'maxTurns must be a positive integer');
     }
+    let deadlineMs;
+    if (obj.deadlineMs !== undefined) {
+        if (typeof obj.deadlineMs === 'number' && Number.isFinite(obj.deadlineMs) && obj.deadlineMs > 0) {
+            deadlineMs = Math.floor(obj.deadlineMs);
+        }
+        else {
+            add('INVALID_DEADLINE_MS', 'deadlineMs', 'deadlineMs must be a positive number');
+        }
+    }
+    const verify = optionalString(obj.verify, 'verify', add);
     const engine = optionalString(obj.engine, 'engine', add);
     const tier = optionalString(obj.tier, 'tier', add);
     for (const [field, value] of [['engine', engine], ['tier', tier]]) {
@@ -504,7 +571,8 @@ function parseTaskPacket(raw, options = {}) {
         packet: {
             packetId, title, objective, writeDomain, permissionMode, tool, allowedPaths,
             readOnlyPaths, inputRefs, acceptanceCriteria, retry, tier, engine, sessionHint,
-            maxTurns, budgetHint, contractVersion: exports.CONTRACT_VERSION,
+            maxTurns, ...(deadlineMs !== undefined ? { deadlineMs } : {}),
+            ...(verify ? { verify } : {}), budgetHint, contractVersion: exports.CONTRACT_VERSION,
         },
     };
 }
@@ -550,6 +618,16 @@ function buildDispatchEnvelope(packet, options = {}) {
         request.engine = effectivePacket.engine;
     if (effectivePacket.maxTurns !== undefined)
         request.maxTurns = effectivePacket.maxTurns;
+    if (effectivePacket.tool === 'delegate_heavy_subagent' && effectivePacket.allowedPaths.length > 0) {
+        request.allowedPaths = [...effectivePacket.allowedPaths];
+    }
+    const demiurgeWrite = policy?.mode === 'demiurge' && policy.requiresPacketForWrite === true && effectivePacket.tool === 'delegate_heavy_subagent';
+    const resolvedDeadline = effectivePacket.deadlineMs ??
+        (demiurgeWrite ? Math.min(150000, policy?.maxDeadlineMs ?? 180000) : undefined);
+    if (resolvedDeadline !== undefined)
+        request.deadlineMs = resolvedDeadline;
+    if (demiurgeWrite)
+        request.stallTimeoutMs = 90000;
     if (effectivePacket.sessionHint !== undefined)
         request.session_id = effectivePacket.sessionHint;
     if (suffix)
@@ -909,9 +987,24 @@ function guessCode(message, status) {
 function classifyContractFailure(error, options = {}) {
     const e = isRecord(error) ? error : {};
     const message = String(e.message ?? error ?? '').toLowerCase();
+    const details = isRecord(e.details) ? e.details : undefined;
+    const upstreamStatus = typeof e.upstream_status === 'number' ? e.upstream_status
+        : details && typeof details.upstream_status === 'number' ? details.upstream_status : undefined;
     const status = typeof e.status === 'number' ? e.status : undefined;
     const rawCode = options.code ?? (typeof e.code === 'string' ? e.code : '');
-    const code = rawCode || guessCode(message, status);
+    const rawUpper = rawCode.toUpperCase();
+    const httpStatus = upstreamStatus ?? status;
+    const httpMessageMatch = /http\s+([45]\d\d)/i.exec(message);
+    const configData = rawCode === 'POLICY_DISABLED'
+        || /missing[-_ ]?config|configuration (?:missing|invalid|not configured)|\bconfig\b.*\b(missing|invalid|not found)\b/.test(message);
+    const otherLogicHint = /test|expect|assert|vitest|jest|\bspec\b|typeerror|referenceerror|syntaxerror|cannot read|undefined is not|\blogic\b|\bthrow\b/.test(message);
+    let code = rawCode || guessCode(message, status);
+    if (rawUpper === 'HTTP' && httpStatus !== undefined) {
+        code = `UPSTREAM_HTTP_${httpStatus}`;
+    }
+    else if ((!rawCode || code === 'UNKNOWN') && !configData && !otherLogicHint && httpMessageMatch) {
+        code = `UPSTREAM_HTTP_${httpMessageMatch[1]}`;
+    }
     const upper = code.toUpperCase();
     if (TERMINAL_CODES.has(code) || TERMINAL_CODES.has(upper)) {
         return { code, kind: 'terminal', terminal: true, retryable: false };
@@ -921,14 +1014,15 @@ function classifyContractFailure(error, options = {}) {
         || /\benoent\b|module_not_found|command not found/.test(message);
     if (envDep)
         return { code, kind: 'env/dep', terminal: false, retryable: true };
-    const apiNetwork = upper.includes('ECONN') || upper === 'ETIMEDOUT' || upper === 'ABORT_ERR'
+    const upstreamFailure = !configData && (upper.startsWith('UPSTREAM_') || rawUpper === 'CLI_FAILED' || rawUpper === 'HTTP'
+        || upstreamStatus !== undefined || (httpMessageMatch !== null && !otherLogicHint));
+    const apiNetwork = upstreamFailure
+        || upper.includes('ECONN') || upper === 'ETIMEDOUT' || upper === 'ABORT_ERR'
         || status === 429 || /RATE.?LIMIT|QUOTA|TIMEOUT|UNAVAILABLE|429|503/.test(upper)
         || /quota_exhausted|\b429\b|\b503\b|\btimeout\b|aborterror|fetch failed|\beconn[a-z]*\b/.test(message)
         || (status !== undefined && status >= 500);
     if (apiNetwork)
         return { code, kind: 'api/network', terminal: false, retryable: true };
-    const configData = code === 'POLICY_DISABLED'
-        || /missing[-_ ]?config|configuration (?:missing|invalid|not configured)|\bconfig\b.*\b(missing|invalid|not found)\b/.test(message);
     if (configData)
         return { code, kind: 'config/data', terminal: false, retryable: false };
     if (options.kindHint && exports.FAILURE_KINDS.includes(options.kindHint)) {

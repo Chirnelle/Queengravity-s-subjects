@@ -9,7 +9,7 @@
 export type ThinkingLevel = 'off' | 'low' | 'medium' | 'high';
 
 /** contract_v2 §1 — provider grouping for the Left-Rail popover. */
-export type ProviderCategory = 'official' | 'cli' | 'relay' | 'local';
+export type ProviderCategory = 'official' | 'cli' | 'relay' | 'local' | 'ide';
 
 export type AnomalyKind =
   | 'tool_loop'
@@ -230,7 +230,8 @@ export interface ProviderModelSpec {
 export interface VisibleProviderSummary {
   id: string;
   label: string;
-  driver: 'api_agent' | 'cli_subagent';
+  driver: 'api_agent' | 'cli_subagent' | 'ide';
+  ideType?: string;
   quota_driver: string;
   configured: boolean;
   models: ProviderModelSpec[];
@@ -357,6 +358,28 @@ export function isHudWorkbuddyAlias(value: unknown): boolean {
   if (isWorkbuddyProviderId(value)) return true;
   const raw = value.trim().toLowerCase();
   return raw === 'workbuddy_cn' || raw === 'workbuddy_intl' || raw === 'wb-cn' || raw === 'wb-intl';
+}
+
+/** REQ-050 — dual-region UI families (CN/Global share one dock entry). */
+export type HudDualRegionFamily = 'qoder' | 'trae';
+
+/**
+ * REQ-050 — resolve any Qoder/Trae alias to its unified UI family. Used ONLY for
+ * unified dock/overview grouping/active/pinned checks; never includes WorkBuddy.
+ */
+export function hudDualRegionFamilyOf(value: unknown): HudDualRegionFamily | null {
+  if (typeof value !== 'string') return null;
+  const raw = value.trim().toLowerCase();
+  if (raw === 'qoder' || raw === 'qoder-cn' || raw === 'qoder-global') return 'qoder';
+  if (raw === 'trae' || raw === 'trae-cn' || raw === 'trae-global') return 'trae';
+  return null;
+}
+
+/** REQ-050 — true when both ids resolve to the same non-null dual-region family. */
+export function hudDualRegionFamilyMatch(a: unknown, b: unknown): boolean {
+  const familyA = hudDualRegionFamilyOf(a);
+  if (familyA === null) return false;
+  return familyA === hudDualRegionFamilyOf(b);
 }
 
 /**
@@ -999,6 +1022,10 @@ export interface HubState {
   subagentOverrides?: Record<string, SubagentOverridePolicy>;
   subagentDefaults?: Record<string, SubagentDefaultPolicy>;
   disabledProviders?: string[];
+  /** REQ-055 — user-configured low-privacy provider IDs. */
+  lowPrivacyProviders?: string[];
+  /** REQ-055 — effective-state marker for session-scoped low-privacy disable. */
+  lowPrivacyDisabledForSession?: boolean;
   providerPriority?: ProviderPriorityConfig;
   /** REQ-022 — main-agent architecture (optional for legacy persisted state). */
   architecture?: ArchitectureState;
@@ -1244,6 +1271,224 @@ export interface AdvisorPublicSnapshot {
   pendingManagerCount: number;
 }
 
+/** REQ-052 — HUD mirror of free-provider auth flow (see src/hub/freeProviderAuth.ts). */
+export type HudFreeAuthFlowKind = 'oauth_pkce_loopback' | 'guided_console' | 'guided_template_console';
+
+export interface HudFreeAuthExtraField {
+  key: 'accountId';
+  label: string;
+  pattern: string;
+}
+
+export type HudFreeAuthPhase =
+  | 'awaiting_user'
+  | 'exchanging'
+  | 'verifying'
+  | 'enrolled'
+  | 'failed'
+  | 'cancelled'
+  | 'timed_out';
+
+export interface HudFreeAuthSession {
+  sessionId: string;
+  providerId: string;
+  label: string;
+  kind: HudFreeAuthFlowKind;
+  phase: HudFreeAuthPhase;
+  promptUser: boolean;
+  steps: string[];
+  extraFields?: HudFreeAuthExtraField[];
+  expiresAt: number;
+  errorCode?: string;
+  errorMessage?: string;
+  modelCount?: number;
+}
+
+/** REQ-054 — sanitized provider group runtime projection (ids/counts/timestamps only). */
+export type ProviderEligibilityReason =
+  | 'READY'
+  | 'DISABLED'
+  | 'DEEPSEEK_FORBIDDEN'
+  | 'AUTH_REQUIRED'
+  | 'UNCONFIGURED'
+  | 'QUOTA_EXHAUSTED'
+  | 'COOLDOWN_ACTIVE'
+  | 'PAUSED';
+
+export interface ProviderEligibility {
+  providerId: string;
+  eligible: boolean;
+  reason: ProviderEligibilityReason;
+  tierTag?: 'free_api' | 'free_cli_credits' | 'local';
+  remainingRatio?: number;
+  expiringCredit?: boolean;
+  effectiveMaxConcurrency: number;
+}
+
+export type GroupJobStatus = 'queued' | 'running' | 'completed' | 'partial' | 'exhausted' | 'cancelled' | 'failed';
+
+export interface GroupJobSnapshot {
+  jobId: string;
+  groupId: string;
+  sessionId?: string;
+  status: GroupJobStatus;
+  total: number;
+  done: number;
+  failed: number;
+  byProvider: Record<string, number>;
+  inFlightByProvider?: Record<string, number>;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface ProviderGroupRuntimeSnapshot {
+  groupsHealth: Record<string, Record<string, { state: string; inFlight: number; cooldownUntil?: number }>>;
+  eligibility: Record<string, ProviderEligibility>;
+  activeJobs: GroupJobSnapshot[];
+  recentJobs: GroupJobSnapshot[];
+}
+
+export interface HudTraeSelectorsStatus {
+  path: string;
+  loaded: boolean;
+  ok: boolean;
+  error: string | null;
+  targetTitleKeywords: string[];
+  counts: {
+    newChat: number;
+    chatInput: number;
+    sendButton: number;
+    stopButton: number;
+    lastReply: number;
+  };
+  reloadedAt: number | null;
+}
+
+export interface HudTraeSubmissionStatus {
+  taskId: string;
+  status: string;
+  summary: string;
+  changedFiles: string[];
+  verification: string;
+  errorDetail: string;
+  submittedAt: string;
+}
+
+export interface HudTraeSelfCheckResult {
+  ok: boolean;
+  checkedAt: number;
+  cdp: { ok: boolean; error?: string; targetTitle?: string; targetUrl?: string; websocketUrl?: string };
+  mcp: { ok: boolean; status?: number; tools?: string[]; error?: string };
+  selectors: {
+    ok: boolean;
+    error?: string;
+    path: string;
+    counts?: HudTraeSelectorsStatus['counts'];
+  };
+}
+
+export interface HudSwarmMemberSummary {
+  name: string;
+  role: string;
+  provider?: string;
+  tier: string;
+  depth: 0 | 1;
+  parentName?: string;
+  readOnly: boolean;
+  writeDomain: string;
+  allowedPaths: string[];
+  status: 'waiting' | 'working' | 'done' | 'blocked' | 'killed';
+  currentActivity: string;
+  turns: number;
+  updatedAt: number;
+  error?: string;
+}
+
+export interface HudSwarmMessage {
+  seq: number;
+  ts: number;
+  from: string;
+  to: string[];
+  kind: string;
+  text: string;
+  artifacts?: string[];
+}
+
+export interface HudSwarmRunSummary {
+  runId: string;
+  sessionId: string;
+  title: string;
+  goal: string;
+  status: 'running' | 'completed' | 'stopped' | 'failed' | 'timeout';
+  policy: {
+    exclusiveWrite: boolean;
+    allowWorkerSpawn: boolean;
+    maxParallel: number;
+    maxMembers: number;
+    maxMessages: number;
+  };
+  messageCount: number;
+  maxMessages: number;
+  createdAt: number;
+  updatedAt: number;
+  endedAt?: number;
+  stopReason?: string;
+  members: HudSwarmMemberSummary[];
+  recentMessages: HudSwarmMessage[];
+}
+
+export interface HudSwarmSnapshot {
+  activeRuns: HudSwarmRunSummary[];
+  recentRuns: HudSwarmRunSummary[];
+}
+
+export interface HudTraeWorkerStatus {
+  state: 'stopped' | 'idle' | 'running' | 'cooldown' | 'error';
+  listening: boolean;
+  singleFlight: true;
+  bridgeUrl: string;
+  cdpUrl: string;
+  host: string;
+  exePath: string;
+  cdpPort: number;
+  mcpPort: number;
+  selectorsPath: string;
+  lightweightMode: boolean;
+  userDataDir?: string;
+  extensionsDir?: string;
+  hasLocalToken: boolean;
+  tokenMasked: string;
+  selectors: HudTraeSelectorsStatus;
+  bridgeError: string | null;
+  queueLength: number;
+  activeTask: {
+    taskId: string;
+    providerId?: string;
+    modelId?: string;
+    startedAt: string;
+    lastHeartbeatAt: string;
+    stage: string;
+    note?: string;
+  } | null;
+  cooldown: { until: string; reason: string; retryAfterSec?: number } | null;
+  timeoutStreak: number;
+  lastError: string | null;
+  lastSubmission: HudTraeSubmissionStatus | null;
+  lastLaunch: { pid: number | null; launchedAt: number; args: string[]; error?: string } | null;
+  lastSelfCheck: HudTraeSelfCheckResult | null;
+  lifecycleMode?: 'on_demand' | 'persistent';
+  idleTtlMs?: number;
+  offscreenWindow?: boolean;
+  slimProfile?: boolean;
+  profileSeedDir?: string;
+  effectiveProfileDir?: string;
+  effectiveExtensionsDir?: string;
+  managedPid?: number | null;
+  idleDeadlineAt?: string | null;
+  lastIdleKill?: { at: string; pid: number | null; reason?: string } | null;
+  lastColdStart?: { at: string; pid: number | null } | null;
+}
+
 export interface HubPublicSnapshot {
   version: 1;
   state: HubState;
@@ -1281,6 +1526,14 @@ export interface HubPublicSnapshot {
   localModelsStatus?: LocalModelLifecyclePublicSnapshot;
   /** REQ-010 — Gemini-Advisor / Gemini-lead bridge summary (optional for legacy hubs). */
   advisor?: AdvisorPublicSnapshot;
+  /** REQ-052 — active free-provider auth session (optional for legacy hubs). */
+  freeAuthSession?: HudFreeAuthSession | null;
+  /** REQ-054 — sanitized provider-group health/eligibility and job projection. */
+  providerGroupRuntime?: ProviderGroupRuntimeSnapshot;
+  /** REQ-056 — TRAE desktop IDE worker public status (token masked). */
+  traeWorker?: HudTraeWorkerStatus;
+  /** REQ-059 — Subject Harness Swarm active/recent runs snapshot. */
+  swarm?: HudSwarmSnapshot;
 }
 
 export function isOrchestratorRunSummary(value: unknown): value is OrchestratorRunSummary {
@@ -1914,6 +2167,7 @@ export const HUB_CHANNELS = {
   setActiveSubagent: 'hub:set-active-subagent',
   reconcileWorkbuddyCredits: 'hub:reconcile-workbuddy-credits',
   setProviderDisabled: 'hub:set-provider-disabled',
+  setLowPrivacy: 'hub:set-low-privacy',
   setProviderPriority: 'hub:set-provider-priority',
   openProviderLogin: 'hub:open-provider-login',
   installWorkbuddyCli: 'hub:install-workbuddy-cli',
@@ -1927,6 +2181,7 @@ export const HUB_CHANNELS = {
   refreshProviderPricing: 'hub:refresh-provider-pricing',
   setLocalModelIdle: 'hub:set-local-model-idle',
   unloadLocalModel: 'hub:unload-local-model',
+  traeWorkerAction: 'hub:trae-worker-action',
 } as const;
 
 /** Every `hub:*` invoke action understood by the HUD. */
@@ -1953,6 +2208,7 @@ export type HubIpcAction =
   | 'get-icon'
   | 'reconcile-workbuddy-credits'
   | 'set-provider-disabled'
+  | 'set-low-privacy'
   | 'open-provider-login'
   | 'install-workbuddy-cli'
   | 'workbuddy-snapshot'
@@ -1964,7 +2220,9 @@ export type HubIpcAction =
   | 'discover-provider-models'
   | 'refresh-provider-pricing'
   | 'set-local-model-idle'
-  | 'unload-local-model';
+  | 'unload-local-model'
+  | 'trae-worker-action'
+  | 'swarm-action';
 
 export function hubIpcChannel(name: HubIpcAction): string {
   return `hub:${name}`;
@@ -2085,7 +2343,7 @@ export function providerIcon(id: string): string {
 export function providerDisplayLabel(id: string | undefined, fallback?: string): string {
   const raw = String(id || '').trim();
   const lower = raw.toLowerCase();
-  if (!raw) return fallback || '\u672A\u77E5\u4F9B\u5E94\u5546';
+  if (!raw) return fallback || 'Unknown provider';
   if (isWorkbuddyProviderId(raw)) return labelForHudWorkbuddySource(raw);
   switch (lower) {
     case 'deepseek':

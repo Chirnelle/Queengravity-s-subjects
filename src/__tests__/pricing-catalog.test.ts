@@ -206,6 +206,26 @@ describe('layered pricing precedence', () => {
     expect(pricingKey('DeepSeek', ' DeepSeek-Chat ')).toBe('deepseek:deepseek-chat');
     expect(Object.keys(parseModelsDevCatalog({}, T0))).toEqual([]);
   });
+
+  it('resolves provider hint aliases for Google AI Studio and OpenCode', () => {
+    const state = emptyPricingState();
+    state.entries = parseModelsDevCatalog({
+      google: { models: { 'gemini-2.5-flash': { cost: { input: 0.001, output: 0.004 } } } },
+      opencode_go: { models: { 'test-model': { cost: { input: 0.0005, output: 0.002 } } } },
+    }, T0);
+    const g1 = resolvePricing({ id: 'gemini-2.5-flash', providerHint: 'google_ai_studio' }, state);
+    expect(g1?.source).toBe('models_dev');
+    expect(g1?.record.promptUsd).toBe(0.001);
+    const g2 = resolvePricing({ id: 'gemini-2.5-flash', providerHint: 'google_gemini' }, state);
+    expect(g2?.source).toBe('models_dev');
+    const oc = resolvePricing({ id: 'test-model', providerHint: 'opencode' }, state);
+    expect(oc?.source).toBe('models_dev');
+    expect(oc?.record.promptUsd).toBe(0.0005);
+    state.manual[pricingKey('google_ai_studio', 'gemini-2.5-flash')] = record({ source: 'manual', promptUsd: 9, completionUsd: 18 });
+    const g3 = resolvePricing({ id: 'gemini-2.5-flash', providerHint: 'google_ai_studio' }, state);
+    expect(g3?.source).toBe('manual');
+    expect(g3?.record.promptUsd).toBe(9);
+  });
 });
 
 // ───────────────────────────── TTLs and cache ─────────────────────────────

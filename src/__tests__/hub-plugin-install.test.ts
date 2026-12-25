@@ -4,13 +4,20 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
+import { spawn } from 'node:child_process';
 import { configureHubPlugin, defaultPluginsDir, parseHubPluginArgs } from '../../scripts/hub-plugin-install.mjs';
 import { configureHubMcp } from '../../scripts/hub-mcp-install.mjs';
 
 const REPO_ROOT = fileURLToPath(new URL('../..', import.meta.url));
 const SOURCE_DIR = path.join(REPO_ROOT, 'plugin', 'antigravity-subagent-hub');
 const PLUGIN_NAME = 'antigravity-subagent-hub';
-const PLUGIN_FILES = ['plugin.json', 'rules/AGENTS.md'];
+const PLUGIN_FILES = ['plugin.json', 'rules/AGENTS.md', 'scripts/hub-daemon.mjs', 'scripts/hub-daemon-guardian.mjs'];
+const RUNTIME_SAMPLES = [
+  'runtime/hub/index.js',
+  'runtime/modelStore.js',
+  'runtime/proxy/requestOptions.js',
+  'runtime/shared/modelDiscovery.js',
+];
 
 function sha256(bytes: Buffer): string {
   return createHash('sha256').update(bytes).digest('hex');
@@ -47,7 +54,18 @@ describe('bundled plugin source', () => {
     expect(text).toContain('offload_fast_task');
     expect(text).toContain('delegate_heavy_subagent');
     expect(text).toMatch(/HUD/);
-    expect(text).toMatch(/LOCKED/);
+    expect(text).toMatch(/locks|locked/i);
+    expect(text).toMatch(/MANDATORY TOOL USE/);
+    expect(text).toMatch(/NEVER self-solve/i);
+    expect(text).toContain('read_file');
+  });
+
+  it('bundles the daemon and guardian implementation in plugin source', () => {
+    for (const rel of ['scripts/hub-daemon.mjs', 'scripts/hub-daemon-guardian.mjs']) {
+      const file = path.join(SOURCE_DIR, ...rel.split('/'));
+      expect(fs.existsSync(file)).toBe(true);
+      expect(fs.statSync(file).size).toBeGreaterThan(0);
+    }
   });
 });
 
@@ -68,10 +86,29 @@ describe('configureHubPlugin lifecycle', () => {
       const source = fs.readFileSync(path.join(SOURCE_DIR, ...rel.split('/')));
       expect(sha256(installed)).toBe(sha256(source));
     }
+    const hooksPath = path.join(targetDir, 'hooks.json');
+    expect(fs.existsSync(hooksPath)).toBe(true);
+    const hooks = JSON.parse(fs.readFileSync(hooksPath, 'utf8'));
+    const hookEntries = hooks['antigravity-subagent-hub-daemon-guardian']?.SessionStart;
+    expect(Array.isArray(hookEntries)).toBe(true);
+    expect(hookEntries[0].type).toBe('command');
+    expect(hookEntries[0].timeout).toBe(5);
+    expect(hookEntries[0].command).toContain(path.join(targetDir, 'scripts', 'hub-daemon-guardian.mjs'));
+    expect(hookEntries[0].command).toContain('--hook');
+    expect(hookEntries[0].command).toContain('--data-dir');
+    for (const rel of RUNTIME_SAMPLES) {
+      const installed = fs.readFileSync(path.join(targetDir, ...rel.split('/')));
+      const source = fs.readFileSync(path.join(REPO_ROOT, 'dist', ...rel.replace(/^runtime\//, '').split('/')));
+      expect(sha256(installed)).toBe(sha256(source));
+    }
     const manifest = JSON.parse(fs.readFileSync(path.join(targetDir, '.antigravity-managed.json'), 'utf8'));
     expect(manifest.schema).toBe(1);
     expect(manifest.plugin).toBe(PLUGIN_NAME);
     expect(manifest.files['plugin.json']).toBe(sha256(fs.readFileSync(path.join(SOURCE_DIR, 'plugin.json'))));
+    expect(manifest.files['hooks.json']).toBe(sha256(fs.readFileSync(hooksPath)));
+    expect(manifest.files['scripts/hub-daemon.mjs']).toBe(sha256(fs.readFileSync(path.join(SOURCE_DIR, 'scripts', 'hub-daemon.mjs'))));
+    expect(manifest.files['scripts/hub-daemon-guardian.mjs']).toBe(sha256(fs.readFileSync(path.join(SOURCE_DIR, 'scripts', 'hub-daemon-guardian.mjs'))));
+    expect(manifest.files['runtime/hub/index.js']).toBe(sha256(fs.readFileSync(path.join(REPO_ROOT, 'dist', 'hub', 'index.js'))));
 
     const again = configureHubPlugin({ action: 'apply', pluginsDir });
     expect(again.status).toBe('unchanged');
@@ -99,6 +136,75 @@ describe('configureHubPlugin lifecycle', () => {
     expect(fs.existsSync(targetDir)).toBe(false);
 
     expect(configureHubPlugin({ action: 'restore', pluginsDir }).status).toBe('unchanged');
+  });
+});
+
+describe('generated daemon guardian hook', () => {
+  it('renders absolute paths, tracks option changes, and quotes spaced paths', () => {
+    const pluginsDir = path.join(tmp, 'plugins');
+    const dataDir = path.join(tmp, "custom data's dir");
+    const guardianScript = path.join(tmp, "script dir", 'hub-daemon-guardian.mjs');
+    const nodePath = 'C:\\Program Files\\nodejs\\node.exe';
+    const options = { pluginsDir, dataDir, guardianScript, nodePath };
+    const applied = configureHubPlugin({ action: 'apply', ...options });
+    expect(applied.status).toBe('configured');
+    const hooks = JSON.parse(fs.readFileSync(path.join(pluginsDir, PLUGIN_NAME, 'hooks.json'), 'utf8'));
+    const command: string = hooks['antigravity-subagent-hub-daemon-guardian'].SessionStart[0].command;
+    expect(command).toContain('--hook');
+    expect(command).toContain('--data-dir');
+    expect(command).toContain(guardianScript);
+    expect(command).toContain(dataDir);
+    if (process.platform === 'win32') expect(command).toContain('"C:\\Program Files\\nodejs\\node.exe"');
+    expect(configureHubPlugin({ action: 'status', ...options }).status).toBe('configured');
+    expect(configureHubPlugin({ action: 'status', pluginsDir, dataDir: path.join(tmp, 'other-data') }).status).toBe('outdated');
+  });
+
+  it('upgrades a legacy manifest without hooks.json in place', () => {
+    const pluginsDir = path.join(tmp, 'plugins');
+    const targetDir = path.join(pluginsDir, PLUGIN_NAME);
+    fs.mkdirSync(path.join(targetDir, 'rules'), { recursive: true });
+    const files: Record<string, string> = {};
+    for (const rel of ['plugin.json', 'rules/AGENTS.md']) {
+      const bytes = fs.readFileSync(path.join(SOURCE_DIR, ...rel.split('/')));
+      fs.writeFileSync(path.join(targetDir, ...rel.split('/')), bytes);
+      files[rel] = sha256(bytes);
+    }
+    fs.writeFileSync(path.join(targetDir, '.antigravity-managed.json'), JSON.stringify({ schema: 1, plugin: PLUGIN_NAME, files }, null, 2));
+    expect(configureHubPlugin({ action: 'status', pluginsDir }).status).toBe('outdated');
+    const upgraded = configureHubPlugin({ action: 'apply', pluginsDir });
+    expect(upgraded.status).toBe('configured');
+    expect(fs.existsSync(path.join(targetDir, 'hooks.json'))).toBe(true);
+    expect(fs.existsSync(path.join(targetDir, 'scripts', 'hub-daemon.mjs'))).toBe(true);
+    expect(fs.existsSync(path.join(targetDir, 'runtime', 'hub', 'index.js'))).toBe(true);
+    expect(configureHubPlugin({ action: 'status', pluginsDir }).status).toBe('configured');
+  });
+
+  it('upgrades the previous manifest in place and removes stale managed runtime files', () => {
+    const pluginsDir = path.join(tmp, 'plugins');
+    const targetDir = path.join(pluginsDir, PLUGIN_NAME);
+    fs.mkdirSync(path.join(targetDir, 'rules'), { recursive: true });
+    fs.mkdirSync(path.join(targetDir, 'runtime', 'hub'), { recursive: true });
+    const files: Record<string, string> = {};
+    for (const rel of ['plugin.json', 'rules/AGENTS.md']) {
+      const bytes = fs.readFileSync(path.join(SOURCE_DIR, ...rel.split('/')));
+      fs.writeFileSync(path.join(targetDir, ...rel.split('/')), bytes);
+      files[rel] = sha256(bytes);
+    }
+    const oldHooks = Buffer.from(JSON.stringify({ legacy: true }));
+    fs.writeFileSync(path.join(targetDir, 'hooks.json'), oldHooks);
+    files['hooks.json'] = sha256(oldHooks);
+    const stale = Buffer.from('stale runtime');
+    fs.writeFileSync(path.join(targetDir, 'runtime', 'old.js'), stale);
+    files['runtime/old.js'] = sha256(stale);
+    fs.writeFileSync(path.join(targetDir, '.antigravity-managed.json'), JSON.stringify({ schema: 1, plugin: PLUGIN_NAME, files }, null, 2));
+
+    expect(configureHubPlugin({ action: 'status', pluginsDir }).status).toBe('outdated');
+    const upgraded = configureHubPlugin({ action: 'apply', pluginsDir });
+    expect(upgraded.status).toBe('configured');
+    expect(fs.existsSync(path.join(targetDir, 'runtime', 'old.js'))).toBe(false);
+    expect(fs.existsSync(path.join(targetDir, 'scripts', 'hub-daemon-guardian.mjs'))).toBe(true);
+    expect(fs.existsSync(path.join(targetDir, 'runtime', 'hub', 'index.js'))).toBe(true);
+    expect(configureHubPlugin({ action: 'status', pluginsDir }).status).toBe('configured');
   });
 });
 
@@ -137,12 +243,59 @@ describe('configureHubMcp integration', () => {
     const dataDir = path.join(tmp, 'data');
 
     configureHubMcp({ action: 'apply', config, dataDir });
-    const agents = path.join(configDir, 'plugins', PLUGIN_NAME, 'rules', 'AGENTS.md');
+    const pluginDir = path.join(configDir, 'plugins', PLUGIN_NAME);
+    const agents = path.join(pluginDir, 'rules', 'AGENTS.md');
     expect(fs.existsSync(agents)).toBe(true);
+    expect(fs.existsSync(path.join(pluginDir, 'scripts', 'hub-daemon.mjs'))).toBe(true);
+    expect(fs.existsSync(path.join(pluginDir, 'scripts', 'hub-daemon-guardian.mjs'))).toBe(true);
+    expect(fs.existsSync(path.join(pluginDir, 'runtime', 'hub', 'index.js'))).toBe(true);
+    const hooks = JSON.parse(fs.readFileSync(path.join(pluginDir, 'hooks.json'), 'utf8'));
+    const command: string = hooks['antigravity-subagent-hub-daemon-guardian'].SessionStart[0].command;
+    expect(command).toContain(path.join(pluginDir, 'scripts', 'hub-daemon-guardian.mjs'));
+    expect(command).toContain(path.resolve(dataDir));
 
     configureHubMcp({ action: 'restore', config, dataDir });
-    expect(fs.existsSync(path.join(configDir, 'plugins', PLUGIN_NAME))).toBe(false);
+    expect(fs.existsSync(pluginDir)).toBe(false);
   });
+});
+
+describe('installed plugin self-containment', () => {
+  it('boots the daemon from plugin-local runtime and exits cleanly after idle timeout', async () => {
+    const pluginsDir = path.join(tmp, 'plugins');
+    const targetDir = path.join(pluginsDir, PLUGIN_NAME);
+    const dataDir = path.join(tmp, 'data');
+    const applied = configureHubPlugin({ action: 'apply', pluginsDir });
+    expect(applied.status).toBe('configured');
+    const child = spawn(
+      process.execPath,
+      [
+        path.join(targetDir, 'scripts', 'hub-daemon.mjs'),
+        '--data-dir', dataDir,
+        '--idle-timeout-ms', '250',
+        '--check-interval-ms', '50',
+      ],
+      {
+        stdio: 'ignore',
+        windowsHide: true,
+        env: { ...process.env, VITEST: '1', AGY_HUB_SKIP_GUARDIAN: '1' },
+      },
+    );
+    const exitCode = await new Promise<number | null>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        child.kill();
+        reject(new Error('installed plugin daemon did not exit after idle timeout'));
+      }, 15000);
+      child.once('error', (error) => {
+        clearTimeout(timer);
+        reject(error);
+      });
+      child.once('exit', (code) => {
+        clearTimeout(timer);
+        resolve(code);
+      });
+    });
+    expect(exitCode).toBe(0);
+  }, 20000);
 });
 
 describe('parseHubPluginArgs', () => {
@@ -150,6 +303,8 @@ describe('parseHubPluginArgs', () => {
     expect(parseHubPluginArgs(['apply'])).toEqual({ action: 'apply' });
     expect(parseHubPluginArgs(['status', '--plugins-dir', '/x'])).toEqual({ action: 'status', pluginsDir: '/x' });
     expect(parseHubPluginArgs(['restore', '--config-dir', '/c'])).toEqual({ action: 'restore', configDir: '/c' });
+    expect(parseHubPluginArgs(['apply', '--data-dir', '/d'])).toEqual({ action: 'apply', dataDir: '/d' });
+    expect(parseHubPluginArgs(['apply', '--runtime-dir', '/r'])).toEqual({ action: 'apply', runtimeDir: '/r' });
     expect(parseHubPluginArgs([])).toEqual({ action: 'status' });
   });
 

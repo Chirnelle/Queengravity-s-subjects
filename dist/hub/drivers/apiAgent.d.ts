@@ -84,6 +84,8 @@ export interface RunApiAgentOptions {
     allowedWritePaths?: string[];
     /** REQ-010: Optional custom denylist hook for local tool paths. */
     denyPath?: (rel: string, abs: string, op: 'read' | 'write') => boolean;
+    /** REQ-059: Optional Swarm board bridge for interconnected Swarm workers. */
+    swarm?: import('./apiAgentTools').LocalToolSwarmBridge;
 }
 /** Run a single API-agent completion. Never includes the API key in errors. */
 export declare function runApiAgentTask(options: RunApiAgentOptions): Promise<ApiAgentResult>;

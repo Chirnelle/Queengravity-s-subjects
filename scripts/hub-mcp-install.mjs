@@ -197,7 +197,9 @@ function loadState(config, names) {
       typeof state.originalExists !== 'boolean' || !HASH.test(state.originalHash) || !HASH.test(state.patchedHash) ||
       typeof server?.command !== 'string' || !path.isAbsolute(server.command) || !Array.isArray(server.args) ||
       typeof server.args[0] !== 'string' || !path.isAbsolute(server.args[0]) || typeof server.args[2] !== 'string' ||
-      !path.isAbsolute(server.args[2]) || !isDeepStrictEqual(server, serverConfig(server.args[2], server.command, server.args[0]))) {
+      !path.isAbsolute(server.args[2]) || !Array.isArray(server.enabledTools) ||
+      !server.enabledTools.every((tool) => typeof tool === 'string' && tool.length > 0) ||
+      (server.tools !== undefined && (typeof server.tools !== 'object' || server.tools === null || Array.isArray(server.tools)))) {
     fail('INVALID_STATE', 'Invalid MCP installer manifest.');
   }
   const backup = read(names.backup);
@@ -267,8 +269,20 @@ export function configureHubMcp(options = {}) {
     }
     const server = serverConfig(dataDir);
     if (state && state.status !== 'restored') {
-      if (!isDeepStrictEqual(state.server, server)) fail('CONFIG_CONFLICT', 'Restore the installed MCP server before changing its data directory or runtime path.');
+      const sameRuntime = state.server.command === server.command && isDeepStrictEqual(state.server.args, server.args);
+      if (!sameRuntime) fail('CONFIG_CONFLICT', 'Restore the installed MCP server before changing its data directory or runtime path.');
       if (matches()) {
+        if (!isDeepStrictEqual(state.server, server)) {
+          const patched = Buffer.from(edit(now.source, now.servers, KEY, JSON.stringify(server)));
+          inspect(patched.toString('utf8'));
+          const migrated = { ...state, status: 'active', server, patchedHash: hash(patched) };
+          unchanged(config, now.bytes);
+          atomic(config, patched);
+          atomic(names.state, stateBytes(migrated));
+          const result = { ...summary, dataDir, applied: true, status: 'configured', migrated: true };
+          const plugin = syncPlugin('apply', config, options.skipPlugin, dataDir);
+          return plugin === undefined ? result : { ...result, plugin };
+        }
         if (state.status === 'prepared') atomic(names.state, stateBytes({ ...state, status: 'active' }));
         const result = { ...summary, applied: true, status: 'unchanged' };
         const plugin = syncPlugin('apply', config, options.skipPlugin, dataDir);

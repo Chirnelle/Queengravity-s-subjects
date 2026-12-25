@@ -54,6 +54,14 @@ const taskManager_1 = require("./taskManager");
 const workspaceLock_1 = require("./workspaceLock");
 const localModelLifecycle_1 = require("./localModelLifecycle");
 const httpRoutes_1 = require("./httpRoutes");
+const freeProviderAuth_1 = require("./freeProviderAuth");
+const freeProviderCatalog_1 = require("./freeProviderCatalog");
+const providerDiscovery_1 = require("./providerDiscovery");
+const providerGroups_1 = require("./providerGroups");
+const providerGroupScheduler_1 = require("./providerGroupScheduler");
+const traeWorkerManager_1 = require("./ide/traeWorkerManager");
+const swarm_1 = require("./swarm");
+const contractV1_1 = require("./contractV1");
 const hudVisualState_1 = require("./hudVisualState");
 var hudVisualState_2 = require("./hudVisualState");
 Object.defineProperty(exports, "createHudVisualStateTracker", { enumerable: true, get: function () { return hudVisualState_2.createHudVisualStateTracker; } });
@@ -855,6 +863,109 @@ async function createHubRuntime(options) {
         }, STATE_BROADCAST_COALESCE_MS);
         coalesceTimer.unref?.();
     };
+    const freeProviderAuth = new freeProviderAuth_1.FreeProviderAuthManager({
+        verifyKey: async (input) => {
+            const blueprint = (0, freeProviderCatalog_1.findFreeProviderBlueprint)(input.providerId);
+            if (!blueprint)
+                return { ok: false, errorCode: 'unknown_provider' };
+            try {
+                const result = await (0, providerDiscovery_1.discoverProviderModelsForHub)({
+                    store,
+                    baseUrl: input.baseUrl,
+                    apiFormat: input.apiFormat,
+                    apiKey: input.apiKey,
+                    providerHint: blueprint.id,
+                    kind: 'api',
+                }, {
+                    ...(options.env ? { env: options.env } : {}),
+                    providerAccounts: providerAccountStore,
+                });
+                if (!result.ok)
+                    return { ok: false, errorCode: 'verify_failed' };
+                return {
+                    ok: true,
+                    models: result.models.map((m) => ({
+                        id: m.id,
+                        contextWindow: m.context_window,
+                        isFree: m.is_free,
+                    })),
+                };
+            }
+            catch {
+                return { ok: false, errorCode: 'verify_failed' };
+            }
+        },
+        enroll: async (input) => {
+            const blueprint = (0, freeProviderCatalog_1.findFreeProviderBlueprint)(input.providerId);
+            if (!blueprint)
+                return { ok: false, errorCode: 'unknown_provider' };
+            const apiKey = typeof input.apiKey === 'string' ? input.apiKey.trim() : '';
+            const baseUrl = typeof input.baseUrl === 'string' ? input.baseUrl.trim() : '';
+            if (!apiKey || !baseUrl)
+                return { ok: false, errorCode: 'invalid_request' };
+            try {
+                const mappedModels = (input.models ?? [])
+                    .filter((m) => Boolean(m && typeof m.id === 'string' && m.id))
+                    .map((m) => ({
+                    id: m.id,
+                    context_window: m.contextWindow ?? 131072,
+                    is_free: m.isFree ?? true,
+                }));
+                const models = mappedModels.length > 0
+                    ? mappedModels
+                    : blueprint.defaultModels.map((m) => ({
+                        id: m.id,
+                        context_window: m.contextWindow,
+                        is_free: m.isFree ?? true,
+                    }));
+                const existingProviders = store.getConfigs().providers.providers;
+                const exists = existingProviders.some((p) => p.id === blueprint.id);
+                if (exists) {
+                    store.updateProviderConfig(blueprint.id, {
+                        apiKey,
+                        baseUrl,
+                        apiFormat: blueprint.apiFormat,
+                        models,
+                    });
+                }
+                else {
+                    store.addProvider({
+                        id: blueprint.id,
+                        label: blueprint.label,
+                        kind: 'api',
+                        baseUrl,
+                        apiFormat: blueprint.apiFormat,
+                        defaultModel: models[0]?.id || blueprint.defaultModels[0]?.id || '',
+                        models,
+                        apiKey,
+                    });
+                }
+                const mgr = new providerGroups_1.ProviderGroupManager(store.getProviderGroups());
+                const existingGroup = mgr.getGroup('free-pool');
+                mgr.upsertGroup({
+                    id: 'free-pool',
+                    name: existingGroup?.name || 'Free Pool',
+                    providerIds: Array.from(new Set([...(existingGroup?.providerIds ?? []), blueprint.id])),
+                    enabled: true,
+                    autoBalance: true,
+                    maxConcurrencyPerProvider: existingGroup?.maxConcurrencyPerProvider ?? 2,
+                });
+                store.setProviderGroups(mgr.toRecord());
+                return { ok: true };
+            }
+            catch {
+                return { ok: false, errorCode: 'enroll_failed' };
+            }
+        },
+        onChange: () => {
+            try {
+                emitImmediateState();
+            }
+            catch {
+                /* state broadcast is best-effort */
+            }
+        },
+    });
     const telemetry = new telemetry_1.SubagentTelemetry({
         onUpdate: throttledBroadcast,
         onAbort: (id) => {
@@ -970,6 +1081,25 @@ async function createHubRuntime(options) {
                 : {}),
             onBroadcast: () => scheduleBroadcast(),
         });
+    const refreshWorkbuddySummaryAfterCheckin = (sourceId) => {
+        if (hubStopped)
+            return;
+        void quota
+            .refreshWorkbuddyResourceSummary(sourceId, options.checkinFetch)
+            .then((res) => {
+            if (res.ok) {
+                try {
+                    emitImmediateState();
+                }
+                catch {
+                    /* best-effort */
+                }
+            }
+        })
+            .catch(() => {
+            /* best-effort */
+        });
+    };
     const checkinScheduler = new workbuddyCheckinScheduler_1.WorkbuddyCheckinScheduler({
         hubDir,
         sourceIds: workbuddyProfiles_1.WORKBUDDY_SOURCE_IDS,
@@ -982,6 +1112,7 @@ async function createHubRuntime(options) {
                 catch {
                     /* local check-in marker is best-effort */
                 }
+                refreshWorkbuddySummaryAfterCheckin(sourceId);
             }
             try {
                 emitImmediateState();
@@ -997,8 +1128,28 @@ async function createHubRuntime(options) {
         .registerCredentialAdapter((0, workbuddy_1.createWorkbuddyCredentialAdapter)('global', { hubDir }))
         .registerCredentialAdapter((0, trae_1.createTraeCredentialAdapter)('cn', { env: providerCheckinEnv }))
         .registerCredentialAdapter((0, trae_1.createTraeCredentialAdapter)('global', { env: providerCheckinEnv }))
-        .registerCredentialAdapter((0, qoder_1.createQoderCredentialAdapter)('cn', { env: providerCheckinEnv }))
-        .registerCredentialAdapter((0, qoder_1.createQoderCredentialAdapter)('global', { env: providerCheckinEnv }))
+        .registerCredentialAdapter((0, qoder_1.createQoderCredentialAdapter)('cn', {
+        env: providerCheckinEnv,
+        onDesktopCredentialResolved: () => {
+            try {
+                emitImmediateState();
+            }
+            catch {
+                /* state refresh must not break credential reads */
+            }
+        },
+    }))
+        .registerCredentialAdapter((0, qoder_1.createQoderCredentialAdapter)('global', {
+        env: providerCheckinEnv,
+        onDesktopCredentialResolved: () => {
+            try {
+                emitImmediateState();
+            }
+            catch {
+                /* state refresh must not break credential reads */
+            }
+        },
+    }))
         .registerDriver((0, workbuddy_1.createWorkbuddyDriver)('cn'))
         .registerDriver((0, workbuddy_1.createWorkbuddyDriver)('global'))
         .registerDriver((0, trae_1.createTraeDriver)('cn'))
@@ -1151,6 +1302,39 @@ async function createHubRuntime(options) {
         },
     });
     store.setLocalModelStatusProvider(() => localModelLifecycle.getStatus());
+    const traeWorkerOverrides = options.traeWorker ?? {};
+    const traeWorker = new traeWorkerManager_1.TraeWorkerManager({
+        ...traeWorkerOverrides,
+        hubDir,
+        now: traeWorkerOverrides.now ?? (() => Date.now()),
+        onStatusChange: () => {
+            try {
+                if (!hubStopped)
+                    emitImmediateState();
+            }
+            catch {
+                /* TRAE worker status broadcast must not break the worker */
+            }
+        },
+        onCooldown: ({ until, reason, retryAfterSec }) => {
+            try {
+                for (const provider of store.getConfigs().providers.providers) {
+                    if (provider.driver !== 'ide')
+                        continue;
+                    for (const model of provider.models ?? []) {
+                        store.setCooldown(`${provider.id}:${model.id}`, {
+                            until,
+                            reason,
+                            ...(Number.isFinite(retryAfterSec) ? { retryAfterSec } : {}),
+                        });
+                    }
+                }
+            }
+            catch {
+                /* cooldown mirror must not break the worker */
+            }
+        },
+    });
     const tasks = new taskManager_1.TaskManager({
         store,
         quota,
@@ -1161,6 +1345,7 @@ async function createHubRuntime(options) {
         analytics,
         profileLock: workbuddyProfileLock,
         providerAccounts: providerAccountStore,
+        traeWorker,
         ...(options.onDeepseekUsage ? { onDeepseekUsage: options.onDeepseekUsage } : {}),
         onLocalModelActivity: (activity) => {
             try {
@@ -1183,6 +1368,35 @@ async function createHubRuntime(options) {
         cliReady,
         ...(detectedCli?.available ? { cliBinary: detectedCli } : {}),
         ...(options.compaction ? { compaction: options.compaction } : {}),
+    });
+    const groupScheduler = new providerGroupScheduler_1.ProviderGroupScheduler({
+        store,
+        tasks,
+        providerCheckins: () => (0, providerCheckinSnapshot_1.buildProviderCheckinSnapshot)({
+            providerCheckinScheduler,
+            providerRegistry,
+            providerAccounts: providerAccountStore,
+        }).providerCheckins,
+        onChange: () => {
+            try {
+                emitImmediateState();
+            }
+            catch {
+                /* broadcast listeners must never break scheduling */
+            }
+        },
+    });
+    let lastArchSolo = (0, contractV1_1.resolveArchitecturePolicy)(store.getState().architecture).mode === 'solo';
+    const unsubGroupSoloGuard = store.onStateChange(() => {
+        try {
+            const soloNow = (0, contractV1_1.resolveArchitecturePolicy)(store.getState().architecture).mode === 'solo';
+            if (soloNow && !lastArchSolo)
+                groupScheduler.abortActiveJobs();
+            lastArchSolo = soloNow;
+        }
+        catch {
+            /* architecture guard is best-effort */
+        }
     });
     const unsubState = hasBroadcastSink
         ? store.onStateChange(() => {
@@ -1320,6 +1534,53 @@ async function createHubRuntime(options) {
             emitImmediateState();
         }
     };
+    const swarm = new swarm_1.SwarmService({
+        hubDir,
+        isSwarmEnabled: (sid) => store.getSessionSwarmSettings(sid).enabled,
+        getSwarmPolicy: (sid) => {
+            const s = store.getSessionSwarmSettings(sid);
+            return {
+                exclusiveWrite: s.exclusiveWrite,
+                allowWorkerSpawn: s.allowWorkerSpawn,
+            };
+        },
+        getArchitectureMode: (sid) => {
+            const st = store.getState();
+            return st.sessionSettings?.[sid]?.architecture?.mode ?? st.architecture?.mode ?? 'orchestrator';
+        },
+        isIdeProvider: (providerId) => {
+            const cfg = store.getConfigs().providers.providers.find((p) => p.id === providerId);
+            return (0, swarm_1.isSwarmExcludedDriver)(cfg?.driver, cfg?.category);
+        },
+        executeMember: async (ctx) => {
+            const request = {
+                prompt: ctx.prompt,
+                signal: ctx.signal,
+                ...(ctx.cwd ? { cwd: ctx.cwd } : {}),
+                ...(ctx.member.provider ? { engine: ctx.member.provider } : {}),
+                ...(ctx.member.sessionId ? { session_id: ctx.member.sessionId } : {}),
+                ...(ctx.member.writeDomain ? { writeDomain: ctx.member.writeDomain } : {}),
+                ...(ctx.member.allowedPaths.length > 0 ? { allowedPaths: ctx.member.allowedPaths } : {}),
+                ...(ctx.member.readOnly ? { readOnly: true } : { permissionMode: 'acceptEdits' }),
+                swarm: {
+                    runId: ctx.runId,
+                    memberName: ctx.member.name,
+                    postMessage: ctx.postMessage,
+                    readMessages: ctx.readMessages,
+                    ...(ctx.spawnHelper ? { spawnHelper: ctx.spawnHelper } : {}),
+                },
+            };
+            const fn = ctx.member.tier === 'tier_fast' ? tasks.runOffload : tasks.runDelegate;
+            const res = await fn.call(tasks, request);
+            return {
+                text: res.text,
+                sessionId: res.sessionId,
+                provider: res.provider,
+                modifiedFiles: res.modifiedFiles,
+            };
+        },
+        onChange: () => throttledBroadcast(),
+    });
     const handleHttpRequest = (req, res) => (0, httpRoutes_1.handleHubRequest)(req, res, {
         store,
         tasks,
@@ -1331,9 +1592,13 @@ async function createHubRuntime(options) {
         checkinScheduler,
         providerCheckinScheduler,
         providerAccounts: providerAccountStore,
+        freeProviderAuth,
         broadcastState: () => emitImmediateState(),
         providerRegistry,
         localModelLifecycle,
+        groupScheduler,
+        traeWorker,
+        swarm,
         ...(options.openExternal ? { openExternal: options.openExternal } : {}),
         hubDir,
         cliReady,
@@ -1384,10 +1649,14 @@ async function createHubRuntime(options) {
         telemetry,
         workbuddyModels,
         workbuddyAuth,
+        groupScheduler,
+        traeWorker,
+        swarm,
         checkinScheduler,
         providerRegistry,
         providerCheckinScheduler,
         providerAccounts: providerAccountStore,
+        freeProviderAuth,
         localModelLifecycle,
         hubDir,
         workbuddyModelsBySource,
@@ -1471,6 +1740,12 @@ async function createHubRuntime(options) {
             }
             else {
                 delete base.lastSessionTopBurn;
+            }
+            if (telemetrySnapshot.demiurgeMetrics) {
+                base.demiurgeMetrics = telemetrySnapshot.demiurgeMetrics;
+            }
+            else {
+                delete base.demiurgeMetrics;
             }
             const activeSource = (0, workbuddyProfiles_1.normalizeWorkbuddySourceId)(base.workbuddyActiveSource) ??
                 store.getWorkbuddyActiveSource?.() ??
@@ -1632,6 +1907,7 @@ async function createHubRuntime(options) {
                 providerAccounts: providerAccountStore,
             }));
             base.busyChannels = workbuddyProfileLock.listBusy(nowMs);
+            base.providerGroupRuntime = groupScheduler.getRuntimeSnapshot();
             const workbuddyQuad = quadsBySource[activeSource] ?? quadsBySource[workbuddyProfiles_1.WORKBUDDY_SOURCE_CN];
             const workbuddyModelsSnapshot = modelsBySource[activeSource] ?? modelsBySource[workbuddyProfiles_1.WORKBUDDY_SOURCE_CN];
             if (workbuddyQuad !== undefined)
@@ -1680,6 +1956,11 @@ async function createHubRuntime(options) {
                         visualState.waitingSinceMs === undefined;
             }
             base.visualState = visualState;
+            const freeAuthSession = freeProviderAuth.getPublicSession();
+            if (freeAuthSession)
+                base.freeAuthSession = freeAuthSession;
+            base.traeWorker = traeWorker.getPublicStatus();
+            base.swarm = swarm.getPublicSnapshot();
             let snapshotChanged = false;
             try {
                 snapshotHasher.writeObjectExcludingKey(base, 'revision');
@@ -1906,7 +2187,22 @@ async function createHubRuntime(options) {
         },
         async stop() {
             hubStopped = true;
+            try {
+                swarm.dispose();
+            }
+            catch {
+                /* best-effort swarm shutdown */
+            }
+            try {
+                await traeWorker.stop();
+            }
+            catch {
+                /* TRAE worker bridge shutdown is best-effort */
+            }
+            freeProviderAuth.dispose();
             advisorCoordinator.stop();
+            groupScheduler.dispose();
+            unsubGroupSoloGuard();
             localModelLifecycle.stop();
             checkinScheduler.stop();
             providerCheckinScheduler.stop();
@@ -1956,8 +2252,21 @@ async function createHubRuntime(options) {
         });
         runtime.bindRuntimePort(boundPort);
     }
+    try {
+        await traeWorker.start();
+    }
+    catch {
+        /* TRAE MCP bridge startup failure is surfaced via status.bridgeError */
+    }
     checkinScheduler.start();
     providerCheckinScheduler.start();
+    // Defer the best-effort startup refresh so it never competes with immediate manual check-ins.
+    const startupSummaryTimer = setTimeout(() => {
+        for (const sourceId of workbuddyProfiles_1.WORKBUDDY_SOURCE_IDS) {
+            refreshWorkbuddySummaryAfterCheckin(sourceId);
+        }
+    }, 100);
+    startupSummaryTimer.unref?.();
     localModelLifecycle.start();
     const autoPricingDeps = {
         ...(options.env ? { env: options.env } : {}),

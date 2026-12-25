@@ -5,11 +5,11 @@
 ## 1. 深度合作 Loop 状态
 
 - Advisor session：`adv_3ef983511905479d`（`collab_mode=deep`）
-- Loop：`loop_daa6c1914970406e`，状态 `ACTIVE`
+- Loop：`loop_daa6c1914970406e`，Batch 3 的 6/6 phase 均已 `PHASE_ACCEPTED`，完成快照 `snap_df089aad96d1417c`
 - Root goal：Batch 3（Plan A Step 3–5、REQ-015 MVP2+、REQ-022 BOSS/Custom 全量、压测）
-- Roadmap：`rm_df327a5b2b1f48d0`（6 个 phase，已保存）
-- Plan Gate task：`task_abc68b68408a46ecbde2`，当前 `PENDING_TRIGGER`，等待用户在 advisor 浮层触发审阅并确认 Roadmap（本地用户阀门，Agent 不代填 `user_confirmed`）
-- 写作约束：保护既有脏工作树；不 commit/push/deploy/package
+- Roadmap：`rm_df327a5b2b1f48d0`（6 个 phase，`approved_by_user=true`，6/6 accepted）
+- Plan Gate：Roadmap 已由用户批准；各阶段用户阀门均经本地浮层确认，Agent 未代填 `user_confirmed`
+- 写作约束：Batch 3 执行期间保护既有脏工作树；未 commit/push/deploy/package
 
 ### 6 个阶段
 
@@ -72,9 +72,9 @@ python "C:\Users\Chirnelle\.gemini\antigravity\brain\67d9c262-90ca-4665-b327-1fd
 | Phase 2 | 7667–8287 | 261 | 347 | 608 | 13 | 19,473,022 | 4517.0 |
 | Phase 3 | 8288–8542 | 109 | 138 | 247 | 7 | 5,863,226 | 4712.0 |
 | Phase 4 | 8543–8951 | 155 | 249 | 404 | 7 | 12,090,291 | 3910.0 |
-| Phase 5 | 待完成后回填 | - | - | - | - | - | - |
-| Phase 6 | 待完成后回填 | - | - | - | - | - | - |
-| Batch 3 合计 | 待完成后回填 | - | - | - | - | - | - |
+| Phase 5 | 8952–9516 | 231 | 317 | 548 | 18 | 18,139,311 | 31814.0 |
+| Phase 6 | 9571–9903 | 133 | 195 | 328 | 5 | 7,835,047 | 4214.0 |
+| Batch 3 合计 | 7542–9903 | 946 | 1307 | 2253 | 52 | 64,474,674 | 50639.0 |
 
 ### Phase 1 记录（Plan A Step 3 核心）
 
@@ -116,9 +116,51 @@ python "C:\Users\Chirnelle\.gemini\antigravity\brain\67d9c262-90ca-4665-b327-1fd
 - 验收前复核：7 个暂存文件与工作区按 normalized LF 完全匹配；`npx tsc --noEmit` 退出 0；定向 10 个测试文件 131 通过 + `hud-bundle.test.ts` 23 通过；`npm run build` 退出 0（17 个 HUD 模块）；全量 `npx vitest run` 163 个文件 3027 通过 / 3 跳过，退出 0；`git diff --check` 无空白错误；密钥扫描仅命中测试内故意写入的合成字符串 `sk-test-secret-a/b`（用于断言池序列化不泄露原始 key），无真实密钥
 - 相对基线归一化对比（仅过程指标，任务内容不同不作同题 A/B 定论）：基线 Batch 0–2 总计 1101 请求 / 43,506,677 tokens / 5913s，按 3 段粗略归一化均值为约 367 请求 / 14.50M tokens / 1971s；Phase 4 为 404 请求（+10.1%）、12.09M tokens（-16.6%）、3910s（+98.4%，含两次上下文压缩及全量验证）。Loop 侧以 30 任务压测验证有界回传：31 次 worker 请求仅 1 次主唤醒、2 个 RPC 轮次、回传 2,003 估算 tokens（≤30k 契约断言）
 
+### Phase 5 记录（REQ-015 MVP2+：主 Agent 无损切换/提升接管）
+
+- 原始 JSON：`C:\Users\Chirnelle\.gemini\antigravity\brain\67d9c262-90ca-4665-b327-1fd4713c5c81\scratch\metrics_phase5_req015_main_agent_takeover.json`
+- 区间：step 8952–9516（2026-12-19T18:58:12Z–2026-12-20T03:48:26Z），耗时 31814.0s（跨隔夜/用户确认等待，含等待时间）
+- 采集指标：231 轮主会话 / 317 次工具调用 / 548 次总请求；6 条用户消息；4 次 compaction；估算总 tokens 18,139,311（输入 17,759,378，输出 379,933；平均每轮输入 76,880.4；最大上下文 216,469）
+- 返工/重试：18（15 次非零退出命令 + 3 次工具 ERROR/INVALID，0 次 provider API 重试）
+- Loop phase：`attempt_count=3`；最终 v4 订单 `ord_74975b23ee324088`、报告 `rep_4074406838174ed3` passed、验收 `acc_0d16059515884eae` accepted（用户确认）
+- 验收前复核：真实工作区 `npx tsc --noEmit` exit 0；`npm run build` exit 0；全量 `npx vitest run` 通过（3037 passed / 3 skipped，164 files）
+
+### Phase 6 记录（REQ-022 BOSS/Custom 全量执行语义与压力回归）
+
+- 原始 JSON：`C:\Users\Chirnelle\.gemini\antigravity\brain\67d9c262-90ca-4665-b327-1fd4713c5c81\scratch\metrics_phase6_req022_boss_custom_stress.json`；Batch 3 报告：同目录 `batch3_performance_report.md`
+- 区间：step 9571–9903（2026-12-20T06:31:28Z–07:41:42Z，本地 14:31:28–15:41:42 CST），耗时 4214.0s
+- 采集指标：133 轮主会话 / 195 次工具调用 / 328 次总请求；2 条用户消息；2 次 compaction；估算总 tokens 7,835,047（输入 7,656,796，输出 178,251；平均每轮输入 57,569.9；最大上下文 196,943）
+- 返工/重试：5（5 次非零退出命令，0 次工具 ERROR/INVALID，0 次 provider API 重试）
+- Loop phase：`attempt_count=1`；订单 `ord_c71b23b784144558`、报告 `rep_0dd232799f9345fd` passed、验收 `acc_42916c17cae94a8e` accepted（用户确认）；6 个文件 +1242 / -65（变更 1307 行，低于 2200 上限）
+- 回归与压力证据：新增 `src/__tests__/architecture-boss-custom.test.ts` 覆盖 5 模式策略矩阵、守卫错误码（409/422）、Custom packet/路由派生与持久化、TaskManager prompt 后缀一次拼接与 `maxTurns` 上限、HTTP BOSS 只派单+验收 `bossVerification`、Custom 盲化/紧凑返回、200 轮 5 模式守卫压力循环（`soloBlocked=40, bossDirectBlocked=40, customBlocked=20, customDerived=20, allowed=80`）
+- 验收前复核：`npx tsc --noEmit` exit 0；定向 6 个测试文件 63/63 通过；全量 `npx vitest run` 165 文件 3045 passed / 3 skipped，exit 0（首次运行出现 1 次 vitest worker 异常退出，重跑干净通过）；`npm run build` exit 0；`git diff --check` 无空白错误；6 个改动文件密钥模式扫描 0 命中
+- Batch 3 归一化对比（每 phase 均值，过程指标，不作同题 A/B 定论）：Batch 3 共 946 轮 / 1307 工具 / 2253 请求 / 52 返工+重试 / 13 compaction / 64,474,674 估算 tokens / 50639.0s；6 段均值 375.5 请求（较基线按 3 段均值 367.0 为 +2.3%）、10,745,779 tokens（-25.9%）、8.7 返工+重试（-31.4%）、8439.8s（+328.2%，含验证强度、压缩与用户确认等待）
+
 ## 5. 与基线对比的判定口径
 
 - 主会话轮次、模型请求、工具调用、总请求：越低越好。
 - 返工/重试事件：越低越好（同时记录每阶段失败原因）。
 - 估算 tokens：越低越好；需结合完成范围（phase/需求项数量）说明差异。
 - 额外记录 Loop 内部 `get_loop_metrics`（seed/exec/verify/retry/added_lines）作为 advisor 侧执行成本佐证。
+
+
+## 6. 2026-12-25 深度合作 / R45+R46 联合落地记录
+
+### 6.1 可运行性结论（离线隔离环境）
+
+- 深度合作（`collab_mode=deep`）既有路径可运行：`tests/test_r15_loop_mvp.py` + `tests/test_r15_policy_and_gc.py` + `tests/test_r15_mode_b_worktree.py` 合并运行 **50 passed**；`tests/test_r26_agent_control.py` **4 passed**；`tests/test_r32_switch_and_interjection.py` **4 passed**。
+- R45/R46 离线新增测试：`tests/test_r45_file_ops.py`、`tests/test_r45_project_binding.py`、`tests/test_r45_remote_tools.py`、`tests/test_r46_native_escalation.py` 共 **30 passed**；Node JS 全量 **132 passed**（含新增 `r46_boss_guard.test.mjs` 4 项、`r45_r46_ui.test.mjs` 5 项）。
+- 相关定向回归（更新 schema v15 与 Remote MCP 23 工具断言后）通过；Subject Harness 侧 R46 `tsc --noEmit` 通过、`r46_native_subagent.test.ts` 16/16 通过（前次会话已执行）。
+- 所有 R45/R46 新开关默认 `false`，本轮未修改正式用户 `config.json`，未重启在线守护进程。
+
+### 6.2 本轮暴露的问题与限制
+
+1. **`agy` CLI 缺失导致 R46 Phase 0 阻塞**：`where.exe agy` 为空，`agyNativeDriver` 只能完成离线单测，无法验证真实 Antigravity 原生模型 subagent 调度、额度账本真实计费与回执；对应 `r46_native_subagent_enabled` / `r46_native_escalation_enabled` / `r46_turbo_enabled` 保持默认关闭。
+2. **在线守护进程与桌面 GUI 未联调**：本地 Daemon 启动时未运行在线最新代码，未做真实 Gemini Windows 客户端 → Antigravity 桌面端闭环；R45 Overlay 仅完成逻辑模块、前端接线、bundle 重建（`node --check` 通过）与源码标记测试，未做真实 Electron/Shadow DOM 挂载点击验收；`r45_*` 全默认关闭。
+3. **R45 实机边界未覆盖**：文件读写/审批/新建项目/绑定仅通过 FastAPI `TestClient` + 临时目录验证；真实 Windows 文件锁、杀软/Realtime AV 对 `os.replace` 的干扰、Electron 权限提示与真实 Gemini 客户端 Remote MCP 能力仍需 Phase 0 PoC 证伪；首轮测试曾把 Savepoint 写入真实 `%LOCALAPPDATA%\AgAdvisor\savepoints\direct_edits`，已将测试 helper 隔离到临时 home（`daemon._desktop_savepoint_root`），并应清理遗留测试目录。
+4. **迁移与工具目录变化**：迁移 014/015 将 schema 从 v13 升至 v15，Remote MCP 工具从 20 个增至 23 个（新增 `workspace_read_op`/`workspace_edit_op`/`project_session_op`）；对应既有测试断言已同步更新（保留原测试逻辑，非放宽/删除）。
+5. **深度合作历史问题（沿用记录）**：Phase 1 合成测试密钥被 L1 密钥扫描误报导致自动回滚（改为运行时拼接后通过）；旧状态预算裁剪（28KB/回退 16KB）曾丢失 `order_id` 与 `roadmap/phases`（已修 `daemon/loop_orchestrator.py` 裁剪优先级与回退 `max_bytes=64000`）；旧 Daemon 未加载最新代码时需重启；Phase 5 因跨夜/用户确认等待耗时 31,814s，且多文档上下文/compaction 成本较高；Mode B shadow runner 仍受限、未能覆盖全部真实 runner 场景。
+6. **偶发环境级原生崩溃**：一次多文件合并 pytest 出现过 Windows `0xC0000409 STATUS_STACK_BUFFER_OVERRUN`（32 项后退出）；随后单文件重跑 3/3 通过、深度合作三文件合并重跑 50 passed。该现象更像本机 Python 3.13/原生依赖或测试组合竞态，需在干净环境继续观察，暂不能宣称完全根除。
+7. **既有失败项**：`test_config_example_and_loader_errors` 失败源于工作副本 `config.example.json` 的 `~/Projects/your-app` 占位符与测试期望的 `C:/Users/YourName/Projects/your-app` 不一致（既有脏工作树，与本轮 R45/R46 改动无关）；未修改用户真实配置或该占位符。
+8. **Turbo TTL 安全收口**：路由按 `r46_turbo_max_ttl_min`（默认 20）截断，另对 `scope=session` 增加 30 分钟硬上限；底层 ledger 保留 240 分钟边界以兼容配置上限。真实 Turbo 与 Shadow 沙箱校验待 `agy`/Hub 在线后验证。
+9. **测试隔离与卫生**：R45 Remote 测试已把 Savepoint 隔离到临时目录；后续如需在真实桌面端开启 R46/R45，应按配置项逐项开启并先确认本地审批卡与 Kill Switch 级联。

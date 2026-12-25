@@ -377,7 +377,7 @@ describe('Contract UI v3.9 §3 & §4 — Satin Convex Dock & Muted Dark Red Ring
       '--agy-dock-shadow:0 4px 12px rgba(0,0,0,0.52),0 1px 3px rgba(0,0,0,0.35)',
     );
 
-    // Applied to provider Dock superellipse shape and Subagent Hub orb-core / keystone-shape
+    // Applied to provider Dock superellipse shape and Subject Harness orb-core / keystone-shape
     expect(HUD_BASE_CSS).toContain(
       '.agy-hub-dock-shape{position:relative;width:44px;height:44px;display:inline-flex;align-items:center;justify-content:center;background:var(--agy-dock-surface,var(--agy-dock-bg,#eceff4));box-shadow:var(--agy-dock-bevel);',
     );
@@ -390,7 +390,7 @@ describe('Contract UI v3.9 §3 & §4 — Satin Convex Dock & Muted Dark Red Ring
     expect(HUD_CSS).toContain('--agy-dock-surface:');
   });
 
-  it('brightens Subagent Hub dark-mode keystone surface without altering rainbow, red anomaly, or icon rules', () => {
+  it('brightens Subject Harness dark-mode keystone surface without altering rainbow, red anomaly, or icon rules', () => {
     // Light mode keeps --agy-dock-surface via --hub-surface
     expect(HUD_BASE_CSS).toContain('--hub-surface:var(--agy-dock-surface);');
 

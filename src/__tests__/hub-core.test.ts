@@ -126,7 +126,7 @@ function task(overrides: Partial<TaskSnapshot> = {}): TaskSnapshot {
 
 describe('hub/config — contract v1 §3', () => {
   // Contract v1 §B — WorkBuddy split into dual virtual sources (CN + INTL), so defaults are 8 providers.
-  it('createDefaultProvidersConfig ships exactly the 8 documented providers (WorkBuddy CN + INTL)', () => {
+  it('createDefaultProvidersConfig ships exactly the 12 documented providers (Qoder/Trae + WorkBuddy CN + INTL)', () => {
     const cfg = createDefaultProvidersConfig();
     expect(cfg.version).toBe(1);
     const ids = cfg.providers.map((p) => p.id).sort();
@@ -137,6 +137,10 @@ describe('hub/config — contract v1 §3', () => {
         'google_gemini',
         'minimax',
         'openrouter_free',
+        'qoder-cn',
+        'qoder-global',
+        'trae-cn',
+        'trae-global',
         'workbuddy-cn',
         'workbuddy-intl',
         'zhipu',
@@ -213,19 +217,20 @@ describe('hub/config — contract v1 §3', () => {
     const loaded = loadHubConfigs(dir);
     expect(loaded.providers.version).toBe(1);
     expect(loaded.tiers.version).toBe(1);
-    expect(loaded.providers.providers.length).toBe(8);
+    expect(loaded.providers.providers.length).toBe(12);
     expect(Object.keys(loaded.tiers.tiers).length).toBe(2);
   });
 
-  it('loadHubConfigs reads user overrides from disk', () => {
+  it('loadHubConfigs reads user overrides from disk and merges missing built-ins', () => {
     const dir = makeTempDir();
     const { providersPath } = ensureHubConfigFiles(dir);
     const custom = providersFile([provider('solo')]);
     fs.writeFileSync(providersPath, JSON.stringify(custom), 'utf8');
-    const before = fs.readFileSync(providersPath, 'utf8');
     const loaded = loadHubConfigs(dir);
-    expect(loaded.providers.providers.map((p) => p.id)).toEqual(['solo']);
-    expect(fs.readFileSync(providersPath, 'utf8')).toBe(before);
+    const expectedIds = ['solo', ...createDefaultProvidersConfig().providers.map((p) => p.id)];
+    expect(loaded.providers.providers.map((p) => p.id)).toEqual(expectedIds);
+    const persisted = JSON.parse(fs.readFileSync(providersPath, 'utf8'));
+    expect(persisted.providers.map((p: { id: string }) => p.id)).toEqual(expectedIds);
   });
 
   it('resolveProviderApiKey resolves env:<NAME> from the injected env', () => {
@@ -400,22 +405,17 @@ describe('hub/stateStore — contract v1 §3', () => {
     expect(strays).toEqual([]);
   });
 
-  it('setPinnedSlots clamps to at most 6 unique ids', () => {
+  it('setPinnedSlots clamps to at most 8 unique ids', () => {
     const dir = makeTempDir();
     const store = newStore(dir);
     stores.push(store);
     expect(store.setPinnedSlots(['a', 'b', 'c', 'd']).ui.pinnedSlots).toEqual(['a', 'b', 'c', 'd']);
-    expect(store.setPinnedSlots(['a', 'b', 'c', 'd', 'e', 'f', 'g']).ui.pinnedSlots).toEqual([
-      'a',
-      'b',
-      'c',
-      'd',
-      'e',
-      'f',
-    ]);
+    expect(
+      store.setPinnedSlots(['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i']).ui.pinnedSlots,
+    ).toEqual(['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h']);
     expect(
       store.setPinnedSlots(['overview', 'a', 'b', 'c', 'd', 'e', 'f', 'g']).ui.pinnedSlots,
-    ).toEqual(['a', 'b', 'c', 'd', 'e', 'f']);
+    ).toEqual(['a', 'b', 'c', 'd', 'e', 'f', 'g']);
     expect(store.setPinnedSlots([]).ui.pinnedSlots).toEqual([]);
     expect(store.setPinnedSlots(['a', 'a', 'b']).ui.pinnedSlots).toEqual(['a', 'b']);
   });
@@ -542,7 +542,10 @@ describe('hub/stateStore — contract v1 §3', () => {
     const providersPath = path.join(dir, 'hub', 'providers.json');
     fs.writeFileSync(providersPath, JSON.stringify(providersFile([provider('solo')])), 'utf8');
     store.reloadConfigs();
-    expect(store.getConfigs().providers.providers.map((p) => p.id)).toEqual(['solo']);
+    expect(store.getConfigs().providers.providers.map((p) => p.id)).toEqual([
+      'solo',
+      ...createDefaultProvidersConfig().providers.map((p) => p.id),
+    ]);
   });
 
   it('writeRuntimeFile writes mode 0o600 with the exact contract payload', () => {

@@ -62,14 +62,24 @@ async function fixture(options: any = {}) {
     raw: undefined as string | undefined, entered: deferred(), disconnected: deferred(),
     hold: false, result: { ok: true, taskId: 'task-1', text: 'Subagent answer.', metaLine: 'meta', provider: 'deepseek', model: 'm', spent: '0', tokens: {}, sessionId: 'sess-1' },
     events: [] as string[], dropEvents: false, emit: undefined as undefined | ((event: string) => void), eventResponse: undefined,
+    expectedToken: undefined as string | undefined,
+    rotateTokenAfterState: undefined as string | undefined,
+    stop: undefined as undefined | (() => Promise<void>),
   };
   const runtime = writeRuntime(dataDirectory);
   const server = http.createServer(async (req, res) => {
     let text = '';
     for await (const chunk of req) text += chunk;
     const body = text ? JSON.parse(text) : undefined;
-    requests.push({ url: req.url, authorization: req.headers.authorization, body });
-    expect(req.headers.authorization).toBe(`Bearer ${runtime.token}`);
+    const expectedToken = f.expectedToken || runtime.token;
+    if (req.headers.authorization !== `Bearer ${expectedToken}`) {
+      res.statusCode = 401;
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ ok: false, error: 'Token rotated', code: 'UNAUTHORIZED' }));
+      return;
+    }
+    requests.push({ url: req.url, authorization: req.headers.authorization, sessionHeader: req.headers['x-agy-session-id'], clientHeader: req.headers['x-agy-hub-client'], body });
+    expect(req.headers.authorization).toBe(`Bearer ${expectedToken}`);
     expect(req.headers.origin).toBeUndefined();
     if (req.url === '/_hub/events') {
       if (f.dropEvents) { res.statusCode = 503; res.end(); return; }
@@ -81,7 +91,18 @@ async function fixture(options: any = {}) {
       return;
     }
     res.setHeader('Content-Type', 'application/json');
-    if (req.url === '/_hub/state') { res.end(JSON.stringify(f.state)); return; }
+    if (req.url === '/_hub/state') {
+      res.end(JSON.stringify(f.state));
+      if (f.rotateTokenAfterState) {
+        const newToken = f.rotateTokenAfterState;
+        f.rotateTokenAfterState = undefined;
+        f.expectedToken = newToken;
+        const nextRuntime = { ...f.runtime, token: newToken };
+        f.runtime = nextRuntime;
+        fs.writeFileSync(path.join(dataDirectory, 'hub', 'runtime.json'), JSON.stringify(nextRuntime));
+      }
+      return;
+    }
     if (req.url === '/_hub/offload' || req.url === '/_hub/delegate' || req.url === '/_hub/abort') {
       f.entered.resolve();
       if (f.hold) { res.once('close', () => f.disconnected.resolve()); return; }
@@ -95,11 +116,17 @@ async function fixture(options: any = {}) {
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const port = (server.address() as AddressInfo).port;
   f.runtime = writeRuntime(dataDirectory, { port }, runtime);
+  f.server = server;
+  f.stop = () =>
+    new Promise<void>((resolve) => {
+      server.close(() => resolve());
+      server.closeAllConnections?.();
+    });
   return f;
 }
 
-async function connect(dataDirectory: string) {
-  const transport = new StdioClientTransport({ command: process.execPath, args: [script, '--data-dir', dataDirectory], stderr: 'pipe' });
+async function connect(dataDirectory: string, extraArgs: string[] = [], env?: Record<string, string>) {
+  const transport = new StdioClientTransport({ command: process.execPath, args: [script, '--data-dir', dataDirectory, ...extraArgs], stderr: 'pipe', ...(env ? { env } : {}) });
   const transcript: string[] = [];
   const errors: Error[] = [];
   let stderr = '';
@@ -126,7 +153,7 @@ afterEach(async () => {
 describe('hub MCP schema', () => {
   it('advertises static routing fields on both entry tools for an offline snapshot', () => {
     const tools = buildHubTools(null);
-    expect(tools.map((tool: any) => tool.name)).toEqual(['offload_fast_task', 'delegate_heavy_subagent', 'abort_subagent']);
+    expect(tools.map((tool: any) => tool.name)).toEqual(['offload_fast_task', 'delegate_heavy_subagent', 'abort_subagent', 'get_task_status', 'offload_file_analysis']);
     for (const tool of tools.slice(0, 2)) {
       expect(tool.inputSchema.properties.engine).toBeDefined();
       expect(tool.inputSchema.properties.tier).toBeDefined();
@@ -192,6 +219,15 @@ describe('hub MCP schema', () => {
     expect(text).toContain('same cwd');
     expect(text).toContain('abort_subagent');
     expect(text).toContain('permission_mode');
+    expect(text).toContain('DEMIURGE MANDATORY TOOL USE');
+    expect(text).toContain('NEVER self-solve');
+    expect(text).toContain('offload_fast_task');
+  });
+
+  it('advertises Demiurge mandatory tool use on entry tools', () => {
+    const tools = buildHubTools(null);
+    expect(tools[0].description).toMatch(/demiurge mode tool use is mandatory/i);
+    expect(tools[1].description).toMatch(/demiurge mode tool use is mandatory/i);
   });
 
   it('advertises permission_mode enum on offload/delegate but not abort', () => {
@@ -207,8 +243,10 @@ describe('hub runtime discovery', () => {
   it('parses --data-dir and defaults to the antigravity home', () => {
     expect(parseHubOptions(['--data-dir', path.join(os.tmpdir(), 'x')]).dataDirectory).toBe(path.resolve(os.tmpdir(), 'x'));
     expect(parseHubOptions([]).dataDirectory).toBe(path.join(os.homedir(), '.gemini', 'antigravity'));
+    expect(parseHubOptions(['--session-id', 'conv-9']).sessionId).toBe('conv-9');
     expect(() => parseHubOptions(['--data-dir'])).toThrow('Usage');
     expect(() => parseHubOptions(['--other', 'x'])).toThrow('Usage');
+    expect(() => parseHubOptions(['--session-id', '__proto__'])).toThrow('Usage');
   });
 
   it('rejects an oversized, malformed or linked runtime file', () => {
@@ -234,7 +272,7 @@ describe('hub MCP gateway protocol', () => {
     const f = await fixture({ state: { routing: { allowAgentPickEngine: false, lockedTarget: 'workbuddy_cli' } } });
     const { client, transcript, errors, stderr } = await connect(f.dataDirectory);
     const tools = await client.listTools();
-    expect(tools.tools.map((tool) => tool.name)).toEqual(['offload_fast_task', 'delegate_heavy_subagent', 'abort_subagent']);
+    expect(tools.tools.map((tool) => tool.name)).toEqual(['offload_fast_task', 'delegate_heavy_subagent', 'abort_subagent', 'get_task_status', 'offload_file_analysis']);
     const delegate = tools.tools[1];
     expect((delegate.inputSchema as any).properties.engine).toBeDefined();
     expect((delegate.inputSchema as any).properties.tier).toBeDefined();
@@ -251,7 +289,7 @@ describe('hub MCP gateway protocol', () => {
     const dataDirectory = directory();
     const { client } = await connect(dataDirectory);
     const tools = await client.listTools();
-    expect(tools.tools).toHaveLength(3);
+    expect(tools.tools).toHaveLength(5);
     expect((tools.tools[1].inputSchema as any).properties.engine).toBeDefined();
     expect((tools.tools[1].inputSchema as any).properties.workbuddy_model).toBeDefined();
   });
@@ -266,6 +304,74 @@ describe('hub MCP gateway protocol', () => {
     expect(result.content[0].text).toContain('[Hub Routing: Agent Auto (free_first) -> deepseek/m]');
     const call = f.requests.find((request: any) => request.url === '/_hub/offload');
     expect(call?.body).toEqual({ prompt: 'Summarise this.', tier: 'free_first' });
+  });
+
+  it('auto-carries a configured host session id via header without mutating subagent session_id', async () => {
+    const f = await fixture();
+    const { client } = await connect(f.dataDirectory, ['--session-id', 'conv-auto-1']);
+    const result: any = await client.callTool({ name: 'offload_fast_task', arguments: { prompt: 'Scoped.' } });
+    expect(result.isError).toBeUndefined();
+    const stateRequest = f.requests.find((request: any) => request.url === '/_hub/state');
+    expect(stateRequest?.sessionHeader).toBe('conv-auto-1');
+    const call = f.requests.find((request: any) => request.url === '/_hub/offload');
+    expect(call?.sessionHeader).toBe('conv-auto-1');
+    expect(call?.body).toEqual({ prompt: 'Scoped.' });
+  });
+
+  it('sends X-AGY-Hub-Client and reconnects once after a 401 token rotation without losing the call', async () => {
+    const f = await fixture();
+    const { client } = await connect(f.dataDirectory);
+    const first: any = await client.callTool({
+      name: 'offload_fast_task',
+      arguments: { prompt: 'before rotation' },
+    });
+    expect(first.isError).toBeUndefined();
+    const firstCall = f.requests.find((request: any) => request.url === '/_hub/offload');
+    expect(firstCall?.clientHeader).toBe('hub-mcp-server/1');
+
+    const oldToken = f.runtime.token;
+    const newToken = randomBytes(32).toString('hex');
+    f.rotateTokenAfterState = newToken;
+    const second: any = await client.callTool({
+      name: 'offload_fast_task',
+      arguments: { prompt: 'after rotation' },
+    });
+    expect(second.isError).toBeUndefined();
+    expect(second.content[0].text).toContain('Subagent answer.');
+    const offloadCalls = f.requests.filter((request: any) => request.url === '/_hub/offload');
+    expect(offloadCalls).toHaveLength(2);
+    expect(offloadCalls[0].authorization).toBe(`Bearer ${oldToken}`);
+    expect(offloadCalls[1].authorization).toBe(`Bearer ${newToken}`);
+    expect(offloadCalls[1].clientHeader).toBe('hub-mcp-server/1');
+  });
+
+  it('returns HUB_MCP_OFFLINE with suggestedAction solo_fallback when reconnect fails', async () => {
+    const f = await fixture();
+    const serverEnv = Object.fromEntries(
+      Object.entries(process.env).filter((entry): entry is [string, string] => typeof entry[1] === 'string'),
+    );
+    const { client } = await connect(f.dataDirectory, [], { ...serverEnv, AGY_HUB_AUTO_START: '0' });
+    const first: any = await client.callTool({
+      name: 'offload_fast_task',
+      arguments: { prompt: 'before shutdown' },
+    });
+    expect(first.isError).toBeUndefined();
+    await f.stop();
+    const index = servers.indexOf(f.server);
+    if (index >= 0) servers.splice(index, 1);
+
+    const offline: any = await client.callTool({
+      name: 'offload_fast_task',
+      arguments: { prompt: 'hub is down' },
+    });
+    expect(offline.isError).toBe(true);
+    const payload = JSON.parse(offline.content[0].text);
+    expect(payload).toMatchObject({
+      ok: false,
+      code: 'HUB_MCP_OFFLINE',
+      suggestedAction: 'solo_fallback',
+      retryable: true,
+    });
   });
 
   it('proxies a delegate call and an abort call', async () => {
@@ -474,6 +580,52 @@ describe('hub MCP gateway protocol', () => {
     expect(text).toContain(`[Hub Contract] ${JSON.stringify(contract)}`);
     expect(text.trimEnd().endsWith('[Hub Routing: Agent Auto (free_first) -> deepseek/m]')).toBe(true);
   });
+
+  it('blocks parallel delegate_heavy_subagent calls writing the same cwd at runtime', async () => {
+    const f = await fixture();
+    f.hold = true;
+    const { client } = await connect(f.dataDirectory);
+    const sameCwd = path.join(os.tmpdir(), 'shared-write-cwd');
+    const ac = new AbortController();
+
+    const firstPromise = client
+      .callTool(
+        { name: 'delegate_heavy_subagent', arguments: { prompt: 'First write task.', cwd: sameCwd } },
+        undefined,
+        { signal: ac.signal },
+      )
+      .catch(() => null);
+    await f.entered.promise;
+
+    const second: any = await client.callTool({
+      name: 'delegate_heavy_subagent',
+      arguments: { prompt: 'Conflicting write task.', cwd: sameCwd },
+    });
+    expect(second.isError).toBe(true);
+    expect(second.content[0].text).toContain('PARALLEL_SAME_CWD_FORBIDDEN');
+
+    ac.abort();
+    await firstPromise;
+  });
+
+  it('blocks recursive dispatch when AGY_SOLO=1 or AGY_DELEGATION_DEPTH>=1', async () => {
+    const f = await fixture();
+    const transport = new StdioClientTransport({
+      command: process.execPath,
+      args: [script, '--data-dir', f.dataDirectory],
+      env: { ...process.env, AGY_SOLO: '1' } as Record<string, string>,
+      stderr: 'pipe',
+    });
+    const client = new Client({ name: 'test-solo', version: '1.0.0' });
+    clients.push(client);
+    await client.connect(transport);
+    const res: any = await client.callTool({
+      name: 'delegate_heavy_subagent',
+      arguments: { prompt: 'Should be blocked in solo mode.' },
+    });
+    expect(res.isError).toBe(true);
+    expect(res.content[0].text).toContain('SOLO_MODE_ACTIVE');
+  });
 });
 
 describe('hub MCP installer', () => {
@@ -496,9 +648,9 @@ describe('hub MCP installer', () => {
     expect(installed).toContain('"workbuddy": {"command":"node", "args":["wb.mjs"],}, /* keep */');
     expect(installed).toContain('"other": [{"nested":true,}],\r\n');
     const server = JSON.parse(read(f.state)).server;
-    expect(server.args).toEqual([expect.stringMatching(/scripts[\\/]hub-mcp-server\.mjs$/), '--data-dir', f.dataDir]);
-    expect(server.enabledTools).toEqual(['offload_fast_task', 'delegate_heavy_subagent', 'abort_subagent']);
-    expect(server.tools).toEqual({ offload_fast_task: { eager: true }, delegate_heavy_subagent: { eager: true } });
+    expect(server.args).toEqual([expect.stringMatching(/scripts[\\/]hub-mcp-server\.mjs$/), '--data-dir', f.dataDir, '--profile', 'all']);
+    expect(server.enabledTools).toEqual(['offload_fast_task', 'delegate_heavy_subagent', 'abort_subagent', 'get_task_status', 'offload_file_analysis', 'submit_and_wait', 'get_worker_capabilities', 'read_manifest', 'swarm_control', 'boss_advisor_status', 'boss_advisor_facts', 'boss_advisor_poll_once', 'boss_advisor_emergency_stop', 'boss_manager_inbox', 'boss_manager_claim', 'boss_manager_report']);
+    expect(server.tools).toEqual({ offload_fast_task: { eager: true }, delegate_heavy_subagent: { eager: true }, abort_subagent: { eager: true }, get_task_status: { eager: true }, offload_file_analysis: { eager: true }, submit_and_wait: { eager: true }, get_worker_capabilities: { eager: true }, read_manifest: { eager: true }, swarm_control: { eager: true }, boss_advisor_status: { eager: true }, boss_advisor_facts: { eager: true }, boss_advisor_poll_once: { eager: true }, boss_advisor_emergency_stop: { eager: true }, boss_manager_inbox: { eager: true }, boss_manager_claim: { eager: true }, boss_manager_report: { eager: true } });
     expect(configureHubMcp({ ...f, action: 'apply' }).status).toBe('unchanged');
     expect(configureHubMcp({ ...f, action: 'status' })).toMatchObject({ status: 'configured', applied: true });
     expect(configureHubMcp({ ...f, action: 'restore' })).toMatchObject({ status: 'restored', applied: false });

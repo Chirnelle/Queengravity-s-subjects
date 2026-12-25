@@ -725,7 +725,7 @@ describe('config — dual WorkBuddy sources & tier normalization', () => {
     expect(ids).toContain('workbuddy-intl');
     expect(ids).not.toContain('workbuddy');
     expect(ids.indexOf('workbuddy-cn')).toBeLessThan(ids.indexOf('workbuddy-intl'));
-    expect(ids.length).toBe(8);
+    expect(ids.length).toBe(12);
 
     const cn = cfg.providers.find((p) => p.id === 'workbuddy-cn')!;
     expect(cn.label).toBe('WorkBuddy CN');

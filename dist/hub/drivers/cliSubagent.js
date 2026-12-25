@@ -197,6 +197,9 @@ function safeExists(existsSync, target) {
         return false;
     }
 }
+function isAbsoluteExecutablePath(candidate) {
+    return path.isAbsolute(candidate) || /^[A-Za-z]:[\\/]/.test(candidate);
+}
 function isDesktopCliPath(candidate) {
     const normalized = candidate.replace(/\\/g, '/').toLowerCase();
     return (normalized.includes('/workbuddyai/versions/') ||
@@ -393,8 +396,9 @@ function findWorkbuddyBundledCli(env, platform, existsSync, readdirSync) {
 }
 function resolveNodeRuntime(env, platform, existsSync, options) {
     const systemNode = findSystemNodeExecutable(env, platform, existsSync);
-    if (systemNode)
+    if (systemNode && (!isAbsoluteExecutablePath(systemNode) || safeExists(existsSync, systemNode))) {
         return { command: systemNode };
+    }
     const execPath = options.execPath || process.execPath;
     const shouldSetElectronNode = options.isElectron !== false;
     return {
@@ -422,8 +426,9 @@ function unwrapWindowsCmdShim(cmdPath, options = {}) {
     if (!entryJs)
         return undefined;
     const siblingNode = findSiblingNodeExecutable(cmdPath, existsSync);
-    if (siblingNode)
+    if (siblingNode && (!isAbsoluteExecutablePath(siblingNode) || safeExists(existsSync, siblingNode))) {
         return { entryJs, nodePath: siblingNode };
+    }
     const nodeRt = resolveNodeRuntime(env, platform, existsSync, options);
     return {
         entryJs,
@@ -1060,6 +1065,15 @@ function sanitizeErrorSnippet(raw) {
         .trim();
     return cleaned.length > MAX_STDERR_DETAIL ? `${cleaned.slice(0, MAX_STDERR_DETAIL - 3)}...` : cleaned;
 }
+function isEnoentError(err) {
+    if (!err || typeof err !== 'object')
+        return false;
+    const code = err.code;
+    if (code === 'ENOENT')
+        return true;
+    const msg = err.message;
+    return typeof msg === 'string' && /\bENOENT\b/i.test(msg);
+}
 function runSingleCliSegment(seg) {
     const args = [
         '-p',
@@ -1073,10 +1087,19 @@ function runSingleCliSegment(seg) {
     args.push('--max-turns', String(Math.max(1, Math.min(100, Math.floor(seg.maxTurns)))));
     if (seg.resumeSessionId)
         args.push('--resume', seg.resumeSessionId);
+    const existsSync = seg.existsSync ?? fs.existsSync;
     const cmdBase = seg.bin.command ? path.basename(seg.bin.command).toLowerCase() : '';
     const commandIsNode = /^node(?:\.exe)?$/.test(cmdBase);
-    const spawnCmd = seg.bin.nodePath
-        ? seg.bin.nodePath
+    let effectiveNodePath = seg.bin.nodePath;
+    let fellBackToExecPath = false;
+    if (effectiveNodePath &&
+        isAbsoluteExecutablePath(effectiveNodePath) &&
+        !safeExists(existsSync, effectiveNodePath)) {
+        effectiveNodePath = process.execPath;
+        fellBackToExecPath = true;
+    }
+    const spawnCmd = effectiveNodePath
+        ? effectiveNodePath
         : seg.bin.entryJs
             ? commandIsNode
                 ? seg.bin.command
@@ -1085,27 +1108,53 @@ function runSingleCliSegment(seg) {
     const spawnArgs = seg.bin.entryJs ? [seg.bin.entryJs, ...args] : args;
     const execBase = path.basename(process.execPath).toLowerCase();
     const isElectronRuntime = Boolean(process.versions?.electron) || !/^node(?:\.exe)?$/.test(execBase);
-    const needsElectronNodeEnv = !seg.bin.nodePath &&
-        Boolean(seg.bin.entryJs) &&
-        isElectronRuntime &&
-        seg.bin.spawnEnv?.ELECTRON_RUN_AS_NODE !== '1';
+    const needsElectronNodeEnv = fellBackToExecPath ||
+        (!effectiveNodePath &&
+            Boolean(seg.bin.entryJs) &&
+            isElectronRuntime &&
+            seg.bin.spawnEnv?.ELECTRON_RUN_AS_NODE !== '1');
     const spawnEnv = seg.profileEnv || seg.bin.spawnEnv || needsElectronNodeEnv
         ? {
             ...(seg.profileEnv ?? process.env),
             ...(needsElectronNodeEnv ? { ELECTRON_RUN_AS_NODE: '1' } : {}),
             ...(seg.bin.spawnEnv ?? {}),
+            ...(fellBackToExecPath ? { ELECTRON_RUN_AS_NODE: '1' } : {}),
         }
         : undefined;
     const spawnFn = seg.spawnFn;
     const killTree = seg.killTree;
     const startedAt = Date.now();
-    const child = spawnFn(spawnCmd, spawnArgs, {
-        cwd: seg.cwd,
-        windowsHide: true,
-        detached: process.platform !== 'win32',
-        stdio: ['pipe', 'pipe', 'pipe'],
-        ...(spawnEnv ? { env: spawnEnv } : {}),
+    const canRetryWithExecPath = !seg._retriedWithExecPath &&
+        Boolean(seg.bin.entryJs) &&
+        spawnCmd !== process.execPath;
+    const retryWithExecPath = () => runSingleCliSegment({
+        ...seg,
+        bin: {
+            ...seg.bin,
+            nodePath: process.execPath,
+            spawnEnv: {
+                ...(seg.bin.spawnEnv ?? {}),
+                ELECTRON_RUN_AS_NODE: '1',
+            },
+        },
+        _retriedWithExecPath: true,
     });
+    let child;
+    try {
+        child = spawnFn(spawnCmd, spawnArgs, {
+            cwd: seg.cwd,
+            windowsHide: true,
+            detached: process.platform !== 'win32',
+            stdio: ['pipe', 'pipe', 'pipe'],
+            ...(spawnEnv ? { env: spawnEnv } : {}),
+        });
+    }
+    catch (err) {
+        if (canRetryWithExecPath && isEnoentError(err)) {
+            return retryWithExecPath();
+        }
+        throw err;
+    }
     const acc = createStreamJsonAccumulator(seg.resetTimezone ? { resetTimezone: seg.resetTimezone } : undefined);
     let stdoutBuf = '';
     let stderrBuf = '';
@@ -1200,19 +1249,26 @@ function runSingleCliSegment(seg) {
             timer.unref?.();
         }
         if (child.stdout) {
+            const MAX_STDOUT_LINE_BUFFER = 4 * 1024 * 1024;
             child.stdout.setEncoding('utf8');
             child.stdout.on('data', (chunk) => {
                 if (settled)
                     return;
                 stdoutBuf += chunk;
-                let idx = stdoutBuf.indexOf('\n');
+                let start = 0;
+                let idx = stdoutBuf.indexOf('\n', start);
                 while (idx !== -1) {
-                    const line = stdoutBuf.slice(0, idx);
-                    stdoutBuf = stdoutBuf.slice(idx + 1);
+                    const line = stdoutBuf.slice(start, idx);
+                    start = idx + 1;
                     processLine(line);
                     if (settled)
                         return;
-                    idx = stdoutBuf.indexOf('\n');
+                    idx = stdoutBuf.indexOf('\n', start);
+                }
+                if (start > 0)
+                    stdoutBuf = stdoutBuf.slice(start);
+                if (stdoutBuf.length > MAX_STDOUT_LINE_BUFFER) {
+                    stdoutBuf = stdoutBuf.slice(-MAX_STDOUT_LINE_BUFFER);
                 }
             });
         }
@@ -1225,6 +1281,14 @@ function runSingleCliSegment(seg) {
             });
         }
         child.on('error', (err) => {
+            if (canRetryWithExecPath && isEnoentError(err)) {
+                if (settled)
+                    return;
+                settled = true;
+                cleanup();
+                retryWithExecPath().then(resolve, reject);
+                return;
+            }
             fail(new CliSubagentError('CLI_FAILED', sanitizeErrorSnippet(err.message || 'Failed to spawn CLI process.'), {
                 usage: acc.getTotals(),
                 sessionId: acc.getSessionId(),
@@ -1482,6 +1546,7 @@ async function runCliSubagentTask(options) {
         const segmentResult = await runSingleCliSegment({
             bin,
             spawnFn,
+            ...(options.existsSync ? { existsSync: options.existsSync } : {}),
             killTree,
             prompt: continuationPrompt ?? foldedPrompt,
             ...(continuationPrompt ? {} : foldedContext ? { context: foldedContext } : {}),
@@ -1778,7 +1843,7 @@ function formatAcpErrorMessage(err) {
         if (msg)
             return msg;
     }
-    return 'WorkBuddy 登录失败或已取消';
+    return 'WorkBuddy sign-in failed or was cancelled';
 }
 /**
  * Contract UI v3.10 §2 — Launch WorkBuddy (`codebuddy`) CLI login silently in the
@@ -1838,7 +1903,7 @@ function launchWorkbuddySilentLogin(edition = 'cn', options = {}) {
             ...(resolvedSourceId ? { sourceId: resolvedSourceId } : {}),
             ...(resolvedProfileDir ? { profileDir: resolvedProfileDir } : {}),
             deduped: true,
-            message: 'WorkBuddy 登录正在进行中',
+            message: 'WorkBuddy sign-in is in progress',
         };
     }
     // Already authenticated on disk: short-circuit unless forced re-auth is
@@ -1854,7 +1919,7 @@ function launchWorkbuddySilentLogin(edition = 'cn', options = {}) {
             profileDir: resolvedProfileDir,
             loggedIn: true,
             alreadyLoggedIn: true,
-            message: '已处于登录状态',
+            message: 'Already signed in',
         };
     }
     let bin;
@@ -1909,6 +1974,12 @@ function launchWorkbuddySilentLogin(edition = 'cn', options = {}) {
             effectiveNodePath = effectiveNodePath ?? unwrapped.nodePath;
             effectiveSpawnEnv = { ...(unwrapped.spawnEnv ?? {}), ...effectiveSpawnEnv };
         }
+    }
+    if (effectiveNodePath &&
+        isAbsoluteExecutablePath(effectiveNodePath) &&
+        !safeExists(fs.existsSync, effectiveNodePath)) {
+        effectiveNodePath = process.execPath;
+        effectiveSpawnEnv = { ...effectiveSpawnEnv, ELECTRON_RUN_AS_NODE: '1' };
     }
     let spawnCmd;
     let spawnArgs;
@@ -2089,7 +2160,7 @@ function launchWorkbuddySilentLogin(edition = 'cn', options = {}) {
         if (completedNotified || canceled || acpFailed)
             return;
         completedNotified = true;
-        emitStatus('success', '✓ WorkBuddy 登录成功', openedUrl);
+        emitStatus('success', '✓ WorkBuddy signed in', openedUrl);
         try {
             options.onComplete?.({
                 exitCode,
@@ -2120,7 +2191,7 @@ function launchWorkbuddySilentLogin(edition = 'cn', options = {}) {
                 catch {
                     /* ignore openExternal errors */
                 }
-                emitStatus('pending', '正在跳转网页登录…', found);
+                emitStatus('pending', 'Redirecting to web sign-in…', found);
             }
         }
         if (!nudgedStdin && child.stdin && INTERACTIVE_PROMPT_RE.test(cleanText)) {
@@ -2159,7 +2230,7 @@ function launchWorkbuddySilentLogin(edition = 'cn', options = {}) {
                 catch {
                     /* ignore openExternal errors */
                 }
-                emitStatus('pending', '正在跳转网页登录…', authUrl);
+                emitStatus('pending', 'Redirecting to web sign-in…', authUrl);
             }
             return;
         }
@@ -2187,7 +2258,7 @@ function launchWorkbuddySilentLogin(edition = 'cn', options = {}) {
                 catch {
                     /* ignore EPIPE */
                 }
-                emitStatus('pending', '正在跳转网页登录…', openedUrl);
+                emitStatus('pending', 'Redirecting to web sign-in…', openedUrl);
             }
             return;
         }
@@ -2315,12 +2386,12 @@ function launchWorkbuddySilentLogin(edition = 'cn', options = {}) {
                 }
                 else if (!completedNotified && !errorNotified) {
                     errorNotified = true;
-                    emitStatus('error', 'WorkBuddy 登录未完成');
+                    emitStatus('error', 'WorkBuddy sign-in was not completed');
                 }
             }
             else if (!completedNotified && !errorNotified) {
                 errorNotified = true;
-                emitStatus('error', 'WorkBuddy 登录失败或已取消');
+                emitStatus('error', 'WorkBuddy sign-in failed or was cancelled');
             }
         });
     }
@@ -2436,8 +2507,16 @@ async function probeWorkbuddyCliModels(opts = {}) {
         return null;
     let command;
     let args;
+    let probeNeedsElectronNode = false;
     if (resolvedBinary.entryJs) {
-        command = resolvedBinary.nodePath || process.execPath;
+        let candidateNode = resolvedBinary.nodePath;
+        if (candidateNode &&
+            isAbsoluteExecutablePath(candidateNode) &&
+            !safeExists(fs.existsSync, candidateNode)) {
+            candidateNode = process.execPath;
+            probeNeedsElectronNode = true;
+        }
+        command = candidateNode || process.execPath;
         args = [resolvedBinary.entryJs, '--help'];
     }
     else if (resolvedBinary.command) {
@@ -2448,7 +2527,10 @@ async function probeWorkbuddyCliModels(opts = {}) {
         return null;
     }
     const baseEnv = opts.env ?? process.env;
-    const env = { ...baseEnv };
+    const env = {
+        ...baseEnv,
+        ...(probeNeedsElectronNode ? { ELECTRON_RUN_AS_NODE: '1' } : {}),
+    };
     const isCn = opts.sourceId === types_1.WORKBUDDY_SOURCE_CN || String(opts.sourceId ?? '').toLowerCase() === 'cn';
     if (isCn) {
         env.CODEBUDDY_INTERNET_ENVIRONMENT = 'internal';

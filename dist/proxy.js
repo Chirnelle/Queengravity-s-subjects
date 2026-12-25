@@ -271,6 +271,25 @@ function getAdvertisedModelCapabilities(model) {
 }
 /** Configuration files whose leftover backup has already been looked at in this process. */
 const checkedConfigBackups = new Set();
+/** Last decrypted custom_models.json result, keyed by path + raw model content. */
+let customModelsCache = null;
+function customModelsCacheKey(filePath, models) {
+    try {
+        return `${filePath}\u0000${JSON.stringify(models)}`;
+    }
+    catch {
+        return '';
+    }
+}
+function cloneCustomModels(models) {
+    return models.map((model) => ({
+        ...model,
+        ...(model.customHeaders ? { customHeaders: { ...model.customHeaders } } : {}),
+        ...(model.googleAccounts
+            ? { googleAccounts: model.googleAccounts.map((account) => ({ ...account })) }
+            : {}),
+    }));
+}
 // ─── Model Loading ────────────────────────────────────────────────────────
 function loadCustomModels() {
     const filePath = getCustomModelsPath();
@@ -331,6 +350,10 @@ function loadCustomModels() {
             (!m.encryptedHeaders && Object.values(m.customHeaders || {}).some(unprotected)) ||
             (!m.encryptedGoogleAccounts && accountSecrets(m).some(unprotected)) ||
             [m.apiKey, ...Object.values(m.customHeaders || {}), ...accountSecrets(m)].some(retired));
+        const cacheKey = needsMigration ? '' : customModelsCacheKey(filePath, models);
+        if (cacheKey && customModelsCache?.key === cacheKey) {
+            return cloneCustomModels(customModelsCache.models);
+        }
         if (needsMigration) {
             electron_log_1.default.info('[Proxy] Plaintext custom_models.json detected. Migrating to encrypted format...');
             const encryptedModels = cryptoStore.encryptModels(models);
@@ -427,6 +450,7 @@ function loadCustomModels() {
         if (validModels.length < decrypted.length) {
             electron_log_1.default.info(`[Proxy] Loaded ${validModels.length}/${decrypted.length} valid models (${decrypted.length - validModels.length} skipped)`);
         }
+        customModelsCache = cacheKey ? { key: cacheKey, models: cloneCustomModels(validModels) } : null;
         return validModels;
     }
     catch (e) {

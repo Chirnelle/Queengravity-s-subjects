@@ -2,6 +2,7 @@
  * Atomic JSON persistence with .bak backup fallback and timezone-aware
  * day-boundary utilities (Contract WorkBuddy v2 §1.1, Multi-Profile v1 §A).
  */
+import { randomBytes } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { getDateKeyInTimezone } from './timezone';
@@ -23,12 +24,12 @@ export function atomicWriteJsonWithBackup(filePath: string, data: unknown): void
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
 
-  const tmpPath = `${filePath}.tmp`;
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${randomBytes(6).toString('hex')}.tmp`;
   const bakPath = `${filePath}.bak`;
   const payload = JSON.stringify(data, null, 2) + '\n';
 
   try {
-    fs.writeFileSync(tmpPath, payload, { encoding: 'utf8', mode: 0o600 });
+    fs.writeFileSync(tmpPath, payload, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
     if (fs.existsSync(filePath)) {
       try {
         fs.copyFileSync(filePath, bakPath);
@@ -36,7 +37,19 @@ export function atomicWriteJsonWithBackup(filePath: string, data: unknown): void
         /* best-effort backup */
       }
     }
-    fs.renameSync(tmpPath, filePath);
+    let renameErr: unknown;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        fs.renameSync(tmpPath, filePath);
+        renameErr = undefined;
+        break;
+      } catch (err) {
+        renameErr = err;
+        const code = (err as NodeJS.ErrnoException | null)?.code;
+        if (code !== 'EPERM' && code !== 'EBUSY' && code !== 'EACCES') throw err;
+      }
+    }
+    if (renameErr !== undefined) throw renameErr;
   } catch (err) {
     try {
       if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);

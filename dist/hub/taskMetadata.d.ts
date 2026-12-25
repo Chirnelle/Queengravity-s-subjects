@@ -4,7 +4,7 @@ export declare const TASK_PROMPT_MAX_CHARS = 4000;
 export declare const TASK_THINKING_MAX_CHARS = 4000;
 export declare const TASK_MESSAGE_MAX_CHARS = 2000;
 export declare const MAX_TASK_MESSAGES = 20;
-export declare const THINKING_UNAVAILABLE_REASON = "\u8BE5\u4F9B\u5E94\u5546\u672A\u8FD4\u56DE\u601D\u8003\u8FC7\u7A0B";
+export declare const THINKING_UNAVAILABLE_REASON = "Thinking process not returned by this provider";
 /** Redact secrets and bound free-form task text (prompt/thinking/messages). */
 export declare function redactAndBoundTaskText(value: unknown, maxChars: number): {
     text: string;

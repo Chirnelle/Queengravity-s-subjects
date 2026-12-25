@@ -461,6 +461,73 @@ describe('HUD zero-allocation leaves, deltas, dirty-slice rendering and liveMoti
     expect(hero.textContent).toBe('¥88.88');
   });
 
+  it('applies live delta task title updates to the rendered task row and drops stale titles', async () => {
+    const h = setup();
+    const startedAt = new Date(1_000_000).toISOString();
+    const snap = makeSnapshot({
+      revision: 1,
+      visualState: makeVisual('running', { activeCount: 1 }),
+    });
+    snap.state = {
+      ...snap.state,
+      tasks: [
+        {
+          taskId: 'task-title-1',
+          title: 'Old title',
+          tool: 'delegate_heavy_subagent',
+          status: 'running',
+          provider: 'deepseek',
+          model: 'deepseek-chat',
+          startedAt,
+          updatedAt: startedAt,
+          logs: [],
+        } as never,
+      ],
+    };
+    h.hub.setSnapshot(snap);
+    await Promise.resolve();
+    h.hub.badge!.click();
+    const popover = h.hub.popover!;
+    const titleText = () =>
+      popover.querySelector('[data-agy-hub-task="task-title-1"] .agy-hub-task-title')?.textContent;
+    expect(titleText()).toBe('Old title');
+
+    h.emitDelta({
+      version: 1,
+      revision: 2,
+      snapshotRevision: 1,
+      tasks: [
+        { taskId: 'task-title-1', status: 'running', title: 'Live delta title', tool: 'delegate_heavy_subagent', provider: 'deepseek', model: 'deepseek-chat', startedAt, updatedAt: startedAt },
+      ],
+    });
+    expect(titleText()).toBe('Live delta title');
+
+    const endedAt = new Date(2_000_000).toISOString();
+    h.emitDelta({
+      version: 1,
+      revision: 3,
+      snapshotRevision: 1,
+      tasks: [
+        { taskId: 'task-title-1', status: 'completed', title: 'Live delta title', tool: 'delegate_heavy_subagent', provider: 'deepseek', model: 'deepseek-reasoner', startedAt, updatedAt: startedAt, endedAt },
+      ],
+    });
+    const rowText = () => popover.querySelector('[data-agy-hub-task="task-title-1"]')?.textContent ?? '';
+    expect(titleText()).toBe('Live delta title');
+    expect(rowText()).toContain('deepseek-reasoner');
+    expect(rowText()).toContain('结束 ');
+
+    h.emitDelta({
+      version: 1,
+      revision: 4,
+      snapshotRevision: 1,
+      tasks: [
+        { taskId: 'task-title-1', status: 'completed', tool: 'delegate_heavy_subagent', provider: 'deepseek', model: 'deepseek-reasoner', startedAt, updatedAt: startedAt, endedAt },
+      ],
+    });
+    expect(titleText()).not.toBe('Live delta title');
+    expect(titleText()).not.toBe('Old title');
+  });
+
   it('keeps a closed popover free of panel HTML builds until opened, and full snapshots supersede deltas', async () => {
     const h = setup();
     h.hub.setSnapshot(makeSnapshot({ revision: 1, visualState: makeVisual('idle') }));

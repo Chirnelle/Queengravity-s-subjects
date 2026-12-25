@@ -1545,6 +1545,21 @@ describe('§1.5 HTTP routes, IPC hub:workbuddy-action & lightweight local UI', (
         reconcileWorkbuddyAuthForProfile,
       },
       './hub/providers/types': { parseProviderId },
+      './hub/providerGroups': {
+        ProviderGroupManager: class {
+          constructor() {}
+          listGroups() { return []; }
+          getGroup() { return undefined; }
+          toRecord() { return {}; }
+          upsertGroup(g: any) { return g; }
+          deleteGroup() { return false; }
+          async probeGroup() { return null; }
+        },
+      },
+    './hub/drivers/qoderTraeCli': {
+      probeQoderTraeCliModels: () => ({ family: 'qoder', available: false, cli: null, models: [] }),
+      qoderTraeFamilyOf: () => undefined,
+    },
       './hub/providerDelete': { deleteProviderForHub: () => ({ ok: true }) },
       './hub/providerDiscovery': { discoverProviderModelsForHub: async () => ({ ok: true }) },
       './hub/providerPricing': { refreshProviderPricingForHub: async () => ({ ok: true }) },

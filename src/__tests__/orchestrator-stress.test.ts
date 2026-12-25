@@ -364,8 +364,9 @@ describe('Plan A Step 5 — multi-source worker pool mapping', () => {
         const caps = service.getCapabilities();
         const nonRoutable = (caps as any).nonRoutableWorkers as Array<Record<string, unknown>>;
         expect(Array.isArray(nonRoutable)).toBe(true);
-        expect(nonRoutable.some((entry) => entry.providerId === 'trae-cn' && entry.routable === false)).toBe(true);
-        expect(nonRoutable.some((entry) => entry.providerId === 'qoder-cn' && entry.routable === false)).toBe(true);
+        // Trae/Qoder are routable CLI engines now, so none are reported non-routable.
+        expect(nonRoutable.some((entry) => entry.providerId === 'trae-cn')).toBe(false);
+        expect(nonRoutable.some((entry) => entry.providerId === 'qoder-cn')).toBe(false);
         const workers = (caps as any).workers as Array<Record<string, unknown>>;
         expect(workers.every((worker) => !/trae|qoder/i.test(String(worker.providerId)))).toBe(true);
       }

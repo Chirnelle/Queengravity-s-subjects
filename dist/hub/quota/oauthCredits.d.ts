@@ -237,6 +237,24 @@ export declare class OAuthCreditsQuota {
      */
     setPackages(packages: CreditPackage[]): WorkbuddyStateStore;
     /**
+     * Apply a real WorkBuddy resource summary to tracked packages and credits (REQ-049).
+     * Persists both the per-source state packages and the credits store; leaves spend
+     * counters, expiringSoon, day/month keys and creditSource untouched.
+     */
+    applyResourceSummary(input: {
+        packages?: Array<{
+            packageCode?: string;
+            id?: string;
+            cycleTotalCapacity?: number;
+            cycleRemainCapacity?: number;
+            cycleUsedCapacity?: number;
+            capacityUnit?: string;
+        }>;
+        remainingCredits?: number;
+        totalCredits?: number;
+        usedCredits?: number;
+    }, nowMs?: number): WorkbuddyCreditsStoreData;
+    /**
      * Configure checkin mode / endpoint / claimUrl and persist.
      */
     configureCheckin(patch: Partial<CheckinState>): CheckinState;

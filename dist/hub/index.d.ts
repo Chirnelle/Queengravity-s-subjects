@@ -8,6 +8,10 @@ import { AdvisorCoordinator } from './bridges/advisorCoordinator';
 import { QuotaManager } from './quota/index';
 import { TaskManager } from './taskManager';
 import { LocalModelLifecycleManager } from './localModelLifecycle';
+import { FreeProviderAuthManager } from './freeProviderAuth';
+import { ProviderGroupScheduler } from './providerGroupScheduler';
+import { TraeWorkerManager, type TraeWorkerManagerOptions } from './ide/traeWorkerManager';
+import { SwarmService } from './swarm';
 export { createHudVisualStateTracker, createHudVisualTracker, deriveHudVisualTelemetry, HudVisualStateTracker, } from './hudVisualState';
 export type { CapsuleVisualPhase, HudVisualTelemetry } from './hudVisualState';
 import { HubAnalyticsStore } from './analytics';
@@ -70,6 +74,8 @@ export interface HubRuntimeOptions {
     providerPricingDeps?: import('./providerPricing').ProviderPricingDeps;
     /** Set false to disable automatic pricing refresh at startup/discovery (tests). */
     autoPricingRefresh?: boolean;
+    /** REQ-056 — optional TRAE IDE worker dependency/timing overrides (tests). */
+    traeWorker?: Omit<Partial<TraeWorkerManagerOptions>, 'hubDir' | 'onStatusChange' | 'onCooldown'>;
     /** REQ-010 — optional Gemini-Advisor coordinator overrides (workspace binding, tests). */
     advisor?: {
         workspacePath?: string;
@@ -136,6 +142,7 @@ export interface HubRuntime {
     readonly providerRegistry?: ProviderRegistry;
     readonly providerCheckinScheduler?: ProviderCheckinScheduler;
     readonly providerAccounts?: ProviderAccountStore;
+    freeProviderAuth?: FreeProviderAuthManager;
     readonly localModelLifecycle?: LocalModelLifecycleManager;
     readonly hubDir: string;
     readonly pricingCatalog?: import('./pricingCatalog').PricingCatalog;
@@ -143,6 +150,12 @@ export interface HubRuntime {
     readonly workbuddyModelsBySource: Record<WorkbuddySourceId, WorkbuddyModelsManager>;
     readonly server: http.Server;
     readonly advisorCoordinator: AdvisorCoordinator;
+    /** REQ-054 — single Hub-wide provider group scheduler (health, jobs, eligibility). */
+    readonly groupScheduler: ProviderGroupScheduler;
+    /** REQ-056 — TRAE desktop IDE worker (CDP dispatch + local MCP callback). */
+    readonly traeWorker: TraeWorkerManager;
+    /** REQ-059 — Subject Harness Swarm coordinator. */
+    readonly swarm: SwarmService;
     handleHttpRequest(req: http.IncomingMessage, res: http.ServerResponse): boolean;
     bindRuntimePort(port: number): HubRuntimeInfo;
     getPublicSnapshot(): HubPublicSnapshot;

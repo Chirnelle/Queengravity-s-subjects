@@ -8,6 +8,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import * as asar from '@electron/asar';
+import { Script } from 'node:vm';
 import { planRuntimePatch } from './runtime-patch.mjs';
 import { planLanguageServerBinary } from './language-server-binary-patch.mjs';
 import { configureHubMcp } from './hub-mcp-install.mjs';
@@ -16,10 +17,11 @@ import { configureHubPlugin } from './hub-plugin-install.mjs';
 const PROJECT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 // Where 2.0.x and earlier kept restore data: inside the installation. Still read, and moved out.
 const LEGACY_STATE_DIR = '.antigravity-model-patch';
-const STATE_HOME_ENV = 'ANTIGRAVITY_ADDON_STATE_DIR';
+const STATE_HOME_ENV = 'QUEENGRAVITY_STATE_DIR';
+const STATE_DIR_NAME = 'subjects-of-queengravity';
 const ISSUE = 'https://github.com/Hazyfrost/Subjects-of-Queengravity/issues';
 const HASH = /^[a-f0-9]{64}$/;
-export const REQUIRED_BUILD_FILES = [
+const BASE_BUILD_FILES = [
   'desktop.js',
   'customPreload.js',
   'contextUsagePreload.js',
@@ -66,6 +68,12 @@ export const REQUIRED_BUILD_FILES = [
   'proxy/translators/utils.js',
   'proxy/translators/images.js',
   'hub/types.js',
+  'hub/ide/types.js',
+  'hub/ide/config.js',
+  'hub/ide/traeSlimProfile.js',
+  'hub/ide/traeBridgeServer.js',
+  'hub/ide/traeCdpDriver.js',
+  'hub/ide/traeWorkerManager.js',
   'hub/timezone.js',
   'hub/atomicJson.js',
   'hub/workbuddyModels.js',
@@ -93,6 +101,7 @@ export const REQUIRED_BUILD_FILES = [
   'hub/orchestrator/dispatcher.js',
   'hub/orchestrator/adapters.js',
   'hub/orchestrator/checkpoint.js',
+  'hub/orchestrator/index.js',
   'hub/config.js',
   'hub/stateStore.js',
   'hub/taskMetadata.js',
@@ -105,6 +114,7 @@ export const REQUIRED_BUILD_FILES = [
   'hub/bridges/advisorManager.js',
   'hub/bridges/advisorCoordinator.js',
   'hub/providerGroups.js',
+  'hub/providerGroupScheduler.js',
   'hub/capsuleLiveFrame.js',
   'hub/analytics.js',
   'hub/telemetry.js',
@@ -114,6 +124,7 @@ export const REQUIRED_BUILD_FILES = [
   'hub/providerDiscovery.js',
   'hub/providerPricing.js',
   'hub/freeProviderCatalog.js',
+  'hub/freeProviderAuth.js',
   'hub/nativeSubagentRouter.js',
   'hub/routingPlan.js',
   'hub/costRouter.js',
@@ -123,6 +134,7 @@ export const REQUIRED_BUILD_FILES = [
   'hub/drivers/apiAgentTools.js',
   'hub/drivers/cliSubagent.js',
   'hub/drivers/qoderTraeCli.js',
+  'hub/drivers/qoderTraeAuth.js',
   'hub/quota/balanceApi.js',
   'hub/quota/rateLimit.js',
   'hub/quota/localLedger.js',
@@ -130,12 +142,57 @@ export const REQUIRED_BUILD_FILES = [
   'hub/quota/oauthCredits.js',
   'hub/quota/index.js',
   'hub/taskManager.js',
+  'hub/fileAnalysisRouter.js',
+  'hub/mainAgent.js',
   'hub/httpRoutes.js',
   'hub/index.js',
   'hub/iconResolver.js',
   'hub/hudVisualState.js',
   'shared/modelDiscovery.js',
 ];
+
+/**
+ * Files that must exist in the compiled build even before dist is discoverable.
+ * The full list is auto-discovered from dist so newly added runtime modules
+ * (for example new hub routers) can never be silently left out of app.asar.
+ */
+const REQUIRED_ENTRY_FILES = [
+  'desktop.js',
+  'customPreload.js',
+  'contextUsagePreload.js',
+  'deepseekHudPreload.js',
+  'proxy.js',
+  'hub/index.js',
+  'hub/httpRoutes.js',
+];
+
+function discoverRuntimeBuildFiles() {
+  const files = new Set([...BASE_BUILD_FILES, ...REQUIRED_ENTRY_FILES]);
+  const dist = path.join(PROJECT, 'dist');
+  const skipAtAnyDepth = new Set(['node_modules', '__mocks__', '__tests__', 'fixtures']);
+  const skipTopLevel = new Set(['hud']);
+  const walk = (directory, relative = '') => {
+    let entries;
+    try {
+      entries = fs.readdirSync(directory, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const rel = relative ? `${relative}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) {
+        if (skipAtAnyDepth.has(entry.name) || (!relative && skipTopLevel.has(entry.name))) continue;
+        walk(path.join(directory, entry.name), rel);
+      } else if (entry.isFile() && entry.name.endsWith('.js') && !/\.(?:test|spec)\.js$/.test(entry.name)) {
+        files.add(rel);
+      }
+    }
+  };
+  walk(dist);
+  return [...files].sort();
+}
+
+export const REQUIRED_BUILD_FILES = discoverRuntimeBuildFiles();
 
 function fail(code, message) {
   const error = new Error(`${code}: ${message}`);
@@ -251,14 +308,14 @@ function backupId(version, original, schema = 2) {
   const hash = createHash('sha256').update(JSON.stringify(original)).digest('hex');
   return `v-${slug}-${schema === 1 ? hash : hash.slice(0, 16)}`;
 }
-function stateHome(options = {}) {
+export function stateHome(options = {}) {
   if (options.stateHome) return path.resolve(options.stateHome);
   if (process.env[STATE_HOME_ENV]) return path.resolve(process.env[STATE_HOME_ENV]);
   const home = os.homedir();
   if (process.platform === 'win32')
-    return path.join(process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local'), 'antigravity-add-model');
-  if (process.platform === 'darwin') return path.join(home, 'Library', 'Application Support', 'antigravity-add-model');
-  return path.join(process.env.XDG_STATE_HOME || path.join(home, '.local', 'state'), 'antigravity-add-model');
+    return path.join(process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local'), STATE_DIR_NAME);
+  if (process.platform === 'darwin') return path.join(home, 'Library', 'Application Support', STATE_DIR_NAME);
+  return path.join(process.env.XDG_STATE_HOME || path.join(home, '.local', 'state'), STATE_DIR_NAME);
 }
 /**
  * Restore data (state and the original backup) of one installation. It lives outside the
@@ -404,12 +461,10 @@ export function preflight(options = {}) {
   const dist = path.resolve(options.dist || path.join(PROJECT, 'dist'));
   let vendorFiles = files;
   let runtimePatch;
+  let overlay = null;
+  let externalSuffix = null;
   if (!options.restore) {
-    for (const item of REQUIRED_BUILD_FILES) {
-      const filename = path.join(dist, item);
-      if (!exists(filename) || !fs.statSync(filename).isFile() || fs.statSync(filename).size === 0)
-        fail('BUILD_MISSING', `Missing compiled patch ${filename}. Run npm ci and npm run build first.`);
-    }
+    verifyBuildClosure(dist);
     if (walk(dist).some(({ stat }) => stat.isSymbolicLink()))
       fail('UNSAFE_BUILD', 'Compiled dist must not contain symlinks.');
     // A repeated installation (including upgrades from the old overlay installer)
@@ -418,6 +473,22 @@ export function preflight(options = {}) {
     if (state && equal(state.patched, current)) {
       vendorFiles = locations(verifyBackup(state));
       info = inspectArchive(vendorFiles.archive);
+    } else if (state && state.version === info.version) {
+      // A cooperating patch tool (for example Gemini-Advisor's overlay) may
+      // append its own block to dist/preload.js after ours. Restart from the
+      // verified vendor backup and keep that foreign suffix byte-for-byte.
+      overlay = detectExternalPreloadOverlay(resources, {
+        state,
+        current,
+        dist,
+        userDataDir: options.userDataDir,
+      });
+      if (overlay) {
+        vendorFiles = locations(overlay.backup || verifyBackup(state));
+        info = inspectArchive(vendorFiles.archive);
+        // Preserve a valid external block; drop a corrupted suffix by rebuilding clean.
+        externalSuffix = overlay.validSuffix ? Buffer.from(overlay.suffix) : null;
+      }
     }
     runtimePatch = planRuntimePatch(
       (name) => extractFile(vendorFiles.archive, name),
@@ -427,12 +498,30 @@ export function preflight(options = {}) {
   }
   const plan = options.restore ? null : binaryPlan(resources, options.patchLanguageServer);
   if (options.restore && (!state || !equal(state.patched, current))) {
-    fail(
-      'RESTORE_REFUSED',
-      'The current app does not match this installer’s last patched archive, unpacked files, and binary. An app update or external change must not be overwritten.',
-    );
+    const restorableOverlay =
+      state && info.version === state.version
+        ? detectExternalPreloadOverlay(resources, { state, current, dist, userDataDir: options.userDataDir })
+        : null;
+    if (!restorableOverlay) {
+      fail(
+        'RESTORE_REFUSED',
+        'The current app does not match this installer’s last patched archive, unpacked files, and binary. An app update or external change must not be overwritten.',
+      );
+    }
   }
-  return { resources, files, ...info, state, current, dist, plan, vendorFiles, runtimePatch };
+  return {
+    resources,
+    files,
+    ...info,
+    state,
+    current,
+    dist,
+    plan,
+    vendorFiles,
+    runtimePatch,
+    overlaid: Boolean(overlay),
+    externalOverlaySuffix: externalSuffix,
+  };
 }
 function copyIfPresent(source, destination) {
   if (exists(source))
@@ -451,6 +540,307 @@ function verifyBackup(state) {
     fail('BACKUP_INVALID', `The saved original backup failed its SHA-256 check: ${backup}`);
   return backup;
 }
+const PRELOAD_OVERLAY_FILE = 'dist/preload.js';
+// Last clean archive produced by this installer (without external preload blocks).
+const CLEAN_ARCHIVE_COPY = 'patched.asar';
+const APP_PATCH_LOCK_NAME = '.antigravity-app-patch.lock';
+const APP_PATCH_LOCK_STALE_MS = 5 * 60 * 1000;
+const APP_PATCH_LOCK_TIMEOUT_MS = 60 * 1000;
+
+function sha256Hex(bytes) {
+  return createHash('sha256').update(bytes).digest('hex');
+}
+
+function sameEntryContent(firstArchive, firstEntry, secondArchive, secondEntry) {
+  if ('link' in firstEntry || 'link' in secondEntry) {
+    return 'link' in firstEntry && 'link' in secondEntry && firstEntry.link === secondEntry.link;
+  }
+  if ('files' in firstEntry || 'files' in secondEntry) {
+    return 'files' in firstEntry && 'files' in secondEntry;
+  }
+  if (Boolean(firstEntry.unpacked) !== Boolean(secondEntry.unpacked)) return false;
+  const firstHash = firstEntry.integrity && firstEntry.integrity.hash;
+  const secondHash = secondEntry.integrity && secondEntry.integrity.hash;
+  if (firstHash && secondHash) return firstHash === secondHash;
+  try {
+    return extractFile(firstArchive, firstEntry.path).equals(extractFile(secondArchive, secondEntry.path));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Compares the live archive with a clean reference archive: every entry must
+ * match except dist/preload.js, which must be the reference preload followed by
+ * a non-empty external suffix (the block another patch tool appended).
+ */
+function matchPreloadOverlayEntries(archive, referenceArchive) {
+  let liveEntries;
+  let referenceEntries;
+  try {
+    liveEntries = archiveEntries(archive);
+    referenceEntries = archiveEntries(referenceArchive);
+  } catch {
+    return null;
+  }
+  if (liveEntries.length !== referenceEntries.length) return null;
+  const referenceByName = new Map(referenceEntries.map(({ name, entry }) => [name, entry]));
+  let livePreload = null;
+  let referencePreload = null;
+  for (const { name, entry } of liveEntries) {
+    const referenceEntry = referenceByName.get(name);
+    if (!referenceEntry) return null;
+    if (name === PRELOAD_OVERLAY_FILE) {
+      if ('files' in entry || 'link' in entry || 'files' in referenceEntry || 'link' in referenceEntry) return null;
+      try {
+        livePreload = extractFile(archive, name);
+        referencePreload = extractFile(referenceArchive, name);
+      } catch {
+        return null;
+      }
+      continue;
+    }
+    const first = { ...entry, path: name };
+    const second = { ...referenceEntry, path: name };
+    if (!sameEntryContent(archive, first, referenceArchive, second)) return null;
+  }
+  if (!livePreload || !referencePreload || livePreload.length <= referencePreload.length) return null;
+  if (!livePreload.subarray(0, referencePreload.length).equals(referencePreload)) return null;
+  const suffix = Buffer.from(livePreload.subarray(referencePreload.length));
+  let valid = true;
+  try {
+    new Script(livePreload.toString('utf8'), { filename: PRELOAD_OVERLAY_FILE });
+  } catch {
+    valid = false;
+  }
+  return { suffix, valid };
+}
+
+/**
+ * Fallback for states created before a clean archive copy was persisted.
+ * Rebuilds the expected preload from the verified vendor backup plus the
+ * dist/modelPatch build that the live archive itself carries, then treats the
+ * bytes appended after it as the external suffix. Build files are validated
+ * only loosely here because the next deploy regenerates them from current dist.
+ */
+function detectLegacyPreloadOverlay(archive, state, options) {
+  let backup;
+  let vendor;
+  let runtimePatch;
+  try {
+    backup = verifyBackup(state);
+    vendor = locations(backup).archive;
+    inspectArchive(vendor);
+    runtimePatch = planRuntimePatch(
+      (name) => extractFile(vendor, name),
+      (name) => extractFile(archive, `dist/modelPatch/${name}`),
+      options.userDataDir,
+    );
+  } catch {
+    return null;
+  }
+  let livePreload;
+  try {
+    livePreload = extractFile(archive, PRELOAD_OVERLAY_FILE);
+  } catch {
+    return null;
+  }
+  const expected = Buffer.from(runtimePatch.get(PRELOAD_OVERLAY_FILE));
+  if (livePreload.length <= expected.length) return null;
+  if (!livePreload.subarray(0, expected.length).equals(expected)) return null;
+  const suffix = Buffer.from(livePreload.subarray(expected.length));
+  let valid = true;
+  try {
+    new Script(livePreload.toString('utf8'), { filename: PRELOAD_OVERLAY_FILE });
+  } catch {
+    valid = false;
+  }
+  let liveEntries;
+  let vendorEntries;
+  try {
+    liveEntries = archiveEntries(archive);
+    vendorEntries = archiveEntries(vendor);
+  } catch {
+    return null;
+  }
+  const vendorByName = new Map(vendorEntries.map(({ name, entry }) => [name, entry]));
+  const liveNames = new Set(liveEntries.map(({ name }) => name));
+  for (const { name } of vendorEntries) if (!liveNames.has(name)) return null;
+  for (const file of REQUIRED_BUILD_FILES) if (!liveNames.has(`dist/modelPatch/${file}`)) return null;
+  const liveContentMatches = (name, entry, expectedBytes) => {
+    if ('files' in entry || 'link' in entry) return false;
+    const integrity = entry.integrity && entry.integrity.hash;
+    if (integrity) return integrity === sha256Hex(expectedBytes);
+    try {
+      return extractFile(archive, name).equals(expectedBytes);
+    } catch {
+      return false;
+    }
+  };
+  for (const { name, entry } of liveEntries) {
+    const vendorEntry = vendorByName.get(name);
+    if (name === PRELOAD_OVERLAY_FILE) {
+      if ('files' in entry || 'link' in entry) return null;
+      continue;
+    }
+    if (name === 'dist/main.js' || name === 'dist/languageServer.js') {
+      if (!liveContentMatches(name, entry, Buffer.from(runtimePatch.get(name)))) return null;
+      continue;
+    }
+    if (name === 'dist/modelPatch' || name.startsWith('dist/modelPatch/')) {
+      if ('link' in entry) return null;
+      continue;
+    }
+    if (!vendorEntry) return null;
+    if ('link' in entry || 'link' in vendorEntry) {
+      if (entry.link !== vendorEntry.link) return null;
+      continue;
+    }
+    if ('files' in entry || 'files' in vendorEntry) {
+      if (!('files' in entry && 'files' in vendorEntry)) return null;
+      continue;
+    }
+    if (Boolean(entry.unpacked) !== Boolean(vendorEntry.unpacked)) return null;
+    const liveHash = entry.integrity && entry.integrity.hash;
+    const vendorHash = vendorEntry.integrity && vendorEntry.integrity.hash;
+    if (liveHash && vendorHash) {
+      if (liveHash !== vendorHash) return null;
+      continue;
+    }
+    try {
+      if (!extractFile(archive, name).equals(extractFile(vendor, name))) return null;
+    } catch {
+      return null;
+    }
+  }
+  return { backup, suffix, reference: 'reconstructed', valid };
+}
+
+/**
+ * Recognizes an archive that is this deployment plus an external block appended
+ * to dist/preload.js by a cooperating patch tool (for example Gemini-Advisor).
+ * Those tools never rewrite vendor files or our own block: they append after it.
+ * `state.patched` always describes the clean deployment; re-deployments keep
+ * the suffix byte-for-byte while rebuilding the clean base from current dist.
+ */
+export function detectExternalPreloadOverlay(resources, options = {}) {
+  const archive = path.join(resources, 'app.asar');
+  const state = options.state === undefined ? readState(resources, options) : options.state;
+  if (!state || typeof state.version !== 'string') return null;
+  const current = options.current || fingerprint(resources);
+  if (equal(state.patched, current) || equal(state.original, current)) return null;
+  if (current.unpacked !== state.patched.unpacked || current.binary !== state.patched.binary) return null;
+  let info;
+  try {
+    info = inspectArchive(archive);
+    if (info.version !== state.version) return null;
+  } catch {
+    return null;
+  }
+  if (state.location && state.location.directory) {
+    try {
+      const reference = path.join(state.location.directory, CLEAN_ARCHIVE_COPY);
+      if (exists(reference)) {
+        let valid = false;
+        try {
+          valid = hashFile(reference) === state.patched.archive && inspectArchive(reference).version === state.version;
+        } catch {
+          valid = false;
+        }
+        if (valid) {
+          const matched = matchPreloadOverlayEntries(archive, reference);
+          if (!matched) return null;
+          return { state, info, suffix: matched.suffix, validSuffix: Boolean(matched.valid), current, reference: 'archive' };
+        }
+      }
+    } catch {
+      // fall through to reconstruction
+    }
+  }
+  const legacy = detectLegacyPreloadOverlay(archive, state, options);
+  if (!legacy) return null;
+  return {
+    state,
+    info,
+    suffix: legacy.suffix,
+    validSuffix: Boolean(legacy.valid),
+    backup: legacy.backup,
+    current,
+    reference: legacy.reference,
+  };
+}
+
+function sleepSync(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+function processAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error.code === 'EPERM';
+  }
+}
+/**
+ * Cross-process lock shared with other cooperating patch tools (Gemini-Advisor
+ * uses the same file). Prevents two tools from swapping/rewriting app.asar at
+ * the same moment.
+ */
+function acquireAppPatchLock(resources) {
+  const lock = path.join(resources, APP_PATCH_LOCK_NAME);
+  const payload = JSON.stringify({ tool: 'subjects-of-queengravity', pid: process.pid, created: Date.now() });
+  const deadline = Date.now() + APP_PATCH_LOCK_TIMEOUT_MS;
+  for (;;) {
+    try {
+      const fd = fs.openSync(lock, 'wx');
+      try {
+        fs.writeFileSync(fd, payload);
+      } finally {
+        fs.closeSync(fd);
+      }
+      return {
+        release() {
+          try {
+            if (fs.readFileSync(lock, 'utf8') === payload) fs.unlinkSync(lock);
+          } catch {
+            // already gone or held by a newer owner after a stale takeover
+          }
+        },
+      };
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+      let stale = false;
+      let missing = false;
+      try {
+        const stat = fs.statSync(lock);
+        if (Date.now() - stat.mtimeMs > APP_PATCH_LOCK_STALE_MS) stale = true;
+        else {
+          try {
+            const held = JSON.parse(fs.readFileSync(lock, 'utf8'));
+            if (held && Number.isInteger(held.pid) && held.pid !== process.pid && !processAlive(held.pid)) stale = true;
+          } catch (readError) {
+            if (readError.code === 'ENOENT') missing = true;
+          }
+        }
+      } catch (statError) {
+        if (statError.code === 'ENOENT') missing = true;
+      }
+      if (missing) continue;
+      if (stale) {
+        try {
+          fs.unlinkSync(lock);
+        } catch {
+          // another waiter removed it first
+        }
+        continue;
+      }
+      if (Date.now() >= deadline) fail('PATCH_LOCKED', `Another patch tool is updating ${lock}; retry after it finishes.`);
+      sleepSync(100);
+    }
+  }
+}
+
 /** Read-only update recovery inspection; does not require a compiled addon. */
 export function inspectForUpdate(options = {}) {
   const resources = resolveResources(options.resources, options.platform, options.env);
@@ -461,7 +851,12 @@ export function inspectForUpdate(options = {}) {
   const current = fingerprint(resources);
   if (obsolete(state, current, info.version)) return { resources, version: info.version, status: 'unmanaged' };
   if (state && !equal(state.patched, current)) {
-    fail('RESTORE_REFUSED', 'This installation changed after patching, possibly during an update. Do not restore an older backup over it.');
+    const overlaid =
+      state.version === info.version
+        ? detectExternalPreloadOverlay(resources, { state, current, dist: options.dist })
+        : null;
+    if (!overlaid)
+      fail('RESTORE_REFUSED', 'This installation changed after patching, possibly during an update. Do not restore an older backup over it.');
   }
   if (state) verifyBackup(state);
   return { resources, version: info.version, status: state ? 'managed' : 'unmanaged' };
@@ -540,6 +935,98 @@ function verifyArchiveIntegrity(archive) {
     }
   }
 }
+const RELATIVE_MODULE_CALL = /(?:require|import)\s*\(\s*['"`](\.[^'"`]+)['"`]\s*\)/g;
+
+function resolveRelativeModule(fromFile, specifier, hasFile) {
+  const normalized = fromFile.replaceAll('\\', '/');
+  const base = path.posix.normalize(path.posix.join(path.posix.dirname(normalized), specifier));
+  if (!base || base === '..' || base.startsWith('../') || path.posix.isAbsolute(base)) return null;
+  for (const candidate of [base, `${base}.js`, `${base}.json`, `${base}/index.js`]) {
+    if (hasFile(candidate)) return candidate;
+  }
+  return null;
+}
+
+/**
+ * Refuse a build whose compiled files reference a relative module that is
+ * missing from the build manifest or from dist. This runs before anything is
+ * packaged, so a missing hub module can never reach app.asar.
+ */
+function verifyBuildClosure(dist) {
+  const sources = new Map();
+  for (const file of REQUIRED_BUILD_FILES) {
+    const filename = path.join(dist, ...file.split('/'));
+    if (!exists(filename) || !fs.statSync(filename).isFile() || fs.statSync(filename).size === 0)
+      fail('BUILD_MISSING', `Missing compiled patch ${filename}. Run npm ci and npm run build first.`);
+    sources.set(file, fs.readFileSync(filename, 'utf8'));
+  }
+  const broken = [];
+  for (const file of REQUIRED_BUILD_FILES) {
+    const source = sources.get(file);
+    RELATIVE_MODULE_CALL.lastIndex = 0;
+    let match;
+    while ((match = RELATIVE_MODULE_CALL.exec(source))) {
+      if (!resolveRelativeModule(file, match[1], (candidate) => sources.has(candidate))) {
+        broken.push(`${file} -> ${match[1]}`);
+      }
+    }
+  }
+  if (broken.length) {
+    const sample = [...new Set(broken)].slice(0, 8).join('; ');
+    const extra = broken.length > 8 ? ` (+${broken.length - 8} more)` : '';
+    fail('BUILD_INCOMPLETE', `Compiled build has unresolved relative imports: ${sample}${extra}.`);
+  }
+}
+
+/**
+ * Final validation of the packaged candidate archive, before it can be
+ * swapped into the installation: every packaged runtime module must be valid
+ * JavaScript and every relative require/import inside the archive must resolve
+ * to another packaged file.
+ */
+function verifyArchiveRuntimeClosure(archive) {
+  const entries = archiveEntries(archive);
+  const fileNames = new Set(
+    entries.filter(({ entry }) => !('files' in entry) && !('link' in entry)).map(({ name }) => name),
+  );
+  const targets = entries
+    .map(({ name }) => name)
+    .filter(
+      (name) =>
+        (name.startsWith('dist/modelPatch/') && name.endsWith('.js')) ||
+        name === 'dist/main.js' ||
+        name === 'dist/languageServer.js' ||
+        name === 'dist/preload.js',
+    );
+  const broken = [];
+  for (const name of targets) {
+    let source;
+    try {
+      source = extractFile(archive, name).toString('utf8');
+    } catch {
+      broken.push(`${name} (unreadable)`);
+      continue;
+    }
+    try {
+      new Script(source, { filename: name });
+    } catch (error) {
+      fail('PACK_INVALID', `Packaged JavaScript failed syntax validation: ${name}: ${error.message}`);
+    }
+    RELATIVE_MODULE_CALL.lastIndex = 0;
+    let match;
+    while ((match = RELATIVE_MODULE_CALL.exec(source))) {
+      if (!resolveRelativeModule(name, match[1], (candidate) => fileNames.has(candidate))) {
+        broken.push(`${name} -> ${match[1]}`);
+      }
+    }
+  }
+  if (broken.length) {
+    const sample = [...new Set(broken)].slice(0, 8).join('; ');
+    const extra = broken.length > 8 ? ` (+${broken.length - 8} more)` : '';
+    fail('PACK_INVALID', `Packaged runtime has unresolved relative imports: ${sample}${extra}`);
+  }
+}
+
 // Current archive, unpacked files, binary, and state participate in one reversible swap.
 // A replacement outside the installation (the state file) names its own root and a rollback path
 // next to it, because a rename cannot cross volumes.
@@ -579,6 +1066,16 @@ function swapTransaction(resources, staging, replacements, rename = fs.renameSyn
   }
 }
 export async function deploy(options = {}, operations = {}) {
+  if (options.check) return deployUnlocked(options, operations);
+  const resources = resolveResources(options.resources, options.platform, options.env);
+  const appLock = acquireAppPatchLock(resources);
+  try {
+    return await deployUnlocked(options, operations);
+  } finally {
+    appLock.release();
+  }
+}
+async function deployUnlocked(options = {}, operations = {}) {
   const info = preflight(options);
   if (options.check)
     return { action: 'check', resources: info.resources, version: info.version, binaryMode: info.plan?.mode };
@@ -618,6 +1115,8 @@ export async function deploy(options = {}, operations = {}) {
         fail('BACKUP_INVALID', 'The prepared restore does not match the original backup.');
     } else {
       const source = path.join(staging, 'source');
+      const externalSuffix = info.externalOverlaySuffix ? Buffer.from(info.externalOverlaySuffix) : null;
+      const pack = operations.pack || packCandidate;
       // Preserve the installed vendor runtime. Our modules live in their own
       // directory; only three validated integration hooks change vendor files.
       asar.extractAll(info.vendorFiles.archive, source);
@@ -635,20 +1134,41 @@ export async function deploy(options = {}, operations = {}) {
       const marker = path.join(source, 'antigravity-proxy.json');
       if (info.plan.mode === 'fixed') fs.writeFileSync(marker, JSON.stringify({ requiredPort: 50999 }) + '\n');
       if (info.plan.mode === 'dynamic' && exists(marker)) removeOwned(source, marker);
+      // Pack the clean base first. It is cached as the reference archive used
+      // to recognize (and preserve) future external preload overlays.
+      let cleanArchive = candidate.archive;
+      if (externalSuffix) {
+        cleanArchive = path.join(staging, 'clean.asar');
+        await pack(source, cleanArchive, info.entries);
+        inspectArchive(cleanArchive);
+        verifyArchiveIntegrity(cleanArchive);
+        const cleanPreload = Buffer.from(info.runtimePatch.get(PRELOAD_OVERLAY_FILE));
+        if (!extractFile(cleanArchive, PRELOAD_OVERLAY_FILE).equals(cleanPreload))
+          fail('PACK_INVALID', `Packaged clean preload does not match the build: ${PRELOAD_OVERLAY_FILE}`);
+        fs.writeFileSync(path.join(source, PRELOAD_OVERLAY_FILE), Buffer.concat([cleanPreload, externalSuffix]));
+      }
       // Rebuild referenced unpacked entries cleanly; then preserve unlisted vendor
       // extras without overwriting newly generated files or following live links.
-      await (operations.pack || packCandidate)(source, candidate.archive, info.entries);
+      await pack(source, candidate.archive, info.entries);
       copyMissingUnpacked(info.vendorFiles.unpacked, candidate.unpacked);
       fs.chmodSync(candidate.archive, fs.statSync(files.archive).mode & 0o777);
       inspectArchive(candidate.archive);
       verifyArchiveIntegrity(candidate.archive);
+      verifyArchiveRuntimeClosure(candidate.archive);
       for (const file of REQUIRED_BUILD_FILES) {
         if (
           !extractFile(candidate.archive, `dist/modelPatch/${file}`).equals(fs.readFileSync(path.join(info.dist, file)))
         )
           fail('PACK_INVALID', `Packaged patch does not match the build: ${file}`);
       }
-      for (const [name, contents] of info.runtimePatch) {
+      const installedPatch = new Map(info.runtimePatch);
+      if (externalSuffix) {
+        installedPatch.set(
+          PRELOAD_OVERLAY_FILE,
+          Buffer.concat([Buffer.from(info.runtimePatch.get(PRELOAD_OVERLAY_FILE)), externalSuffix]),
+        );
+      }
+      for (const [name, contents] of installedPatch) {
         if (!extractFile(candidate.archive, name).equals(contents))
           fail('PACK_INVALID', `Packaged runtime hook does not match preflight: ${name}`);
       }
@@ -657,15 +1177,16 @@ export async function deploy(options = {}, operations = {}) {
         fs.writeFileSync(candidate.binary, info.plan.bytes);
         fs.chmodSync(candidate.binary, fs.statSync(files.binary).mode & 0o777);
       }
-      const repeated = state && equal(state.patched, current);
+      const repeated = Boolean(state && (equal(state.patched, current) || info.overlaid));
       const original = repeated ? state.original : current;
       const version = repeated ? state.version : info.version;
+      const installedFingerprint = fingerprint(candidateRoot);
       nextState = {
         schema: 2,
         version,
         backupId: backupId(version, original),
         original,
-        patched: fingerprint(candidateRoot),
+        patched: externalSuffix ? { ...installedFingerprint, archive: hashFile(cleanArchive) } : installedFingerprint,
       };
       originalBackup = path.join(meta, 'backups', nextState.backupId);
       assertNoLinks(home, originalBackup);
@@ -706,6 +1227,22 @@ export async function deploy(options = {}, operations = {}) {
     });
     swapTransaction(resources, staging, replacements, operations.rename);
     asar.uncache(files.archive);
+    if (nextState) {
+      try {
+        const referenceSource = info.externalOverlaySuffix ? path.join(staging, 'clean.asar') : files.archive;
+        const copyTarget = path.join(meta, CLEAN_ARCHIVE_COPY);
+        const copyTemp = `${copyTarget}.tmp`;
+        fs.copyFileSync(referenceSource, copyTemp);
+        fs.renameSync(copyTemp, copyTarget);
+      } catch {
+        // The archive copy is an optimization; legacy reconstruction still works.
+        try {
+          removeOwned(meta, path.join(meta, `${CLEAN_ARCHIVE_COPY}.tmp`));
+        } catch {
+          // ignore cleanup failure
+        }
+      }
+    }
     succeeded = true;
     return {
       action: options.restore ? 'restore' : 'apply',

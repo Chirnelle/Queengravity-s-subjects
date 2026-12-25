@@ -53,6 +53,20 @@ async function discoverProviderModelsForHub(params, deps = {}) {
             .providers.providers.find((p) => p.id === id || p.id === rawId);
         if (!provider)
             throw new config_1.HubConfigError('provider_not_found', `Provider not found: ${id}`, 404);
+        if (provider.driver === 'ide') {
+            return {
+                ok: false,
+                models: [],
+                resolvedFormat: 'ide',
+                hasPricing: false,
+                error: {
+                    code: 'unsupported_provider',
+                    message: 'IDE providers connect via local MCP/CDP and do not expose an HTTP model list',
+                    status: 400,
+                },
+                warnings: [],
+            };
+        }
         if (provider.driver === 'cli_subagent') {
             const qtFamily = (0, qoderTraeCli_1.qoderTraeFamilyOf)(provider.id);
             if (qtFamily) {

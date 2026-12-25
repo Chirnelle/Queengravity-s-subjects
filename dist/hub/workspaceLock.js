@@ -33,7 +33,7 @@ var __importStar = (this && this.__importStar) || (function () {
     };
 })();
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.WorkbuddyProfileLock = exports.WorkspaceLock = void 0;
+exports.WorkbuddyProfileLock = exports.PathWriteLock = exports.WorkspaceLock = void 0;
 exports.normalizeWorkspaceKey = normalizeWorkspaceKey;
 exports.workbuddyProfileLockKey = workbuddyProfileLockKey;
 exports.cliAccountLockKey = cliAccountLockKey;
@@ -166,6 +166,110 @@ class WorkspaceLock {
     }
 }
 exports.WorkspaceLock = WorkspaceLock;
+function normalizeLockPath(raw) {
+    const cleaned = String(raw ?? '').trim().replace(/\\/g, '/');
+    if (!cleaned || cleaned === '.' || cleaned === './')
+        return '.';
+    const normalized = path.posix.normalize(cleaned).replace(/^\.\/+/, '').replace(/\/+$/, '');
+    return normalized === '' ? '.' : normalized;
+}
+function absoluteLockPath(cwd, rel) {
+    const cwdAbs = normalizeWorkspaceKey(cwd).replace(/\\/g, '/');
+    if (rel === '.' || rel === '')
+        return cwdAbs;
+    const resolved = path.resolve(cwd, rel);
+    return (process.platform === 'win32' ? resolved.toLowerCase() : resolved).replace(/\\/g, '/');
+}
+function lockPathsOverlap(a, b) {
+    if (a === b)
+        return true;
+    return a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
+}
+class PathWriteLock {
+    constructor(options = {}) {
+        this.holders = new Map();
+        this.now = options.now ?? Date.now;
+    }
+    normalized(cwd, paths) {
+        const rel = Array.from(new Set((paths.length > 0 ? paths : ['.']).map(normalizeLockPath)));
+        const abs = rel.map((p) => absoluteLockPath(cwd, p));
+        return { rel, abs };
+    }
+    findConflict(absPaths) {
+        for (const [leaseId, holder] of this.holders) {
+            for (let i = 0; i < absPaths.length; i += 1) {
+                for (const held of holder.absPaths) {
+                    if (lockPathsOverlap(absPaths[i], held))
+                        return { holderLeaseId: leaseId, requestedIndex: i };
+                }
+            }
+        }
+        return undefined;
+    }
+    tryAcquire(cwd, paths, meta) {
+        const { rel, abs } = this.normalized(cwd, paths);
+        const conflict = this.findConflict(abs);
+        if (conflict) {
+            const holder = this.holders.get(conflict.holderLeaseId);
+            if (holder) {
+                return {
+                    ok: false,
+                    conflictPath: rel[conflict.requestedIndex] ?? rel[0] ?? '.',
+                    holderTaskId: holder.taskId,
+                    elapsedMs: Math.max(0, this.now() - holder.acquiredAt),
+                };
+            }
+        }
+        const cwdKey = normalizeWorkspaceKey(cwd);
+        const leaseId = `${meta.taskId}:${this.now()}:${Math.random().toString(36).slice(2, 8)}`;
+        const record = {
+            taskId: meta.taskId,
+            ...(meta.sessionId ? { sessionId: meta.sessionId } : {}),
+            cwdKey,
+            paths: rel,
+            absPaths: abs,
+            acquiredAt: this.now(),
+        };
+        this.holders.set(leaseId, record);
+        let released = false;
+        return {
+            ok: true,
+            lease: {
+                paths: rel,
+                release: () => {
+                    if (released)
+                        return;
+                    released = true;
+                    this.holders.delete(leaseId);
+                },
+            },
+        };
+    }
+    getActiveConflicts(cwd, paths) {
+        const { rel, abs } = this.normalized(cwd, paths);
+        const conflicts = [];
+        for (const holder of this.holders.values()) {
+            for (let i = 0; i < abs.length; i += 1) {
+                if (holder.absPaths.some((held) => lockPathsOverlap(abs[i], held))) {
+                    conflicts.push({ path: rel[i], holderTaskId: holder.taskId });
+                }
+            }
+        }
+        return conflicts;
+    }
+    activeCount(cwd) {
+        if (cwd === undefined)
+            return this.holders.size;
+        const key = normalizeWorkspaceKey(cwd);
+        let count = 0;
+        for (const holder of this.holders.values()) {
+            if (holder.cwdKey === key)
+                count += 1;
+        }
+        return count;
+    }
+}
+exports.PathWriteLock = PathWriteLock;
 function workbuddyProfileLockKey(input) {
     const accountKey = input.accountKey?.trim();
     if (accountKey)

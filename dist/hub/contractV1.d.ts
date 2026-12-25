@@ -35,6 +35,8 @@ export interface TaskPacket {
     engine?: string;
     sessionHint?: string;
     maxTurns?: number;
+    deadlineMs?: number;
+    verify?: string;
     budgetHint?: string;
     contractVersion: ContractVersion;
 }
@@ -92,6 +94,18 @@ export interface ArchitecturePolicy {
     canImplement: boolean;
     requiresPacket: boolean;
     verificationRequired: boolean;
+    /** Demiurge: write dispatches must carry a Contract v1 TaskPacket (read-only offload is exempt). */
+    requiresPacketForWrite?: boolean;
+    /** Demiurge: maximum files in allowedPaths for one write packet. */
+    maxAllowedPaths?: number;
+    /** Demiurge: maximum turns allowed for one task. */
+    maxTurnsCap?: number;
+    /** Demiurge: maximum wall-clock deadline for one task. */
+    maxDeadlineMs?: number;
+    /** Demiurge: require explicit acceptanceCriteria or verify command. */
+    requireVerifyCriteria?: boolean;
+    /** Demiurge: wildcard/directory-wide writes are forbidden by default. */
+    allowWildcardWrite?: boolean;
     maxSubagentTurns?: number;
     allowedTiers?: string[];
     customPromptSnippet?: string;

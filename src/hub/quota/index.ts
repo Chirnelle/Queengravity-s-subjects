@@ -23,6 +23,11 @@ import {
   readWorkbuddySessionJsonl,
   type WorkbuddyJsonlSessionSummary,
 } from './workbuddyJsonlLedger';
+import {
+  fetchWorkbuddyResourceSummaryForSource,
+  type CheckinFetch,
+  type WorkbuddyResourceSummary,
+} from '../workbuddyCheckin';
 import type { FreeQuotaAlert } from '../workbuddyFreeQuota';
 import {
   WORKBUDDY_SOURCE_CN,
@@ -257,7 +262,9 @@ export class QuotaManager {
       return missing;
     }
     let snapshot: ProviderQuotaSnapshot;
-    if (provider.driver === 'cli_subagent') {
+    if (provider.driver === 'ide') {
+      snapshot = this.ledger.snapshot(provider);
+    } else if (provider.driver === 'cli_subagent') {
       snapshot = this.workbuddySnapshot(provider, this.sourceIdForProvider(provider));
     } else if (isOpenCodeProvider(provider)) {
       let localUsedPct: number | undefined;
@@ -398,6 +405,54 @@ export class QuotaManager {
     const snapshot = this.workbuddySnapshot(provider, sourceId);
     this.store.updateQuota(snapshot);
     return { data, snapshot };
+  }
+
+  /** Fetch the real WorkBuddy resource summary and apply it to the selected source only. */
+  async refreshWorkbuddyResourceSummary(
+    sourceIdOrOptions?: WorkbuddySourceSelector,
+    fetchFn?: CheckinFetch,
+    nowMs?: number,
+  ): Promise<{
+    ok: boolean;
+    summary: WorkbuddyResourceSummary;
+    data?: WorkbuddyCreditsStoreData;
+    snapshot?: ProviderQuotaSnapshot;
+  }> {
+    const hasExplicitSource = this.normalizeSourceSelector(sourceIdOrOptions) !== undefined;
+    const sourceId = this.resolveWorkbuddySource(sourceIdOrOptions);
+    const effectiveNow = nowMs ?? this.now();
+    const summary = await fetchWorkbuddyResourceSummaryForSource(
+      this.hubDir,
+      sourceId,
+      fetchFn,
+      effectiveNow,
+    );
+    if (!summary.ok) {
+      return { ok: false, summary };
+    }
+    const driver = this.getOAuthCredits(sourceId);
+    const data = driver.applyResourceSummary(
+      {
+        packages: summary.packages,
+        remainingCredits: summary.remainingCredits,
+        totalCredits: summary.totalCredits,
+        usedCredits: summary.usedCredits,
+      },
+      effectiveNow,
+    );
+    const wbPatch: Partial<HubState['workbuddy']> = {
+      quotaSource: 'oauth',
+      lastSyncAt: data.reconciledAt ?? new Date(this.now()).toISOString(),
+      officialCredits: data.remainingCredits,
+      freeQuota: driver.getFreeQuota(),
+    };
+    this.store.setWorkbuddyConfig(wbPatch, sourceId);
+    const provider = hasExplicitSource
+      ? this.findProviderForSource(sourceId)
+      : this.legacyWorkbuddyProvider();
+    const snapshot = this.workbuddySnapshot(provider, sourceId);
+    this.store.updateQuota(snapshot);
+    return { ok: true, summary, data, snapshot };
   }
 
   /** Convenience: build a source snapshot without requiring a ProviderConfig lookup. */

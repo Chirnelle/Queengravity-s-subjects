@@ -18,6 +18,7 @@ import { type HudVisualSignals, type HudVisualStateTracker } from './hudVisualSt
 import type { WorkbuddyCheckinScheduler } from './workbuddyCheckinScheduler';
 import type { ProviderCheckinScheduler } from './providers/providerCheckinScheduler';
 import { type ProviderRegistry } from './providers/types';
+import type { FreeProviderAuthManager } from './freeProviderAuth';
 import type { PricingCatalog } from './pricingCatalog';
 import { type WorkbuddySourceId } from './workbuddyProfiles';
 import { type ContextCompactionConfig } from './contextCompactor';
@@ -57,7 +58,14 @@ export interface HubRoutesOptions {
     broadcastState?: () => void;
     pricingCatalog?: PricingCatalog;
     providerDiscoveryDeps?: import('./providerDiscovery').ProviderDiscoveryDeps;
+    /** REQ-054 — Hub-wide singleton group scheduler (falls back to local manager if omitted). */
+    groupScheduler?: import('./providerGroupScheduler').ProviderGroupScheduler;
+    /** REQ-056 — TRAE desktop IDE worker (CDP dispatch + local MCP callback). */
+    traeWorker?: import('./ide/traeWorkerManager').TraeWorkerManager;
+    /** REQ-059 — Subject Harness Swarm coordinator. */
+    swarm?: import('./swarm/coordinator').SwarmService;
     providerPricingDeps?: import('./providerPricing').ProviderPricingDeps;
+    freeProviderAuth?: FreeProviderAuthManager | null;
     now?: () => number;
 }
 /**
@@ -67,9 +75,5 @@ export interface HubRoutesOptions {
  * `textContent`; no external resources are loaded.
  */
 export declare function renderWorkbuddyLocalUiHtml(token: string): string;
-/**
- * Handle a `/_hub/*` request. Returns `true` when the request was handled,
- * `false` when the path is not a hub route (caller should continue).
- */
 export declare function handleHubRequest(req: http.IncomingMessage, res: http.ServerResponse, options: HubRoutesOptions): boolean;
 //# sourceMappingURL=httpRoutes.d.ts.map

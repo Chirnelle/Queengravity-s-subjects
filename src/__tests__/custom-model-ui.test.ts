@@ -1162,7 +1162,7 @@ describe('custom model settings in the preserved vendor preload', () => {
     );
   });
 
-  it.each(['MCP', 'MCP Servers', 'Models & Usage'])(
+  it.each(['MCP', 'MCP Servers', 'Models & Usage', 'Models'])(
     'does not interpret chat text %s as a settings heading',
     async (text) => {
       const f = await fixture(
@@ -1207,6 +1207,22 @@ describe('custom model settings in the preserved vendor preload', () => {
       'http://127.0.0.1:54321/c/conversation',
     );
     expect(f.document.querySelector('#agy-custom-models-section')).toBeNull();
+  });
+
+  it('mounts under the separate 2.43 Models page heading and unmounts on its sibling Usage tab', async () => {
+    const f = await fixture(
+      '<div role="dialog" aria-label="Settings"><div><button><span>Models</span></button><button><span>Usage</span></button></div><div id="models-tab" style="display: block;"><div class="w-full overflow-y-auto"><div class="p-6"><div><h2>Models</h2></div><div>Orchestrator Settings</div></div></div></div><div id="usage-tab" style="display: none;"><h2>Usage</h2></div></div>',
+      [model],
+      'http://127.0.0.1:54321/c/conversation',
+    );
+    expect(f.document.querySelector('.p-6 > #agy-custom-models-section')).toBeTruthy();
+    (f.document.querySelectorAll('button')[1] as HTMLElement).click();
+    f.document.getElementById('models-tab')!.style.display = 'none';
+    f.document.getElementById('usage-tab')!.style.display = 'block';
+    await vi.waitFor(() => expect(f.document.querySelector('#agy-custom-models-section')).toBeNull());
+    f.document.getElementById('models-tab')!.style.display = 'block';
+    f.document.getElementById('usage-tab')!.style.display = 'none';
+    await vi.waitFor(() => expect(f.document.querySelector('.p-6 > #agy-custom-models-section')).toBeTruthy());
   });
 
   it('removes and restores the panel when the Settings dialog is hidden and shown', async () => {

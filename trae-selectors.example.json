@@ -1,0 +1,10 @@
+{
+  "targetTitleKeywords": ["TRAE"],
+  "actions": {
+    "newChat": [],
+    "chatInput": [],
+    "sendButton": [],
+    "stopButton": []
+  },
+  "lastReply": []
+}

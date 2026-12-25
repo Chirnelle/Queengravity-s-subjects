@@ -806,7 +806,7 @@ window.addEventListener('DOMContentLoaded', () => {
   const settingsSurfaceSelector =
     '[role="dialog"][aria-label="Settings"],.settings-modal-container,[data-testid="settings-view"],[data-testid="settings-panel"]';
   const pickerMenuSelector = '[role="menu"], [role="listbox"]';
-  const settingsHeadingPattern = /^(Models\s*(?:&|and)\s*Usage|Model Settings|MCP Servers|MCP)$/i;
+  const settingsHeadingPattern = /^(Models(?:\s*(?:&|and)\s*Usage)?|Model Settings|MCP Servers|MCP)$/i;
   const isSettingsRoute = (): boolean =>
     /^\/settings(?:\/|$)/i.test(window.location.pathname) || /^#\/?settings(?:\/|\?|$)/i.test(window.location.hash);
   const isIgnoredNode = (node: Node | null): boolean => node instanceof Element && !!node.closest(ignoredSelector);
@@ -2688,6 +2688,18 @@ window.addEventListener('DOMContentLoaded', () => {
         markChain(mountedSettings.heading, 1);
       }
       for (const surface of knownSurfaces) markChain(surface, 1);
+      // Settings tabs are sibling panels toggled via inline style changes, so
+      // observe only attribute-sensitive descendants without subtree observers.
+      const attributeSensitive = '[style], [hidden], [aria-hidden], [data-state], [role="tabpanel"]';
+      const markAttributeDescendants = (root: Element | null | undefined): void => {
+        if (!root || !root.isConnected || isIgnoredNode(root)) return;
+        for (const node of root.querySelectorAll<HTMLElement>(attributeSensitive)) {
+          if (isIgnoredNode(node)) continue;
+          desired.set(node, (desired.get(node) || 0) | 1);
+        }
+      };
+      markAttributeDescendants(mountedSettings?.mount);
+      for (const surface of knownSurfaces) markAttributeDescendants(surface);
       if (pickerSearch) markChain(pickerSearch.menu, 2);
       for (const menu of knownMenus) markChain(menu, 2);
       let changed = desired.size !== observedFlags.size;
@@ -2792,6 +2804,7 @@ window.addEventListener('DOMContentLoaded', () => {
     };
     const surfaceObserver = new MutationObserver(handleChildListMutations);
     const discoveryObserver = new MutationObserver(handleChildListMutations);
+    const rootObserver = new MutationObserver(handleChildListMutations);
     const observedSurfaceTargets = new Map<Element, boolean>();
     syncSurfaceObserver = (): void => {
       const desired = new Map<Element, boolean>();
@@ -2861,6 +2874,24 @@ window.addEventListener('DOMContentLoaded', () => {
     checkModelPickerSearch(true);
     syncAttributeObserver();
     discoveryObserver.observe(document.body, { childList: true, subtree: false });
+    // Desktop settings (and other portals) mount as direct children of #root.
+    const appRoot = document.getElementById('root');
+    if (appRoot) rootObserver.observe(appRoot, { childList: true, subtree: false });
+    const onDocumentClick = (event: MouseEvent): void => {
+      if (stopped || document.hidden) return;
+      const target = event.target instanceof Element ? event.target : null;
+      if (!target) return;
+      const control = target.closest('button, [role="button"], a');
+      const label = (control?.textContent || '').trim();
+      if (
+        target.closest(settingsSurfaceSelector) ||
+        label === 'Settings' ||
+        settingsHeadingPattern.test(label)
+      ) {
+        schedule(true, false);
+      }
+    };
+    document.addEventListener('click', onDocumentClick, true);
     if (!document.hidden) startFleetTimer();
     document.addEventListener('visibilitychange', visibility);
     window.addEventListener(
@@ -2869,12 +2900,14 @@ window.addEventListener('DOMContentLoaded', () => {
         stopped = true;
         surfaceObserver.disconnect();
         discoveryObserver.disconnect();
+        rootObserver.disconnect();
         observedSurfaceTargets.clear();
         attributeObserver.disconnect();
         observedFlags.clear();
         syncInjectionObservers = () => {};
         cancelSchedule();
         stopFleetTimer();
+        document.removeEventListener('click', onDocumentClick, true);
         document.removeEventListener('visibilitychange', visibility);
       },
       { once: true },

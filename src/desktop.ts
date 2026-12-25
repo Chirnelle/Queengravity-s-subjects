@@ -110,25 +110,31 @@ export function install(getLanguageServerPort: () => number): void {
 
   let pendingPort = 0;
 
-  void initHubRuntime({
-    dataDir: path.join(app.getPath('home'), '.gemini', 'antigravity'),
-    loadCustomModels,
-    getDeepseekStats,
-    onDeepseekUsage: recordExternalDeepseekUsage,
-    attachToExternalServer: true,
-    onStateBroadcast: (snapshot) => broadcastHubState(snapshot),
-    onLiveDeltaBroadcast: (delta) => broadcastHubLiveDelta(delta),
-    onFlashBroadcast: (event) => broadcast('hub:flash', event),
-    openExternal: (url: string) =>
-      shell
-        .openExternal(url)
-        .then(() => true)
-        .catch(() => false),
-  })
-    .then((hub) => {
-      if (pendingPort) hub.bindRuntimePort(pendingPort);
+  // On Windows, Electron's safeStorage.isEncryptionAvailable() only becomes
+  // true after the app has emitted "ready". Hub startup resolves custom model
+  // credentials (loadCustomModels), so it must run after ready; otherwise every
+  // OS-encrypted ("enc:") API key is rejected and those models disappear.
+  const startHubRuntime = (): void => {
+    void initHubRuntime({
+      dataDir: path.join(app.getPath('home'), '.gemini', 'antigravity'),
+      loadCustomModels,
+      getDeepseekStats,
+      onDeepseekUsage: recordExternalDeepseekUsage,
+      attachToExternalServer: true,
+      onStateBroadcast: (snapshot) => broadcastHubState(snapshot),
+      onLiveDeltaBroadcast: (delta) => broadcastHubLiveDelta(delta),
+      onFlashBroadcast: (event) => broadcast('hub:flash', event),
+      openExternal: (url: string) =>
+        shell
+          .openExternal(url)
+          .then(() => true)
+          .catch(() => false),
     })
-    .catch((err) => console.error('[Hub] init failed:', err));
+      .then((hub) => {
+        if (pendingPort) hub.bindRuntimePort(pendingPort);
+      })
+      .catch((err) => console.error('[Hub] init failed:', err));
+  };
 
   setHubHooks?.({
     handleHttpRequest: (req, res) => {
@@ -205,6 +211,7 @@ export function install(getLanguageServerPort: () => number): void {
   // Registered before the vendor's ready callback, without replacing its startup,
   // updater, WSL integration, certificate policy, or window configuration.
   void app.whenReady().then(() => {
+    startHubRuntime();
     session.defaultSession.webRequest.onBeforeRequest((details, callback) => {
       const proxyPort = getProxyPort();
       const lsPort = getLanguageServerPort();

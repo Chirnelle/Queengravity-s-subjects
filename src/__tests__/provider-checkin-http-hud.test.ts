@@ -350,8 +350,8 @@ describe('Provider check-in HTTP + snapshot + HUD integration', () => {
       region: 'cn',
       label: 'Trae CN',
       loggedIn: true,
-      routable: false,
-      capabilities: { supportsQuota: true, supportsCheckin: true, routable: false, engineKind: 'none' },
+      routable: true,
+      capabilities: { supportsQuota: true, supportsCheckin: true, routable: true, engineKind: 'cli' },
       status: 'signed',
       running: false,
       quota: { remaining: 120, total: 140, used: 20 },
@@ -363,7 +363,7 @@ describe('Provider check-in HTTP + snapshot + HUD integration', () => {
       region: 'global',
       label: 'Qoder Global',
       loggedIn: true,
-      routable: false,
+      routable: true,
       status: 'signed',
       quota: { remaining: 40, total: 100, used: 60, planName: 'Free Plan' },
     });
@@ -375,6 +375,17 @@ describe('Provider check-in HTTP + snapshot + HUD integration', () => {
     expect(snapshotRaw).not.toContain('SYNTH_REFRESH_TRAE_HTTP');
     expect(snapshotRaw).not.toContain(uidTrae);
     expect(snapshotRaw).not.toContain(uidQoder);
+
+    const httpState = await hubFetch(runtime.port, runtime.token, 'GET', '/_hub/state');
+    expect(httpState.status).toBe(200);
+    expect(httpState.json.providerCheckins?.['trae-cn']).toMatchObject({
+      status: 'signed',
+      quota: { remaining: 120, total: 140, used: 20 },
+    });
+    expect(httpState.json.providerCheckins?.['qoder-global']).toMatchObject({
+      status: 'signed',
+      quota: { remaining: 40, total: 100, used: 60, planName: 'Free Plan' },
+    });
 
     const statePath = path.join(dataDir, 'hub', 'provider-checkin-state.json');
     const rawState = fs.readFileSync(statePath, 'utf8');
@@ -443,6 +454,34 @@ describe('Provider check-in HTTP + snapshot + HUD integration', () => {
     expect(renderProviderCheckinSection(null, now)).toBe('');
     expect(renderProviderCheckinSection({ ...hudSnapshot, providerCheckins: {} }, now)).toBe('');
 
+    const alreadySnapshot = {
+      ...hudSnapshot,
+      providerCheckins: {
+        ...hudSnapshot.providerCheckins,
+        'trae-cn': { ...hudSnapshot.providerCheckins!['trae-cn']!, status: 'already_signed', running: false },
+      },
+    };
+    const alreadyHtml = renderProviderCheckinSection(alreadySnapshot, now);
+    expect(alreadyHtml).toContain('Already signed');
+    expect(alreadyHtml).toContain('data-agy-checkin-status="already_signed"');
+    expect(alreadyHtml).not.toContain('Signing');
+
+    const authSnapshot = {
+      ...hudSnapshot,
+      providerCheckins: {
+        ...hudSnapshot.providerCheckins,
+        'qoder-cn': {
+          ...hudSnapshot.providerCheckins!['qoder-cn']!,
+          status: 'auth_required',
+          running: false,
+          lastErrorCode: 'no_credential',
+        },
+      },
+    };
+    const authHtml = renderProviderCheckinSection(authSnapshot, now);
+    expect(authHtml).toContain('Login required');
+    expect(authHtml).toContain('data-agy-checkin-status="auth_required"');
+
     const overviewHtml = renderOverviewPanel({
       stats: null,
       snapshot: hudSnapshot,
@@ -450,11 +489,119 @@ describe('Provider check-in HTTP + snapshot + HUD integration', () => {
       now,
       selectedProviderId: '',
     });
-    expect(overviewHtml).not.toContain('data-agy-hub-card="provider-checkins"');
+    expect(overviewHtml).toContain('data-agy-hub-card="provider-checkins"');
     expect(overviewHtml).toContain('data-agy-hub-control="select-provider" data-agy-hub-value="trae-cn"');
-    expect(overviewHtml).toContain('data-agy-hub-control="select-provider" data-agy-hub-value="qoder-global"');
+    expect(overviewHtml).toContain('data-agy-hub-control="select-provider" data-agy-hub-value="qoder-cn"');
+    expect(overviewHtml).toContain('data-agy-hub-provider-label="Qoder"');
     const traeCard = renderCapabilityCard({ stats: null, snapshot: hudSnapshot, subagentConfig: null, now, selectedProviderId: 'trae-cn' });
+    expect(traeCard).toContain('data-agy-hub-control="provider-checkin" data-agy-hub-value="trae-cn"');
+    expect(traeCard).toContain('data-agy-hub-control="provider-checkin-refresh" data-agy-hub-value="trae-cn"');
+  });
+
+  it('renders live-like check-in snapshot in production overview and provider cards', () => {
+    const now = 1_766_500_000_000;
+    const mkState = (over: Record<string, unknown>) => ({
+      providerId: '',
+      accountKey: '',
+      provider: '',
+      region: '',
+      label: '',
+      loggedIn: false,
+      routable: false,
+      capabilities: { supportsQuota: true, supportsCheckin: true, routable: false },
+      lastBizDate: '2026-12-23',
+      status: 'idle',
+      lastAttemptAt: null,
+      nextRetryAt: null,
+      retryCountToday: 0,
+      lastErrorCode: null,
+      running: false,
+      quota: null,
+      ...over,
+    });
+    const provider = (id: string, label: string) => ({
+      id,
+      label,
+      driver: 'cli_subagent',
+      quota_driver: 'cli',
+      configured: true,
+      models: [],
+      thinkingKinds: 'none',
+      category: 'cli',
+      hasApiKey: false,
+    });
+    const snapshot = {
+      providers: [
+        provider('trae-cn', 'Trae CN'),
+        provider('trae-global', 'Trae Global'),
+        provider('qoder-cn', 'Qoder CN'),
+        provider('qoder-global', 'Qoder Global'),
+      ],
+      providerAccounts: {},
+      providerCheckins: {
+        'trae-cn': mkState({
+          providerId: 'trae-cn', accountKey: 'trae:cn:default', provider: 'trae', region: 'cn',
+          label: 'Trae CN', loggedIn: true, routable: true, status: 'already_signed',
+          quota: { remaining: 2300, total: 2300, used: 0 },
+        }),
+        'trae-global': mkState({
+          providerId: 'trae-global', accountKey: 'trae:global:default', provider: 'trae', region: 'global',
+          label: 'Trae Global', lastBizDate: null,
+        }),
+        'qoder-cn': mkState({
+          providerId: 'qoder-cn', accountKey: 'qoder:cn:default', provider: 'qoder', region: 'cn',
+          label: 'Qoder CN', status: 'auth_required', lastErrorCode: 'no_credential',
+        }),
+        'qoder-global': mkState({
+          providerId: 'qoder-global', accountKey: 'qoder:global:default', provider: 'qoder', region: 'global',
+          label: 'Qoder Global', loggedIn: true, routable: true, status: 'already_signed',
+          quota: { remaining: 800, total: 800, used: 0 },
+        }),
+      },
+      state: { quotas: {}, providerSettings: {}, cooldowns: {}, ui: { pinnedSlots: [] } },
+      activeSubagents: [],
+    } as unknown as HudHubPublicSnapshot;
+
+    const overview = renderOverviewPanel({
+      stats: null,
+      snapshot,
+      subagentConfig: null,
+      now,
+      selectedProviderId: 'overview',
+    });
+    expect(overview).toContain('data-agy-hub-card="provider-checkins"');
+    expect(overview).toContain('data-agy-provider-checkin="trae-cn"');
+    expect(overview).toContain('data-agy-provider-checkin="qoder-global"');
+    expect(overview).toContain('data-agy-checkin-status="already_signed"');
+    expect(overview).toContain('Quota: 2300 / 2300');
+    expect(overview).toContain('Quota: 800 / 800');
+    expect(overview).toContain('data-agy-checkin-status="auth_required"');
+    expect(overview).toContain('Login required (no_credential)');
+    expect(overview).toContain('data-agy-hub-control="provider-checkin-claim" data-agy-hub-value="qoder-cn"');
+
+    const traeCard = renderCapabilityCard({
+      stats: null, snapshot, subagentConfig: null, now, selectedProviderId: 'trae-cn',
+    });
     expect(traeCard).toContain('data-agy-provider-checkin="trae-cn"');
-    expect(traeCard).not.toContain('data-agy-hub-control="open-login"');
+    expect(traeCard).toContain('data-agy-checkin-status="already_signed"');
+    expect(traeCard).toContain('Quota: 2300 / 2300');
+    expect(traeCard).toContain('data-agy-hub-control="provider-checkin" data-agy-hub-value="trae-cn"');
+    expect(traeCard.split('data-agy-hub-control="provider-checkin-refresh" data-agy-hub-value="trae-cn"').length - 1).toBe(1);
+    expect(traeCard.split('data-agy-hub-control="provider-checkin-claim"').length - 1).toBe(0);
+
+    const qoderCnCard = renderCapabilityCard({
+      stats: null, snapshot, subagentConfig: null, now, selectedProviderId: 'qoder-cn',
+    });
+    expect(qoderCnCard).toContain('data-agy-provider-checkin="qoder-cn"');
+    expect(qoderCnCard).toContain('data-agy-checkin-status="auth_required"');
+    expect(qoderCnCard).toContain('Login required (no_credential)');
+    expect(qoderCnCard).toContain('No local login detected');
+
+    const qoderGlobalCard = renderCapabilityCard({
+      stats: null, snapshot, subagentConfig: null, now, selectedProviderId: 'qoder-global',
+    });
+    expect(qoderGlobalCard).toContain('data-agy-provider-checkin="qoder-global"');
+    expect(qoderGlobalCard).toContain('Quota: 800 / 800');
+    expect(qoderGlobalCard).toContain('Local login detected');
   });
 });

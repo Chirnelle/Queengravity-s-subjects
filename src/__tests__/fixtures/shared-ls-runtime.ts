@@ -89,6 +89,12 @@ async function startLanguageServer(port, csrf, options = {}) {
 }
 `;
 
+// Synthetic 2.42.0 fixtures: dist/lsDefaults.js and dist/languageServer.js remain
+// structurally identical to 2.41.3 while package.json advances to 2.42.0.
+export const sharedLs2420Defaults = sharedLs2413Defaults;
+
+export const sharedLs2420Server = sharedLs2413Server.replace("ideVersion: '2.41.3'", "ideVersion: '2.42.0'");
+
 // The first shared-defaults layout, in standalone 2.32 and 2.33 (issue #56, PR #57): baseLsArgs
 // receives four options and lists the CSRF flag as two plain entries instead of a spread.
 export const legacySharedLsDefaults = `

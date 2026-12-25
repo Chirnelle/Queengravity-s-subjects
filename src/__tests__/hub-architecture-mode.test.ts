@@ -9,6 +9,7 @@ import { HubStateStore } from '../hub/stateStore';
 import { assertDispatchAllowed, ContractViolationError, validateTaskPacket } from '../hub/contractV1';
 import { resolveRoutingPlan } from '../hub/routingPlan';
 import { evaluateNativeSubagentPolicy } from '../hub/policyGuard';
+import { LocalModelLifecycleManager } from '../hub/localModelLifecycle';
 import { createHubRuntime, type HubRuntime } from '../hub/index';
 
 const tempDirs: string[] = [];
@@ -484,7 +485,21 @@ describe('Batch 1 — Solo architecture dispatch guards', () => {
         isWorkbuddyAuthLoggedIn: () => false,
         reconcileWorkbuddyAuthForProfile: () => ({}),
       },
+      './hub/drivers/qoderTraeCli': {
+        probeQoderTraeCliModels: () => ({ models: [] }),
+        qoderTraeFamilyOf: () => null,
+      },
       './hub/providers/types': { parseProviderId: () => ({ providerId: 'deepseek' }) },
+      './hub/providerGroups': {
+        ProviderGroupManager: class {
+          listGroups() {
+            return [];
+          }
+          toRecord() {
+            return {};
+          }
+        },
+      },
       './hub/providerDelete': { deleteProviderForHub: () => ({}) },
       './hub/providerDiscovery': { discoverProviderModelsForHub: () => ({}) },
       './hub/providerPricing': { refreshProviderPricingForHub: () => ({}) },
@@ -521,8 +536,18 @@ describe('Batch 1 — Solo architecture dispatch guards', () => {
     const dataDir = makeTempDir();
     const store = makeStore(dataDir);
     let broadcasts = 0;
+    const localFetch = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ status: 'ok' }),
+    }));
+    const localModelLifecycle = new LocalModelLifecycleManager({
+      fetch: localFetch as unknown as typeof fetch,
+      now: () => 1_000_000,
+    });
     const hub = {
       store,
+      localModelLifecycle,
       broadcastState: () => {
         broadcasts += 1;
       },
@@ -535,6 +560,8 @@ describe('Batch 1 — Solo architecture dispatch guards', () => {
     };
     expect(handlers.has('hub:set-architecture')).toBe(true);
     expect(handlers.has('hub:set-peer-review')).toBe(true);
+    expect(handlers.has('hub:set-local-model-idle')).toBe(true);
+    expect(handlers.has('hub:unload-local-model')).toBe(true);
 
     const solo = (await invoke('hub:set-architecture', { mode: 'solo' })) as any;
     expect(solo.success).toBe(true);
@@ -561,6 +588,31 @@ describe('Batch 1 — Solo architecture dispatch guards', () => {
     expect(badMode.success).toBe(false);
     expect(badMode.error).toBe('invalid_architecture_mode');
 
+    const sessArch = (await invoke('hub:set-architecture', { mode: 'solo', sessionId: 'ipc-s1' })) as any;
+    expect(sessArch.success).toBe(true);
+    expect(sessArch.sessionId).toBe('ipc-s1');
+    expect(sessArch.architecture).toMatchObject({ mode: 'solo', previousNonSoloMode: 'custom' });
+    expect(store.getState().architecture?.mode).toBe('custom');
+
+    const sessRouting = (await invoke('hub:set-routing', {
+      sessionId: 'ipc-s1',
+      allowAgentPickEngine: false,
+      lockedTarget: 'workbuddy-cn',
+    })) as any;
+    expect(sessRouting.success).toBe(true);
+    expect(sessRouting.routing).toMatchObject({ allowAgentPickEngine: false, lockedTarget: 'workbuddy-cn' });
+    expect(store.getState().routing.lockedTarget).toBe('auto');
+
+    const scopedState = (await invoke('hub:get-state', { sessionId: 'ipc-s1' })) as any;
+    expect(scopedState.state.architecture.mode).toBe('solo');
+    expect(scopedState.state.routing.lockedTarget).toBe('workbuddy-cn');
+    const invalidSession = (await invoke('hub:set-architecture', {
+      sessionId: '__proto__',
+      mode: 'solo',
+    })) as any;
+    expect(invalidSession.success).toBe(false);
+    expect(invalidSession.error).toBe('invalid_session_id');
+
     const pr = (await invoke('hub:set-peer-review', {
       enabled: true,
       maxRounds: 9,
@@ -574,9 +626,45 @@ describe('Batch 1 — Solo architecture dispatch guards', () => {
     expect(badPr.success).toBe(false);
     expect(badPr.error).toBe('invalid_peer_review_policy');
 
+    const idleCfg = (await invoke('hub:set-local-model-idle', {
+      enabled: true,
+      idleTimeoutMinutes: 30,
+    })) as any;
+    expect(idleCfg.success).toBe(true);
+    expect(idleCfg.config).toEqual({ enabled: true, idleTimeoutMs: 1_800_000 });
+    expect(localModelLifecycle.getConfig()).toEqual({ enabled: true, idleTimeoutMs: 1_800_000 });
+    expect(idleCfg.localModelsStatus?.config).toEqual({ enabled: true, idleTimeoutMs: 1_800_000 });
+
+    const idleOff = (await invoke('hub:set-local-model-idle', false)) as any;
+    expect(idleOff.success).toBe(true);
+    expect(idleOff.config).toEqual({ enabled: false, idleTimeoutMs: 1_800_000 });
+    expect(idleOff.localModelsStatus?.config).toEqual({ enabled: false, idleTimeoutMs: 1_800_000 });
+
+    const badIdle = (await invoke('hub:set-local-model-idle', { enabled: 'yes' })) as any;
+    expect(badIdle.success).toBe(false);
+    expect(badIdle.error).toBe('invalid_enabled');
+
+    localModelLifecycle.markStart('ipc-1', 'ollama', 'qwen4', 'http://127.0.0.1:11434/v1/chat/completions');
+    localModelLifecycle.markEnd('ipc-1');
+    const unloaded = (await invoke('hub:unload-local-model', { providerId: 'ollama' })) as any;
+    expect(unloaded.success).toBe(true);
+    expect(unloaded.results).toEqual([
+      {
+        providerId: 'ollama',
+        modelId: 'qwen4',
+        unloaded: true,
+        status: 'unloaded',
+        reason: 'ollama_keep_alive_0',
+      },
+    ]);
+    expect(localFetch).toHaveBeenCalledTimes(1);
+
     // State survives a fresh store over the same data directory.
     const reloaded = makeStore(dataDir);
     expect(reloaded.getState().architecture?.mode).toBe('custom');
     expect(reloaded.getState().peerReview?.maxReviewCostUsd).toBe(0.25);
+    expect(reloaded.getEffectiveState('ipc-s1').architecture?.mode).toBe('solo');
+    expect(reloaded.getEffectiveState('ipc-s1').routing.lockedTarget).toBe('workbuddy-cn');
+    expect(reloaded.getLocalModelLifecycleConfig()).toEqual({ enabled: false, idleTimeoutMs: 1_800_000 });
   });
 });

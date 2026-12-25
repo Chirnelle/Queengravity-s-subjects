@@ -2,7 +2,7 @@ import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import {
   bizDateIn,
   defaultProviderFetch,
@@ -61,6 +61,7 @@ export const QODER_DAILY_TIMEZONE = 'Asia/Shanghai';
 const REQUEST_TIMEOUT_MS = 15_000;
 const CLAIM_TIMEOUT_MS = 20_000;
 const DPAPI_TIMEOUT_MS = 5_000;
+const QODER_DESKTOP_NEGATIVE_TTL_MS = 60_000;
 const NATIVE_RUN_TIMEOUT_MS = 10_000;
 const NATIVE_TTL_MS = 30 * 60_000;
 const NATIVE_NEG_TTL_MS = 5 * 60_000;
@@ -73,6 +74,8 @@ export interface QoderRegionProfile {
   apiUserAgent: string;
   cliHomeDir: string;
   desktopAppDir: string;
+  /** Candidate `%APPDATA%` dirs, first existing wins. Defaults to `[desktopAppDir]`. */
+  desktopAppDirs?: readonly string[];
   launcherNames: readonly string[];
   timezone: string;
 }
@@ -85,6 +88,7 @@ export const QODER_REGION_PROFILES: Record<ProviderRegion, QoderRegionProfile> =
     apiUserAgent: 'QoderWork/1.1.64',
     cliHomeDir: '.qoder-cn',
     desktopAppDir: 'com.qodercn.app.stable',
+    desktopAppDirs: ['com.qodercn.app.stable', 'Qoder CN'],
     launcherNames: ['Qoder CN', 'QoderCN', 'Qoder'],
     timezone: QODER_DAILY_TIMEZONE,
   },
@@ -206,6 +210,8 @@ export interface QoderCredentialAdapterOptions {
   /** Injectable DPAPI unprotect for tests (encrypted key bytes after `DPAPI` prefix -> 32B AES key). */
   dpapiUnprotect?: (encrypted: Buffer) => Promise<Buffer | null> | Buffer | null;
   pathOverrides?: Partial<Record<ProviderRegion, QoderPathOverrides>>;
+  /** Optional hook fired after an async desktop credential read resolves with an account. */
+  onDesktopCredentialResolved?: () => void;
 }
 
 interface QoderResolvedPaths {
@@ -216,11 +222,34 @@ interface QoderResolvedPaths {
   cliMachineIdFile: string;
 }
 
+function pickDesktopAppDir(region: ProviderRegion, env: NodeJS.ProcessEnv): string {
+  const profile = QODER_REGION_PROFILES[region];
+  const base = roamingBase(env);
+  const candidates = profile.desktopAppDirs ?? [profile.desktopAppDir];
+  const dirs = candidates.map((name) => path.join(base, name));
+  let firstExistingDir: string | null = null;
+  for (const dir of dirs) {
+    try {
+      if (fs.statSync(path.join(dir, 'auth.v1.dat')).isFile()) return dir;
+    } catch {
+      /* next candidate */
+    }
+    if (!firstExistingDir) {
+      try {
+        if (fs.statSync(dir).isDirectory()) firstExistingDir = dir;
+      } catch {
+        /* next candidate */
+      }
+    }
+  }
+  return firstExistingDir ?? dirs[0] ?? path.join(base, profile.desktopAppDir);
+}
+
 function resolveQoderPaths(region: ProviderRegion, opts: QoderCredentialAdapterOptions): QoderResolvedPaths {
   const env = opts.env ?? process.env;
   const profile = QODER_REGION_PROFILES[region];
   const override = opts.pathOverrides?.[region] ?? {};
-  const appDir = path.join(roamingBase(env), profile.desktopAppDir);
+  const appDir = pickDesktopAppDir(region, env);
   const cliHome = path.join(homeDir(env), profile.cliHomeDir);
   return {
     appDir,
@@ -434,51 +463,37 @@ function parseDesktopPlain(blob: Buffer, key: Buffer | null): QoderAccountRecord
   return parseQoderAccountRecord(parsed);
 }
 
-function defaultDpapiUnprotectSync(encrypted: Buffer): Buffer | null {
-  if (process.platform !== 'win32') return null;
+function fileStatSignature(file: string): string {
   try {
-    const res = spawnSync(
-      'powershell.exe',
-      ['-NoProfile', '-NonInteractive', '-Command', DPAPI_PS_SCRIPT],
-      {
-        input: encrypted.toString('base64'),
-        windowsHide: true,
-        timeout: DPAPI_TIMEOUT_MS,
-        encoding: 'utf8',
-        stdio: ['pipe', 'pipe', 'ignore'],
-      },
-    );
-    if (res.status !== 0) return null;
-    const out = (res.stdout || '').trim();
-    if (!out) return null;
-    return Buffer.from(out, 'base64');
+    const stat = fs.statSync(file);
+    return stat.isFile() ? `${stat.mtimeMs}:${stat.size}` : 'other';
   } catch {
-    return null;
+    return 'missing';
   }
 }
 
-function readDesktopAccountSync(
-  region: ProviderRegion,
-  opts: QoderCredentialAdapterOptions,
-): QoderAccountRecord | null {
-  const material = readDesktopMaterial(region, opts);
-  if (!material) return null;
+function desktopCacheSignature(paths: QoderResolvedPaths): string {
+  return `${fileStatSignature(paths.desktopAuthFile)}|${fileStatSignature(paths.desktopLocalStateFile)}`;
+}
+
+async function readDesktopAccountFromMaterial(
+  material: { blob: Buffer; encryptedKey: Buffer },
+  opts?: QoderCredentialAdapterOptions,
+  keyPromise?: Promise<Buffer | null>,
+): Promise<QoderAccountRecord | null> {
   let key: Buffer | null = null;
-  if (opts.dpapiUnprotect) {
-    try {
-      const maybe = opts.dpapiUnprotect(material.encryptedKey);
-      if (maybe && typeof (maybe as Promise<Buffer | null>).then !== 'function') {
-        const resolved = maybe as Buffer | null;
-        key = resolved && resolved.length === 32 ? Buffer.from(resolved) : null;
-      }
-    } catch {
-      key = null;
+  try {
+    if (keyPromise) {
+      key = await keyPromise;
+    } else {
+      const unprotect = opts?.dpapiUnprotect ?? defaultDpapiUnprotect;
+      key = await unprotect(material.encryptedKey);
     }
-  } else {
-    key = defaultDpapiUnprotectSync(material.encryptedKey);
+  } catch {
+    return null;
   }
-  if (!key) return null;
-  return parseDesktopPlain(material.blob, key);
+  if (!key || !Buffer.isBuffer(key) || key.length !== 32) return null;
+  return parseDesktopPlain(material.blob, Buffer.from(key));
 }
 
 async function readDesktopAccount(
@@ -487,14 +502,7 @@ async function readDesktopAccount(
 ): Promise<QoderAccountRecord | null> {
   const material = readDesktopMaterial(region, opts);
   if (!material) return null;
-  let key: Buffer | null = null;
-  try {
-    const unprotect = opts.dpapiUnprotect ?? defaultDpapiUnprotect;
-    key = await unprotect(material.encryptedKey);
-  } catch {
-    return null;
-  }
-  return parseDesktopPlain(material.blob, key);
+  return readDesktopAccountFromMaterial(material, opts);
 }
 
 function readCliAccount(region: ProviderRegion, opts: QoderCredentialAdapterOptions): QoderAccountRecord | null {
@@ -586,11 +594,23 @@ function anyQoderCredentialFileExists(region: ProviderRegion, opts: QoderCredent
   );
 }
 
+interface QoderDesktopCacheEntry {
+  signature: string;
+  account: QoderAccountRecord | null;
+  negativeUntilMs: number;
+}
+
+interface QoderDesktopRefreshTicket {
+  signature: string;
+}
+
 export function createQoderCredentialAdapter(
   region: ProviderRegion,
   opts: QoderCredentialAdapterOptions = {},
 ): CredentialAdapter {
   const providerId = qoderProviderId(region);
+  const desktopCache = new Map<string, QoderDesktopCacheEntry>();
+  const desktopInFlight = new Map<string, QoderDesktopRefreshTicket>();
   const scopedOpts = (profileId?: string): QoderCredentialAdapterOptions | null => {
     if (!profileId) return opts;
     if (!path.isAbsolute(profileId)) return null;
@@ -602,15 +622,75 @@ export function createQoderCredentialAdapter(
       },
     };
   };
+  const scopeCacheKey = (profileId: string | undefined, paths: QoderResolvedPaths): string =>
+    `${profileId ?? ''}|${paths.desktopAuthFile}|${paths.desktopLocalStateFile}`;
+  const rememberDesktopAccount = (
+    cacheKey: string,
+    signature: string,
+    account: QoderAccountRecord | null,
+  ): void => {
+    desktopCache.set(cacheKey, {
+      signature,
+      account,
+      negativeUntilMs: account ? 0 : Date.now() + QODER_DESKTOP_NEGATIVE_TTL_MS,
+    });
+  };
+  const cachedDesktopAccount = (
+    cacheKey: string,
+    signature: string,
+  ): { hit: boolean; account: QoderAccountRecord | null } => {
+    const cached = desktopCache.get(cacheKey);
+    if (!cached || cached.signature !== signature) return { hit: false, account: null };
+    if (cached.account !== null) return { hit: true, account: cached.account };
+    if (Date.now() < cached.negativeUntilMs) return { hit: true, account: null };
+    return { hit: false, account: null };
+  };
+  const scheduleDesktopRefresh = (
+    cacheKey: string,
+    signature: string,
+    effective: QoderCredentialAdapterOptions,
+    material: { blob: Buffer; encryptedKey: Buffer } | null,
+    keyPromise?: Promise<Buffer | null>,
+  ): void => {
+    const existing = desktopInFlight.get(cacheKey);
+    if (existing && existing.signature === signature) return;
+    const ticket: QoderDesktopRefreshTicket = { signature };
+    const task = material
+      ? readDesktopAccountFromMaterial(material, effective, keyPromise)
+      : Promise.resolve(null);
+    void task
+      .then((account) => {
+        if (desktopInFlight.get(cacheKey) !== ticket) return;
+        desktopInFlight.delete(cacheKey);
+        rememberDesktopAccount(cacheKey, signature, account);
+        if (account) {
+          try {
+            effective.onDesktopCredentialResolved?.();
+          } catch {
+            /* refresh listeners must not break credential status reads */
+          }
+        }
+      })
+      .catch(() => {
+        if (desktopInFlight.get(cacheKey) !== ticket) return;
+        desktopInFlight.delete(cacheKey);
+        rememberDesktopAccount(cacheKey, signature, null);
+      });
+    desktopInFlight.set(cacheKey, ticket);
+  };
   return {
     providerId,
     region,
     async getAccessCredential(profileId?: string): Promise<EphemeralCredential | null> {
       const effective = scopedOpts(profileId);
       if (!effective) return null;
+      const paths = resolveQoderPaths(region, effective);
+      const cacheKey = scopeCacheKey(profileId, paths);
+      const signature = desktopCacheSignature(paths);
       // Priority: desktop app (richer refresh token) then CLI.
       const desktop = await readDesktopAccount(region, effective);
       if (desktop) {
+        rememberDesktopAccount(cacheKey, signature, desktop);
         const cred = credentialFromAccount(region, desktop, 'desktop');
         if (cred) return cred;
       }
@@ -620,7 +700,51 @@ export function createQoderCredentialAdapter(
     getCredentialStatus(profileId?: string): CredentialStatus {
       const effective = scopedOpts(profileId);
       if (!effective) return { loggedIn: false, status: 'missing' };
-      const desktop = readDesktopAccountSync(region, effective);
+      const paths = resolveQoderPaths(region, effective);
+      const signature = desktopCacheSignature(paths);
+      const cacheKey = scopeCacheKey(profileId, paths);
+      let desktop: QoderAccountRecord | null | undefined;
+      const inFlight = desktopInFlight.get(cacheKey);
+      const cached = cachedDesktopAccount(cacheKey, signature);
+      if (cached.hit) {
+        desktop = cached.account;
+      } else if (inFlight && inFlight.signature === signature) {
+        // Async refresh already in progress for this exact file signature.
+        desktop = undefined;
+      } else if (effective.dpapiUnprotect) {
+        // Synchronous injected DPAPI seams (tests) keep their original immediate behavior;
+        // Promise-returning seams use the non-blocking async cache path.
+        const material = readDesktopMaterial(region, effective);
+        if (material) {
+          let maybe: Buffer | null | Promise<Buffer | null> = null;
+          try {
+            maybe = effective.dpapiUnprotect(material.encryptedKey);
+          } catch {
+            maybe = null;
+          }
+          if (maybe && typeof (maybe as Promise<Buffer | null>).then === 'function') {
+            scheduleDesktopRefresh(cacheKey, signature, effective, material, maybe as Promise<Buffer | null>);
+            desktop = undefined;
+          } else {
+            const resolved = maybe as Buffer | null;
+            const key = Buffer.isBuffer(resolved) && resolved.length === 32 ? Buffer.from(resolved) : null;
+            desktop = key ? parseDesktopPlain(material.blob, key) : null;
+          }
+        } else {
+          desktop = null;
+        }
+      } else {
+        // Default production path: never spawn PowerShell synchronously from status reads.
+        if (signature.split('|')[0] !== 'missing') {
+          const material = readDesktopMaterial(region, effective);
+          if (material) {
+            scheduleDesktopRefresh(cacheKey, signature, effective, material);
+          } else {
+            rememberDesktopAccount(cacheKey, signature, null);
+          }
+        }
+        desktop = undefined;
+      }
       if (desktop) {
         const cred = credentialFromAccount(region, desktop, 'desktop');
         if (cred) return qoderCredentialStatus(cred);

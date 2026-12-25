@@ -381,6 +381,27 @@ function getAdvertisedModelCapabilities(model: CustomModel) {
 /** Configuration files whose leftover backup has already been looked at in this process. */
 const checkedConfigBackups = new Set<string>();
 
+/** Last decrypted custom_models.json result, keyed by path + raw model content. */
+let customModelsCache: { key: string; models: CustomModel[] } | null = null;
+
+function customModelsCacheKey(filePath: string, models: CustomModel[]): string {
+  try {
+    return `${filePath}\u0000${JSON.stringify(models)}`;
+  } catch {
+    return '';
+  }
+}
+
+function cloneCustomModels(models: CustomModel[]): CustomModel[] {
+  return models.map((model) => ({
+    ...model,
+    ...(model.customHeaders ? { customHeaders: { ...model.customHeaders } } : {}),
+    ...(model.googleAccounts
+      ? { googleAccounts: model.googleAccounts.map((account) => ({ ...account })) }
+      : {}),
+  }));
+}
+
 // ─── Model Loading ────────────────────────────────────────────────────────
 
 export function loadCustomModels(): CustomModel[] {
@@ -449,6 +470,10 @@ export function loadCustomModels(): CustomModel[] {
         (!m.encryptedGoogleAccounts && accountSecrets(m).some(unprotected)) ||
         [m.apiKey, ...Object.values(m.customHeaders || {}), ...accountSecrets(m)].some(retired),
     );
+    const cacheKey = needsMigration ? '' : customModelsCacheKey(filePath, models);
+    if (cacheKey && customModelsCache?.key === cacheKey) {
+      return cloneCustomModels(customModelsCache.models);
+    }
     if (needsMigration) {
       log.info('[Proxy] Plaintext custom_models.json detected. Migrating to encrypted format...');
       const encryptedModels = cryptoStore.encryptModels(models);
@@ -549,6 +574,7 @@ export function loadCustomModels(): CustomModel[] {
       );
     }
 
+    customModelsCache = cacheKey ? { key: cacheKey, models: cloneCustomModels(validModels) } : null;
     return validModels;
   } catch (e) {
     log.error('[Proxy] Failed to parse custom_models.json', e);

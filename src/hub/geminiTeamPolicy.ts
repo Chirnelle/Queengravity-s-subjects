@@ -241,7 +241,7 @@ export function resolveGeminiTeamCandidate(
 
   const scored: ScoredCandidate[] = [];
   for (const provider of ctx.providers) {
-    if (!provider || provider.driver === 'cli_subagent') continue;
+    if (!provider || provider.driver === 'cli_subagent' || provider.driver === 'ide') continue;
     if (isProviderDisabled(effectiveState, provider.id)) continue;
     if (isCoolingDown(effectiveState, provider.id, nowMs)) continue;
 

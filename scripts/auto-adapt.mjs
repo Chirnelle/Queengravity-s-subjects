@@ -13,6 +13,7 @@ import {
   fingerprint,
   inspectArchive,
   readDeployState,
+  detectExternalPreloadOverlay,
 } from './deploy.mjs';
 
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
@@ -557,6 +558,41 @@ export function getAutoAdaptStatus(options = {}) {
       quickSignatureMatched: false,
       quickSignatureRefreshed: true,
     };
+  }
+
+  if (state && state.version === installedVersion) {
+    // A cooperating patch tool may append its own block to dist/preload.js
+    // after ours (Gemini-Advisor does this on Antigravity exit). That is still
+    // our deployment, and the next deploy will keep the suffix intact.
+    const overlayed = detectExternalPreloadOverlay(resources, {
+      state,
+      current: currentFingerprint,
+      dist: options.dist,
+      userDataDir: options.userDataDir,
+    });
+    if (overlayed && overlayed.validSuffix) {
+      let nextConfig = config;
+      if (currentQuick) {
+        nextConfig = { ...config, patchedVersion: state.version, quickSignature: currentQuick };
+        saveConfigSafe(stateDir, nextConfig);
+      }
+      return {
+        ...flags,
+        config: nextConfig,
+        status: 'patched',
+        condition: 'patched',
+        reason: `Deployment matches with a trailing external preload overlay preserved (${overlayed.suffix.length} bytes).`,
+        overlayed: true,
+        overlayBytes: overlayed.suffix.length,
+        needsAdapt: false,
+        installedVersion,
+        version: installedVersion,
+        patchedVersion: state.version,
+        quickSignature: currentQuick,
+        quickSignatureMatched: false,
+        quickSignatureRefreshed: true,
+      };
+    }
   }
 
   let condition;

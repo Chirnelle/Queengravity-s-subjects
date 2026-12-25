@@ -37,6 +37,8 @@ export declare function estimateRequestTokens(prompt: string, context?: string, 
  * strategy ranking all live in `resolveRoutingPlan`.
  */
 export declare function selectCandidates(options: SelectOptions): Candidate[];
+export declare function isTransientInFlightBudgetError(error: unknown): boolean;
+export declare function isProviderScopedFailure(error: unknown, kind: string): boolean;
 export interface ExecuteOptions<T> {
     candidates: Candidate[];
     fallbackOn: string[];

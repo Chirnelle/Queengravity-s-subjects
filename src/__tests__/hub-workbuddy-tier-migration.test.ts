@@ -246,7 +246,7 @@ describe('loadHubConfigs — atomic migration writeback', () => {
     }
   });
 
-  it('preserves truly custom chains and custom providers without rewriting files', () => {
+  it('preserves truly custom chains and custom providers while merging missing built-ins', () => {
     const dir = makeTempDir();
     const providersPath = path.join(dir, 'providers.json');
     const tiersPath = path.join(dir, 'tiers.json');
@@ -288,7 +288,8 @@ describe('loadHubConfigs — atomic migration writeback', () => {
     ageFile(tiersPath);
 
     const loaded = loadHubConfigs(dir);
-    expect(loaded.providers.providers.map((p) => p.id)).toEqual(['solo']);
+    const expectedIds = ['solo', ...createDefaultProvidersConfig().providers.map((p) => p.id)];
+    expect(loaded.providers.providers.map((p) => p.id)).toEqual(expectedIds);
     expect(loaded.tiers.tiers.free_first.chain).toEqual(['deepseek', 'ollama']);
     expect(loaded.tiers.tiers.cheap_workhorse.chain).toEqual([
       'deepseek',
@@ -296,7 +297,12 @@ describe('loadHubConfigs — atomic migration writeback', () => {
       'zhipu',
     ]);
     expect(loaded.tiers.tiers.my_tier.chain).toEqual(['deepseek', 'workbuddy:free']);
-    expect(wasNotRewritten(providersPath)).toBe(true);
+    // Provider file is rewritten once to merge missing built-ins; tiers stay untouched.
+    const diskProviders = readJson(providersPath);
+    expect(diskProviders.providers.map((p: { id: string }) => p.id)).toEqual(expectedIds);
+    expect(
+      diskProviders.providers.find((p: { id: string }) => p.id === 'solo').base_url,
+    ).toBe('https://example.invalid/v1');
     expect(wasNotRewritten(tiersPath)).toBe(true);
   });
 

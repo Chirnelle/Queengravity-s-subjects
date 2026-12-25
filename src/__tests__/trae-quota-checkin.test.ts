@@ -230,7 +230,7 @@ describe('Trae driver check-in + quota', () => {
       `https://api.trae.cn${TRAE_API_PATHS.checkinStatus}`,
     ]);
     expect(calls[1]!.method).toBe('POST');
-    expect(calls[1]!.body).toBe('{"req_source":1}');
+    expect(calls[1]!.body).toBe('{}');
     expect(calls[1]!.headers.authorization).toMatch(/^Cloud-IDE-JWT /);
   });
 

@@ -6,6 +6,8 @@ import {
   legacySharedLsServer,
   sharedLs2413Defaults,
   sharedLs2413Server,
+  sharedLs2420Defaults,
+  sharedLs2420Server,
   sharedLsDefaults,
   sharedLsServer,
 } from './fixtures/shared-ls-runtime';
@@ -313,6 +315,58 @@ describe('vendor runtime adapter', () => {
     expect(result.args[result.args.indexOf('--http_server_port') + 1]).toBe('60123');
     expect(result.args).not.toContain('--inference_api_server_url');
     expect(result.args).toContain('--exit_on_stdin_close');
+  });
+
+  it('routes the 2.42.0 shared-defaults layout with the optional HTTP port spread through the proxy', async () => {
+    const f = serverFixture(sharedLs2420Server, sharedLs2420Defaults);
+    const result = await f.exports.startLanguageServer(60123, 'fixture-csrf', { headless: true });
+    expect(f.startProxy).toHaveBeenCalledTimes(1);
+    for (const flag of ['--api_server_url', '--cloud_code_endpoint', '--inference_api_server_url']) {
+      expect(result.args.filter((arg) => arg === flag)).toHaveLength(1);
+      expect(result.args[result.args.indexOf(flag) + 1]).toBe('http://localhost:61001');
+    }
+    expect(result.args[result.args.indexOf('--http_server_port') + 1]).toBe('60123');
+    expect(result.args[result.args.indexOf('--https_server_port') + 1]).toBe('0');
+    expect(result.args[result.args.indexOf('--override_ide_version') + 1]).toBe('2.42.0');
+    expect(result.args).toContain('--enable_sidecars');
+    expect(result.args).toContain('--headless');
+  });
+
+  it('leaves the 2.42.0 vendor endpoints intact for WSL while keeping the HTTP port spread', async () => {
+    const f = serverFixture(sharedLs2420Server, sharedLs2420Defaults);
+    const wsl = { distro: 'Ubuntu' };
+    const result = await f.exports.startLanguageServer(60123, 'csrf', { wsl });
+    expect(f.startProxy).not.toHaveBeenCalled();
+    expect(result.wsl).toBe(wsl);
+    expect(result.args[result.args.indexOf('--api_server_url') + 1]).toBe(
+      'https://generativelanguage.googleapis.com',
+    );
+    expect(result.args[result.args.indexOf('--cloud_code_endpoint') + 1]).toBe(
+      'https://daily-cloudcode-pa.googleapis.com',
+    );
+    expect(result.args[result.args.indexOf('--http_server_port') + 1]).toBe('60123');
+    expect(result.args[result.args.indexOf('--override_ide_version') + 1]).toBe('2.42.0');
+    expect(result.args).not.toContain('--inference_api_server_url');
+    expect(result.args).toContain('--exit_on_stdin_close');
+  });
+
+  it('appends isolated preloads cleanly onto the 2.42.0 preload with scriptJailProtocol and computer-preview IPC', () => {
+    const vendorPreload2420 = [
+      "const electron_1 = require('electron');",
+      "const PRELOAD_BROWSER_DENIED_CHANNEL = 'computer-preview:browser-denied';",
+      'const agentAPI = { scriptJailProtocol: 2, warmScriptJail: () => electron_1.ipcRenderer.invoke("script-jail:warm") };',
+      "electron_1.contextBridge.exposeInMainWorld('agent', agentAPI);",
+      "electron_1.contextBridge.exposeInMainWorld('agyComputerPreview', { getPort: () => electron_1.ipcRenderer.invoke('computer-preview:port') });",
+    ].join('\n');
+    const patched = fixture({
+      'dist/languageServer.js': sharedLs2420Server,
+      'dist/lsDefaults.js': sharedLs2420Defaults,
+      'dist/preload.js': vendorPreload2420,
+    }).plan();
+    const preloadOut = patched.get('dist/preload.js')!.toString();
+    expect(preloadOut).toContain('scriptJailProtocol: 2');
+    expect(preloadOut).toContain('agyComputerPreview');
+    expect(preloadOut).toContain('PRELOAD_BROWSER_DENIED_CHANNEL');
   });
 
   it('accepts the 2.41.1 optional flag spreads in either order', () => {

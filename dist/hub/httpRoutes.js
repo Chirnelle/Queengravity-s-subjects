@@ -1,8 +1,46 @@
 "use strict";
+var __createBinding = (this && this.__createBinding) || (Object.create ? (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    var desc = Object.getOwnPropertyDescriptor(m, k);
+    if (!desc || ("get" in desc ? !m.__esModule : desc.writable || desc.configurable)) {
+      desc = { enumerable: true, get: function() { return m[k]; } };
+    }
+    Object.defineProperty(o, k2, desc);
+}) : (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    o[k2] = m[k];
+}));
+var __setModuleDefault = (this && this.__setModuleDefault) || (Object.create ? (function(o, v) {
+    Object.defineProperty(o, "default", { enumerable: true, value: v });
+}) : function(o, v) {
+    o["default"] = v;
+});
+var __importStar = (this && this.__importStar) || (function () {
+    var ownKeys = function(o) {
+        ownKeys = Object.getOwnPropertyNames || function (o) {
+            var ar = [];
+            for (var k in o) if (Object.prototype.hasOwnProperty.call(o, k)) ar[ar.length] = k;
+            return ar;
+        };
+        return ownKeys(o);
+    };
+    return function (mod) {
+        if (mod && mod.__esModule) return mod;
+        var result = {};
+        if (mod != null) for (var k = ownKeys(mod), i = 0; i < k.length; i++) if (k[i] !== "default") __createBinding(result, mod, k[i]);
+        __setModuleDefault(result, mod);
+        return result;
+    };
+})();
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.renderWorkbuddyLocalUiHtml = renderWorkbuddyLocalUiHtml;
 exports.handleHubRequest = handleHubRequest;
+const os = __importStar(require("node:os"));
+const path = __importStar(require("node:path"));
 const node_crypto_1 = require("node:crypto");
+const harnessConfig_1 = require("./harnessConfig");
+const nativeQuotaLedger_1 = require("./nativeQuotaLedger");
+const nativeSubagentExecutor_1 = require("./nativeSubagentExecutor");
 const localModelLifecycle_1 = require("./localModelLifecycle");
 const telemetry_1 = require("./telemetry");
 const types_1 = require("./types");
@@ -13,6 +51,7 @@ const workbuddyCheckin_1 = require("./workbuddyCheckin");
 const qoderTraeCli_1 = require("./drivers/qoderTraeCli");
 const freeProviderCatalog_1 = require("./freeProviderCatalog");
 const providerGroups_1 = require("./providerGroups");
+const providerGroupScheduler_1 = require("./providerGroupScheduler");
 const providerCheckinSnapshot_1 = require("./providers/providerCheckinSnapshot");
 const types_2 = require("./providers/types");
 const providerDelete_1 = require("./providerDelete");
@@ -23,6 +62,8 @@ const timezone_1 = require("./timezone");
 const contextCompactor_1 = require("./contextCompactor");
 const contractV1_1 = require("./contractV1");
 const stateStore_1 = require("./stateStore");
+const types_3 = require("./swarm/types");
+const fileAnalysisRouter_1 = require("./fileAnalysisRouter");
 const accounts_1 = require("./providers/accounts");
 const adapters_1 = require("./orchestrator/adapters");
 const MAX_BODY_BYTES = 512 * 1024;
@@ -92,6 +133,19 @@ function sendOrchestratorRouteError(res, error) {
         ...(typeof code === 'string' && code ? { code } : {}),
     });
 }
+/** REQ-054 — map ProviderGroupSchedulerError to its status/code/details without leaking internals. */
+function sendGroupSchedulerError(res, error) {
+    if (!(error instanceof providerGroupScheduler_1.ProviderGroupSchedulerError))
+        return false;
+    sendJson(res, error.status, {
+        ...(error.details ?? {}),
+        ok: false,
+        error: error.code,
+        code: error.code,
+        message: error.message,
+    });
+    return true;
+}
 const lazyOrchestratorServices = new WeakMap();
 function getOrchestratorService(options) {
     if (options.orchestrator)
@@ -134,7 +188,7 @@ function renderWorkbuddyLocalUiHtml(token) {
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Subagent Hub — WorkBuddy Free Quota</title>
+<title>Subject Harness — WorkBuddy Free Quota</title>
 <style>
   body { font: 13px/1.45 system-ui, -apple-system, Segoe UI, sans-serif; margin: 0; padding: 18px; background: #0f1419; color: #e6edf3; }
   main { max-width: 1120px; margin: 0 auto; }
@@ -392,6 +446,7 @@ function readBody(req, signal) {
         req.on('data', (chunk) => {
             size += chunk.length;
             if (size > MAX_BODY_BYTES) {
+                signal.removeEventListener('abort', onAbort);
                 req.destroy();
                 reject(new Error('payload too large'));
                 return;
@@ -500,6 +555,9 @@ function enrichSnapshot(snapshot, options, tracker) {
                     tokensPerSec: telemetrySnapshot.tokensPerSec,
                     ...(telemetrySnapshot.lastSessionTopBurn
                         ? { lastSessionTopBurn: telemetrySnapshot.lastSessionTopBurn }
+                        : {}),
+                    ...(telemetrySnapshot.demiurgeMetrics
+                        ? { demiurgeMetrics: telemetrySnapshot.demiurgeMetrics }
                         : {}),
                 }
                 : {}),
@@ -734,6 +792,7 @@ function enrichSnapshot(snapshot, options, tracker) {
         ...(workbuddyQuad ? { workbuddyQuad } : {}),
         ...(workbuddyModelsSnapshot ? { workbuddyModels: workbuddyModelsSnapshot } : {}),
         ...(orchestratorSummary ? { orchestratorSummary } : {}),
+        ...(options.traeWorker ? { traeWorker: options.traeWorker.getPublicStatus() } : {}),
         visualState,
     };
 }
@@ -770,11 +829,25 @@ function extractSessionIdFromRequest(req, url, body) {
  * Handle a `/_hub/*` request. Returns `true` when the request was handled,
  * `false` when the path is not a hub route (caller should continue).
  */
+const harnessLedgerCache = new Map();
+function harnessHubDir(options) {
+    return options.hubDir || path.join(os.homedir(), '.gemini', 'antigravity', 'hub');
+}
+function getHarnessLedger(options) {
+    const file = (0, nativeQuotaLedger_1.defaultNativeLedgerPath)(harnessHubDir(options));
+    let ledger = harnessLedgerCache.get(file);
+    if (!ledger) {
+        ledger = new nativeQuotaLedger_1.NativeQuotaLedger(file);
+        harnessLedgerCache.set(file, ledger);
+    }
+    return ledger;
+}
 function handleHubRequest(req, res, options) {
     const url = new URL(req.url ?? '/', 'http://localhost');
-    if (!url.pathname.startsWith('/_hub/'))
+    const normalizedPath = (0, harnessConfig_1.normalizeHarnessPathname)(url.pathname);
+    if (!normalizedPath)
         return false;
-    const pathname = url.pathname;
+    const pathname = normalizedPath;
     const method = req.method ?? 'GET';
     // Lightweight local HTML page: browser navigation GET without Bearer token.
     // The proxy's loopback guard enforces loopback-only Host/Origin before this point.
@@ -802,7 +875,58 @@ function handleHubRequest(req, res, options) {
         return true;
     }
     if (method === 'GET' && pathname === '/_hub/health') {
-        sendJson(res, 200, { ok: true, instance: options.instance, version: 1 });
+        sendJson(res, 200, { ok: true, instance: options.instance, version: 1, name: 'subject-harness', legacyName: 'antigravity-subagent-hub' });
+        return true;
+    }
+    if (method === 'GET' && pathname === '/_hub/harness/status') {
+        const cfg = (0, harnessConfig_1.readHarnessConfig)(options.env ?? process.env);
+        const ledger = getHarnessLedger(options);
+        const limits = (0, nativeQuotaLedger_1.budgetFromHarnessConfig)(cfg);
+        sendJson(res, 200, {
+            ok: true,
+            name: 'subject-harness',
+            legacyName: 'antigravity-subagent-hub',
+            version: 'r46',
+            ...ledger.getStatus(limits),
+            config: {
+                ...limits,
+                nativeSubagentEnabled: cfg.nativeSubagentEnabled,
+                nativeRoutingMode: cfg.nativeRoutingMode,
+                nativeEscalationEnabled: cfg.nativeEscalationEnabled,
+                nativeRequirePriorFailure: cfg.nativeRequirePriorFailure,
+                nativeMinCheapAttempts: cfg.nativeMinCheapAttempts,
+                nativeTryExternalMidBeforeNative: cfg.nativeTryExternalMidBeforeNative,
+                nativeAllowedTier: cfg.nativeAllowedTier,
+                bossStrictMode: cfg.bossStrictMode,
+                bossAllowGeminiException: cfg.bossAllowGeminiException,
+                turboEnabled: cfg.turboEnabled,
+                turboScope: cfg.turboScope,
+                turboMaxTtlMin: cfg.turboMaxTtlMin,
+                turboRequireShadowSandbox: cfg.turboRequireShadowSandbox,
+                turboRequireLocalConfirm: cfg.turboRequireLocalConfirm,
+                agyBinPathConfigured: Boolean(cfg.agyBinPath),
+                receiptSecretConfigured: Boolean(cfg.receiptSecret),
+            },
+            architecture: options.store.getState().architecture ?? null,
+        });
+        return true;
+    }
+    if ((method === 'POST' || method === 'DELETE') && pathname === '/_hub/harness/emergency-stop') {
+        const reason = url.searchParams.get('reason') || '';
+        const ledger = getHarnessLedger(options);
+        const enabled = method === 'DELETE' ? false : true;
+        const status = ledger.setEmergencyStop(enabled, reason);
+        let advisorStop = null;
+        const coordinator = options.advisorCoordinator;
+        if (coordinator && enabled) {
+            try {
+                advisorStop = coordinator.emergencyStop(reason || undefined);
+            }
+            catch {
+                /* best-effort cascade */
+            }
+        }
+        sendJson(res, 200, { ok: true, ...status, emergencyStop: enabled, advisorStop });
         return true;
     }
     if (method === 'GET' && pathname === '/_hub/state') {
@@ -812,6 +936,14 @@ function handleHubRequest(req, res, options) {
             return true;
         }
         let snapshot = options.store.getPublicSnapshot(options.getDeepseekStats?.());
+        if (options.groupScheduler) {
+            try {
+                snapshot = { ...snapshot, providerGroupRuntime: options.groupScheduler.getRuntimeSnapshot(sessionLookup.sessionId ?? undefined) };
+            }
+            catch {
+                /* scheduler projection is best-effort for /state */
+            }
+        }
         if (sessionLookup.sessionId) {
             const effective = options.store.getEffectiveState(sessionLookup.sessionId);
             if (effective !== options.store.getState()) {
@@ -821,6 +953,9 @@ function handleHubRequest(req, res, options) {
         const advisorSummary = options.advisorCoordinator?.getSnapshotSummary();
         if (advisorSummary)
             snapshot = { ...snapshot, advisor: advisorSummary };
+        const freeAuthSession = options.freeProviderAuth?.getPublicSession();
+        if (freeAuthSession)
+            snapshot = { ...snapshot, freeAuthSession };
         sendJson(res, 200, (0, contextCompactor_1.sanitizeZeroBodyPayload)(enrichSnapshot(snapshot, options)));
         return true;
     }
@@ -1039,6 +1174,15 @@ function handleHubRequest(req, res, options) {
         return true;
     }
     if (method === 'GET' && pathname === '/_hub/provider-groups') {
+        const scheduler = options.groupScheduler;
+        if (scheduler) {
+            const groups = scheduler.listGroups().map((g) => ({
+                ...g,
+                status: scheduler.getGroupStatus(g.id),
+            }));
+            sendJson(res, 200, { ok: true, groups });
+            return true;
+        }
         const mgr = new providerGroups_1.ProviderGroupManager(options.store.getProviderGroups());
         const state = options.store.getState();
         const groups = mgr.listGroups().map((g) => ({
@@ -1046,6 +1190,54 @@ function handleHubRequest(req, res, options) {
             status: mgr.getGroupStatus(g.id, state),
         }));
         sendJson(res, 200, { ok: true, groups });
+        return true;
+    }
+    if (method === 'GET' && pathname === '/_hub/provider-groups/runtime') {
+        const sessionLookup = extractSessionIdFromRequest(req, url);
+        if (sessionLookup.provided && !sessionLookup.sessionId) {
+            sendJson(res, 400, { ok: false, error: 'invalid_session_id', hint: 'Provide a valid sessionId (1-128 chars).' });
+            return true;
+        }
+        const scheduler = options.groupScheduler;
+        if (!scheduler) {
+            sendJson(res, 503, { ok: false, error: 'group_scheduler_unavailable' });
+            return true;
+        }
+        try {
+            const runtime = scheduler.getRuntimeSnapshot(sessionLookup.sessionId ?? undefined);
+            sendJson(res, 200, { ok: true, runtime });
+        }
+        catch (error) {
+            if (!sendGroupSchedulerError(res, error)) {
+                sendJson(res, 500, { ok: false, error: 'group_runtime_failed' });
+            }
+        }
+        return true;
+    }
+    const groupJobMatch = /^\/_hub\/provider-groups\/jobs\/([^/]+)$/.exec(pathname);
+    if (method === 'GET' && groupJobMatch) {
+        const scheduler = options.groupScheduler;
+        if (!scheduler) {
+            sendJson(res, 503, { ok: false, error: 'group_scheduler_unavailable' });
+            return true;
+        }
+        let jobId = '';
+        try {
+            jobId = decodeURIComponent(groupJobMatch[1]);
+        }
+        catch {
+            jobId = '';
+        }
+        if (!jobId || jobId.includes('/')) {
+            sendJson(res, 400, { ok: false, error: 'invalid_job_id' });
+            return true;
+        }
+        const job = scheduler.getJob(jobId);
+        if (!job) {
+            sendJson(res, 404, { ok: false, error: 'JOB_NOT_FOUND', code: 'JOB_NOT_FOUND' });
+            return true;
+        }
+        sendJson(res, 200, { ok: true, job });
         return true;
     }
     if (method === 'GET' && pathname === '/_hub/free-pool/blueprints') {
@@ -1058,6 +1250,15 @@ function handleHubRequest(req, res, options) {
             : [];
         const summary = (0, freeProviderCatalog_1.buildSafePoolSummary)(options.store.getConfigs().providers.providers, options.store.getState(), Date.now(), busyChannels);
         sendJson(res, 200, { ok: true, pool: summary });
+        return true;
+    }
+    if (method === 'GET' && pathname === '/_hub/free-pool/auth/status') {
+        const manager = options.freeProviderAuth;
+        if (!manager) {
+            sendJson(res, 503, { ok: false, error: 'free_auth_unavailable' });
+            return true;
+        }
+        sendJson(res, 200, { ok: true, session: manager.getPublicSession() });
         return true;
     }
     if (method === 'GET' && pathname === '/_hub/providers/checkin/status') {
@@ -1104,10 +1305,33 @@ function handleHubRequest(req, res, options) {
             const busyChannels = typeof options.tasks.getBusyChannels === 'function'
                 ? options.tasks.getBusyChannels()
                 : [];
+            const swarmEnabledSessions = typeof options.store.getSwarmEnabledSessions === 'function'
+                ? options.store.getSwarmEnabledSessions()
+                : [];
+            const resolvedSwarmSessionId = sessionLookup.sessionId ??
+                (typeof options.store.getLastActiveSessionId === 'function'
+                    ? options.store.getLastActiveSessionId()
+                    : null) ??
+                (swarmEnabledSessions.length === 1 ? swarmEnabledSessions[0] : 'default');
             sendJson(res, 200, {
                 ...caps,
                 ...(sessionLookup.sessionId ? { sessionId: sessionLookup.sessionId } : {}),
                 busyChannels,
+                ...(typeof options.tasks.getDemiurgeMetrics === 'function'
+                    ? { demiurgeMetrics: options.tasks.getDemiurgeMetrics() }
+                    : {}),
+                ...(sessionLookup.sessionId && typeof options.tasks.getSessionCircuit === 'function'
+                    ? { sessionCircuit: options.tasks.getSessionCircuit(sessionLookup.sessionId) }
+                    : {}),
+                ...(options.swarm
+                    ? {
+                        swarm: {
+                            ...options.swarm.getCapabilities(resolvedSwarmSessionId),
+                            resolvedSessionId: resolvedSwarmSessionId,
+                            swarmEnabledSessions,
+                        },
+                    }
+                    : {}),
             });
         }
         catch (error) {
@@ -1315,6 +1539,107 @@ function handleHubRequest(req, res, options) {
         void (async () => {
             try {
                 const body = await readBody(req, controller.signal);
+                if (pathname === '/_hub/harness/native-run') {
+                    const cfg = (0, harnessConfig_1.readHarnessConfig)(options.env ?? process.env);
+                    const rawReq = body;
+                    const taskId = str(rawReq.taskId) || `task_${Date.now()}`;
+                    const prompt = str(rawReq.prompt);
+                    const cwd = str(rawReq.cwd);
+                    if (!prompt || !cwd) {
+                        return sendJson(res, 400, { ok: false, error: 'prompt_and_cwd_required' });
+                    }
+                    const outcome = await (0, nativeSubagentExecutor_1.executeNativeSubagent)({
+                        ...rawReq,
+                        taskId,
+                        prompt,
+                        cwd,
+                    }, { hubDir: harnessHubDir(options), env: options.env ?? process.env });
+                    return sendJson(res, outcome.dispatched ? (outcome.ok ? 200 : 502) : 409, {
+                        ...outcome,
+                        config: {
+                            nativeSubagentEnabled: cfg.nativeSubagentEnabled,
+                            nativeRoutingMode: cfg.nativeRoutingMode,
+                            nativeEscalationEnabled: cfg.nativeEscalationEnabled,
+                            bossStrictMode: cfg.bossStrictMode,
+                        },
+                    });
+                }
+                if (pathname === '/_hub/free-pool/auth/start') {
+                    const manager = options.freeProviderAuth;
+                    if (!manager)
+                        return sendJson(res, 503, { ok: false, error: 'free_auth_unavailable' });
+                    const rawProviderId = body.providerId;
+                    if (typeof rawProviderId !== 'string' ||
+                        !rawProviderId.trim() ||
+                        rawProviderId.trim().length > 128) {
+                        return sendJson(res, 400, { ok: false, error: 'invalid_provider_id' });
+                    }
+                    const result = await manager.start(rawProviderId.trim());
+                    if (!result.ok) {
+                        const status = result.errorCode === 'auth_busy' ? 409 : 400;
+                        return sendJson(res, status, { ok: false, error: result.errorCode || 'start_failed' });
+                    }
+                    return sendJson(res, 200, {
+                        ok: true,
+                        session: result.session,
+                        ...(result.openUrl?.startsWith('https://') ? { openUrl: result.openUrl } : {}),
+                    });
+                }
+                if (pathname === '/_hub/free-pool/auth/submit') {
+                    const manager = options.freeProviderAuth;
+                    if (!manager)
+                        return sendJson(res, 503, { ok: false, error: 'free_auth_unavailable' });
+                    const rawSessionId = body.sessionId;
+                    if (typeof rawSessionId !== 'string' || !rawSessionId.trim()) {
+                        return sendJson(res, 400, { ok: false, error: 'invalid_request' });
+                    }
+                    if (body.apiKey !== undefined && typeof body.apiKey !== 'string') {
+                        return sendJson(res, 400, { ok: false, error: 'invalid_request' });
+                    }
+                    if (body.accountId !== undefined &&
+                        body.accountId !== null &&
+                        typeof body.accountId !== 'string') {
+                        return sendJson(res, 400, { ok: false, error: 'invalid_request' });
+                    }
+                    const result = await manager.submitManual(rawSessionId.trim(), {
+                        apiKey: body.apiKey,
+                        accountId: body.accountId,
+                    });
+                    if (result.ok) {
+                        return sendJson(res, 200, { ok: true, session: result.session });
+                    }
+                    const code = result.errorCode || 'submit_failed';
+                    const status = code === 'session_not_found'
+                        ? 404
+                        : code === 'invalid_state'
+                            ? 409
+                            : code === 'api_key_required' || code === 'account_id_invalid'
+                                ? 400
+                                : code === 'verify_failed' || code === 'enroll_failed'
+                                    ? 422
+                                    : 400;
+                    return sendJson(res, status, {
+                        ok: false,
+                        error: code,
+                        ...(result.session ? { session: result.session } : {}),
+                    });
+                }
+                if (pathname === '/_hub/free-pool/auth/cancel') {
+                    const manager = options.freeProviderAuth;
+                    if (!manager)
+                        return sendJson(res, 503, { ok: false, error: 'free_auth_unavailable' });
+                    if (body.sessionId !== undefined && typeof body.sessionId !== 'string') {
+                        return sendJson(res, 400, { ok: false, error: 'invalid_request' });
+                    }
+                    const sessionId = typeof body.sessionId === 'string' && body.sessionId.trim()
+                        ? body.sessionId.trim()
+                        : undefined;
+                    const result = manager.cancel(sessionId);
+                    if (!result.ok && result.errorCode === 'session_not_found') {
+                        return sendJson(res, 404, { ok: false, error: 'session_not_found' });
+                    }
+                    return sendJson(res, 200, { ok: true, session: result.session });
+                }
                 if (pathname === '/_hub/orchestrator/runs') {
                     const sessionLookup = extractSessionIdFromRequest(req, url, body);
                     if (sessionLookup.provided && !sessionLookup.sessionId) {
@@ -1334,7 +1659,7 @@ function handleHubRequest(req, res, options) {
                             ok: false,
                             error: 'BOSS_DIRECTIVE_REQUIRED',
                             code: 'BOSS_DIRECTIVE_REQUIRED',
-                            hint: 'Gemini 主导模式下必须先调用 boss_manager_inbox 并经 boss_manager_claim 认领用户已确认的 Gemini 指令；无已认领指令时禁止派发任何 subagent。',
+                            hint: 'In Gemini lead mode, you must first call boss_manager_inbox and claim a user-confirmed Gemini directive via boss_manager_claim; do not dispatch any subagent without a claimed directive.',
                         });
                         return;
                     }
@@ -1498,11 +1823,16 @@ function handleHubRequest(req, res, options) {
                 }
                 if (pathname === '/_hub/provider-groups') {
                     const action = str(body.action) || 'upsert';
-                    const mgr = new providerGroups_1.ProviderGroupManager(options.store.getProviderGroups());
+                    const scheduler = options.groupScheduler;
                     if (action === 'delete') {
                         const groupId = str(body.id) || str(body.groupId);
                         if (!groupId)
                             return sendJson(res, 400, { ok: false, error: 'missing_group_id' });
+                        if (scheduler) {
+                            const deleted = scheduler.deleteGroup(groupId);
+                            return sendJson(res, 200, { ok: true, deleted, groups: scheduler.listGroups() });
+                        }
+                        const mgr = new providerGroups_1.ProviderGroupManager(options.store.getProviderGroups());
                         const deleted = mgr.deleteGroup(groupId);
                         options.store.setProviderGroups(mgr.toRecord());
                         try {
@@ -1515,7 +1845,7 @@ function handleHubRequest(req, res, options) {
                     const providerIds = Array.isArray(body.providerIds)
                         ? body.providerIds.filter((x) => typeof x === 'string' && x.trim().length > 0)
                         : [];
-                    const group = mgr.upsertGroup({
+                    const input = {
                         id,
                         ...(typeof body.name === 'string' && body.name.trim() ? { name: body.name.trim() } : {}),
                         ...(providerIds.length > 0 ? { providerIds } : {}),
@@ -1524,7 +1854,17 @@ function handleHubRequest(req, res, options) {
                         ...(typeof body.maxConcurrencyPerProvider === 'number' ? { maxConcurrencyPerProvider: body.maxConcurrencyPerProvider } : {}),
                         ...(typeof body.maxGroupConcurrency === 'number' ? { maxGroupConcurrency: body.maxGroupConcurrency } : {}),
                         ...(typeof body.autoBalance === 'boolean' ? { autoBalance: body.autoBalance } : {}),
-                    });
+                    };
+                    if (scheduler) {
+                        const group = scheduler.upsertGroup(input);
+                        return sendJson(res, 200, {
+                            ok: true,
+                            group,
+                            status: scheduler.getGroupStatus(group.id),
+                        });
+                    }
+                    const mgr = new providerGroups_1.ProviderGroupManager(options.store.getProviderGroups());
+                    const group = mgr.upsertGroup(input);
                     options.store.setProviderGroups(mgr.toRecord());
                     try {
                         options.broadcastState?.();
@@ -1535,6 +1875,65 @@ function handleHubRequest(req, res, options) {
                         group,
                         status: mgr.getGroupStatus(group.id, options.store.getState()),
                     });
+                }
+                if (pathname === '/_hub/provider-groups/sync-eligible') {
+                    const scheduler = options.groupScheduler;
+                    if (!scheduler)
+                        return sendJson(res, 503, { ok: false, error: 'group_scheduler_unavailable' });
+                    try {
+                        const result = scheduler.syncEligibleToGroup(str(body.groupId));
+                        return sendJson(res, 200, { ok: true, ...result });
+                    }
+                    catch (error) {
+                        if (sendGroupSchedulerError(res, error))
+                            return;
+                        throw error;
+                    }
+                }
+                if (pathname === '/_hub/provider-groups/dispatch') {
+                    const scheduler = options.groupScheduler;
+                    if (!scheduler)
+                        return sendJson(res, 503, { ok: false, error: 'group_scheduler_unavailable' });
+                    const request = {
+                        tasks: Array.isArray(body.tasks) ? body.tasks : [],
+                        ...(typeof body.groupId === 'string' && body.groupId.trim() ? { groupId: body.groupId.trim() } : {}),
+                        ...(typeof body.sessionId === 'string' && body.sessionId.trim() ? { sessionId: body.sessionId.trim() } : {}),
+                        ...(typeof body.taskKind === 'string' ? { taskKind: body.taskKind } : {}),
+                        ...(typeof body.maxTasks === 'number' ? { maxTasks: body.maxTasks } : {}),
+                        ...(typeof body.maxWallTimeMs === 'number' ? { maxWallTimeMs: body.maxWallTimeMs } : {}),
+                        ...(typeof body.maxRetriesPerTask === 'number' ? { maxRetriesPerTask: body.maxRetriesPerTask } : {}),
+                        ...(typeof body.precheck === 'boolean' ? { precheck: body.precheck } : {}),
+                    };
+                    try {
+                        const result = scheduler.startDispatch(request);
+                        return sendJson(res, 202, { ok: true, ...result });
+                    }
+                    catch (error) {
+                        if (sendGroupSchedulerError(res, error))
+                            return;
+                        throw error;
+                    }
+                }
+                const groupJobCancelMatch = /^\/_hub\/provider-groups\/jobs\/([^/]+)\/cancel$/.exec(pathname);
+                if (groupJobCancelMatch) {
+                    const scheduler = options.groupScheduler;
+                    if (!scheduler)
+                        return sendJson(res, 503, { ok: false, error: 'group_scheduler_unavailable' });
+                    let jobId = '';
+                    try {
+                        jobId = decodeURIComponent(groupJobCancelMatch[1]);
+                    }
+                    catch {
+                        jobId = '';
+                    }
+                    if (!jobId || jobId.includes('/')) {
+                        return sendJson(res, 400, { ok: false, error: 'invalid_job_id' });
+                    }
+                    const cancelled = scheduler.cancelJob(jobId);
+                    if (!cancelled) {
+                        return sendJson(res, 404, { ok: false, error: 'JOB_NOT_FOUND', code: 'JOB_NOT_FOUND' });
+                    }
+                    return sendJson(res, 200, { ok: true, cancelled: true, jobId });
                 }
                 if (pathname === '/_hub/free-pool/batch') {
                     const action = str(body.action);
@@ -1918,6 +2317,66 @@ function handleHubRequest(req, res, options) {
                     sendJson(res, 404, { ok: false, error: 'not_found' });
                     return;
                 }
+                if (pathname === '/_hub/file-analysis') {
+                    const rawRoutingSession = typeof body.routing_session_id === 'string' ? body.routing_session_id.trim() : '';
+                    const routingSessionId = rawRoutingSession || undefined;
+                    const effectiveState = options.store.getEffectiveState(routingSessionId);
+                    const archPolicy = (0, contractV1_1.resolveArchitecturePolicy)(effectiveState.architecture);
+                    if (archPolicy.mode === 'solo' || (0, contractV1_1.isSoloModeActive)({ env: options.env ?? process.env, dirs: [] })) {
+                        sendJson(res, 409, {
+                            ok: false,
+                            error: 'SOLO_MODE_ACTIVE',
+                            code: 'SOLO_MODE_ACTIVE',
+                            hint: 'Solo mode is active; file analysis offload dispatch is disabled.',
+                        });
+                        return;
+                    }
+                    if (!archPolicy.allowSubagents) {
+                        sendJson(res, 409, {
+                            ok: false,
+                            error: 'ARCHITECTURE_MODE_BLOCKED',
+                            code: 'ARCHITECTURE_MODE_BLOCKED',
+                            hint: 'Custom architecture rule disables subagent dispatch (allowSubagents=false).',
+                        });
+                        return;
+                    }
+                    try {
+                        const analysisRequest = {
+                            analysis_id: typeof body.analysis_id === 'string' ? body.analysis_id : '',
+                            chunks: Array.isArray(body.chunks) ? body.chunks : [],
+                            ...(typeof body.max_parallel === 'number' ? { max_parallel: body.max_parallel } : {}),
+                            ...(typeof body.timeout_ms === 'number' ? { timeout_ms: body.timeout_ms } : {}),
+                            ...(Array.isArray(body.preferred_tiers)
+                                ? { preferred_tiers: body.preferred_tiers }
+                                : {}),
+                            ...(routingSessionId ? { routing_session_id: routingSessionId } : {}),
+                        };
+                        const result = await (0, fileAnalysisRouter_1.fanOutAndReduce)(analysisRequest, {
+                            store: options.store,
+                            tasks: options.tasks,
+                            env: options.env,
+                        });
+                        sendJson(res, 200, result);
+                    }
+                    catch (error) {
+                        if (error instanceof fileAnalysisRouter_1.FileAnalysisRoutingError) {
+                            sendJson(res, error.status && error.status >= 400 ? error.status : 400, {
+                                ok: false,
+                                error: error.code,
+                                code: error.code,
+                                message: error.message,
+                            });
+                            return;
+                        }
+                        sendJson(res, 500, {
+                            ok: false,
+                            error: 'FILE_ANALYSIS_ROUTE_ERROR',
+                            code: 'FILE_ANALYSIS_ROUTE_ERROR',
+                            message: 'file analysis routing failed',
+                        });
+                    }
+                    return;
+                }
                 if (pathname === '/_hub/offload' || pathname === '/_hub/delegate') {
                     const sessionLookup = extractSessionIdFromRequest(req, url, body);
                     if (sessionLookup.provided && !sessionLookup.sessionId) {
@@ -1941,7 +2400,7 @@ function handleHubRequest(req, res, options) {
                             error: 'SOLO_MODE_ACTIVE',
                             code: 'SOLO_MODE_ACTIVE',
                             hint: architectureMode === 'solo'
-                                ? 'Solo mode is active in Subagent Hub; switch architecture away from Solo to dispatch subagents.'
+                                ? 'Solo mode is active in Subject Harness; switch architecture away from Solo to dispatch subagents.'
                                 : 'Solo mode is active; the main agent must implement directly without dispatching subagents.',
                         });
                         return;
@@ -1961,11 +2420,29 @@ function handleHubRequest(req, res, options) {
                             ok: false,
                             error: 'BOSS_DIRECTIVE_REQUIRED',
                             code: 'BOSS_DIRECTIVE_REQUIRED',
-                            hint: 'Gemini 主导模式下必须先调用 boss_manager_inbox 并经 boss_manager_claim 认领用户已确认的 Gemini 指令；无已认领指令时禁止派发任何 subagent。',
+                            hint: 'In Gemini lead mode, you must first call boss_manager_inbox and claim a user-confirmed Gemini directive via boss_manager_claim; do not dispatch any subagent without a claimed directive.',
                         });
                         return;
                     }
                     const mainAgentView = options.store.getMainAgentView();
+                    if (archPolicy.mode === 'demiurge' && typeof options.tasks.checkDemiurgeAdmission === 'function') {
+                        const admission = options.tasks.checkDemiurgeAdmission({
+                            sessionId: routingSessionId ?? 'default',
+                            architectureMode,
+                        });
+                        if (!admission.ok) {
+                            const denied = admission;
+                            sendJson(res, denied.status, {
+                                ok: false,
+                                error: denied.code === 'SESSION_CIRCUIT_OPEN'
+                                    ? 'Demiurge session circuit is open after repeated failures; fall back to Solo immediately (do not sleep/schedule waiting for cooldown).'
+                                    : 'Subagent slots are saturated for Demiurge dispatch; wait or fall back to Solo.',
+                                code: denied.code,
+                                ...denied.details,
+                            });
+                            return;
+                        }
+                    }
                     const packetOnly = mainAgentView.state.operatingMode === 'packet_only';
                     if (packetOnly && packetRaw === undefined) {
                         const bossRequired = archPolicy.requiresPacket && archPolicy.dispatchOnly;
@@ -1981,7 +2458,33 @@ function handleHubRequest(req, res, options) {
                         return;
                     }
                     if (packetRaw !== undefined) {
-                        const packet = (0, contractV1_1.validateTaskPacket)(packetRaw, { architectureState: archState });
+                        const effectivePacketInput = packetRaw && typeof packetRaw === 'object' && !Array.isArray(packetRaw)
+                            ? {
+                                ...packetRaw,
+                                ...(!packetRaw.engine && str(body.engine)
+                                    ? { engine: str(body.engine) }
+                                    : {}),
+                                ...(!packetRaw.tier && str(body.tier)
+                                    ? { tier: str(body.tier) }
+                                    : {}),
+                                ...(!packetRaw.thinkingLevel && str(body.thinking_level)
+                                    ? { thinkingLevel: str(body.thinking_level) }
+                                    : {}),
+                            }
+                            : packetRaw;
+                        let packet;
+                        try {
+                            packet = (0, contractV1_1.validateTaskPacket)(effectivePacketInput, { architectureState: archState });
+                        }
+                        catch (error) {
+                            const violationCode = error?.code;
+                            if (violationCode === 'PACKET_TOO_BROAD' ||
+                                violationCode === 'WILDCARD_WRITE_FORBIDDEN' ||
+                                violationCode === 'MISSING_ALLOWED_PATHS') {
+                                options.tasks.recordDemiurgeMetric?.('rejectedTooBroad');
+                            }
+                            throw error;
+                        }
                         const requiredTool = isOffload ? 'offload_fast_task' : 'delegate_heavy_subagent';
                         if (packet.tool !== requiredTool) {
                             throw new contractV1_1.ContractViolationError('TOOL_ROUTE_MISMATCH', `${pathname} requires packet.tool === "${requiredTool}" (got "${packet.tool}")`, 400);
@@ -2000,6 +2503,12 @@ function handleHubRequest(req, res, options) {
                         const effectivePacket = envelope.packet;
                         if (routingSessionId) {
                             envelope.request.routing_session_id = routingSessionId;
+                        }
+                        if (body.acknowledgeDirty === true || body.acknowledge_dirty === true) {
+                            envelope.request.acknowledgeDirty = true;
+                        }
+                        if (str(body.workbuddy_model) && !envelope.request.workbuddy_model) {
+                            envelope.request.workbuddy_model = str(body.workbuddy_model);
                         }
                         const reportOpts = options.hubDir ? { hubDir: options.hubDir } : {};
                         try {
@@ -2049,6 +2558,25 @@ function handleHubRequest(req, res, options) {
                                 });
                                 return;
                             }
+                            if (archPolicy.mode === 'demiurge') {
+                                const rawText = typeof result.text === 'string' ? result.text : '';
+                                const maxChars = 1500;
+                                if (rawText.length > maxChars) {
+                                    const suffix = `\n...[truncated ${rawText.length - maxChars} chars; see report artifacts]`;
+                                    const clipped = `${rawText.slice(0, Math.max(0, maxChars - suffix.length))}${suffix}`;
+                                    sendJson(res, 200, {
+                                        ok: true,
+                                        ...result,
+                                        text: clipped,
+                                        returnTruncated: true,
+                                        originalChars: rawText.length,
+                                        report,
+                                        contract: { version: contractV1_1.CONTRACT_VERSION, accepted: acceptance.accepted, reasons: acceptance.reasons },
+                                        architecturePolicy: archPolicy,
+                                    });
+                                    return;
+                                }
+                            }
                             sendJson(res, 200, {
                                 ok: true,
                                 ...result,
@@ -2059,26 +2587,115 @@ function handleHubRequest(req, res, options) {
                             return;
                         }
                         catch (error) {
-                            const failure = (0, contractV1_1.classifyContractFailure)(error);
+                            const classified = (0, contractV1_1.classifyContractFailure)(error);
                             const message = error instanceof Error ? error.message : String(error);
                             const errObj = error !== null && typeof error === 'object'
                                 ? error
                                 : {};
+                            const details = errObj.details && typeof errObj.details === 'object' && !Array.isArray(errObj.details)
+                                ? errObj.details
+                                : {};
+                            const rawCode = str(errObj.code) || classified.code;
+                            const rawStatus = typeof errObj.status === 'number'
+                                ? errObj.status
+                                : typeof errObj.statusCode === 'number'
+                                    ? errObj.statusCode
+                                    : typeof details.status === 'number'
+                                        ? details.status
+                                        : typeof details.statusCode === 'number'
+                                            ? details.statusCode
+                                            : undefined;
+                            const rawUpstream = details.upstream_status ?? errObj.upstream_status;
+                            const upstreamStatus = typeof rawUpstream === 'number'
+                                ? rawUpstream
+                                : typeof rawUpstream === 'string' && rawUpstream.trim() !== '' && Number.isFinite(Number(rawUpstream))
+                                    ? Number(rawUpstream)
+                                    : undefined;
+                            const effectiveUpstream = upstreamStatus ??
+                                ((rawCode === 'http' || rawCode === 'rate_limit') && typeof rawStatus === 'number'
+                                    ? rawStatus
+                                    : undefined);
+                            const isUpstream = rawCode.startsWith('UPSTREAM_') ||
+                                rawCode === 'CLI_FAILED' ||
+                                ((rawCode === 'http' || rawCode === 'rate_limit') && typeof effectiveUpstream === 'number') ||
+                                typeof upstreamStatus === 'number';
+                            const normalizedCode = rawCode === 'http' && typeof effectiveUpstream === 'number'
+                                ? `UPSTREAM_HTTP_${effectiveUpstream}`
+                                : rawCode;
+                            const failure = isUpstream
+                                ? {
+                                    ...classified,
+                                    code: normalizedCode,
+                                    kind: 'api/network',
+                                    terminal: false,
+                                    retryable: true,
+                                }
+                                : classified;
+                            const pickField = (key) => details[key] ?? errObj[key];
+                            const rawActualChangedPaths = pickField('actualChangedPaths');
+                            const actualChangedPaths = Array.isArray(rawActualChangedPaths)
+                                ? rawActualChangedPaths.filter((p) => typeof p === 'string' && p.trim().length > 0)
+                                : [];
+                            const rawActualDiffHash = pickField('actualDiffHash');
+                            const actualDiffHash = typeof rawActualDiffHash === 'string' && rawActualDiffHash.trim().length > 0
+                                ? rawActualDiffHash.trim()
+                                : '';
                             const failureReport = (0, contractV1_1.buildSubagentReport)({
                                 packet: effectivePacket,
                                 taskId: str(errObj.taskId) || str(errObj.task_id),
                                 status: 'failed',
                                 summary: message,
                                 failure,
+                                ...(actualChangedPaths.length > 0 ? { changedPaths: actualChangedPaths } : {}),
+                                ...(actualDiffHash ? { diffHash: actualDiffHash } : {}),
                                 ...reportOpts,
                             });
-                            const errStatus = typeof errObj.status === 'number' && errObj.status >= 400 && errObj.status < 500
-                                ? errObj.status
-                                : 500;
+                            const hint = pickField('hint');
+                            const errStatus = isUpstream
+                                ? effectiveUpstream === 429 ||
+                                    effectiveUpstream === 503 ||
+                                    /rate_limit|RATE_LIMITED_429|quota|quota_exhausted|timeout|TIMEOUT/.test(normalizedCode)
+                                    ? 503
+                                    : 502
+                                : typeof errObj.status === 'number' && errObj.status >= 400 && errObj.status < 600
+                                    ? errObj.status
+                                    : 500;
                             sendJson(res, errStatus, {
                                 ok: false,
                                 error: message,
-                                code: str(errObj.code) || failure.code,
+                                code: normalizedCode,
+                                ...(pickField('holderTaskId') !== undefined ? { holderTaskId: pickField('holderTaskId') } : {}),
+                                ...(pickField('conflictPath') !== undefined ? { conflictPath: pickField('conflictPath') } : {}),
+                                ...(pickField('elapsedMs') !== undefined ? { elapsedMs: pickField('elapsedMs') } : {}),
+                                ...(pickField('dirtyPaths') !== undefined ? { dirtyPaths: pickField('dirtyPaths') } : {}),
+                                ...(pickField('partialWriteState') !== undefined
+                                    ? { partialWriteState: pickField('partialWriteState') }
+                                    : {}),
+                                ...(pickField('suggestedAction') !== undefined
+                                    ? { suggestedAction: pickField('suggestedAction') }
+                                    : {}),
+                                ...(pickField('retryAfterMs') !== undefined ? { retryAfterMs: pickField('retryAfterMs') } : {}),
+                                ...(pickField('deadlineMs') !== undefined ? { deadlineMs: pickField('deadlineMs') } : {}),
+                                ...(pickField('stallTimeoutMs') !== undefined ? { stallTimeoutMs: pickField('stallTimeoutMs') } : {}),
+                                ...(typeof hint === 'string' && hint.trim() ? { hint } : {}),
+                                ...(isUpstream
+                                    ? {
+                                        failure_kind: 'api/network',
+                                        ...(typeof effectiveUpstream === 'number' ? { upstream_status: effectiveUpstream } : {}),
+                                        ...(pickField('failed_candidate') !== undefined
+                                            ? { failed_candidate: pickField('failed_candidate') }
+                                            : {}),
+                                        ...(pickField('tried_candidates') !== undefined
+                                            ? { tried_candidates: pickField('tried_candidates') }
+                                            : {}),
+                                        ...(pickField('available_providers') !== undefined
+                                            ? { available_providers: pickField('available_providers') }
+                                            : {}),
+                                        hint: typeof hint === 'string' && hint.trim()
+                                            ? hint
+                                            : 'Upstream provider error; do not retry immediately; check cooldown/model or switch provider.',
+                                    }
+                                    : {}),
                                 report: failureReport,
                                 contract: { version: contractV1_1.CONTRACT_VERSION, accepted: false, reasons: [failure.kind] },
                             });
@@ -2093,6 +2710,17 @@ function handleHubRequest(req, res, options) {
                             code: 'BOSS_PACKET_REQUIRED',
                             mainAgentCode: 'MAIN_AGENT_PACKET_REQUIRED',
                             hint: 'BOSS architecture dispatches Contract v1 packets only; direct/legacy implementation is forbidden.',
+                        });
+                        return;
+                    }
+                    if (!isOffload && archPolicy.requiresPacketForWrite === true) {
+                        options.tasks.recordDemiurgeMetric?.('rejectedTooBroad');
+                        sendJson(res, 422, {
+                            ok: false,
+                            error: 'DEMIURGE_PACKET_REQUIRED',
+                            code: 'DEMIURGE_PACKET_REQUIRED',
+                            hint: 'Demiurge write dispatches require a Contract v1 TaskPacket; read-only offload_fast_task may remain packet-less.',
+                            splitHint: 'Provide a delegate packet with <=3 allowedPaths, explicit acceptanceCriteria/verify, maxTurns<=10 and deadlineMs<=180000.',
                         });
                         return;
                     }
@@ -2139,7 +2767,22 @@ function handleHubRequest(req, res, options) {
                         });
                         return;
                     }
-                    sendJson(res, 200, { ok: true, ...result });
+                    let legacyResult = result;
+                    if (archPolicy.mode === 'demiurge') {
+                        const rawText = typeof result.text === 'string' ? result.text : '';
+                        const maxChars = 1500;
+                        if (rawText.length > maxChars) {
+                            const suffix = `\n...[truncated ${rawText.length - maxChars} chars; see report artifacts]`;
+                            const clipped = `${rawText.slice(0, Math.max(0, maxChars - suffix.length))}${suffix}`;
+                            legacyResult = {
+                                ...result,
+                                text: clipped,
+                                returnTruncated: true,
+                                originalChars: rawText.length,
+                            };
+                        }
+                    }
+                    sendJson(res, 200, { ok: true, ...legacyResult });
                     return;
                 }
                 if (pathname.startsWith('/_hub/tasks/') && pathname.endsWith('/message')) {
@@ -2232,6 +2875,7 @@ function handleHubRequest(req, res, options) {
                         ...(body.apiKey !== undefined ? { apiKey: body.apiKey } : {}),
                         ...(body.defaultModel !== undefined ? { defaultModel: body.defaultModel } : {}),
                         ...(typeof body.apiFormat === 'string' ? { apiFormat: body.apiFormat } : {}),
+                        ...(typeof body.ideType === 'string' ? { ideType: body.ideType } : {}),
                         ...(Array.isArray(body.models) ? { models: body.models } : {}),
                         ...(typeof body.pricing === 'object' && body.pricing !== null && !Array.isArray(body.pricing) ? { pricing: body.pricing } : {}),
                     };
@@ -3052,6 +3696,114 @@ function handleHubRequest(req, res, options) {
                     });
                     return;
                 }
+                if (pathname.startsWith('/_hub/trae-worker/')) {
+                    const worker = options.traeWorker;
+                    if (!worker) {
+                        return sendJson(res, 503, { ok: false, error: 'trae_worker_unavailable' });
+                    }
+                    const action = pathname.slice('/_hub/trae-worker/'.length);
+                    const broadcast = () => {
+                        try {
+                            options.broadcastState?.();
+                        }
+                        catch {
+                            /* best-effort */
+                        }
+                    };
+                    if (action === 'config') {
+                        const patch = {};
+                        if (typeof body.exePath === 'string')
+                            patch.exePath = body.exePath;
+                        if (body.cdpPort !== undefined)
+                            patch.cdpPort = Number(body.cdpPort);
+                        if (body.mcpPort !== undefined)
+                            patch.mcpPort = Number(body.mcpPort);
+                        if (typeof body.selectorsPath === 'string')
+                            patch.selectorsPath = body.selectorsPath;
+                        if (body.lightweightMode !== undefined)
+                            patch.lightweightMode = body.lightweightMode;
+                        if (typeof body.userDataDir === 'string')
+                            patch.userDataDir = body.userDataDir;
+                        if (typeof body.extensionsDir === 'string')
+                            patch.extensionsDir = body.extensionsDir;
+                        if (typeof body.lifecycleMode === 'string')
+                            patch.lifecycleMode = body.lifecycleMode;
+                        if (body.idleTtlMs !== undefined)
+                            patch.idleTtlMs = Number(body.idleTtlMs);
+                        if (body.offscreenWindow !== undefined)
+                            patch.offscreenWindow = body.offscreenWindow;
+                        if (body.slimProfile !== undefined)
+                            patch.slimProfile = body.slimProfile;
+                        if (typeof body.profileSeedDir === 'string')
+                            patch.profileSeedDir = body.profileSeedDir;
+                        const status = await worker.updateConfig(patch);
+                        broadcast();
+                        return sendJson(res, 200, { ok: true, status, config: worker.getConfigPublic() });
+                    }
+                    if (action === 'selectors') {
+                        const content = body.content !== undefined
+                            ? body.content
+                            : body.json !== undefined
+                                ? body.json
+                                : body.selectors;
+                        if (typeof content !== 'string' &&
+                            (!content || typeof content !== 'object' || Array.isArray(content))) {
+                            return sendJson(res, 400, {
+                                ok: false,
+                                error: 'selectors_content_required',
+                                code: 'INVALID_SELECTORS',
+                            });
+                        }
+                        const result = worker.saveSelectors(content);
+                        broadcast();
+                        return sendJson(res, 200, { ok: true, status: result.status, selectors: result.selectors });
+                    }
+                    if (action === 'rotate-token') {
+                        const status = worker.rotateToken();
+                        broadcast();
+                        return sendJson(res, 200, { ok: true, status, config: worker.getConfigPublic() });
+                    }
+                    if (action === 'clear-cooldown') {
+                        worker.clearCooldown();
+                        for (const provider of options.store.getVisibleProviders()) {
+                            if (provider.driver === 'ide')
+                                options.store.clearCooldownsForProvider(provider.id);
+                        }
+                        broadcast();
+                        return sendJson(res, 200, { ok: true, status: worker.getPublicStatus() });
+                    }
+                    if (action === 'launch') {
+                        const launch = worker.launchTrae();
+                        broadcast();
+                        return sendJson(res, 200, {
+                            ok: true,
+                            ...launch,
+                            status: worker.getPublicStatus(),
+                        });
+                    }
+                    if (action === 'self-check') {
+                        const result = await worker.selfCheck();
+                        broadcast();
+                        return sendJson(res, 200, { ok: true, result, status: worker.getPublicStatus() });
+                    }
+                    if (action === 'mcp-config') {
+                        // Explicit copy action: only this authenticated response carries the
+                        // local MCP config with token; snapshots/broadcasts stay masked.
+                        return sendJson(res, 200, {
+                            ok: true,
+                            json: worker.getMcpConfigJson(),
+                            mcpConfig: worker.getMcpConfigTemplate(),
+                        });
+                    }
+                    if (action === 'status') {
+                        return sendJson(res, 200, {
+                            ok: true,
+                            status: worker.getPublicStatus(),
+                            config: worker.getConfigPublic(),
+                        });
+                    }
+                    return sendJson(res, 404, { ok: false, error: 'unknown_trae_worker_action' });
+                }
                 sendJson(res, 404, { ok: false, error: 'not_found' });
             }
             catch (error) {
@@ -3099,22 +3851,234 @@ function handleHubRequest(req, res, options) {
                     PLAN_MODE_WRITE_FORBIDDEN: 409,
                     WRITE_DOMAIN_VIOLATION: 403,
                     ALLOWED_PATHS_VIOLATION: 403,
+                    INVALID_CONFIG: 400,
+                    INVALID_SELECTORS: 400,
+                    LAUNCH_FAILED: 500,
+                    BRIDGE_UNAVAILABLE: 503,
+                    CDP_UNAVAILABLE: 503,
+                    TARGET_NOT_FOUND: 503,
+                    DISPATCH_FAILED: 502,
+                    TASK_FAILED: 502,
+                    TASK_BLOCKED: 502,
+                    QUOTA_EXHAUSTED: 429,
+                    RATE_LIMITED: 429,
+                    COOLDOWN: 429,
+                    TIMEOUT: 504,
                     ...ORCHESTRATOR_STATUS_BY_CODE,
                 };
                 const mappedStatus = typeof code === 'string'
                     ? (statusByCode[code] ?? (code.startsWith('ORCH_') ? 400 : undefined))
                     : undefined;
-                const httpStatus = mappedStatus ??
-                    (typeof status === 'number' && status >= 400 && status < 500 ? status : 500);
+                const errObj = error;
+                const rawCode = typeof code === 'string' ? code : '';
+                const fallbackStatus = typeof errObj.statusCode === 'number'
+                    ? errObj.statusCode
+                    : typeof details.status === 'number'
+                        ? details.status
+                        : typeof details.statusCode === 'number'
+                            ? details.statusCode
+                            : undefined;
+                const rawUpstream = details.upstream_status ?? errObj.upstream_status;
+                const upstreamStatus = typeof rawUpstream === 'number'
+                    ? rawUpstream
+                    : typeof rawUpstream === 'string' && rawUpstream.trim() !== '' && Number.isFinite(Number(rawUpstream))
+                        ? Number(rawUpstream)
+                        : undefined;
+                const effectiveUpstream = upstreamStatus ??
+                    ((rawCode === 'http' || rawCode === 'rate_limit') && (typeof status === 'number' || typeof fallbackStatus === 'number')
+                        ? (status ?? fallbackStatus)
+                        : undefined);
+                const isUpstream = rawCode.startsWith('UPSTREAM_') ||
+                    rawCode === 'CLI_FAILED' ||
+                    ((rawCode === 'http' || rawCode === 'rate_limit') && typeof effectiveUpstream === 'number') ||
+                    typeof upstreamStatus === 'number';
+                const normalizedCode = rawCode === 'http' && typeof effectiveUpstream === 'number'
+                    ? `UPSTREAM_HTTP_${effectiveUpstream}`
+                    : rawCode;
+                const httpStatus = isUpstream
+                    ? effectiveUpstream === 429 ||
+                        effectiveUpstream === 503 ||
+                        /rate_limit|RATE_LIMITED_429|quota|quota_exhausted|timeout|TIMEOUT/.test(normalizedCode)
+                        ? 503
+                        : 502
+                    : mappedStatus ?? (typeof status === 'number' && status >= 400 && status < 500 ? status : 500);
+                const pickField = (key) => details[key] ?? errObj[key];
+                const hint = pickField('hint');
                 sendJson(res, httpStatus, {
                     ...details,
                     ok: false,
                     error: message,
-                    ...(code ? { code } : {}),
+                    ...(normalizedCode ? { code: normalizedCode } : {}),
+                    ...(isUpstream
+                        ? {
+                            failure_kind: 'api/network',
+                            ...(typeof effectiveUpstream === 'number' ? { upstream_status: effectiveUpstream } : {}),
+                            ...(pickField('failed_candidate') !== undefined
+                                ? { failed_candidate: pickField('failed_candidate') }
+                                : {}),
+                            ...(pickField('tried_candidates') !== undefined
+                                ? { tried_candidates: pickField('tried_candidates') }
+                                : {}),
+                            ...(pickField('available_providers') !== undefined
+                                ? { available_providers: pickField('available_providers') }
+                                : {}),
+                            hint: typeof hint === 'string' && hint.trim()
+                                ? hint
+                                : 'Upstream provider error; do not retry immediately; check cooldown/model or switch provider.',
+                        }
+                        : {}),
                 });
             }
         })();
         return true;
+    }
+    // ── REQ-059: Subject Harness Swarm endpoints ─────────────────────────────
+    if (pathname.startsWith('/_hub/swarm')) {
+        const swarm = options.swarm;
+        if (!swarm) {
+            sendJson(res, 503, { ok: false, code: 'SWARM_UNAVAILABLE', error: 'Swarm service is unavailable.' });
+            return true;
+        }
+        const sendSwarmError = (error) => {
+            if (error instanceof types_3.SwarmError) {
+                sendJson(res, error.status, {
+                    ok: false,
+                    code: error.code,
+                    error: error.message,
+                    ...(error.hint ? { hint: error.hint } : {}),
+                    ...(error.details ? { details: error.details } : {}),
+                });
+                return;
+            }
+            sendJson(res, 500, { ok: false, error: error instanceof Error ? error.message : String(error) });
+        };
+        const sessionLookup = extractSessionIdFromRequest(req, url);
+        const swarmEnabledSessions = typeof options.store.getSwarmEnabledSessions === 'function'
+            ? options.store.getSwarmEnabledSessions()
+            : [];
+        const sid = sessionLookup.sessionId ??
+            (typeof options.store.getLastActiveSessionId === 'function'
+                ? options.store.getLastActiveSessionId()
+                : null) ??
+            (swarmEnabledSessions.length === 1 ? swarmEnabledSessions[0] : 'default');
+        if (method === 'GET' && pathname === '/_hub/swarm/status') {
+            try {
+                sendJson(res, 200, {
+                    ok: true,
+                    capabilities: {
+                        ...swarm.getCapabilities(sid),
+                        resolvedSessionId: sid,
+                        swarmEnabledSessions,
+                    },
+                    snapshot: swarm.getPublicSnapshot(sessionLookup.sessionId ?? (sid !== 'default' ? sid : undefined)),
+                });
+            }
+            catch (error) {
+                sendSwarmError(error);
+            }
+            return true;
+        }
+        if (method === 'POST' && pathname === '/_hub/swarm/runs') {
+            const controller = new AbortController();
+            req.on('close', () => controller.abort());
+            void (async () => {
+                try {
+                    const body = await readBody(req, controller.signal);
+                    const run = swarm.createRun({
+                        sessionId: (typeof body.session_id === 'string' && body.session_id.trim()) || sid,
+                        title: typeof body.title === 'string' ? body.title : 'Swarm Run',
+                        goal: typeof body.goal === 'string' ? body.goal : '',
+                        cwd: typeof body.cwd === 'string' ? body.cwd : undefined,
+                        maxParallel: typeof body.max_parallel === 'number' ? body.max_parallel : undefined,
+                        members: Array.isArray(body.members) ? body.members : undefined,
+                    });
+                    sendJson(res, 201, { ok: true, run });
+                }
+                catch (error) {
+                    sendSwarmError(error);
+                }
+            })();
+            return true;
+        }
+        const swarmRunAction = /^\/_hub\/swarm\/runs\/([^/]+)\/(members|post|messages|wait|stop)$/.exec(pathname);
+        if (swarmRunAction) {
+            const runId = decodeURIComponent(swarmRunAction[1]);
+            const action = swarmRunAction[2];
+            if (method === 'GET' && action === 'messages') {
+                try {
+                    const sinceSeq = Number(url.searchParams.get('sinceSeq') ?? 0) || 0;
+                    const limit = Number(url.searchParams.get('limit') ?? 20) || 20;
+                    sendJson(res, 200, { ok: true, runId, messages: swarm.readMessages(runId, sinceSeq, limit) });
+                }
+                catch (error) {
+                    sendSwarmError(error);
+                }
+                return true;
+            }
+            if (method === 'GET' && action === 'wait') {
+                void (async () => {
+                    try {
+                        const sinceSeq = Number(url.searchParams.get('sinceSeq') ?? 0) || 0;
+                        const timeoutMs = Number(url.searchParams.get('timeoutMs') ?? 20000) || 20000;
+                        const result = await swarm.waitForRun(runId, { sinceSeq, timeoutMs });
+                        sendJson(res, 200, { ok: true, ...result });
+                    }
+                    catch (error) {
+                        sendSwarmError(error);
+                    }
+                })();
+                return true;
+            }
+            if (method === 'POST') {
+                const controller = new AbortController();
+                req.on('close', () => controller.abort());
+                void (async () => {
+                    try {
+                        const body = await readBody(req, controller.signal);
+                        if (action === 'members') {
+                            const member = swarm.addMember(runId, {
+                                name: typeof body.name === 'string' ? body.name : '',
+                                role: typeof body.role === 'string' ? body.role : 'Worker',
+                                brief: typeof body.brief === 'string' ? body.brief : '',
+                                provider: typeof body.provider === 'string' ? body.provider : undefined,
+                                tier: typeof body.tier === 'string' ? body.tier : undefined,
+                                readOnly: typeof body.readOnly === 'boolean' ? body.readOnly : undefined,
+                                writeDomain: typeof body.writeDomain === 'string' ? body.writeDomain : undefined,
+                                allowedPaths: Array.isArray(body.allowedPaths)
+                                    ? body.allowedPaths.filter((x) => typeof x === 'string')
+                                    : undefined,
+                            }, typeof body.caller === 'string' ? body.caller : undefined);
+                            sendJson(res, 201, { ok: true, runId, member });
+                            return;
+                        }
+                        if (action === 'post') {
+                            const message = swarm.postMessage(runId, {
+                                from: typeof body.from === 'string' ? body.from : 'coordinator',
+                                to: Array.isArray(body.to)
+                                    ? body.to.filter((x) => typeof x === 'string')
+                                    : [],
+                                kind: (typeof body.kind === 'string' ? body.kind : 'update'),
+                                text: typeof body.text === 'string' ? body.text : '',
+                                artifacts: Array.isArray(body.artifacts)
+                                    ? body.artifacts.filter((x) => typeof x === 'string')
+                                    : undefined,
+                            });
+                            sendJson(res, 201, { ok: true, runId, message });
+                            return;
+                        }
+                        if (action === 'stop') {
+                            const run = swarm.stopRun(runId, typeof body.reason === 'string' ? body.reason : 'stopped');
+                            sendJson(res, 200, { ok: true, run });
+                            return;
+                        }
+                    }
+                    catch (error) {
+                        sendSwarmError(error);
+                    }
+                })();
+                return true;
+            }
+        }
     }
     sendJson(res, 404, { ok: false, error: 'not_found' });
     return true;
@@ -3130,12 +4094,19 @@ function handleEvents(req, res, options) {
     let unsubSchema;
     let unsubFlash;
     let heartbeat;
+    let stateTimer;
+    let pendingStateSnapshot;
+    let lastStateSentAt = 0;
     const cleanup = () => {
         if (closed)
             return;
         closed = true;
         if (heartbeat)
             clearInterval(heartbeat);
+        if (stateTimer)
+            clearTimeout(stateTimer);
+        stateTimer = undefined;
+        pendingStateSnapshot = undefined;
         unsubState?.();
         unsubSchema?.();
         unsubFlash?.();
@@ -3175,14 +4146,51 @@ function handleEvents(req, res, options) {
             cleanup();
         }
     };
+    const tracker = options.visualTracker ?? (0, hudVisualState_1.createHudVisualStateTracker)({ now: options.now });
+    const writeState = (snapshot) => {
+        lastStateSentAt = Date.now();
+        write('state', (0, contextCompactor_1.sanitizeZeroBodyPayload)(enrichSnapshot(snapshot, options, tracker)));
+    };
+    const flushPendingState = () => {
+        if (stateTimer) {
+            clearTimeout(stateTimer);
+            stateTimer = undefined;
+        }
+        if (closed)
+            return;
+        const next = pendingStateSnapshot;
+        pendingStateSnapshot = undefined;
+        if (next !== undefined)
+            writeState(next);
+    };
+    // Coalesce bursty store commits (task logs/telemetry) into at most one enriched
+    // SSE state event per window; only the latest snapshot is sent.
+    const SSE_STATE_COALESCE_MS = 150;
+    const scheduleState = (snapshot) => {
+        if (closed)
+            return;
+        pendingStateSnapshot = snapshot;
+        const elapsed = Date.now() - lastStateSentAt;
+        if (elapsed >= SSE_STATE_COALESCE_MS) {
+            flushPendingState();
+            return;
+        }
+        if (stateTimer)
+            return;
+        stateTimer = setTimeout(flushPendingState, SSE_STATE_COALESCE_MS - elapsed);
+        stateTimer.unref?.();
+    };
     write('ready', { ok: true });
     if (closed)
         return;
-    const tracker = options.visualTracker ?? (0, hudVisualState_1.createHudVisualStateTracker)({ now: options.now });
     const initialSnapshot = options.store.getPublicSnapshot(options.getDeepseekStats?.());
-    write('state', (0, contextCompactor_1.sanitizeZeroBodyPayload)(enrichSnapshot(initialSnapshot, options, tracker)));
-    unsubState = options.store.onStateChange((snapshot) => write('state', (0, contextCompactor_1.sanitizeZeroBodyPayload)(enrichSnapshot(snapshot, options, tracker))));
-    unsubSchema = options.store.onSchemaDirty((reason) => write('schema_dirty', (0, contextCompactor_1.sanitizeZeroBodyPayload)({ reason })));
+    writeState(initialSnapshot);
+    unsubState = options.store.onStateChange((snapshot) => scheduleState(snapshot));
+    unsubSchema = options.store.onSchemaDirty((reason) => {
+        // Keep schema ordering deterministic relative to any buffered state event.
+        flushPendingState();
+        write('schema_dirty', (0, contextCompactor_1.sanitizeZeroBodyPayload)({ reason }));
+    });
     unsubFlash = options.store.onFlash((event) => write('flash', (0, contextCompactor_1.sanitizeZeroBodyPayload)(event)));
     heartbeat = setInterval(() => {
         if (closed || overloaded())

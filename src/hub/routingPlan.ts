@@ -92,7 +92,8 @@ export type RoutingRejectedCode =
   | 'LOCKED_TARGET_COOLDOWN'
   | 'SOLO_MODE_ACTIVE'
   | 'ARCHITECTURE_MODE_BLOCKED'
-  | 'ARCHITECTURE_TIER_NOT_ALLOWED';
+  | 'ARCHITECTURE_TIER_NOT_ALLOWED'
+  | 'DEEPSEEK_SUBAGENT_FORBIDDEN';
 
 export interface RoutingPlanRequest {
   channel: RoutingPlanChannel;
@@ -110,6 +111,10 @@ export interface RoutingPlanRequest {
   nativeTierFallbackMode?: 'passthrough_with_warning' | 'block';
   /** REQ-029 — optional session/conversation scope override. */
   sessionId?: string;
+  /** REQ-054 — internal pinned single-provider dispatch for ProviderGroupScheduler. */
+  pinnedProviderId?: string;
+  /** REQ-054 — internal: disables cross-provider failover inside TaskManager. */
+  disableInternalFailover?: boolean;
 }
 
 export interface ScopeDecision {
@@ -348,7 +353,7 @@ export function computeContextBudget(
   const window = Math.max(0, Math.floor((model?.context_window || 0) as number));
   const pct = Number.isFinite(maxContextPct) ? maxContextPct : 1;
   const reserved = Math.min(
-    driver === 'cli_subagent' ? 12000 : 4096,
+    driver === 'cli_subagent' || driver === 'ide' ? 12000 : 4096,
     Math.floor(window * 0.25),
   );
   return Math.max(0, Math.floor(window * pct) - reserved);
@@ -787,6 +792,23 @@ function resolveScope(
     providedArgs.length ? { ...scope, ignoredArgs: providedArgs } : scope;
   const wbModelRaw =
     typeof request.workbuddyModel === 'string' ? request.workbuddyModel.trim() : '';
+  const pinnedRaw = typeof request.pinnedProviderId === 'string' ? request.pinnedProviderId.trim() : '';
+  if (pinnedRaw) {
+    const normalized = normalizeRoutingTarget(pinnedRaw);
+    const classified = classifyLockTarget(normalized, configs, state);
+    return {
+      scope: withIgnored({
+        source: 'agent_explicit',
+        strategy: classified.strategy,
+        target: classified.target,
+        ...(classified.tierId ? { tierId: classified.tierId } : {}),
+        isExplicitLock: false,
+        isExplicitSingleTarget: true,
+        isCliSingleLock: classified.isCliSingleLock,
+      }),
+      reasonHint: { explicitEngine: pinnedRaw },
+    };
+  }
 
   // 1. global_lock
   if (!routing.allowAgentPickEngine) {
@@ -1808,7 +1830,8 @@ function buildConfiguredPool(
       continue;
     }
     const isRoutableCli = provider.driver === 'cli_subagent' && isQoderTraeProviderId(provider.id);
-    if (provider.driver !== 'api_agent' && !isRoutableCli && mode !== 'all') continue;
+    const isRoutableIde = provider.driver === 'ide';
+    if (provider.driver !== 'api_agent' && !isRoutableCli && !isRoutableIde && mode !== 'all') continue;
     if (!Array.isArray(provider.models)) continue;
     for (const model of provider.models) {
       if (!model || typeof model.id !== 'string' || !model.id) continue;
@@ -2088,7 +2111,7 @@ function gateNode(
     if (scope.isCliSingleLock) {
       return { reject: { code: 'NO_CANDIDATES', label: scope.target } };
     }
-    if (provider.driver === 'cli_subagent') {
+    if (provider.driver === 'cli_subagent' || provider.driver === 'ide') {
       return addSkipped('cli_channel_isolated');
     }
   }
@@ -2359,7 +2382,7 @@ function applyArchitectureRoutingPolicy(
         code: 'SOLO_MODE_ACTIVE',
         reason: 'Solo mode is active; the main agent must implement directly without dispatching subagents.',
         badge: '⛔ Solo mode',
-        hint: 'Switch the Subagent Hub architecture away from Solo to dispatch subagents.',
+        hint: 'Switch the Subject Harness architecture away from Solo to dispatch subagents.',
       },
     };
   }
@@ -2494,6 +2517,26 @@ export function resolveRoutingPlan(
     };
   }
   scope = archAdjustment.scope;
+  const pinnedRequestedId = typeof request.pinnedProviderId === 'string' ? request.pinnedProviderId.trim() : '';
+  if (pinnedRequestedId) {
+    const resolvedPinnedId = providerIdForSelector(normalizeRoutingTarget(pinnedRequestedId), cfg, effectiveState);
+    const lowerPinned = resolvedPinnedId.toLowerCase();
+    if (lowerPinned === 'deepseek' || lowerPinned === 'ds' || lowerPinned.startsWith('deepseek-') || lowerPinned.startsWith('deepseek:')) {
+      return {
+        allowed: false,
+        scope,
+        decisionMeta: rejectedMeta(
+          scope,
+          'DEEPSEEK_SUBAGENT_FORBIDDEN',
+          'DeepSeek providers are forbidden for subagent dispatch.',
+          '⛔ deepseek forbidden',
+          [],
+          resolvedPinnedId,
+        ),
+        candidates: [],
+      };
+    }
+  }
   // Target-level disabled precheck (explicit single target / lock sentinel)
   const disabledLabel = precheckTargetDisabled(request, scope, effectiveState, cfg);
   if (disabledLabel) {
@@ -2573,7 +2616,12 @@ export function resolveRoutingPlan(
     };
   }
 
-  const eligibleNodes = built.pairs.map((pair) => pair.node);
+  let eligibleNodes = built.pairs.map((pair) => pair.node);
+  if (pinnedRequestedId) {
+    eligibleNodes = eligibleNodes.filter(
+      (node) => node.provider.id === pinnedRequestedId || workbuddySourceForProvider(node.provider) === pinnedRequestedId,
+    );
+  }
   if (eligibleNodes.length === 0) {
     const skipped = built.skipped;
     const skippedReasons = new Set(skipped.map((entry) => entry.reason));
@@ -2683,9 +2731,15 @@ export function buildPlanCandidates(
       rejectedCode: built.reject.code,
     };
   }
+  const pinnedRequestedId = typeof request.pinnedProviderId === 'string' ? request.pinnedProviderId.trim() : '';
+  const pinnedNodes = built.pairs.map((pair) => pair.node);
   return {
     scope,
-    candidates: built.pairs.map((pair) => pair.node),
+    candidates: pinnedRequestedId
+      ? pinnedNodes.filter(
+          (node) => node.provider.id === pinnedRequestedId || workbuddySourceForProvider(node.provider) === pinnedRequestedId,
+        )
+      : pinnedNodes,
     skipped: built.skipped,
   };
 }

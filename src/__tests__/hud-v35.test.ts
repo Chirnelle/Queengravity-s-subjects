@@ -496,10 +496,10 @@ describe('§2.3 Provider list icon/name horizontal alignment', () => {
 });
 
 /* ------------------------------------------------------------------ */
-/* §2.4 Subagent Hub circular button GPU polar-synced rainbow bloom    */
+/* §2.4 Subject Harness circular button GPU polar-synced rainbow bloom    */
 /* ------------------------------------------------------------------ */
 
-describe('§2.4 Subagent Hub GPU polar-synced rainbow bloom', () => {
+describe('§2.4 Subject Harness GPU polar-synced rainbow bloom', () => {
   it('mounts bloom -> spotlight -> rainbow, outer ring and core; removes old hub-orbit', () => {
     const providers = [
       makeProvider({ id: 'deepseek', label: 'DeepSeek' }),
@@ -910,7 +910,7 @@ describe('§2.5 Restore Locked | Agent Auto toggle in Overview header', () => {
     await flush();
 
     const claimBtn = popover.querySelector<HTMLElement>(
-      '[data-agy-hub-control="provider-checkin-claim"][data-agy-hub-value="trae-cn"]',
+      '[data-agy-hub-control="provider-checkin"][data-agy-hub-value="trae-cn"]',
     );
     expect(claimBtn).toBeTruthy();
     claimBtn!.click();

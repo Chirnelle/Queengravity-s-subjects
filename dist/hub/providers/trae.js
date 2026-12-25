@@ -63,9 +63,10 @@ const types_1 = require("./types");
  *     CN:     account https://api.trae.cn        | iCube https://api.trae.com.cn
  *     Global: account https://grow-normal.trae.ai | iCube https://icube-normal.trae.ai
  * - Check-in: POST {accountBase}/trae/api/v2/ug/checkin_credits/status (body `{}`)
- *             POST {accountBase}/trae/api/v2/ug/checkin_credits/claim  (body `{"req_source":1}`)
+ *             POST {accountBase}/trae/api/v2/ug/checkin_credits/claim  (body `{}`)
  *   Success requires claim code=0 AND read-back status `checked_in === true`.
- *   Business code 9095 = already checked in (success); 9074 = device rejected (terminal fatal today).
+ *   Business code 9095 = already checked in (success); 9074 = device rejected (terminal fatal today,
+ *   handled at both status pre-check and claim stages).
  * - Quota: POST {accountBase}/trae/api/v2/pay/ide_user_ent_usage (body `{}`),
  *   sums `credits_limit - usage.credits_amount` across packs with a quota limit.
  * - Local credential: read-only snapshot of `<APPDATA>/<product>/User/globalStorage/storage.json`
@@ -75,18 +76,15 @@ const types_1 = require("./types");
  * Compliance: we only read official local client files; we never write/modify client databases,
  * config, registry, machine IDs, nor bypass risk controls. No fake native machine headers.
  *
- * Note: Trae request headers in the reference are CN-shaped constants for both regions
- * (no verified per-region header override yet); we keep the reference values verbatim.
+ * Request headers are region-shaped (CN vs global user-agent / package-type / user-region /
+ * accept-language); all requests in one check-in round reuse the same credential device id.
  */
 const TRAE_CHECKIN_PATH = '/trae/api/v2/ug/checkin_credits/claim';
 const TRAE_CHECKIN_STATUS_PATH = '/trae/api/v2/ug/checkin_credits/status';
 const TRAE_ENTITLEMENT_PATH = '/trae/api/v2/pay/ide_user_ent_usage';
-const TRAE_UA = 'VSCode 1.107.1 (TRAE SOLO CN)';
 const TRAE_MARKET_CLIENT_ID = 'VSCode 1.107.1';
 const TRAE_MARKET_AID = '787976';
 const TRAE_SDK_TYPE = '3';
-const TRAE_PACKAGE_TYPE = 'stable_cn';
-const TRAE_USER_REGION = 'CN';
 const TRAE_APP_VERSION = '0.1.45';
 const CHECKIN_CODE_ALREADY = 9095;
 const CHECKIN_CODE_DEVICE_REJECTED = 9074;
@@ -98,6 +96,10 @@ exports.TRAE_REGION_PROFILES = {
         website: 'https://www.trae.cn',
         timezone: 'Asia/Shanghai',
         dataDirs: ['TRAE SOLO CN', 'Trae CN'],
+        userAgent: 'VSCode 1.107.1 (TRAE SOLO CN)',
+        packageType: 'stable_cn',
+        userRegion: 'CN',
+        acceptLanguage: 'zh-CN',
     },
     global: {
         accountBase: 'https://grow-normal.trae.ai',
@@ -105,6 +107,10 @@ exports.TRAE_REGION_PROFILES = {
         website: 'https://www.trae.ai',
         timezone: 'UTC',
         dataDirs: ['TRAE SOLO', 'Trae'],
+        userAgent: 'VSCode 1.107.1 (TRAE SOLO)',
+        packageType: 'stable',
+        userRegion: 'US',
+        acceptLanguage: 'en-US',
     },
 };
 exports.TRAE_API_PATHS = {
@@ -276,7 +282,7 @@ function traeMarketUuid(seed) {
     return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
 }
 function isTraeClientDeviceId(value) {
-    return /^\d{15}$/.test(value.trim());
+    return /^\d{12,20}$/.test(value.trim());
 }
 function deriveTraeDeviceEntry(uid, clientDeviceId) {
     const validClient = clientDeviceId && isTraeClientDeviceId(clientDeviceId)
@@ -285,6 +291,7 @@ function deriveTraeDeviceEntry(uid, clientDeviceId) {
     const seed = uid || '';
     return {
         deviceId: validClient ?? traeRandDigits(15, seed),
+        deviceIdSource: validClient ? 'client' : 'derived',
         marketUserId: traeMarketUuid(seed),
         sessionId: traeRandHex(64, 'sess', seed),
     };
@@ -463,6 +470,7 @@ function credentialFromRecord(region, record) {
         meta: {
             authHeader: traeAuthorizationHeader(token),
             deviceId: device.deviceId,
+            deviceIdSource: device.deviceIdSource,
             marketUserId: device.marketUserId,
             sessionId: device.sessionId,
         },
@@ -561,20 +569,22 @@ function platformTag() {
 }
 function buildTraeHeaders(cred, opts = {}) {
     const meta = cred.meta ?? {};
+    const region = opts.region ?? cred.region ?? 'cn';
+    const profile = exports.TRAE_REGION_PROFILES[region] ?? exports.TRAE_REGION_PROFILES.cn;
     const requestId = opts.requestId ?? crypto.randomUUID();
     const traceId = opts.traceId ?? `00-${crypto.randomBytes(8).toString('hex')}-01`;
     return {
         accept: '*/*',
-        'accept-language': 'zh-CN',
+        'accept-language': profile.acceptLanguage,
         authorization: meta.authHeader ?? traeAuthorizationHeader(cred.accessToken),
         'content-type': 'application/json',
-        'user-agent': TRAE_UA,
+        'user-agent': profile.userAgent,
         'x-market-client-id': TRAE_MARKET_CLIENT_ID,
         'x-market-user-id': meta.marketUserId ?? '',
-        'x-user-region': TRAE_USER_REGION,
+        'x-user-region': profile.userRegion,
         'x-device-id': meta.deviceId ?? '',
         'x-lgw-req-sdk-type': TRAE_SDK_TYPE,
-        'package-type': TRAE_PACKAGE_TYPE,
+        'package-type': profile.packageType,
         'x-request-id': requestId,
         'x-lscbd-aid': TRAE_MARKET_AID,
         'x-lscbd-platform': platformTag(),
@@ -593,7 +603,7 @@ async function traePost(fetchFn, region, cred, pathName, body) {
     try {
         const res = await fetchFn(url, {
             method: 'POST',
-            headers: buildTraeHeaders(cred),
+            headers: buildTraeHeaders(cred, { region }),
             body,
             signal: ctrl.signal,
         });
@@ -635,6 +645,22 @@ function readMessage(json) {
 function sanitizeCode(value) {
     const cleaned = value.replace(/[^a-zA-Z0-9_.:-]/g, '_').slice(0, 48);
     return cleaned || 'unknown';
+}
+function redactCredentialSecrets(message, cred) {
+    const secrets = [
+        cred.accessToken,
+        cred.refreshToken,
+        cred.meta?.authHeader,
+        cred.meta?.deviceId,
+        cred.meta?.marketUserId,
+        cred.meta?.sessionId,
+    ].filter((v) => typeof v === 'string' && v.length > 0);
+    let out = message;
+    for (const secret of secrets) {
+        if (out.includes(secret))
+            out = out.split(secret).join('[redacted]');
+    }
+    return out;
 }
 // ---------------------------------------------------------------------------
 // Quota parsing + driver
@@ -703,6 +729,25 @@ function createTraeDriver(region) {
             if (probe.status === 401 || probe.status === 403 || probeCode === 401 || probeCode === 403) {
                 return { ...base, ok: false, outcome: 'auth_required', code: `http_${probe.status}`, message: 'Trae login expired; open Trae to sign in again.' };
             }
+            if (probe.json && probeCode === CHECKIN_CODE_DEVICE_REJECTED) {
+                return {
+                    ...base,
+                    ok: false,
+                    outcome: 'fatal',
+                    code: 'device_rejected_9074',
+                    message: 'Trae rejected the device for check-in (code 9074).',
+                };
+            }
+            if (probe.json && probeCode === CHECKIN_CODE_ALREADY) {
+                const credits = readClaimCredits(probe.json);
+                return {
+                    ...base,
+                    ok: true,
+                    outcome: 'already_checked_in',
+                    code: 'already_9095',
+                    ...(credits !== undefined ? { dailyCredit: credits, todayCredit: credits } : {}),
+                };
+            }
             if (probe.json && probe.status >= 200 && probe.status < 300) {
                 if (readBusinessCode(probe.json) === 0 && readCheckedIn(probe.json) === true) {
                     const credits = readClaimCredits(probe.json);
@@ -719,7 +764,7 @@ function createTraeDriver(region) {
         // 2) Claim.
         let claim;
         try {
-            claim = await traePost(fetchFn, region, cred, TRAE_CHECKIN_PATH, JSON.stringify({ req_source: 1 }));
+            claim = await traePost(fetchFn, region, cred, TRAE_CHECKIN_PATH, '{}');
         }
         catch {
             return { ...base, ok: false, outcome: 'retryable', code: 'network', message: 'Trae check-in request failed.' };
@@ -767,7 +812,7 @@ function createTraeDriver(region) {
                 ok: false,
                 outcome: retryable ? 'retryable' : 'fatal',
                 code: `http_${claim.status}`,
-                message: readMessage(claim.json) ?? 'Trae check-in failed.',
+                message: redactCredentialSecrets(readMessage(claim.json) ?? 'Trae check-in failed.', cred),
             };
         }
         if (claimCode !== 0) {
@@ -776,7 +821,7 @@ function createTraeDriver(region) {
                 ok: false,
                 outcome: 'fatal',
                 code: claimCode !== undefined ? `trae_code_${claimCode}` : 'unexpected_response',
-                message: readMessage(claim.json) ?? 'Trae check-in failed.',
+                message: redactCredentialSecrets(readMessage(claim.json) ?? 'Trae check-in failed.', cred),
             };
         }
         // 3) Read-back verification: only checked_in === true counts as real success.

@@ -52,7 +52,7 @@ const googleAccessErrors_1 = require("./googleAccessErrors");
 const googleOAuth_1 = require("./googleOAuth");
 const shared_1 = require("./proxy/shared");
 /** A consistent identifier for this application across Cloud Code account and generation requests. */
-exports.GOOGLE_CLOUD_CODE_USER_AGENT = 'antigravity-add-model';
+exports.GOOGLE_CLOUD_CODE_USER_AGENT = 'subjects-of-queengravity';
 class GoogleAccountError extends Error {
     constructor(message, status = 503) {
         super(message);

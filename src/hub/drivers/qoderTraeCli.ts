@@ -46,6 +46,8 @@ export interface QoderTraeCliTaskOptions {
   /** Explicit binary override (mainly for tests or custom installs). */
   binaryOverride?: string;
   env?: NodeJS.ProcessEnv;
+  /** Optional progress callback invoked on stdout/stderr data chunks (resets stall watchdog). */
+  onProgress?: (info?: { bytes?: number; stream?: 'stdout' | 'stderr' }) => void;
 }
 
 export interface QoderTraeCliResult {
@@ -442,8 +444,22 @@ export async function runQoderTraeCliTask(
 
     options.signal?.addEventListener('abort', onAbort, { once: true });
 
-    child.stdout?.on('data', (chunk: Buffer) => stdoutChunks.push(chunk));
-    child.stderr?.on('data', (chunk: Buffer) => stderrChunks.push(chunk));
+    child.stdout?.on('data', (chunk: Buffer) => {
+      stdoutChunks.push(chunk);
+      try {
+        options.onProgress?.({ bytes: chunk.length, stream: 'stdout' });
+      } catch {
+        /* ignore progress callback errors */
+      }
+    });
+    child.stderr?.on('data', (chunk: Buffer) => {
+      stderrChunks.push(chunk);
+      try {
+        options.onProgress?.({ bytes: chunk.length, stream: 'stderr' });
+      } catch {
+        /* ignore progress callback errors */
+      }
+    });
     child.on('error', (err) => {
       if (settled) return;
       settled = true;
@@ -693,6 +709,55 @@ export interface QoderTraeOneClickAuthResult {
   message?: string;
 }
 
+export function prepareQoderRegionConfigDir(
+  region: ProviderRegion,
+  env: NodeJS.ProcessEnv,
+): string {
+  const home = env.USERPROFILE?.trim() || env.HOME?.trim() || os.homedir();
+  const dirName = region === 'global' ? '.qoder' : '.qoder-cn';
+  const desiredRegion = region === 'global' ? 'global' : 'cn';
+  const dir = path.join(home, dirName);
+  fs.mkdirSync(dir, { recursive: true });
+  const settingsFile = path.join(dir, 'settings.json');
+  let root: Record<string, unknown> = {};
+  try {
+    const parsed = JSON.parse(fs.readFileSync(settingsFile, 'utf8')) as unknown;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      root = parsed as Record<string, unknown>;
+    }
+  } catch {
+    root = {};
+  }
+  const existingSecurity = root.security;
+  const security =
+    existingSecurity && typeof existingSecurity === 'object' && !Array.isArray(existingSecurity)
+      ? { ...(existingSecurity as Record<string, unknown>) }
+      : {};
+  const existingAuth = security.auth;
+  const auth =
+    existingAuth && typeof existingAuth === 'object' && !Array.isArray(existingAuth)
+      ? { ...(existingAuth as Record<string, unknown>) }
+      : {};
+  if (auth.qoderRegion !== desiredRegion) {
+    auth.qoderRegion = desiredRegion;
+    security.auth = auth;
+    root.security = security;
+    const tmpFile = `${settingsFile}.${process.pid}.tmp`;
+    fs.writeFileSync(tmpFile, JSON.stringify(root, null, 2), 'utf8');
+    try {
+      fs.renameSync(tmpFile, settingsFile);
+    } catch (error) {
+      try {
+        fs.rmSync(tmpFile, { force: true });
+      } catch {
+        /* ignore cleanup failure */
+      }
+      throw error;
+    }
+  }
+  return dir;
+}
+
 const SUPPORTED_PROVIDERS = ['trae-cn', 'trae-global', 'qoder-cn', 'qoder-global'] as const;
 
 function sanitizeMessage(value: unknown, fallback: string): string {
@@ -902,16 +967,26 @@ export async function launchQoderTraeOneClickAuth(
   let exitCode: number | null = null;
   let mode: 'cli_login' | 'browser' | null = null;
   let browserOpened = false;
+  let qoderConfigDir: string | null = null;
+  let qoderSpawnEnv: NodeJS.ProcessEnv = env;
+  if (family === 'qoder' && cliSupportsLogin) {
+    qoderConfigDir = prepareQoderRegionConfigDir(region, env);
+    qoderSpawnEnv = { ...env, QODER_CONFIG_DIR: qoderConfigDir };
+  }
 
   try {
     if (cliSupportsLogin) {
       const initial = await readCredential();
       if (initial.status === 'expired' || initial.status === 'invalid') {
         try {
-          const args = [...(binary?.argsPrefix ?? []), 'logout'];
+          const args = [
+            ...(binary?.argsPrefix ?? []),
+            ...(qoderConfigDir ? ['--config-dir', qoderConfigDir] : []),
+            'logout',
+          ];
           const logout = spawnLoginImpl(binary!.command, args, {
             shell: needsShell(binary!.command),
-            env,
+            env: qoderConfigDir ? qoderSpawnEnv : env,
           });
           if (logout && logout.ok) {
             const outcome = await waitForExitBounded(logout.waitExit, 5_000);
@@ -933,8 +1008,15 @@ export async function launchQoderTraeOneClickAuth(
       try {
         const res = spawnLoginImpl(
           binary!.command,
-          [...(binary?.argsPrefix ?? []), 'login'],
-          { shell: needsShell(binary!.command), env },
+          [
+            ...(binary?.argsPrefix ?? []),
+            ...(qoderConfigDir ? ['--config-dir', qoderConfigDir] : []),
+            'login',
+          ],
+          {
+            shell: needsShell(binary!.command),
+            env: qoderConfigDir ? qoderSpawnEnv : env,
+          },
         );
         if (res && res.ok) {
           launch = res;

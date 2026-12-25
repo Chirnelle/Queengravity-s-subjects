@@ -40,6 +40,7 @@ exports.readJsonWithBackupFallback = readJsonWithBackupFallback;
  * Atomic JSON persistence with .bak backup fallback and timezone-aware
  * day-boundary utilities (Contract WorkBuddy v2 §1.1, Multi-Profile v1 §A).
  */
+const node_crypto_1 = require("node:crypto");
 const fs = __importStar(require("node:fs"));
 const path = __importStar(require("node:path"));
 const timezone_1 = require("./timezone");
@@ -58,11 +59,11 @@ function getShanghaiDate(nowMs = Date.now()) {
 function atomicWriteJsonWithBackup(filePath, data) {
     const dir = path.dirname(filePath);
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-    const tmpPath = `${filePath}.tmp`;
+    const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${(0, node_crypto_1.randomBytes)(6).toString('hex')}.tmp`;
     const bakPath = `${filePath}.bak`;
     const payload = JSON.stringify(data, null, 2) + '\n';
     try {
-        fs.writeFileSync(tmpPath, payload, { encoding: 'utf8', mode: 0o600 });
+        fs.writeFileSync(tmpPath, payload, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
         if (fs.existsSync(filePath)) {
             try {
                 fs.copyFileSync(filePath, bakPath);
@@ -71,7 +72,22 @@ function atomicWriteJsonWithBackup(filePath, data) {
                 /* best-effort backup */
             }
         }
-        fs.renameSync(tmpPath, filePath);
+        let renameErr;
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+            try {
+                fs.renameSync(tmpPath, filePath);
+                renameErr = undefined;
+                break;
+            }
+            catch (err) {
+                renameErr = err;
+                const code = err?.code;
+                if (code !== 'EPERM' && code !== 'EBUSY' && code !== 'EACCES')
+                    throw err;
+            }
+        }
+        if (renameErr !== undefined)
+            throw renameErr;
     }
     catch (err) {
         try {

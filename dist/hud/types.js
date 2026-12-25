@@ -18,6 +18,8 @@ exports.labelForHudWorkbuddySource = labelForHudWorkbuddySource;
 exports.hudProviderIdsMatch = hudProviderIdsMatch;
 exports.hudWorkbuddyGroupMatch = hudWorkbuddyGroupMatch;
 exports.isHudWorkbuddyAlias = isHudWorkbuddyAlias;
+exports.hudDualRegionFamilyOf = hudDualRegionFamilyOf;
+exports.hudDualRegionFamilyMatch = hudDualRegionFamilyMatch;
 exports.resolveHudActiveWorkbuddySource = resolveHudActiveWorkbuddySource;
 exports.collapseHudWorkbuddyOverviewProviders = collapseHudWorkbuddyOverviewProviders;
 exports.hudProviderLookupKeys = hudProviderLookupKeys;
@@ -156,6 +158,27 @@ function isHudWorkbuddyAlias(value) {
         return true;
     const raw = value.trim().toLowerCase();
     return raw === 'workbuddy_cn' || raw === 'workbuddy_intl' || raw === 'wb-cn' || raw === 'wb-intl';
+}
+/**
+ * REQ-050 — resolve any Qoder/Trae alias to its unified UI family. Used ONLY for
+ * unified dock/overview grouping/active/pinned checks; never includes WorkBuddy.
+ */
+function hudDualRegionFamilyOf(value) {
+    if (typeof value !== 'string')
+        return null;
+    const raw = value.trim().toLowerCase();
+    if (raw === 'qoder' || raw === 'qoder-cn' || raw === 'qoder-global')
+        return 'qoder';
+    if (raw === 'trae' || raw === 'trae-cn' || raw === 'trae-global')
+        return 'trae';
+    return null;
+}
+/** REQ-050 — true when both ids resolve to the same non-null dual-region family. */
+function hudDualRegionFamilyMatch(a, b) {
+    const familyA = hudDualRegionFamilyOf(a);
+    if (familyA === null)
+        return false;
+    return familyA === hudDualRegionFamilyOf(b);
 }
 /**
  * Contract unified view v1 §A.2 — resolve the active canonical WorkBuddy page
@@ -942,6 +965,7 @@ exports.HUB_CHANNELS = {
     setActiveSubagent: 'hub:set-active-subagent',
     reconcileWorkbuddyCredits: 'hub:reconcile-workbuddy-credits',
     setProviderDisabled: 'hub:set-provider-disabled',
+    setLowPrivacy: 'hub:set-low-privacy',
     setProviderPriority: 'hub:set-provider-priority',
     openProviderLogin: 'hub:open-provider-login',
     installWorkbuddyCli: 'hub:install-workbuddy-cli',
@@ -955,6 +979,7 @@ exports.HUB_CHANNELS = {
     refreshProviderPricing: 'hub:refresh-provider-pricing',
     setLocalModelIdle: 'hub:set-local-model-idle',
     unloadLocalModel: 'hub:unload-local-model',
+    traeWorkerAction: 'hub:trae-worker-action',
 };
 function hubIpcChannel(name) {
     return `hub:${name}`;
@@ -1075,7 +1100,7 @@ function providerDisplayLabel(id, fallback) {
     const raw = String(id || '').trim();
     const lower = raw.toLowerCase();
     if (!raw)
-        return fallback || '\u672A\u77E5\u4F9B\u5E94\u5546';
+        return fallback || 'Unknown provider';
     if (isWorkbuddyProviderId(raw))
         return labelForHudWorkbuddySource(raw);
     switch (lower) {

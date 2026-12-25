@@ -1327,7 +1327,7 @@ function clampPinned(slots: unknown): string[] {
   const out: string[] = [];
   for (const slot of slots) {
     if (typeof slot !== 'string' || !slot || seen.has(slot)) continue;
-    // The Subagent Hub keystone (Overview) is always slot 1 and never counts toward favorites.
+    // The Subject Harness keystone (Overview) is always slot 1 and never counts toward favorites.
     if (slot === 'overview') continue;
     seen.add(slot);
     out.push(slot);
@@ -1392,6 +1392,21 @@ function sanitizeDisabledProviders(raw: unknown): string[] {
   const seen = new Set<string>();
   for (const item of raw) {
     if (typeof item === 'string' && item.trim()) seen.add(item.trim());
+  }
+  return [...seen].sort();
+}
+
+const MAX_LOW_PRIVACY_PROVIDERS = 256;
+
+function sanitizeLowPrivacyProviders(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (seen.size >= MAX_LOW_PRIVACY_PROVIDERS) break;
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim();
+    if (!trimmed || trimmed.length > 128 || /[\u0000-\u001f\u007f]/.test(trimmed)) continue;
+    seen.add(trimmed);
   }
   return [...seen].sort();
 }
@@ -1595,7 +1610,28 @@ function sanitizeSessionSettings(
     if (rawEntry.providerPriority !== undefined && rawEntry.providerPriority !== null && isObject(rawEntry.providerPriority)) {
       entry.providerPriority = sanitizeProviderPriority(rawEntry.providerPriority);
     }
-    if (!entry.architecture && !entry.routing && !entry.disabledProviders && !entry.providerPriority) continue;
+    if (rawEntry.lowPrivacyDisabled === true) {
+      entry.lowPrivacyDisabled = true;
+    }
+    if (rawEntry.swarmEnabled === true) {
+      entry.swarmEnabled = true;
+    }
+    if (typeof rawEntry.swarmExclusiveWrite === 'boolean') {
+      entry.swarmExclusiveWrite = rawEntry.swarmExclusiveWrite;
+    }
+    if (typeof rawEntry.swarmAllowWorkerSpawn === 'boolean') {
+      entry.swarmAllowWorkerSpawn = rawEntry.swarmAllowWorkerSpawn;
+    }
+    if (
+      !entry.architecture &&
+      !entry.routing &&
+      !entry.disabledProviders &&
+      !entry.providerPriority &&
+      entry.lowPrivacyDisabled !== true &&
+      entry.swarmEnabled !== true &&
+      typeof entry.swarmExclusiveWrite !== 'boolean' &&
+      typeof entry.swarmAllowWorkerSpawn !== 'boolean'
+    ) continue;
     entries.push([sessionId, entry]);
   }
   if (entries.length === 0) return undefined;
@@ -1744,6 +1780,8 @@ function migrateState(
   if (Object.keys(migratedDefaults).length > 0) state.subagentDefaults = migratedDefaults;
   else delete state.subagentDefaults;
   state.disabledProviders = sanitizeDisabledProviders(raw.disabledProviders);
+  const migratedLowPrivacyProviders = sanitizeLowPrivacyProviders(raw.lowPrivacyProviders);
+  if (migratedLowPrivacyProviders.length > 0) state.lowPrivacyProviders = migratedLowPrivacyProviders;
   state.providerPriority = sanitizeProviderPriority(raw.providerPriority);
   state.architecture = normalizeArchitectureState(raw.architecture);
   state.peerReview = normalizePeerReviewPolicy(raw.peerReview);
@@ -1779,16 +1817,35 @@ function boundTaskLogs(logs: unknown): string[] {
   return kept.reverse();
 }
 
+function renameSyncWithRetry(src: string, dst: string): void {
+  let lastErr: unknown;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      fs.renameSync(src, dst);
+      return;
+    } catch (err) {
+      lastErr = err;
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      if (code !== 'EPERM' && code !== 'EBUSY' && code !== 'EACCES') throw err;
+    }
+  }
+  throw lastErr;
+}
+
 function writeJsonAtomic(file: string, value: unknown): void {
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  const temporary = `${file}.${process.pid}.${Date.now()}.tmp`;
+  const temporary = `${file}.${process.pid}.${randomUUID()}.tmp`;
   try {
     // Persist compact JSON: hub-state.json is internal machine state and can be
     // written on every task/log update, so indentation only adds CPU/disk I/O.
     fs.writeFileSync(temporary, JSON.stringify(value) + '\n', { encoding: 'utf8', mode: 0o600, flag: 'wx' });
-    fs.renameSync(temporary, file);
+    renameSyncWithRetry(temporary, file);
   } finally {
-    if (fs.existsSync(temporary)) fs.unlinkSync(temporary);
+    try {
+      if (fs.existsSync(temporary)) fs.unlinkSync(temporary);
+    } catch {
+      /* best-effort temp cleanup */
+    }
   }
 }
 
@@ -1969,7 +2026,10 @@ export class HubStateStore {
   private flashListeners = new Set<(event: HubFlashEvent) => void>();
   private localModelStatusProvider?: () => LocalModelLifecyclePublicSnapshot | undefined;
   private watcher: { close(): void } | null = null;
+  private persistTimer: ReturnType<typeof setTimeout> | null = null;
+  private persistDirty = false;
   private disposed = false;
+  private lastActiveSessionId: string | null = null;
 
   constructor(options: HubStateStoreOptions) {
     this.hubDir = path.join(options.dataDir, 'hub');
@@ -2016,10 +2076,39 @@ export class HubStateStore {
   }
 
   private persist(state: HubState): void {
+    if (this.persistTimer) {
+      clearTimeout(this.persistTimer);
+      this.persistTimer = null;
+    }
+    this.persistDirty = false;
     try {
       writeJsonAtomic(this.statePath, state);
     } catch {
       /* persistence failures must not crash the hub */
+    }
+  }
+
+  /** Coalesce bursty per-line task log writes into a single atomic disk flush. */
+  private schedulePersist(delayMs = 250): void {
+    if (this.disposed) return;
+    this.persistDirty = true;
+    if (this.persistTimer) return;
+    this.persistTimer = setTimeout(() => {
+      this.persistTimer = null;
+      if (this.persistDirty && !this.disposed) {
+        this.persist(this.state);
+      }
+    }, delayMs);
+    this.persistTimer.unref?.();
+  }
+
+  private flushPendingPersist(): void {
+    if (this.persistTimer) {
+      clearTimeout(this.persistTimer);
+      this.persistTimer = null;
+    }
+    if (this.persistDirty) {
+      this.persist(this.state);
     }
   }
 
@@ -2882,6 +2971,165 @@ export class HubStateStore {
     });
   }
 
+  /** REQ-055 — replace the user-defined low-privacy provider group (global list of provider IDs). */
+  setLowPrivacyProviders(providerIds: unknown): HubState {
+    if (!Array.isArray(providerIds)) {
+      throwStateError(
+        'invalid_low_privacy_providers',
+        'providerIds must be an array',
+        'Provide an array of provider IDs to include in the low-privacy group.',
+      );
+    }
+    const normalized = sanitizeLowPrivacyProviders(providerIds);
+    return this.commit((state) => {
+      if (normalized.length > 0) state.lowPrivacyProviders = normalized;
+      else delete state.lowPrivacyProviders;
+    });
+  }
+
+  /**
+   * REQ-055 — one-click disable/enable all low-privacy providers for one session only.
+   * Never touches global disabledProviders or other sessions; effective resolution unions
+   * the session's disabled list with global lowPrivacyProviders while the flag is true.
+   */
+  setLowPrivacyDisabled(disabled: boolean, sessionIdInput: string): HubState {
+    const sessionId = normalizeSessionId(sessionIdInput);
+    if (!sessionId) {
+      throwStateError(
+        'invalid_session_id',
+        'Invalid session id',
+        'Provide a non-empty sessionId up to 128 characters without control characters or reserved keys.',
+      );
+    }
+    if (typeof disabled !== 'boolean') {
+      throwStateError('invalid_low_privacy_disabled', 'disabled must be a boolean');
+    }
+    const nowMs = this.now();
+    return this.commit((state) => {
+      if (!isObject(state.sessionSettings)) {
+        if (!disabled) return;
+        state.sessionSettings = {};
+      }
+      const entries = state.sessionSettings;
+      const existing = isObject(entries[sessionId])
+        ? (entries[sessionId] as SessionOverrideSettings)
+        : undefined;
+      if (disabled) {
+        entries[sessionId] = {
+          ...(existing ?? {}),
+          lowPrivacyDisabled: true,
+          updatedAt: nowMs,
+        };
+        return;
+      }
+      if (!existing) return;
+      const entry: SessionOverrideSettings = { ...existing, updatedAt: nowMs };
+      delete entry.lowPrivacyDisabled;
+      const hasArch = entry.architecture !== undefined && entry.architecture !== null;
+      const hasRouting = entry.routing !== undefined && entry.routing !== null;
+      const hasDisabled = Array.isArray(entry.disabledProviders);
+      const hasPriority = entry.providerPriority !== undefined && entry.providerPriority !== null;
+      const hasSwarm =
+        entry.swarmEnabled === true ||
+        typeof entry.swarmExclusiveWrite === 'boolean' ||
+        typeof entry.swarmAllowWorkerSpawn === 'boolean';
+      if (!hasArch && !hasRouting && !hasDisabled && !hasPriority && !hasSwarm) {
+        delete entries[sessionId];
+        if (Object.keys(entries).length === 0) delete state.sessionSettings;
+      } else {
+        entries[sessionId] = entry;
+      }
+    });
+  }
+
+  /** REQ-059 — Read per-session Swarm settings (defaults: enabled=false, exclusiveWrite=true, allowWorkerSpawn=false). */
+  getSessionSwarmSettings(sessionIdInput?: string | null): {
+    enabled: boolean;
+    exclusiveWrite: boolean;
+    allowWorkerSpawn: boolean;
+  } {
+    const sessionId = normalizeSessionId(sessionIdInput);
+    const entry =
+      sessionId && isObject(this.state.sessionSettings)
+        ? (this.state.sessionSettings[sessionId] as SessionOverrideSettings | undefined)
+        : undefined;
+    return {
+      enabled: entry?.swarmEnabled === true,
+      exclusiveWrite: typeof entry?.swarmExclusiveWrite === 'boolean' ? entry.swarmExclusiveWrite : true,
+      allowWorkerSpawn: entry?.swarmAllowWorkerSpawn === true,
+    };
+  }
+
+  /** REQ-059 — Update per-session Swarm toggle / policy switches (HUD / IPC only). */
+  setSessionSwarmSettings(
+    sessionIdInput: string | null | undefined,
+    patch: { enabled?: boolean; exclusiveWrite?: boolean; allowWorkerSpawn?: boolean },
+  ): HubState {
+    const sessionId = normalizeSessionId(sessionIdInput);
+    if (!sessionId) {
+      throwStateError(
+        'invalid_session_id',
+        'Invalid session id',
+        'Provide a non-empty sessionId up to 128 characters without control characters or reserved keys.',
+      );
+    }
+    this.lastActiveSessionId = sessionId;
+    const nowMs = this.now();
+    return this.commit((state) => {
+      if (!isObject(state.sessionSettings)) state.sessionSettings = {};
+      const entries = state.sessionSettings;
+      const existing = isObject(entries[sessionId])
+        ? (entries[sessionId] as SessionOverrideSettings)
+        : undefined;
+      const entry: SessionOverrideSettings = { ...(existing ?? {}), updatedAt: nowMs };
+      if (typeof patch.enabled === 'boolean') {
+        if (patch.enabled) entry.swarmEnabled = true;
+        else delete entry.swarmEnabled;
+      }
+      if (typeof patch.exclusiveWrite === 'boolean') {
+        if (patch.exclusiveWrite === false) entry.swarmExclusiveWrite = false;
+        else delete entry.swarmExclusiveWrite;
+      }
+      if (typeof patch.allowWorkerSpawn === 'boolean') {
+        if (patch.allowWorkerSpawn) entry.swarmAllowWorkerSpawn = true;
+        else delete entry.swarmAllowWorkerSpawn;
+      }
+      const hasAny =
+        (entry.architecture !== undefined && entry.architecture !== null) ||
+        (entry.routing !== undefined && entry.routing !== null) ||
+        Array.isArray(entry.disabledProviders) ||
+        (entry.providerPriority !== undefined && entry.providerPriority !== null) ||
+        entry.lowPrivacyDisabled === true ||
+        entry.swarmEnabled === true ||
+        typeof entry.swarmExclusiveWrite === 'boolean' ||
+        typeof entry.swarmAllowWorkerSpawn === 'boolean';
+      if (!hasAny) {
+        delete entries[sessionId];
+        if (Object.keys(entries).length === 0) delete state.sessionSettings;
+      } else {
+        entries[sessionId] = entry;
+      }
+    });
+  }
+
+  /** REQ-059 — Return the most recently touched Swarm session id (in-memory). */
+  getLastActiveSessionId(): string | null {
+    return this.lastActiveSessionId;
+  }
+
+  /** REQ-059 — Return all session ids that currently have Swarm enabled. */
+  getSwarmEnabledSessions(): string[] {
+    const entries = isObject(this.state.sessionSettings) ? this.state.sessionSettings : null;
+    if (!entries) return [];
+    const out: string[] = [];
+    for (const [sid, raw] of Object.entries(entries)) {
+      if (isObject(raw) && (raw as SessionOverrideSettings).swarmEnabled === true) {
+        out.push(sid);
+      }
+    }
+    return out;
+  }
+
   /** Update the user-defined subagent provider priority order and enabled flag (global or per-session REQ-039). */
   setProviderPriority(patch: Partial<ProviderPriorityConfig>, sessionIdInput?: string | null): HubState {
     const sessionId = normalizeSessionId(sessionIdInput);
@@ -2971,6 +3219,21 @@ export class HubStateStore {
     });
   }
 
+  /** REQ-056 — clear all active cooldowns for a provider / IDE worker node keys. */
+  clearCooldownsForProvider(providerId: string): boolean {
+    const id = typeof providerId === 'string' ? providerId.trim() : '';
+    if (!id) return false;
+    let changed = false;
+    for (const key of Object.keys(this.state.cooldowns)) {
+      if (key === id || key.startsWith(`${id}:`)) {
+        delete this.state.cooldowns[key];
+        changed = true;
+      }
+    }
+    if (changed) this.commit(() => undefined);
+    return changed;
+  }
+
   clearExpiredCooldowns(): boolean {
     const now = this.now();
     let changed = false;
@@ -3054,7 +3317,7 @@ export class HubStateStore {
     if (sanitizedLine === null) return;
     task.logs = boundTaskLogs([...task.logs, sanitizedLine]);
     task.updatedAt = iso(this.now());
-    this.persist(this.state);
+    this.schedulePersist();
     this.flush();
   }
 
@@ -3105,6 +3368,7 @@ export class HubStateStore {
   }
 
   dispose(): void {
+    this.flushPendingPersist();
     this.disposed = true;
     this.watcher?.close();
     this.watcher = null;

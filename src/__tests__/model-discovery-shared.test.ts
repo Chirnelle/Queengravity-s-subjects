@@ -729,3 +729,63 @@ describe('discoverModels — redirect safety, SSRF and redaction', () => {
     expect(calls).toHaveLength(0);
   });
 });
+
+describe('discoverModels — Cloudflare Workers AI native catalog', () => {
+  const accountId = '0123456789abcdef0123456789abcdef';
+  const baseUrl = `https://api.cloudflare.com/client/v4/accounts/${accountId}/ai/v1`;
+  const expectedUrl = `https://api.cloudflare.com/client/v4/accounts/${accountId}/ai/models/search?format=openrouter&task=Text%20Generation&per_page=100&page=1`;
+  const cloudflareBase = {
+    baseUrl,
+    apiFormat: 'auto' as const,
+    providerHint: 'cloudflare_workers_ai',
+    dnsLookup: PUBLIC_DNS,
+  };
+
+  it('requests the native models/search endpoint and parses result[].name for Text Generation only', async () => {
+    const { fn, calls } = mockRequest(() =>
+      json({
+        success: true,
+        result: [
+          {
+            name: 'models/@cf/meta/llama-3.1-8b-instruct',
+            id: 'should-not-win',
+            task: { name: 'Text Generation' },
+            contextWindow: 128000,
+          },
+          {
+            name: '@cf/meta/llama-3.3-70b-instruct-fp8-fast',
+            id: 'also-ignored',
+            task: { name: 'Text Generation' },
+          },
+          {
+            name: '@cf/stabilityai/stable-diffusion-xl-base-1.0',
+            task: { name: 'Text-to-Image' },
+          },
+          { id: 'no-name', task: { name: 'Text Generation' } },
+        ],
+      }),
+    );
+    const result = await discoverModels({ ...cloudflareBase, requestFn: fn });
+    expect(result.ok).toBe(true);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].url).toBe(expectedUrl);
+    expect(result.resolvedUrl).toBe(expectedUrl);
+    expect(result.models.map((m) => m.id)).toEqual([
+      '@cf/meta/llama-3.1-8b-instruct',
+      '@cf/meta/llama-3.3-70b-instruct-fp8-fast',
+    ]);
+    expect(result.models[0].contextWindow).toBe(128000);
+  });
+
+  it('fails with cloudflare_error when the native response has success:false', async () => {
+    const { fn, calls } = mockRequest(() =>
+      json({ success: false, errors: [{ code: 10000, message: 'invalid account' }] }),
+    );
+    const result = await discoverModels({ ...cloudflareBase, requestFn: fn });
+    expect(result.ok).toBe(false);
+    expect(result.error?.code).toBe('cloudflare_error');
+    expect(result.models).toEqual([]);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].url).toBe(expectedUrl);
+  });
+});

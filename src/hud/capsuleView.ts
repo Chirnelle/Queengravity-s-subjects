@@ -872,7 +872,7 @@ export function flashLabel(event: HubFlashEvent): string {
   if (event.kind === 'fallback') return `\u26A1 ${event.text}`;
   if (event.kind === 'auto_model') return `\u26A1 ${event.model || event.text}`;
   if (event.kind === 'fuse') return `\u{1F6A8} ${event.text}`;
-  if (event.kind === 'login_success') return event.message || event.text || '\u2713 WorkBuddy 登录成功';
+  if (event.kind === 'login_success') return event.message || event.text || '\u2713 WorkBuddy signed in';
   if (event.kind === 'login_status') return event.message || event.text;
   return `\u26A0 ${event.text}`;
 }

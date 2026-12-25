@@ -4,7 +4,7 @@
  *
  * Pure string renderer (no DOM access). Only relative imports allowed.
  */
-import { type AnalyticsMetric, type AnalyticsRange, type AnalyticsSeries, type AgentArchitectureMode, type CapsuleMetricId, type HudMetricRange, type HudVisualTelemetry, type HubPublicSnapshot, type Stats, type SubagentConfig, type VisibleProviderSummary, createDefaultHudCustomRule } from './types';
+import { type AnalyticsMetric, type AnalyticsRange, type AnalyticsSeries, type AgentArchitectureMode, type CapsuleMetricId, type HudMetricRange, type HudFreeAuthSession, type HudVisualTelemetry, type HubPublicSnapshot, type Stats, type SubagentConfig, type VisibleProviderSummary, createDefaultHudCustomRule } from './types';
 import { type HudScopeMode } from './sessionBinding';
 export interface ProviderCardDeps {
     stats: Stats | null;
@@ -23,7 +23,7 @@ export interface ProviderCardDeps {
     taskDrawerHtml?: string;
     visualState?: HudVisualTelemetry;
     addProviderOpen?: boolean;
-    addProviderKind?: 'api' | 'local';
+    addProviderKind?: 'api' | 'local' | 'ide';
     addProviderDraft?: {
         name?: string;
         baseUrl?: string;
@@ -96,10 +96,21 @@ export interface ProviderCardDeps {
     groupModalOpen?: boolean;
     groupModalQuery?: string;
     groupBatchStatus?: string;
+    /** REQ-054 — batch dispatch task input (one task per line) in the group modal. */
+    groupDispatchTasks?: string;
     freeBatchStatus?: string;
     /** REQ-045 — per-provider one-click authorization status/message + busy provider. */
     providerAuthStatus?: Record<string, string>;
     providerAuthBusy?: string;
+    /** REQ-052 — active free-provider auth session for the guided one-click modal. */
+    freeAuthSession?: HudFreeAuthSession | null;
+    /** REQ-055 — low-privacy toggle/group feedback text. */
+    lowPrivacyStatus?: string;
+    /** REQ-056 — TRAE IDE worker panel feedback/busy state. */
+    traeWorkerBusy?: boolean;
+    traeWorkerStatusText?: string;
+    /** REQ-059 — Swarm modal visibility. */
+    swarmModalOpen?: boolean;
 }
 export declare function parseHudFreeBatchKeys(rawText: string): {
     items: Array<{
@@ -112,7 +123,7 @@ export declare function parseHudFreeBatchKeys(rawText: string): {
     }>;
     unmatched: string[];
 };
-/** REQ-035 — 18 built-in free API provider blueprints (self-contained for HUD bundle). */
+/** REQ-035 / REQ-055 — 19 built-in free API provider blueprints (self-contained for HUD bundle). */
 export declare const HUD_FREE_BLUEPRINTS: ReadonlyArray<{
     id: string;
     label: string;
@@ -123,8 +134,14 @@ export declare const HUD_FREE_BLUEPRINTS: ReadonlyArray<{
 export type RoutingTierId = 'free_first' | 'cheap_workhorse';
 /** Resolve the active routing tier (legacy `workbuddy_cli` maps to `cheap_workhorse`). */
 export declare function activeRoutingTier(snapshot: HubPublicSnapshot | null): RoutingTierId | null;
-/** Contract UI v3.3 §3.1 — 2-state sliding routing tier toggle (`Free First` ⇄ `Workhorse`). */
-export declare function renderRoutingStrip(snapshot: HubPublicSnapshot | null): string;
+/** REQ-059 — Resolve per-session Swarm settings from HubPublicSnapshot. */
+export declare function resolveSessionSwarmSettings(snapshot: HubPublicSnapshot | null, sessionId?: string | null): {
+    enabled: boolean;
+    exclusiveWrite: boolean;
+    allowWorkerSpawn: boolean;
+};
+/** Contract UI v3.3 §3.1 — 2-state sliding routing tier toggle (`Free First` ⇄ `Workhorse`) + REQ-059 Swarm toggle. */
+export declare function renderRoutingStrip(snapshot: HubPublicSnapshot | null, sessionId?: string | null): string;
 export type RoutingModeId = 'locked' | 'auto';
 /** Resolve the active routing mode (`locked` vs `auto`) from hub state. */
 export declare function activeRoutingMode(snapshot: HubPublicSnapshot | null): RoutingModeId;
@@ -178,7 +195,7 @@ export declare function renderArchitectureBar(snapshotOrDeps: {
     activeSessionId?: string | null;
     hudScopeMode?: HudScopeMode;
 } | HubPublicSnapshot | null): string;
-/** REQ-010 — compact BOSS · Gemini 主导 status badge (read-only; zero new IPC). */
+/** REQ-010 — compact BOSS · Gemini Lead status badge (read-only; zero new IPC). */
 export declare function renderBossAdvisorBadge(snapshotOrDeps: {
     snapshot: HubPublicSnapshot | null;
     activeSessionId?: string | null;
@@ -217,8 +234,14 @@ export declare const CAPSULE_METRIC_OPTIONS: ReadonlyArray<{
 export declare function normalizeCapsuleMetric(value: unknown): CapsuleMetricId;
 /** REQ-011 — compact local-model idle auto-shutdown controls (only shown for local providers). */
 export declare function renderLocalModelIdleCard(snapshot: HubPublicSnapshot | null, now?: number): string;
+/** REQ-059 — Swarm status & policy card placed right above the Task drawer. */
+export declare function renderSwarmCard(deps: ProviderCardDeps): string;
+/** REQ-059 — Scrollable Swarm List modal showing active/recent runs and what each subagent is doing. */
+export declare function renderSwarmModal(deps: ProviderCardDeps): string;
 /** Full Overview panel body (header is rendered separately by the popover). */
 export declare function renderOverviewPanel(deps: ProviderCardDeps): string;
+/** REQ-052 — pure renderer for the guided free-provider one-click auth modal. */
+export declare function renderFreeAuthModal(deps: ProviderCardDeps): string;
 /** Right-click context menu for provider rows/headers (rendered outside the panel shell). */
 export declare function renderProviderContextMenu(deps: ProviderCardDeps): string;
 //# sourceMappingURL=overviewPanel.d.ts.map

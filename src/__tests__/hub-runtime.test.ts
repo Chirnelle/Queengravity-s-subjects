@@ -329,6 +329,22 @@ describe('hub/drivers/apiAgent — runApiAgentTask', () => {
     expect((init.headers as Record<string, string>)['x-goog-api-key']).toBe(API_KEY);
   });
 
+  it('google: avoids duplicating /v1beta when base_url already ends with /v1beta', async () => {
+    for (const base of ['https://generativelanguage.googleapis.com', 'https://generativelanguage.googleapis.com/v1beta']) {
+      const p = provider('gamma', { api_format: 'google', base_url: base });
+      const fetchMock = vi.fn(async () => jsonResponse({ candidates: [{ content: { parts: [{ text: 'ok' }] } }] }));
+      await runApiAgentTask({
+        provider: p,
+        model: model('gemini-2.5-flash'),
+        apiKey: API_KEY,
+        prompt: 'hi',
+        fetch: fetchMock as unknown as typeof fetch,
+      });
+      const [url] = fetchMock.mock.calls[0] as [string, RequestInit];
+      expect(url).toBe('https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent');
+    }
+  });
+
   it('applies thinking mapping to the outgoing body and switches the model', async () => {
     const p = provider('alpha', {
       base_url: 'https://api.example/v1',
@@ -1177,6 +1193,11 @@ describe('hub/index + hub/httpRoutes — loopback runtime', () => {
       loadCustomModels: () => [],
     });
     runtime = rt;
+    // Under the default Demiurge write gate, packet-less delegate is rejected with 422.
+    // Use custom mode here to keep covering the legacy CLI_NOT_CONFIGURED dispatch error.
+    rt.store.setArchitectureMode('custom', {
+      customRule: { allowSubagents: true, allowDagOrchestrator: false, blindMainAgent: false },
+    });
 
     const res = await request(rt.port, {
       method: 'POST',

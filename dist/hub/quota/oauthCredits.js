@@ -668,6 +668,39 @@ class OAuthCreditsQuota {
         return cloneStateStore(this.state);
     }
     /**
+     * Apply a real WorkBuddy resource summary to tracked packages and credits (REQ-049).
+     * Persists both the per-source state packages and the credits store; leaves spend
+     * counters, expiringSoon, day/month keys and creditSource untouched.
+     */
+    applyResourceSummary(input, nowMs = this.now()) {
+        const round2 = (n) => Math.round(n * 100) / 100;
+        const capacity = (v) => {
+            const n = finiteNum(v);
+            return n !== undefined && n > 0 ? round2(n) : 0;
+        };
+        const mapped = (Array.isArray(input.packages) ? input.packages : []).map((p, index) => {
+            const remaining = capacity(p.cycleRemainCapacity);
+            const total = capacity(p.cycleTotalCapacity ?? remaining);
+            return {
+                id: p.packageCode || p.id || `pkg-${index}`,
+                ...(p.capacityUnit ? { label: p.capacityUnit } : {}),
+                remaining,
+                total,
+                exhausted: remaining <= 0,
+            };
+        });
+        this.setPackages(mapped);
+        const sumRemaining = round2(mapped.reduce((acc, p) => acc + p.remaining, 0));
+        const remainingCredits = capacity(input.remainingCredits ?? sumRemaining);
+        const iso = new Date(nowMs).toISOString();
+        this.data.remainingCredits = remainingCredits;
+        this.data.source = 'oauth_api';
+        this.data.reconciledAt = iso;
+        this.data.updatedAt = iso;
+        this.persist();
+        return cloneData(this.data);
+    }
+    /**
      * Configure checkin mode / endpoint / claimUrl and persist.
      */
     configureCheckin(patch) {

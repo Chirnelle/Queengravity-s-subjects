@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Plugin-managed Subagent Hub daemon guardian.
+ * Plugin-managed Subject Harness daemon guardian.
  *
  * The `antigravity-subagent-hub` plugin SessionStart hook invokes `--hook`.
  * That entrypoint is fast and non-blocking: it starts one detached `--guardian`
@@ -249,19 +249,48 @@ export async function reconcileOnce(params = {}) {
     probe = probeDaemonHealth,
     spawnDaemon,
     cooldownMs = DEFAULT_RESTART_COOLDOWN_MS,
+    staleLockThreshold = 3,
     now = Date.now(),
     state,
   } = params;
   const runtime = readRuntimeState(hubDir);
   const healthy = runtime ? Boolean(await probe(runtime)) : false;
   if (healthy) {
-    if (state && state.lastError) state.lastError = null;
+    if (state) {
+      if (state.lastError) state.lastError = null;
+      state.unhealthyLockPid = null;
+      state.unhealthyLockStreak = 0;
+    }
     return { action: 'healthy', healthy: true, daemonPid: runtime.pid };
   }
 
-  const daemonLock = readPidFile(path.join(hubDir, 'daemon.lock'));
+  const daemonLockPath = path.join(hubDir, 'daemon.lock');
+  const daemonLock = readPidFile(daemonLockPath);
   if (daemonLock && isPidAlive(daemonLock.pid)) {
-    return { action: 'daemon_locked', healthy: false, daemonPid: daemonLock.pid };
+    const threshold = Math.max(1, Number(staleLockThreshold) || 3);
+    let streak = 1;
+    if (state) {
+      streak = state.unhealthyLockPid === daemonLock.pid ? (Number(state.unhealthyLockStreak) || 0) + 1 : 1;
+      state.unhealthyLockPid = daemonLock.pid;
+      state.unhealthyLockStreak = streak;
+    }
+    if (streak < threshold || daemonLock.pid === process.pid) {
+      return { action: 'daemon_locked', healthy: false, daemonPid: daemonLock.pid };
+    }
+    try {
+      process.kill(daemonLock.pid, 'SIGKILL');
+    } catch {
+      /* already gone or not permitted */
+    }
+    try {
+      fs.unlinkSync(daemonLockPath);
+    } catch {
+      /* ignore */
+    }
+    if (state) {
+      state.unhealthyLockPid = null;
+      state.unhealthyLockStreak = 0;
+    }
   }
 
   const lastRestartAt = Number(state?.lastRestartAt) || 0;

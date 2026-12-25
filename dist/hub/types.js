@@ -337,7 +337,8 @@ function resolveEffectiveStateForSession(state, sessionId, now) {
         entry.providerPriority !== null &&
         typeof entry.providerPriority === 'object' &&
         !Array.isArray(entry.providerPriority);
-    if (!hasArch && !hasRouting && !hasDisabled && !hasPriority)
+    const hasLowPrivacy = entry.lowPrivacyDisabled === true;
+    if (!hasArch && !hasRouting && !hasDisabled && !hasPriority && !hasLowPrivacy)
         return state;
     const out = { ...state };
     if (hasArch) {
@@ -361,10 +362,26 @@ function resolveEffectiveStateForSession(state, sessionId, now) {
         }
         out.routing = merged;
     }
-    if (hasDisabled) {
-        out.disabledProviders = Array.from(new Set(entry.disabledProviders
-            .filter((v) => typeof v === 'string' && v.trim().length > 0)
-            .map((v) => v.trim()))).sort();
+    if (hasLowPrivacy)
+        out.lowPrivacyDisabledForSession = true;
+    if (hasDisabled || hasLowPrivacy) {
+        const baseDisabled = hasDisabled
+            ? entry.disabledProviders
+                .filter((v) => typeof v === 'string' && v.trim().length > 0)
+                .map((v) => v.trim())
+            : Array.isArray(state.disabledProviders)
+                ? state.disabledProviders
+                    .filter((v) => typeof v === 'string' && v.trim().length > 0)
+                    .map((v) => v.trim())
+                : [];
+        const lowPrivacy = hasLowPrivacy && Array.isArray(state.lowPrivacyProviders)
+            ? state.lowPrivacyProviders
+                .filter((v) => typeof v === 'string' && v.trim().length > 0)
+                .map((v) => v.trim())
+            : [];
+        const mergedDisabled = Array.from(new Set([...baseDisabled, ...lowPrivacy])).sort();
+        if (mergedDisabled.length > 0 || hasDisabled)
+            out.disabledProviders = mergedDisabled;
     }
     if (hasPriority) {
         const p = entry.providerPriority;

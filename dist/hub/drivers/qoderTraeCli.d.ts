@@ -1,3 +1,4 @@
+import { type ProviderRegion } from '../providers/types';
 import type { WorkbuddyPermissionMode } from '../types';
 export interface QoderTraeTokenUsage {
     input: number;
@@ -29,6 +30,11 @@ export interface QoderTraeCliTaskOptions {
     /** Explicit binary override (mainly for tests or custom installs). */
     binaryOverride?: string;
     env?: NodeJS.ProcessEnv;
+    /** Optional progress callback invoked on stdout/stderr data chunks (resets stall watchdog). */
+    onProgress?: (info?: {
+        bytes?: number;
+        stream?: 'stdout' | 'stderr';
+    }) => void;
 }
 export interface QoderTraeCliResult {
     text: string;
@@ -143,5 +149,6 @@ export interface QoderTraeOneClickAuthResult {
     error?: string;
     message?: string;
 }
+export declare function prepareQoderRegionConfigDir(region: ProviderRegion, env: NodeJS.ProcessEnv): string;
 export declare function launchQoderTraeOneClickAuth(input: QoderTraeOneClickAuthInput, deps: QoderTraeAuthDeps): Promise<QoderTraeOneClickAuthResult>;
 //# sourceMappingURL=qoderTraeCli.d.ts.map

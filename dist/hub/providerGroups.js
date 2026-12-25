@@ -1,19 +1,30 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.ProviderGroupManager = void 0;
+exports.isDeepseekProviderId = isDeepseekProviderId;
+exports.isCliSingleAccountProvider = isCliSingleAccountProvider;
+exports.effectiveMaxConcurrencyFor = effectiveMaxConcurrencyFor;
+exports.computeRemainingRatio = computeRemainingRatio;
+exports.computeAutoBalanceScore = computeAutoBalanceScore;
+exports.evaluateGroupProviderEligibility = evaluateGroupProviderEligibility;
 exports.normalizeProviderGroupConfig = normalizeProviderGroupConfig;
 exports.isTaskAllowedForGroupScope = isTaskAllowedForGroupScope;
 exports.probeAdHocGroup = probeAdHocGroup;
 /**
  * REQ-036 — AI Provider Group Manager & Free-Quota Concurrent Dispatch Engine.
+ * REQ-054 Ticket 01 — eligibility evaluation, autoBalance scoring, CLI single-account clamp,
+ * and event-driven (AbortSignal-aware) batch dispatch.
  *
  * Reuses existing Hub state/cooldowns/Solo guardrails with zero idle polling
- * (REQ-007 compliant: probes only on demand or before dispatch).
+ * (REQ-007 compliant: probes only on demand or before dispatch; no fixed-interval waits).
  * Never stores or exposes plaintext API keys.
  */
 const types_1 = require("./types");
 const DEFAULT_BACKOFF_SEC = [30, 120, 600];
 const MAX_CONSECUTIVE_FAILURES = 3;
+const CLI_SINGLE_ACCOUNT_PREFIXES = ['workbuddy-', 'trae-', 'qoder-'];
+const LOCAL_PROVIDER_IDS = new Set(['localai']);
+const ABORTED = Symbol('aborted');
 function parseCooldownUntilMs(raw) {
     if (typeof raw === 'number' && Number.isFinite(raw))
         return raw;
@@ -23,6 +34,100 @@ function parseCooldownUntilMs(raw) {
             return parsed;
     }
     return 0;
+}
+function clamp01(n) {
+    return Math.max(0, Math.min(1, n));
+}
+/** REQ-054 — DeepSeek is never part of the free sub-agent pool (rule + negative balance). */
+function isDeepseekProviderId(providerId) {
+    const head = (providerId || '').trim().toLowerCase().split(':')[0];
+    return head === 'deepseek' || head === 'ds';
+}
+/** REQ-054 — CLI single-account sources (WorkBuddy / Trae / Qoder). */
+function isCliSingleAccountProvider(providerId) {
+    const id = (providerId || '').trim().toLowerCase();
+    return CLI_SINGLE_ACCOUNT_PREFIXES.some((prefix) => id.startsWith(prefix));
+}
+/**
+ * REQ-054 — effective single-source concurrency cap.
+ * CLI single-account sources: min(groupMax, availableAccountSlots), floor 1.
+ */
+function effectiveMaxConcurrencyFor(providerId, groupMaxConcurrencyPerProvider, facts) {
+    const groupMax = Math.max(1, Math.floor(Number(groupMaxConcurrencyPerProvider) || 1));
+    if (!isCliSingleAccountProvider(providerId))
+        return groupMax;
+    const slots = Math.max(1, Math.floor(Number(facts?.accountSlots ?? 1) || 1));
+    return Math.max(1, Math.min(groupMax, slots));
+}
+/** Remaining ratio in [0,1] from explicit ratio or remaining/limit; undefined when unknown. */
+function computeRemainingRatio(facts) {
+    if (!facts)
+        return undefined;
+    if (typeof facts.remainingRatio === 'number' && Number.isFinite(facts.remainingRatio)) {
+        return clamp01(facts.remainingRatio);
+    }
+    if (typeof facts.remaining === 'number' &&
+        Number.isFinite(facts.remaining) &&
+        typeof facts.limit === 'number' &&
+        Number.isFinite(facts.limit) &&
+        facts.limit > 0) {
+        return clamp01(facts.remaining / facts.limit);
+    }
+    return undefined;
+}
+/**
+ * REQ-054 — deterministic autoBalance score (higher = preferred).
+ * score = expiringCreditBonus + remainingQuotaScore - inFlight*25 - consecutiveFailures*10
+ */
+function computeAutoBalanceScore(input) {
+    const expiringBonus = input.expiringCredit ? 30 : 0;
+    const ratio = input.remainingRatio !== undefined ? clamp01(input.remainingRatio) : 0.5;
+    return expiringBonus + ratio * 100 - input.inFlight * 25 - input.consecutiveFailures * 10;
+}
+/**
+ * REQ-054 — pure eligibility classifier for one provider.
+ * Check order: DISABLED → DEEPSEEK_FORBIDDEN → AUTH_REQUIRED → UNCONFIGURED →
+ * QUOTA_EXHAUSTED → COOLDOWN_ACTIVE → PAUSED → READY.
+ */
+function evaluateGroupProviderEligibility(providerId, ctx) {
+    const now = ctx.now ?? Date.now();
+    const effective = (0, types_1.resolveEffectiveStateForSession)(ctx.hubState, ctx.sessionId, now);
+    const facts = ctx.facts ?? {};
+    const isCli = isCliSingleAccountProvider(providerId);
+    const isLocal = LOCAL_PROVIDER_IDS.has(providerId);
+    const tierTag = isLocal ? 'local' : isCli ? 'free_cli_credits' : 'free_api';
+    const remainingRatio = computeRemainingRatio(facts);
+    const base = {
+        providerId,
+        tierTag,
+        remainingRatio,
+        expiringCredit: facts.expiringCredit === true ? true : undefined,
+        effectiveMaxConcurrency: effectiveMaxConcurrencyFor(providerId, ctx.groupMaxConcurrencyPerProvider ?? 1, facts),
+    };
+    const deny = (reason) => ({
+        ...base,
+        eligible: false,
+        reason,
+    });
+    if ((0, types_1.isProviderDisabled)(effective, providerId))
+        return deny('DISABLED');
+    if (isDeepseekProviderId(providerId))
+        return deny('DEEPSEEK_FORBIDDEN');
+    if (isCli && facts.authState !== 'ok')
+        return deny('AUTH_REQUIRED');
+    if (!isCli && !isLocal && facts.hasApiKey !== true)
+        return deny('UNCONFIGURED');
+    if ((typeof facts.balance === 'number' && Number.isFinite(facts.balance) && facts.balance < 0) ||
+        (typeof facts.remaining === 'number' && Number.isFinite(facts.remaining) && facts.remaining <= 0)) {
+        return deny('QUOTA_EXHAUSTED');
+    }
+    const stateCooldownUntil = parseCooldownUntilMs(effective.cooldowns?.[providerId]?.until);
+    const healthCooldownUntil = ctx.health?.status === 'cooldown' ? (ctx.health.cooldownUntil ?? 0) : 0;
+    if (stateCooldownUntil > now || healthCooldownUntil > now)
+        return deny('COOLDOWN_ACTIVE');
+    if (ctx.health?.status === 'paused')
+        return deny('PAUSED');
+    return { ...base, eligible: true, reason: 'READY' };
 }
 function normalizeProviderGroupConfig(raw) {
     const id = raw.id.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '-').slice(0, 64) || 'free-pool';
@@ -60,11 +165,31 @@ function isTaskAllowedForGroupScope(scope, taskKind = 'readonly') {
         return scope !== 'simple_only';
     return scope === 'all_non_critical';
 }
+/** Resolves with ABORTED as soon as the signal fires; never rejects on abort. */
+function untilAborted(p, signal) {
+    if (!signal)
+        return p;
+    if (signal.aborted)
+        return Promise.resolve(ABORTED);
+    return new Promise((resolve, reject) => {
+        const onAbort = () => resolve(ABORTED);
+        signal.addEventListener('abort', onAbort, { once: true });
+        p.then((v) => {
+            signal.removeEventListener('abort', onAbort);
+            resolve(v);
+        }, (e) => {
+            signal.removeEventListener('abort', onAbort);
+            reject(e);
+        });
+    });
+}
 class ProviderGroupManager {
     constructor(initialGroups = {}, now = Date.now) {
         this.groups = new Map();
         this.health = new Map();
         this.roundRobinCursor = 0;
+        /** Event-driven slot waiters: woken on every slot release or abort (no polling). */
+        this.slotWaiters = new Set();
         this.now = now;
         for (const [key, cfg] of Object.entries(initialGroups)) {
             if (!cfg)
@@ -191,7 +316,59 @@ class ProviderGroupManager {
             members,
         };
     }
-    /** Selects the next eligible provider in `groupId` obeying Solo, cooldowns, and concurrency caps. */
+    /**
+     * REQ-054 — on-demand sync: adds eligible (READY) providers that are not yet members.
+     * Existing members are kept (never removed); ineligible candidates are reported with reasons.
+     */
+    syncEligibleToGroup(groupId, candidates, hubState, sessionId) {
+        const group = this.groups.get(groupId);
+        const result = { added: [], skipped: [] };
+        if (!group)
+            return result;
+        const members = new Set(group.providerIds);
+        const next = [...group.providerIds];
+        for (const cand of candidates) {
+            const pid = (cand.providerId || '').trim();
+            if (!pid)
+                continue;
+            if (members.has(pid)) {
+                result.skipped.push({ id: pid, reason: 'ALREADY_MEMBER' });
+                continue;
+            }
+            const ev = evaluateGroupProviderEligibility(pid, {
+                hubState,
+                sessionId,
+                now: this.now(),
+                facts: cand.facts,
+                groupMaxConcurrencyPerProvider: group.maxConcurrencyPerProvider,
+            });
+            if (!ev.eligible) {
+                result.skipped.push({ id: pid, reason: ev.reason });
+                continue;
+            }
+            members.add(pid);
+            next.push(pid);
+            result.added.push(pid);
+        }
+        if (result.added.length > 0)
+            this.upsertGroup({ id: groupId, providerIds: next });
+        return result;
+    }
+    balanceScoreFor(pid, facts) {
+        const h = this.getOrInitHealth(pid);
+        return computeAutoBalanceScore({
+            remainingRatio: computeRemainingRatio(facts),
+            expiringCredit: facts?.expiringCredit === true,
+            inFlight: h.inFlight,
+            consecutiveFailures: h.consecutiveFailures,
+        });
+    }
+    /**
+     * Selects the next eligible provider in `groupId` obeying Solo, cooldowns, eligibility facts
+     * (when supplied per provider), and effective concurrency caps.
+     * autoBalance=true: highest deterministic score wins; ties keep round-robin rotation order,
+     * so with no facts the default first candidate is unchanged (req036 behavior).
+     */
     selectCandidate(groupId, options) {
         const group = this.groups.get(groupId);
         if (!group || !group.enabled || group.providerIds.length === 0)
@@ -204,30 +381,78 @@ class ProviderGroupManager {
         const totalInFlight = group.providerIds.reduce((sum, pid) => sum + this.getOrInitHealth(pid).inFlight, 0);
         if (totalInFlight >= group.maxGroupConcurrency)
             return null;
+        const now = this.now();
         const eligible = [];
         for (const pid of group.providerIds) {
             if (options.excludeProviderIds?.has(pid))
                 continue;
             if ((0, types_1.isProviderDisabled)(effective, pid))
                 continue;
-            if (parseCooldownUntilMs(effective.cooldowns?.[pid]?.until) > this.now())
+            if (isDeepseekProviderId(pid))
+                continue;
+            if (parseCooldownUntilMs(effective.cooldowns?.[pid]?.until) > now)
                 continue;
             const h = this.getOrInitHealth(pid);
             if (h.status === 'paused' || h.status === 'cooldown')
                 continue;
-            if (h.inFlight >= group.maxConcurrencyPerProvider)
+            const facts = options.facts?.[pid];
+            if (facts) {
+                const ev = evaluateGroupProviderEligibility(pid, {
+                    hubState: options.hubState,
+                    sessionId: options.sessionId,
+                    now,
+                    facts,
+                    health: h,
+                    groupMaxConcurrencyPerProvider: group.maxConcurrencyPerProvider,
+                });
+                if (!ev.eligible)
+                    continue;
+            }
+            const cap = effectiveMaxConcurrencyFor(pid, group.maxConcurrencyPerProvider, facts);
+            if (h.inFlight >= cap)
                 continue;
             eligible.push(pid);
         }
         if (eligible.length === 0)
             return null;
-        const idx = this.roundRobinCursor % eligible.length;
+        const start = this.roundRobinCursor % eligible.length;
+        const rotated = [...eligible.slice(start), ...eligible.slice(0, start)];
+        let chosen = rotated[0];
+        if (group.autoBalance) {
+            let best = -Infinity;
+            for (const pid of rotated) {
+                const score = this.balanceScoreFor(pid, options.facts?.[pid]);
+                if (score > best) {
+                    best = score;
+                    chosen = pid;
+                }
+            }
+        }
         this.roundRobinCursor = (this.roundRobinCursor + 1) % 1000000;
-        return eligible[idx];
+        return chosen;
+    }
+    /** Wakes waiting dispatch workers (called on every slot release). */
+    notifySlotReleased() {
+        for (const wake of Array.from(this.slotWaiters))
+            wake();
+    }
+    /** Resolves on next slot release or on abort; no timers. */
+    waitForSlotRelease(signal) {
+        return new Promise((resolve) => {
+            const wake = () => {
+                this.slotWaiters.delete(wake);
+                signal?.removeEventListener('abort', wake);
+                resolve();
+            };
+            this.slotWaiters.add(wake);
+            signal?.addEventListener('abort', wake, { once: true });
+        });
     }
     /**
      * Concurrently dispatches a batch of simple/read-only tasks across healthy group members,
      * strictly enforcing `maxConcurrencyPerProvider` and `maxGroupConcurrency`, with failover.
+     * Waiting for a slot is event-driven (woken by releases); AbortSignal cancels pending
+     * tasks and races in-flight executors so cancellation takes effect immediately.
      */
     async dispatchBatch(groupId, tasks, executor, options) {
         const group = this.groups.get(groupId);
@@ -238,27 +463,36 @@ class ProviderGroupManager {
         if (effective.architecture?.mode === 'solo') {
             return tasks.map((t) => ({ id: t.id, ok: false, error: 'SOLO_MODE_ACTIVE' }));
         }
+        const signal = options.signal;
+        const cancelled = (id) => ({ id, ok: false, error: 'CANCELLED' });
+        if (signal?.aborted)
+            return tasks.map((t) => cancelled(t.id));
         const results = new Array(tasks.length);
         let nextIndex = 0;
-        const hasAnyBusyHealthyProvider = () => group.providerIds.some((pid) => {
+        const hasBusyHealthyProviderNotTried = (tried) => group.providerIds.some((pid) => {
+            if (tried.has(pid))
+                return false;
             const h = this.getOrInitHealth(pid);
             return h.inFlight > 0 && h.status !== 'paused' && h.status !== 'cooldown';
         });
         const runOne = async (idx) => {
             const task = tasks[idx];
             const tried = new Set();
-            let waitTicks = 0;
             for (let attempt = 0; attempt < group.providerIds.length;) {
+                if (signal?.aborted) {
+                    results[idx] = cancelled(task.id);
+                    return;
+                }
                 const pid = this.selectCandidate(groupId, {
                     hubState: options.hubState,
                     sessionId: options.sessionId,
                     taskKind: task.taskKind ?? 'readonly',
                     excludeProviderIds: tried,
+                    facts: options.facts,
                 });
                 if (!pid) {
-                    if (hasAnyBusyHealthyProvider() && waitTicks < 40) {
-                        waitTicks += 1;
-                        await new Promise((resolve) => setTimeout(resolve, 5));
+                    if (hasBusyHealthyProviderNotTried(tried)) {
+                        await this.waitForSlotRelease(signal);
                         continue;
                     }
                     results[idx] = { id: task.id, ok: false, error: 'No eligible healthy provider in group' };
@@ -269,31 +503,46 @@ class ProviderGroupManager {
                 const h = this.getOrInitHealth(pid);
                 h.inFlight += 1;
                 try {
-                    const outcome = await executor(pid, task);
-                    if (outcome.ok) {
-                        this.recordSuccess(pid);
-                        results[idx] = { id: task.id, ok: true, providerId: pid, output: outcome.output };
+                    const settled = await untilAborted(executor(pid, task, signal), signal);
+                    if (settled === ABORTED || signal?.aborted) {
+                        results[idx] = cancelled(task.id);
                         return;
                     }
-                    this.recordFailure(pid, group, outcome.error || 'Task failed', outcome.retryAfterSec);
+                    if (settled.ok) {
+                        this.recordSuccess(pid);
+                        results[idx] = { id: task.id, ok: true, providerId: pid, output: settled.output };
+                        return;
+                    }
+                    this.recordFailure(pid, group, settled.error || 'Task failed', settled.retryAfterSec);
                 }
                 catch (err) {
+                    if (signal?.aborted) {
+                        results[idx] = cancelled(task.id);
+                        return;
+                    }
                     this.recordFailure(pid, group, err instanceof Error ? err.message : 'Execution error');
                 }
                 finally {
                     h.inFlight = Math.max(0, h.inFlight - 1);
+                    this.notifySlotReleased();
                 }
             }
             results[idx] = { id: task.id, ok: false, error: 'All attempted group providers failed' };
         };
         const workers = Array.from({ length: Math.min(group.maxGroupConcurrency, Math.max(1, tasks.length)) }, async () => {
             while (nextIndex < tasks.length) {
+                if (signal?.aborted)
+                    return;
                 const current = nextIndex;
                 nextIndex += 1;
                 await runOne(current);
             }
         });
         await Promise.all(workers);
+        for (let i = 0; i < tasks.length; i += 1) {
+            if (!results[i])
+                results[i] = cancelled(tasks[i].id);
+        }
         return results;
     }
 }

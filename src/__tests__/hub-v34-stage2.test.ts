@@ -957,25 +957,25 @@ describe('§2.2 low-quota capsule anomaly red badge', () => {
   });
 });
 
-// ───────────────────────────── §2.3 6-favorite cap ─────────────────────────────
+// ───────────────────────────── §2.3 8-favorite cap ─────────────────────────────
 
-describe('§2.3 6-favorite cap', () => {
-  it('caps ui.pinnedSlots at 6 (excluding Hub keystone) in HubStateStore and on load', () => {
-    expect(MAX_PINNED_SLOTS).toBe(6);
+describe('§2.3 8-favorite cap', () => {
+  it('caps ui.pinnedSlots at 8 (excluding Hub keystone) in HubStateStore and on load', () => {
+    expect(MAX_PINNED_SLOTS).toBe(8);
     const dir = makeTempDir();
     const store = new HubStateStore({ dataDir: dir, watch: false });
     expect(
-      store.setPinnedSlots(['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h']).ui.pinnedSlots,
-    ).toEqual(['a', 'b', 'c', 'd', 'e', 'f']);
+      store.setPinnedSlots(['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j']).ui.pinnedSlots,
+    ).toEqual(['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h']);
     expect(
-      store.setPinnedSlots(['overview', 'a', 'a', 'b', 'c', 'd', 'e', 'f', 'g']).ui.pinnedSlots,
-    ).toEqual(['a', 'b', 'c', 'd', 'e', 'f']);
+      store.setPinnedSlots(['overview', 'a', 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j']).ui.pinnedSlots,
+    ).toEqual(['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h']);
     expect(store.setPinnedSlots([]).ui.pinnedSlots).toEqual([]);
 
     const persisted = store.getState();
     const oversized = {
       ...persisted,
-      ui: { pinnedSlots: ['p1', 'p2', 'p3', 'p4', 'p5', 'p6', 'p7', 'p8'] },
+      ui: { pinnedSlots: ['p1', 'p2', 'p3', 'p4', 'p5', 'p6', 'p7', 'p8', 'p9', 'p10'] },
     };
     fs.writeFileSync(
       path.join(dir, 'hub', 'hub-state.json'),
@@ -983,14 +983,14 @@ describe('§2.3 6-favorite cap', () => {
       'utf8',
     );
     const reloaded = new HubStateStore({ dataDir: dir, watch: false });
-    expect(reloaded.getState().ui.pinnedSlots).toEqual(['p1', 'p2', 'p3', 'p4', 'p5', 'p6']);
+    expect(reloaded.getState().ui.pinnedSlots).toEqual(['p1', 'p2', 'p3', 'p4', 'p5', 'p6', 'p7', 'p8']);
     reloaded.dispose();
     store.dispose();
   });
 
-  it('caps dock presets at 6 while always rendering the Hub keystone separately', () => {
-    expect(MAX_DOCK_PRESETS).toBe(6);
-    const providers: VisibleProviderSummary[] = Array.from({ length: 8 }, (_, i) => ({
+  it('caps dock presets at 8 while always rendering the Hub keystone separately', () => {
+    expect(MAX_DOCK_PRESETS).toBe(8);
+    const providers: VisibleProviderSummary[] = Array.from({ length: 10 }, (_, i) => ({
       id: `p${i + 1}`,
       label: `Provider ${i + 1}`,
       driver: 'api_agent',
@@ -1008,21 +1008,23 @@ describe('§2.3 6-favorite cap', () => {
       'p4',
       'p5',
       'p6',
+      'p7',
+      'p8',
     ]);
     // Keystone id ('overview') never consumes a favorite slot.
     expect(
       selectDockProviders(providers, ['overview', ...pinned]).map((p) => p.id),
-    ).toEqual(['p1', 'p2', 'p3', 'p4', 'p5', 'p6']);
+    ).toEqual(['p1', 'p2', 'p3', 'p4', 'p5', 'p6', 'p7', 'p8']);
 
     const html = renderSourceDock({
       providers,
       pinnedSlots: pinned,
       activeProviderId: 'overview',
     });
-    expect((html.match(/data-agy-hub-control="select-provider"/g) ?? []).length).toBe(7);
+    expect((html.match(/data-agy-hub-control="select-provider"/g) ?? []).length).toBe(9);
     expect(html).toContain('data-agy-hub-value="overview"');
-    expect(html).toContain('data-agy-hub-value="p6"');
-    expect(html).not.toContain('data-agy-hub-value="p7"');
-    expect(html).not.toContain('data-agy-hub-value="p8"');
+    expect(html).toContain('data-agy-hub-value="p8"');
+    expect(html).not.toContain('data-agy-hub-value="p9"');
+    expect(html).not.toContain('data-agy-hub-value="p10"');
   });
 });

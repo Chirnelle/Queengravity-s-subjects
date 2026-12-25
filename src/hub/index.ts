@@ -14,6 +14,17 @@ import { TaskManager } from './taskManager';
 import { WorkbuddyProfileLock } from './workspaceLock';
 import { LocalModelLifecycleManager, normalizeLocalModelIdleConfig } from './localModelLifecycle';
 import { handleHubRequest } from './httpRoutes';
+import { FreeProviderAuthManager } from './freeProviderAuth';
+import { findFreeProviderBlueprint } from './freeProviderCatalog';
+import { discoverProviderModelsForHub } from './providerDiscovery';
+import { ProviderGroupManager } from './providerGroups';
+import { ProviderGroupScheduler } from './providerGroupScheduler';
+import {
+  TraeWorkerManager,
+  type TraeWorkerManagerOptions,
+} from './ide/traeWorkerManager';
+import { SwarmService, isSwarmExcludedDriver } from './swarm';
+import { resolveArchitecturePolicy } from './contractV1';
 import {
   createHudVisualStateTracker,
   FALLBACK_SIGNAL_TTL_MS,
@@ -142,6 +153,8 @@ export interface HubRuntimeOptions {
   providerPricingDeps?: import('./providerPricing').ProviderPricingDeps;
   /** Set false to disable automatic pricing refresh at startup/discovery (tests). */
   autoPricingRefresh?: boolean;
+  /** REQ-056 — optional TRAE IDE worker dependency/timing overrides (tests). */
+  traeWorker?: Omit<Partial<TraeWorkerManagerOptions>, 'hubDir' | 'onStatusChange' | 'onCooldown'>;
   /** REQ-010 — optional Gemini-Advisor coordinator overrides (workspace binding, tests). */
   advisor?: {
     workspacePath?: string;
@@ -204,6 +217,7 @@ export interface HubRuntime {
   readonly providerRegistry?: ProviderRegistry;
   readonly providerCheckinScheduler?: ProviderCheckinScheduler;
   readonly providerAccounts?: ProviderAccountStore;
+  freeProviderAuth?: FreeProviderAuthManager;
   readonly localModelLifecycle?: LocalModelLifecycleManager;
   readonly hubDir: string;
   readonly pricingCatalog?: import('./pricingCatalog').PricingCatalog;
@@ -211,6 +225,12 @@ export interface HubRuntime {
   readonly workbuddyModelsBySource: Record<WorkbuddySourceId, WorkbuddyModelsManager>;
   readonly server: http.Server;
   readonly advisorCoordinator: AdvisorCoordinator;
+  /** REQ-054 — single Hub-wide provider group scheduler (health, jobs, eligibility). */
+  readonly groupScheduler: ProviderGroupScheduler;
+  /** REQ-056 — TRAE desktop IDE worker (CDP dispatch + local MCP callback). */
+  readonly traeWorker: TraeWorkerManager;
+  /** REQ-059 — Subject Harness Swarm coordinator. */
+  readonly swarm: SwarmService;
   handleHttpRequest(req: http.IncomingMessage, res: http.ServerResponse): boolean;
   bindRuntimePort(port: number): HubRuntimeInfo;
   getPublicSnapshot(): HubPublicSnapshot;
@@ -986,6 +1006,106 @@ export async function createHubRuntime(options: HubRuntimeOptions): Promise<HubR
     coalesceTimer.unref?.();
   };
 
+  const freeProviderAuth = new FreeProviderAuthManager({
+    verifyKey: async (input) => {
+      const blueprint = findFreeProviderBlueprint(input.providerId);
+      if (!blueprint) return { ok: false, errorCode: 'unknown_provider' };
+      try {
+        const result = await discoverProviderModelsForHub(
+          {
+            store,
+            baseUrl: input.baseUrl,
+            apiFormat: input.apiFormat,
+            apiKey: input.apiKey,
+            providerHint: blueprint.id,
+            kind: 'api',
+          },
+          {
+            ...(options.env ? { env: options.env } : {}),
+            providerAccounts: providerAccountStore,
+          },
+        );
+        if (!result.ok) return { ok: false, errorCode: 'verify_failed' };
+        return {
+          ok: true,
+          models: result.models.map((m) => ({
+            id: m.id,
+            contextWindow: m.context_window,
+            isFree: m.is_free,
+          })),
+        };
+      } catch {
+        return { ok: false, errorCode: 'verify_failed' };
+      }
+    },
+    enroll: async (input) => {
+      const blueprint = findFreeProviderBlueprint(input.providerId);
+      if (!blueprint) return { ok: false, errorCode: 'unknown_provider' };
+      const apiKey = typeof input.apiKey === 'string' ? input.apiKey.trim() : '';
+      const baseUrl = typeof input.baseUrl === 'string' ? input.baseUrl.trim() : '';
+      if (!apiKey || !baseUrl) return { ok: false, errorCode: 'invalid_request' };
+      try {
+        const mappedModels = (input.models ?? [])
+          .filter((m) => Boolean(m && typeof m.id === 'string' && m.id))
+          .map((m) => ({
+            id: m.id,
+            context_window: m.contextWindow ?? 131072,
+            is_free: m.isFree ?? true,
+          }));
+        const models =
+          mappedModels.length > 0
+            ? mappedModels
+            : blueprint.defaultModels.map((m) => ({
+                id: m.id,
+                context_window: m.contextWindow,
+                is_free: m.isFree ?? true,
+              }));
+        const existingProviders = store.getConfigs().providers.providers;
+        const exists = existingProviders.some((p) => p.id === blueprint.id);
+        if (exists) {
+          store.updateProviderConfig(blueprint.id, {
+            apiKey,
+            baseUrl,
+            apiFormat: blueprint.apiFormat,
+            models,
+          });
+        } else {
+          store.addProvider({
+            id: blueprint.id,
+            label: blueprint.label,
+            kind: 'api',
+            baseUrl,
+            apiFormat: blueprint.apiFormat,
+            defaultModel: models[0]?.id || blueprint.defaultModels[0]?.id || '',
+            models,
+            apiKey,
+          });
+        }
+        const mgr = new ProviderGroupManager(store.getProviderGroups());
+        const existingGroup = mgr.getGroup('free-pool');
+        mgr.upsertGroup({
+          id: 'free-pool',
+          name: existingGroup?.name || 'Free Pool',
+          providerIds: Array.from(new Set([...(existingGroup?.providerIds ?? []), blueprint.id])),
+          enabled: true,
+          autoBalance: true,
+          maxConcurrencyPerProvider: existingGroup?.maxConcurrencyPerProvider ?? 2,
+        });
+        store.setProviderGroups(mgr.toRecord());
+        return { ok: true };
+      } catch {
+        return { ok: false, errorCode: 'enroll_failed' };
+      }
+    },
+    onChange: () => {
+      try {
+        emitImmediateState();
+      } catch {
+        /* state broadcast is best-effort */
+      }
+    },
+  });
+
   const telemetry = new SubagentTelemetry({
     onUpdate: throttledBroadcast,
     onAbort: (id: string) => {
@@ -1103,6 +1223,23 @@ export async function createHubRuntime(options: HubRuntimeOptions): Promise<HubR
         : {}),
       onBroadcast: () => scheduleBroadcast(),
     });
+  const refreshWorkbuddySummaryAfterCheckin = (sourceId: WorkbuddySourceId): void => {
+    if (hubStopped) return;
+    void quota
+      .refreshWorkbuddyResourceSummary(sourceId, options.checkinFetch)
+      .then((res) => {
+        if (res.ok) {
+          try {
+            emitImmediateState();
+          } catch {
+            /* best-effort */
+          }
+        }
+      })
+      .catch(() => {
+        /* best-effort */
+      });
+  };
   const checkinScheduler = new WorkbuddyCheckinScheduler({
     hubDir,
     sourceIds: WORKBUDDY_SOURCE_IDS,
@@ -1114,6 +1251,7 @@ export async function createHubRuntime(options: HubRuntimeOptions): Promise<HubR
         } catch {
           /* local check-in marker is best-effort */
         }
+        refreshWorkbuddySummaryAfterCheckin(sourceId);
       }
       try {
         emitImmediateState();
@@ -1128,8 +1266,30 @@ export async function createHubRuntime(options: HubRuntimeOptions): Promise<HubR
     .registerCredentialAdapter(createWorkbuddyCredentialAdapter('global', { hubDir }))
     .registerCredentialAdapter(createTraeCredentialAdapter('cn', { env: providerCheckinEnv }))
     .registerCredentialAdapter(createTraeCredentialAdapter('global', { env: providerCheckinEnv }))
-    .registerCredentialAdapter(createQoderCredentialAdapter('cn', { env: providerCheckinEnv }))
-    .registerCredentialAdapter(createQoderCredentialAdapter('global', { env: providerCheckinEnv }))
+    .registerCredentialAdapter(
+      createQoderCredentialAdapter('cn', {
+        env: providerCheckinEnv,
+        onDesktopCredentialResolved: () => {
+          try {
+            emitImmediateState();
+          } catch {
+            /* state refresh must not break credential reads */
+          }
+        },
+      }),
+    )
+    .registerCredentialAdapter(
+      createQoderCredentialAdapter('global', {
+        env: providerCheckinEnv,
+        onDesktopCredentialResolved: () => {
+          try {
+            emitImmediateState();
+          } catch {
+            /* state refresh must not break credential reads */
+          }
+        },
+      }),
+    )
     .registerDriver(createWorkbuddyDriver('cn'))
     .registerDriver(createWorkbuddyDriver('global'))
     .registerDriver(createTraeDriver('cn'))
@@ -1301,6 +1461,35 @@ export async function createHubRuntime(options: HubRuntimeOptions): Promise<HubR
     },
   });
   store.setLocalModelStatusProvider(() => localModelLifecycle.getStatus());
+  const traeWorkerOverrides = options.traeWorker ?? {};
+  const traeWorker = new TraeWorkerManager({
+    ...traeWorkerOverrides,
+    hubDir,
+    now: traeWorkerOverrides.now ?? (() => Date.now()),
+    onStatusChange: () => {
+      try {
+        if (!hubStopped) emitImmediateState();
+      } catch {
+        /* TRAE worker status broadcast must not break the worker */
+      }
+    },
+    onCooldown: ({ until, reason, retryAfterSec }) => {
+      try {
+        for (const provider of store.getConfigs().providers.providers) {
+          if (provider.driver !== 'ide') continue;
+          for (const model of provider.models ?? []) {
+            store.setCooldown(`${provider.id}:${model.id}`, {
+              until,
+              reason,
+              ...(Number.isFinite(retryAfterSec) ? { retryAfterSec } : {}),
+            });
+          }
+        }
+      } catch {
+        /* cooldown mirror must not break the worker */
+      }
+    },
+  });
   const tasks = new TaskManager({
     store,
     quota,
@@ -1311,6 +1500,7 @@ export async function createHubRuntime(options: HubRuntimeOptions): Promise<HubR
     analytics,
     profileLock: workbuddyProfileLock,
     providerAccounts: providerAccountStore,
+    traeWorker,
     ...(options.onDeepseekUsage ? { onDeepseekUsage: options.onDeepseekUsage } : {}),
     onLocalModelActivity: (activity) => {
       try {
@@ -1330,6 +1520,33 @@ export async function createHubRuntime(options: HubRuntimeOptions): Promise<HubR
     cliReady,
     ...(detectedCli?.available ? { cliBinary: detectedCli } : {}),
     ...(options.compaction ? { compaction: options.compaction } : {}),
+  });
+  const groupScheduler = new ProviderGroupScheduler({
+    store,
+    tasks,
+    providerCheckins: () =>
+      buildProviderCheckinSnapshot({
+        providerCheckinScheduler,
+        providerRegistry,
+        providerAccounts: providerAccountStore,
+      }).providerCheckins,
+    onChange: () => {
+      try {
+        emitImmediateState();
+      } catch {
+        /* broadcast listeners must never break scheduling */
+      }
+    },
+  });
+  let lastArchSolo = resolveArchitecturePolicy(store.getState().architecture).mode === 'solo';
+  const unsubGroupSoloGuard = store.onStateChange(() => {
+    try {
+      const soloNow = resolveArchitecturePolicy(store.getState().architecture).mode === 'solo';
+      if (soloNow && !lastArchSolo) groupScheduler.abortActiveJobs();
+      lastArchSolo = soloNow;
+    } catch {
+      /* architecture guard is best-effort */
+    }
   });
 
   const unsubState = hasBroadcastSink
@@ -1478,6 +1695,54 @@ export async function createHubRuntime(options: HubRuntimeOptions): Promise<HubR
     }
   };
 
+  const swarm = new SwarmService({
+    hubDir,
+    isSwarmEnabled: (sid) => store.getSessionSwarmSettings(sid).enabled,
+    getSwarmPolicy: (sid) => {
+      const s = store.getSessionSwarmSettings(sid);
+      return {
+        exclusiveWrite: s.exclusiveWrite,
+        allowWorkerSpawn: s.allowWorkerSpawn,
+      };
+    },
+    getArchitectureMode: (sid) => {
+      const st = store.getState();
+      return st.sessionSettings?.[sid]?.architecture?.mode ?? st.architecture?.mode ?? 'orchestrator';
+    },
+    isIdeProvider: (providerId) => {
+      const cfg = store.getConfigs().providers.providers.find((p) => p.id === providerId);
+      return isSwarmExcludedDriver(cfg?.driver, cfg?.category);
+    },
+    executeMember: async (ctx) => {
+      const request: Record<string, unknown> = {
+        prompt: ctx.prompt,
+        signal: ctx.signal,
+        ...(ctx.cwd ? { cwd: ctx.cwd } : {}),
+        ...(ctx.member.provider ? { engine: ctx.member.provider } : {}),
+        ...(ctx.member.sessionId ? { session_id: ctx.member.sessionId } : {}),
+        ...(ctx.member.writeDomain ? { writeDomain: ctx.member.writeDomain } : {}),
+        ...(ctx.member.allowedPaths.length > 0 ? { allowedPaths: ctx.member.allowedPaths } : {}),
+        ...(ctx.member.readOnly ? { readOnly: true } : { permissionMode: 'acceptEdits' }),
+        swarm: {
+          runId: ctx.runId,
+          memberName: ctx.member.name,
+          postMessage: ctx.postMessage,
+          readMessages: ctx.readMessages,
+          ...(ctx.spawnHelper ? { spawnHelper: ctx.spawnHelper } : {}),
+        },
+      };
+      const fn = ctx.member.tier === 'tier_fast' ? tasks.runOffload : tasks.runDelegate;
+      const res = await fn.call(tasks, request as never);
+      return {
+        text: res.text,
+        sessionId: res.sessionId,
+        provider: res.provider,
+        modifiedFiles: (res as { modifiedFiles?: string[] }).modifiedFiles,
+      };
+    },
+    onChange: () => throttledBroadcast(),
+  });
+
   const handleHttpRequest = (req: http.IncomingMessage, res: http.ServerResponse): boolean =>
     handleHubRequest(req, res, {
       store,
@@ -1490,9 +1755,13 @@ export async function createHubRuntime(options: HubRuntimeOptions): Promise<HubR
       checkinScheduler,
       providerCheckinScheduler,
       providerAccounts: providerAccountStore,
+      freeProviderAuth,
       broadcastState: () => emitImmediateState(),
       providerRegistry,
       localModelLifecycle,
+      groupScheduler,
+      traeWorker,
+      swarm,
       ...(options.openExternal ? { openExternal: options.openExternal } : {}),
       hubDir,
       cliReady,
@@ -1547,10 +1816,14 @@ export async function createHubRuntime(options: HubRuntimeOptions): Promise<HubR
     telemetry,
     workbuddyModels,
     workbuddyAuth,
+    groupScheduler,
+    traeWorker,
+    swarm,
     checkinScheduler,
     providerRegistry,
     providerCheckinScheduler,
     providerAccounts: providerAccountStore,
+    freeProviderAuth,
     localModelLifecycle,
     hubDir,
     workbuddyModelsBySource,
@@ -1637,6 +1910,11 @@ export async function createHubRuntime(options: HubRuntimeOptions): Promise<HubR
         base.lastSessionTopBurn = telemetrySnapshot.lastSessionTopBurn;
       } else {
         delete base.lastSessionTopBurn;
+      }
+      if (telemetrySnapshot.demiurgeMetrics) {
+        base.demiurgeMetrics = telemetrySnapshot.demiurgeMetrics;
+      } else {
+        delete base.demiurgeMetrics;
       }
       const activeSource: WorkbuddySourceId =
         normalizeWorkbuddySourceId(base.workbuddyActiveSource) ??
@@ -1816,6 +2094,7 @@ export async function createHubRuntime(options: HubRuntimeOptions): Promise<HubR
         }),
       );
       base.busyChannels = workbuddyProfileLock.listBusy(nowMs);
+      base.providerGroupRuntime = groupScheduler.getRuntimeSnapshot();
       const workbuddyQuad =
         quadsBySource[activeSource] ?? quadsBySource[WORKBUDDY_SOURCE_CN];
       const workbuddyModelsSnapshot =
@@ -1871,6 +2150,10 @@ export async function createHubRuntime(options: HubRuntimeOptions): Promise<HubR
           visualState.waitingSinceMs === undefined;
       }
       base.visualState = visualState;
+      const freeAuthSession = freeProviderAuth.getPublicSession();
+      if (freeAuthSession) base.freeAuthSession = freeAuthSession;
+      base.traeWorker = traeWorker.getPublicStatus();
+      base.swarm = swarm.getPublicSnapshot();
       let snapshotChanged = false;
       try {
         snapshotHasher.writeObjectExcludingKey(base as unknown as object, 'revision');
@@ -2090,7 +2373,20 @@ export async function createHubRuntime(options: HubRuntimeOptions): Promise<HubR
     },
     async stop(): Promise<void> {
       hubStopped = true;
+      try {
+        swarm.dispose();
+      } catch {
+        /* best-effort swarm shutdown */
+      }
+      try {
+        await traeWorker.stop();
+      } catch {
+        /* TRAE worker bridge shutdown is best-effort */
+      }
+      freeProviderAuth.dispose();
       advisorCoordinator.stop();
+      groupScheduler.dispose();
+      unsubGroupSoloGuard();
       localModelLifecycle.stop();
       checkinScheduler.stop();
       providerCheckinScheduler.stop();
@@ -2139,8 +2435,20 @@ export async function createHubRuntime(options: HubRuntimeOptions): Promise<HubR
     });
     runtime.bindRuntimePort(boundPort);
   }
+  try {
+    await traeWorker.start();
+  } catch {
+    /* TRAE MCP bridge startup failure is surfaced via status.bridgeError */
+  }
   checkinScheduler.start();
   providerCheckinScheduler.start();
+  // Defer the best-effort startup refresh so it never competes with immediate manual check-ins.
+  const startupSummaryTimer = setTimeout(() => {
+    for (const sourceId of WORKBUDDY_SOURCE_IDS) {
+      refreshWorkbuddySummaryAfterCheckin(sourceId);
+    }
+  }, 100);
+  startupSummaryTimer.unref?.();
   localModelLifecycle.start();
 
   const autoPricingDeps = {

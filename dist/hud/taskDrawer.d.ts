@@ -1,6 +1,6 @@
 import { HubPublicSnapshot, TaskDetailPayload, TaskSnapshot } from './types';
 export declare const RECENT_TASK_LIMIT = 5;
-export declare const TASK_THINKING_UNAVAILABLE = "\u8BE5\u4F9B\u5E94\u5546\u672A\u8FD4\u56DE\u601D\u8003\u8FC7\u7A0B";
+export declare const TASK_THINKING_UNAVAILABLE = "Thinking process not returned by this provider";
 /** HUD state for the task detail overlay; preserved across popover rerenders. */
 export interface TaskDetailUiState {
     taskId: string;
@@ -18,7 +18,7 @@ export declare function taskStatusLabel(status: TaskSnapshot['status'] | string 
 export declare function formatTaskTime(iso: string | undefined): string;
 /** Contract UI v3.6 §2 — format saved tokens for the subtle compaction history pill. */
 export declare function formatCompactedSavedTokens(savedTokensEst: number | undefined): string;
-/** Contract UI v3.6 §2 — subtle gray pill `Compressed ×N · 省 ~Xk` for compacted runs. */
+/** Contract UI v3.6 §2 — subtle gray pill `Compressed ×N · saves ~Xk` for compacted runs. */
 export declare function renderCompactionBadge(run: {
     compactionCount?: number;
     savedTokensEst?: number;

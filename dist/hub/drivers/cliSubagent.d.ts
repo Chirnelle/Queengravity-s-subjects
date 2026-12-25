@@ -210,6 +210,7 @@ export interface CliSubagentTaskOptions extends CliSubagentProfileOptions {
     signal?: AbortSignal;
     binary?: ResolvedCliBinary;
     spawnImpl?: typeof cp.spawn;
+    existsSync?: typeof fs.existsSync;
     killProcessTreeImpl?: typeof killProcessTree;
     /** Contract UI v3.6 §1 — context compaction config overrides. */
     compaction?: Partial<ContextCompactionConfig>;

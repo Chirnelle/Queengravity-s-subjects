@@ -184,11 +184,9 @@ function renderSourceDock(deps) {
     const dockProviders = selectDockProviders(providerList, deps.pinnedSlots);
     const dockIds = new Set(dockProviders.map((p) => p.id));
     const activeInDock = dockIds.has(activeId) ||
-        dockProviders.some((p) => (0, types_1.hudWorkbuddyGroupMatch)(p.id, activeId) ||
-            ((p.id === 'qoder-cn' || p.id === 'qoder-global') &&
-                (activeId === 'qoder-cn' || activeId === 'qoder-global')) ||
-            ((p.id === 'trae-cn' || p.id === 'trae-global') &&
-                (activeId === 'trae-cn' || activeId === 'trae-global')));
+        dockProviders.some((p) => (0, types_1.hudProviderIdsMatch)(p.id, activeId) ||
+            (0, types_1.hudWorkbuddyGroupMatch)(p.id, activeId) ||
+            (0, types_1.hudDualRegionFamilyMatch)(p.id, activeId));
     const viewingNonPreset = activeId !== 'overview' && !activeInDock;
     const errorCount = Number(deps.errorAgentCount || 0);
     const disabledSet = new Set(deps.disabledProviders || []);
@@ -283,6 +281,36 @@ function renderSourceDock(deps) {
                 SUPERELLIPSE_RING_SVG +
                 statusDot(status) +
                 wbAlertDot +
+                `</button>`);
+        }
+        const dualFamily = (0, types_1.hudDualRegionFamilyOf)(provider.id);
+        if (dualFamily) {
+            const activeInFamily = (0, types_1.hudDualRegionFamilyMatch)(provider.id, activeId);
+            const displayProvider = activeInFamily
+                ? providerList.find((p) => p.id === activeId) ?? provider
+                : provider;
+            const buttonValue = activeInFamily && displayProvider.id === activeId ? activeId : displayProvider.id;
+            const isActive = (0, types_1.hudDualRegionFamilyMatch)(provider.id, activeId);
+            const isDisabled = isProviderDisabled(buttonValue) ||
+                isProviderDisabled(displayProvider.id) ||
+                [...disabledSet].some((id) => (0, types_1.hudDualRegionFamilyOf)(id) === dualFamily);
+            const classes = ['agy-hub-dock-btn'];
+            if (isActive)
+                classes.push('agy-hub-dock-btn--active');
+            if (isDisabled)
+                classes.push('agy-hub-dock-btn--disabled');
+            const status = deps.providerStatus
+                ? (0, types_1.hudLookupProviderEntry)(deps.providerStatus, displayProvider.id)
+                : undefined;
+            const label = dualFamily === 'qoder' ? 'Qoder' : 'Trae';
+            const title = isDisabled ? `${label} (Disabled)` : label;
+            return (`<button type="button" class="${classes.join(' ')}" ` +
+                `data-agy-hub-control="select-provider" data-agy-hub-value="${(0, types_1.esc)(buttonValue)}" ` +
+                `data-agy-hub-unified-family="${dualFamily}" ` +
+                `title="${(0, types_1.esc)(title)}" aria-label="${(0, types_1.esc)(title)}">` +
+                `<span class="agy-hub-dock-shape">${renderIconSlot(displayProvider.id, label, deps.iconUrls, displayProvider.endpoint)}</span>` +
+                SUPERELLIPSE_RING_SVG +
+                statusDot(status) +
                 `</button>`);
         }
         const isActive = provider.id === activeId || (0, types_1.hudProviderIdsMatch)(provider.id, activeId);

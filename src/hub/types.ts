@@ -1,5 +1,5 @@
 /**
- * Core data contracts for the Unified Subagent Hub (Contract v1 §2, v2 §1).
+ * Core data contracts for the Unified Subject Harness (Contract v1 §2, v2 §1).
  * Pure types + a few tiny helpers; no I/O, no Electron.
  */
 import type {
@@ -10,6 +10,8 @@ import type {
 import type { ContextCompactionConfig } from './contextCompactor';
 import type { ProviderCheckinStatePublic } from './providers/types';
 import type { LocalModelIdleConfig, LocalModelLifecyclePublicSnapshot } from './localModelLifecycle';
+import type { FreeAuthPublicSession } from './freeProviderAuth';
+import type { TraeWorkerPublicStatus } from './ide/types';
 export type {
   CapsuleVisualPhase,
   HudDegradedReason,
@@ -52,7 +54,7 @@ export interface ProviderModelSpec {
   unavailableReason?: string;
 }
 
-export type ProviderDriver = 'api_agent' | 'cli_subagent';
+export type ProviderDriver = 'api_agent' | 'cli_subagent' | 'ide';
 export type QuotaDriver = 'balance_api' | 'rate_limit' | 'local_ledger' | 'oauth_credits';
 
 export interface ProviderConfig {
@@ -71,6 +73,8 @@ export interface ProviderConfig {
   cli_command?: string;
   dynamic_models?: boolean;
   category?: ProviderCategory;
+  /** REQ-056 — IDE worker adapter type (`ide` driver), e.g. `trae`. */
+  ideType?: string;
   /** Contract v1 §B — WorkBuddy virtual source edition (`cn` | `intl`). */
   workbuddySource?: 'cn' | 'intl';
   /** Contract v1 §B — daily free-quota reset timezone (IANA or UTC). */
@@ -665,6 +669,14 @@ export interface SessionOverrideSettings {
   disabledProviders?: string[];
   /** REQ-039 — per-session provider selection priority override. */
   providerPriority?: ProviderPriorityConfig;
+  /** REQ-055 — per-session one-click disable of all low-privacy providers. */
+  lowPrivacyDisabled?: boolean;
+  /** REQ-059 — per-session Swarm mode toggle (default false; user-controlled via HUD only). */
+  swarmEnabled?: boolean;
+  /** REQ-059 — per-session Swarm exclusive write-domain guard (default true). */
+  swarmExclusiveWrite?: boolean;
+  /** REQ-059 — per-session Swarm allow subagent helper spawning (default false). */
+  swarmAllowWorkerSpawn?: boolean;
   updatedAt: number;
 }
 
@@ -721,7 +733,8 @@ export function resolveEffectiveStateForSession(
     entry.providerPriority !== null &&
     typeof entry.providerPriority === 'object' &&
     !Array.isArray(entry.providerPriority);
-  if (!hasArch && !hasRouting && !hasDisabled && !hasPriority) return state;
+  const hasLowPrivacy = entry.lowPrivacyDisabled === true;
+  if (!hasArch && !hasRouting && !hasDisabled && !hasPriority && !hasLowPrivacy) return state;
   const out: HubState = { ...state };
   if (hasArch) {
     out.architecture = normalizeArchitectureState(
@@ -749,14 +762,25 @@ export function resolveEffectiveStateForSession(
     }
     out.routing = merged;
   }
-  if (hasDisabled) {
-    out.disabledProviders = Array.from(
-      new Set(
-        (entry.disabledProviders as unknown[])
+  if (hasLowPrivacy) out.lowPrivacyDisabledForSession = true;
+  if (hasDisabled || hasLowPrivacy) {
+    const baseDisabled: string[] = hasDisabled
+      ? (entry.disabledProviders as unknown[])
           .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
-          .map((v) => v.trim()),
-      ),
-    ).sort();
+          .map((v) => v.trim())
+      : Array.isArray(state.disabledProviders)
+        ? state.disabledProviders
+            .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+            .map((v) => v.trim())
+        : [];
+    const lowPrivacy =
+      hasLowPrivacy && Array.isArray(state.lowPrivacyProviders)
+        ? state.lowPrivacyProviders
+            .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+            .map((v) => v.trim())
+        : [];
+    const mergedDisabled = Array.from(new Set([...baseDisabled, ...lowPrivacy])).sort();
+    if (mergedDisabled.length > 0 || hasDisabled) out.disabledProviders = mergedDisabled;
   }
   if (hasPriority) {
     const p = entry.providerPriority as ProviderPriorityConfig;
@@ -880,6 +904,10 @@ export interface HubState {
   subagentOverrides?: Record<string, SubagentOverridePolicy>;
   subagentDefaults?: Record<string, SubagentDefaultPolicy>;
   disabledProviders?: string[];
+  /** REQ-055 — user-configured low-privacy provider IDs (one-click disable group). */
+  lowPrivacyProviders?: string[];
+  /** REQ-055 — effective-state marker: true when low-privacy providers are auto-disabled for this session. */
+  lowPrivacyDisabledForSession?: boolean;
   providerPriority?: ProviderPriorityConfig;
   /** REQ-022 — main-agent architecture (optional for legacy persisted state). */
   architecture?: ArchitectureState;
@@ -915,6 +943,8 @@ export interface VisibleProviderSummary {
   models: ProviderModelSpec[];
   thinkingKinds: 'none' | 'model_switch' | 'field';
   category?: ProviderCategory;
+  /** REQ-056 — IDE worker adapter type (`trae` for CDP + MCP callback worker). */
+  ideType?: string;
   endpoint?: string;
   hasApiKey: boolean;
   baseUrl?: string;
@@ -1067,6 +1097,52 @@ export interface AdvisorPublicSnapshot {
   pendingManagerCount: number;
 }
 
+/* REQ-054 — provider group eligibility & runtime snapshot (sanitized; no keys, tokens, or prompt text). */
+export type ProviderEligibilityReason =
+  | 'READY'
+  | 'DISABLED'
+  | 'DEEPSEEK_FORBIDDEN'
+  | 'AUTH_REQUIRED'
+  | 'UNCONFIGURED'
+  | 'QUOTA_EXHAUSTED'
+  | 'COOLDOWN_ACTIVE'
+  | 'PAUSED';
+
+export interface ProviderEligibility {
+  providerId: string;
+  eligible: boolean;
+  reason: ProviderEligibilityReason;
+  tierTag?: 'free_api' | 'free_cli_credits' | 'local';
+  remainingRatio?: number;
+  expiringCredit?: boolean;
+  effectiveMaxConcurrency: number;
+}
+
+export type GroupJobStatus = 'queued' | 'running' | 'completed' | 'partial' | 'exhausted' | 'cancelled' | 'failed';
+
+export interface GroupJobSnapshot {
+  jobId: string;
+  groupId: string;
+  sessionId?: string;
+  status: GroupJobStatus;
+  total: number;
+  done: number;
+  failed: number;
+  /** Successful task count per provider id. */
+  byProvider: Record<string, number>;
+  /** In-flight task count per provider id at snapshot time. */
+  inFlightByProvider?: Record<string, number>;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface ProviderGroupRuntimeSnapshot {
+  groupsHealth: Record<string, Record<string, { state: string; inFlight: number; cooldownUntil?: number }>>;
+  eligibility: Record<string, ProviderEligibility>;
+  activeJobs: GroupJobSnapshot[];
+  recentJobs: GroupJobSnapshot[];
+}
+
 export interface HubPublicSnapshot {
   version: 1;
   /** Monotonic snapshot revision for push-driven HUD render deduplication (v28). */
@@ -1083,6 +1159,15 @@ export interface HubPublicSnapshot {
   errorAgentCount?: number;
   tokensPerSec?: number;
   lastSessionTopBurn?: { providerId: string; modelId: string; totalTokens: number; endedAt: number };
+  /** Demiurge admission/path-lock/stall/circuit counters (monotonic, sanitized). */
+  demiurgeMetrics?: {
+    rejectedTooBroad: number;
+    rejectedPathLocked: number;
+    rejectedSaturated: number;
+    stallAborts: number;
+    circuitOpens: number;
+    soloFallbacks: number;
+  };
   /** Contract UI v3.2 — HUD visual state arbitration telemetry. */
   visualState?: HudVisualTelemetry;
   /** Contract UI v3.6 §1 — 4-layer context compactor configuration. */
@@ -1115,6 +1200,14 @@ export interface HubPublicSnapshot {
   localModelsStatus?: LocalModelLifecyclePublicSnapshot;
   /** REQ-010 — Gemini-Advisor bridge / Gemini-lead sanitized status (nil until wired). */
   advisor?: AdvisorPublicSnapshot;
+  /** REQ-052 — active free-provider auth session (sanitized metadata only, never secrets). */
+  freeAuthSession?: FreeAuthPublicSession | null;
+  /** REQ-054 — sanitized provider group runtime projection (eligibility + jobs). */
+  providerGroupRuntime?: ProviderGroupRuntimeSnapshot;
+  /** REQ-056 — TRAE IDE worker status (sanitized, never the local token). */
+  traeWorker?: TraeWorkerPublicStatus;
+  /** REQ-059 — Subject Harness Swarm active/recent runs snapshot. */
+  swarm?: import('./swarm/types').SwarmPublicSnapshot;
 }
 
 /** IPC channel for the lightweight live-delta channel (additive; `hub:state` stays authoritative). */
@@ -1255,7 +1348,7 @@ export interface HubRuntimeInfo {
  * Contract v2 §1 — Telemetry, anomalies, analytics
  * ------------------------------------------------------------------ */
 
-export type ProviderCategory = 'official' | 'cli' | 'relay' | 'local';
+export type ProviderCategory = 'official' | 'cli' | 'relay' | 'local' | 'ide';
 
 export type AnomalyKind =
   | 'tool_loop'

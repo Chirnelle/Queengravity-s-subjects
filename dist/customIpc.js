@@ -952,33 +952,151 @@ function registerCustomModelHandlers(hubOrGetter) {
             hub.broadcastState(true);
         return { success: true, state: sid ? hub.store.getEffectiveState(sid) : state };
     });
+    handle('hub:set-low-privacy', (payload) => {
+        const hub = getHub();
+        if (!hub)
+            return hubUnavailable;
+        const raw = payload && typeof payload === 'object' && !Array.isArray(payload)
+            ? payload
+            : {};
+        const sidRaw = typeof raw.sessionId === 'string' && raw.sessionId.trim() ? raw.sessionId.trim() : undefined;
+        try {
+            if (Array.isArray(raw.providerIds)) {
+                const state = hub.store.setLowPrivacyProviders(raw.providerIds);
+                if (typeof hub.broadcastState === 'function')
+                    hub.broadcastState(true);
+                const effective = sidRaw && typeof hub.store.getEffectiveState === 'function'
+                    ? hub.store.getEffectiveState(sidRaw)
+                    : state;
+                return {
+                    ok: true,
+                    success: true,
+                    lowPrivacyProviders: Array.isArray(state.lowPrivacyProviders) ? state.lowPrivacyProviders : [],
+                    state: effective,
+                };
+            }
+            if (typeof raw.disabled === 'boolean') {
+                if (!sidRaw) {
+                    return {
+                        ok: false,
+                        success: false,
+                        error: 'invalid_session_id',
+                        message: 'A valid sessionId is required to toggle low-privacy protection per conversation.',
+                    };
+                }
+                hub.store.setLowPrivacyDisabled(raw.disabled, sidRaw);
+                if (typeof hub.broadcastState === 'function')
+                    hub.broadcastState(true);
+                const effective = hub.store.getEffectiveState(sidRaw);
+                return {
+                    ok: true,
+                    success: true,
+                    disabled: raw.disabled,
+                    lowPrivacyDisabledForSession: effective.lowPrivacyDisabledForSession === true,
+                    lowPrivacyProviders: Array.isArray(effective.lowPrivacyProviders)
+                        ? effective.lowPrivacyProviders
+                        : [],
+                    state: effective,
+                };
+            }
+            return {
+                ok: false,
+                success: false,
+                error: 'invalid_low_privacy_payload',
+                message: 'Provide providerIds[] to edit the low-privacy group, or disabled + sessionId to toggle.',
+            };
+        }
+        catch (err) {
+            const shaped = err && typeof err === 'object'
+                ? err
+                : null;
+            return {
+                ok: false,
+                success: false,
+                error: shaped && typeof shaped.code === 'string' ? shaped.code : 'low_privacy_update_failed',
+                ...(shaped && typeof shaped.hint === 'string' ? { hint: shaped.hint } : {}),
+                ...(shaped && typeof shaped.message === 'string' ? { message: shaped.message } : {}),
+            };
+        }
+    });
     handle('hub:set-provider-priority', async (payload) => {
         const hub = getHub();
         if (!hub)
             return hubUnavailable;
         const raw = payload && typeof payload === 'object' ? payload : {};
         if (typeof raw.groupAction === 'string') {
-            const action = raw.groupAction.trim().toLowerCase();
-            const mgr = new providerGroups_1.ProviderGroupManager(hub.store.getProviderGroups());
+            const action = raw.groupAction.trim().toLowerCase().replace(/-/g, '_');
+            const scheduler = hub.groupScheduler;
+            const failFromScheduler = (err) => {
+                const shaped = err && typeof err === 'object'
+                    ? err
+                    : null;
+                if (shaped && typeof shaped.code === 'string' && typeof shaped.status === 'number') {
+                    const details = shaped.details && typeof shaped.details === 'object' && !Array.isArray(shaped.details)
+                        ? shaped.details
+                        : {};
+                    return {
+                        ...details,
+                        ok: false,
+                        success: false,
+                        error: shaped.code,
+                        code: shaped.code,
+                        message: typeof shaped.message === 'string' ? shaped.message : shaped.code,
+                        status: shaped.status,
+                    };
+                }
+                return {
+                    ok: false,
+                    success: false,
+                    error: err instanceof Error ? err.message : 'group_action_failed',
+                };
+            };
             if (action === 'list') {
+                if (scheduler)
+                    return { ok: true, success: true, groups: scheduler.listGroups() };
+                const mgr = new providerGroups_1.ProviderGroupManager(hub.store.getProviderGroups());
                 return { ok: true, success: true, groups: mgr.listGroups() };
             }
             if (action === 'upsert') {
-                const group = mgr.upsertGroup({
+                const input = {
                     id: typeof raw.id === 'string' ? raw.id : 'free-pool',
                     name: typeof raw.name === 'string' ? raw.name : 'Free Pool',
                     providerIds: Array.isArray(raw.providerIds) ? raw.providerIds.filter((v) => typeof v === 'string') : [],
                     enabled: raw.enabled !== false,
                     maxConcurrencyPerProvider: typeof raw.maxConcurrencyPerProvider === 'number' ? raw.maxConcurrencyPerProvider : 2,
                     autoBalance: raw.autoBalance !== false,
-                });
+                };
+                if (scheduler) {
+                    const group = scheduler.upsertGroup(input);
+                    return {
+                        ok: true,
+                        success: true,
+                        group,
+                        groups: scheduler.listGroups(),
+                        state: hub.store.getEffectiveState(),
+                    };
+                }
+                const mgr = new providerGroups_1.ProviderGroupManager(hub.store.getProviderGroups());
+                const group = mgr.upsertGroup(input);
                 const state = hub.store.setProviderGroups(mgr.toRecord());
                 if (typeof hub.broadcastState === 'function')
                     hub.broadcastState(true);
                 return { ok: true, success: true, group, groups: mgr.listGroups(), state };
             }
             if (action === 'delete') {
-                const deleted = mgr.deleteGroup(typeof raw.id === 'string' ? raw.id : '');
+                const groupId = typeof raw.id === 'string' ? raw.id : '';
+                if (scheduler) {
+                    const deleted = scheduler.deleteGroup(groupId);
+                    return {
+                        ok: true,
+                        success: true,
+                        deleted,
+                        groups: scheduler.listGroups(),
+                        state: hub.store.getEffectiveState(),
+                    };
+                }
+                const mgr = new providerGroups_1.ProviderGroupManager(hub.store.getProviderGroups());
+                const deleted = mgr.deleteGroup(groupId);
                 const state = hub.store.setProviderGroups(mgr.toRecord());
                 if (typeof hub.broadcastState === 'function')
                     hub.broadcastState(true);
@@ -1018,12 +1136,20 @@ function registerCustomModelHandlers(hubOrGetter) {
                     }
                 };
                 let status;
+                let groups;
                 if (adHocIds.length > 0) {
                     groupId = '__adhoc__';
                     status = await (0, providerGroups_1.probeAdHocGroup)(adHocIds, probeFn, hub.store.getState());
+                    groups = scheduler ? scheduler.listGroups() : new providerGroups_1.ProviderGroupManager(hub.store.getProviderGroups()).listGroups();
+                }
+                else if (scheduler) {
+                    status = await scheduler.probeGroup(groupId, probeFn, hub.store.getState());
+                    groups = scheduler.listGroups();
                 }
                 else {
+                    const mgr = new providerGroups_1.ProviderGroupManager(hub.store.getProviderGroups());
                     status = await mgr.probeGroup(groupId, probeFn, hub.store.getState());
+                    groups = mgr.listGroups();
                 }
                 const results = (status?.members ?? []).map((m) => ({
                     providerId: m.providerId,
@@ -1031,7 +1157,49 @@ function registerCustomModelHandlers(hubOrGetter) {
                     status: m.status,
                     error: m.lastError,
                 }));
-                return { ok: true, success: true, groupId, status, results, groups: mgr.listGroups() };
+                return { ok: true, success: true, groupId, status, results, groups };
+            }
+            if (action === 'sync_eligible') {
+                if (!scheduler)
+                    return { ok: false, success: false, error: 'group_scheduler_unavailable' };
+                try {
+                    const result = scheduler.syncEligibleToGroup(typeof raw.groupId === 'string' ? raw.groupId : undefined);
+                    return { ok: true, success: true, ...result };
+                }
+                catch (err) {
+                    return failFromScheduler(err);
+                }
+            }
+            if (action === 'dispatch') {
+                if (!scheduler)
+                    return { ok: false, success: false, error: 'group_scheduler_unavailable' };
+                const request = {
+                    tasks: Array.isArray(raw.tasks) ? raw.tasks : [],
+                    ...(typeof raw.groupId === 'string' && raw.groupId.trim() ? { groupId: raw.groupId.trim() } : {}),
+                    ...(typeof raw.sessionId === 'string' && raw.sessionId.trim() ? { sessionId: raw.sessionId.trim() } : {}),
+                    ...(typeof raw.taskKind === 'string' ? { taskKind: raw.taskKind } : {}),
+                    ...(typeof raw.maxTasks === 'number' ? { maxTasks: raw.maxTasks } : {}),
+                    ...(typeof raw.maxWallTimeMs === 'number' ? { maxWallTimeMs: raw.maxWallTimeMs } : {}),
+                    ...(typeof raw.maxRetriesPerTask === 'number' ? { maxRetriesPerTask: raw.maxRetriesPerTask } : {}),
+                    ...(typeof raw.precheck === 'boolean' ? { precheck: raw.precheck } : {}),
+                };
+                try {
+                    const result = scheduler.startDispatch(request);
+                    return { ok: true, success: true, ...result };
+                }
+                catch (err) {
+                    return failFromScheduler(err);
+                }
+            }
+            if (action === 'cancel_job') {
+                if (!scheduler)
+                    return { ok: false, success: false, error: 'group_scheduler_unavailable' };
+                const jobId = typeof raw.jobId === 'string' ? raw.jobId.trim() : '';
+                const cancelled = jobId ? scheduler.cancelJob(jobId) : false;
+                if (!cancelled) {
+                    return { ok: false, success: false, error: 'JOB_NOT_FOUND', code: 'JOB_NOT_FOUND' };
+                }
+                return { ok: true, success: true, cancelled: true, jobId };
             }
             return { ok: false, success: false, error: 'invalid_group_action' };
         }
@@ -1172,6 +1340,185 @@ function registerCustomModelHandlers(hubOrGetter) {
         const snapshot = hub.store.addProvider(input);
         return { success: true, snapshot: typeof hub.getPublicSnapshot === 'function' ? hub.getPublicSnapshot() : snapshot };
     });
+    handle('hub:swarm-action', async (action, payload) => {
+        const hub = getHub();
+        if (!hub)
+            return hubUnavailable;
+        const swarm = hub.swarm;
+        if (!swarm)
+            return { success: false, ok: false, error: 'Swarm service unavailable' };
+        const act = typeof action === 'string' ? action.trim() : '';
+        const data = payload && typeof payload === 'object' && !Array.isArray(payload)
+            ? payload
+            : {};
+        const broadcast = () => {
+            try {
+                if (typeof hub.broadcastState === 'function')
+                    hub.broadcastState(true);
+            }
+            catch {
+                /* best-effort */
+            }
+        };
+        const sid = typeof data.sessionId === 'string' && data.sessionId.trim() ? data.sessionId.trim() : 'default';
+        if (act === 'set-enabled') {
+            const enabled = data.enabled === true;
+            hub.store.setSessionSwarmSettings(sid, { enabled });
+            broadcast();
+            return {
+                success: true,
+                ok: true,
+                capabilities: swarm.getCapabilities(sid),
+                snapshot: typeof hub.getPublicSnapshot === 'function' ? hub.getPublicSnapshot() : undefined,
+            };
+        }
+        if (act === 'set-policy') {
+            const patch = {};
+            if (typeof data.exclusiveWrite === 'boolean')
+                patch.exclusiveWrite = data.exclusiveWrite;
+            if (typeof data.allowWorkerSpawn === 'boolean')
+                patch.allowWorkerSpawn = data.allowWorkerSpawn;
+            hub.store.setSessionSwarmSettings(sid, patch);
+            broadcast();
+            return {
+                success: true,
+                ok: true,
+                capabilities: swarm.getCapabilities(sid),
+                snapshot: typeof hub.getPublicSnapshot === 'function' ? hub.getPublicSnapshot() : undefined,
+            };
+        }
+        if (act === 'stop-run') {
+            const runId = typeof data.runId === 'string' ? data.runId.trim() : '';
+            if (!runId)
+                return { success: false, ok: false, error: 'runId is required' };
+            const run = swarm.stopRun(runId, typeof data.reason === 'string' ? data.reason : 'hud_stopped');
+            broadcast();
+            return {
+                success: true,
+                ok: true,
+                run,
+                snapshot: typeof hub.getPublicSnapshot === 'function' ? hub.getPublicSnapshot() : undefined,
+            };
+        }
+        if (act === 'status') {
+            return {
+                success: true,
+                ok: true,
+                capabilities: swarm.getCapabilities(sid),
+                swarm: swarm.getPublicSnapshot(typeof data.sessionId === 'string' ? sid : undefined),
+            };
+        }
+        return { success: false, ok: false, error: `Unknown swarm action: ${act}` };
+    });
+    handle('hub:trae-worker-action', async (action, payload) => {
+        const hub = getHub();
+        if (!hub)
+            return hubUnavailable;
+        const worker = hub
+            .traeWorker;
+        if (!worker)
+            return { success: false, ok: false, error: 'TRAE worker unavailable' };
+        const act = typeof action === 'string' ? action.trim() : '';
+        const data = payload && typeof payload === 'object' && !Array.isArray(payload)
+            ? payload
+            : {};
+        const broadcast = () => {
+            try {
+                if (typeof hub.broadcastState === 'function')
+                    hub.broadcastState(true);
+            }
+            catch {
+                /* best-effort */
+            }
+        };
+        if (act === 'status' || act === 'get') {
+            return {
+                success: true,
+                ok: true,
+                status: worker.getPublicStatus(),
+                config: worker.getConfigPublic(),
+            };
+        }
+        if (act === 'config' || act === 'update') {
+            const raw = data.config && typeof data.config === 'object' && !Array.isArray(data.config)
+                ? data.config
+                : data;
+            const patch = {};
+            if (typeof raw.exePath === 'string')
+                patch.exePath = raw.exePath;
+            if (raw.cdpPort !== undefined)
+                patch.cdpPort = Number(raw.cdpPort);
+            if (raw.mcpPort !== undefined)
+                patch.mcpPort = Number(raw.mcpPort);
+            if (typeof raw.selectorsPath === 'string')
+                patch.selectorsPath = raw.selectorsPath;
+            if (raw.lightweightMode !== undefined)
+                patch.lightweightMode = raw.lightweightMode;
+            if (typeof raw.userDataDir === 'string')
+                patch.userDataDir = raw.userDataDir;
+            if (typeof raw.extensionsDir === 'string')
+                patch.extensionsDir = raw.extensionsDir;
+            if (typeof raw.lifecycleMode === 'string')
+                patch.lifecycleMode = raw.lifecycleMode;
+            if (raw.idleTtlMs !== undefined)
+                patch.idleTtlMs = Number(raw.idleTtlMs);
+            if (raw.offscreenWindow !== undefined)
+                patch.offscreenWindow = raw.offscreenWindow;
+            if (raw.slimProfile !== undefined)
+                patch.slimProfile = raw.slimProfile;
+            if (typeof raw.profileSeedDir === 'string')
+                patch.profileSeedDir = raw.profileSeedDir;
+            const status = await worker.updateConfig(patch);
+            broadcast();
+            return { success: true, ok: true, status, config: worker.getConfigPublic() };
+        }
+        if (act === 'selectors' || act === 'save-selectors') {
+            const content = typeof payload === 'string'
+                ? payload
+                : data.content !== undefined
+                    ? data.content
+                    : data.json !== undefined
+                        ? data.json
+                        : data;
+            const result = worker.saveSelectors(content);
+            broadcast();
+            return { success: true, ok: true, ...result };
+        }
+        if (act === 'rotate-token') {
+            const status = worker.rotateToken();
+            broadcast();
+            return { success: true, ok: true, status, config: worker.getConfigPublic() };
+        }
+        if (act === 'clear-cooldown') {
+            worker.clearCooldown();
+            for (const provider of hub.store.getVisibleProviders()) {
+                if (provider.driver === 'ide')
+                    hub.store.clearCooldownsForProvider(provider.id);
+            }
+            broadcast();
+            return { success: true, ok: true, status: worker.getPublicStatus() };
+        }
+        if (act === 'launch') {
+            const launch = worker.launchTrae();
+            broadcast();
+            return { success: true, ok: true, ...launch, status: worker.getPublicStatus() };
+        }
+        if (act === 'self-check') {
+            const result = await worker.selfCheck();
+            return { success: true, ok: true, result, status: worker.getPublicStatus() };
+        }
+        if (act === 'mcp-config') {
+            // Explicit copy action: only this authenticated response carries the
+            // local MCP config with token; snapshots/broadcasts stay masked.
+            return {
+                success: true,
+                ok: true,
+                json: worker.getMcpConfigJson(),
+                mcpConfig: worker.getMcpConfigTemplate(),
+            };
+        }
+        return { success: false, ok: false, error: `Unknown TRAE worker action: ${act || '(empty)'}` };
+    });
     handle('hub:delete-provider', (input) => {
         const hub = getHub();
         if (!hub)
@@ -1280,6 +1627,92 @@ function registerCustomModelHandlers(hubOrGetter) {
         const hub = getHub();
         if (!hub)
             return hubUnavailable;
+        if (payloadObj && payloadObj.mode === 'free_auth') {
+            const p = payloadObj;
+            const auth = hub.freeProviderAuth;
+            if (!auth)
+                return { ok: false, mode: 'free_auth', error: 'free_auth_unavailable' };
+            const action = typeof p.action === 'string' ? p.action.trim().toLowerCase() : 'start';
+            const broadcastFreeAuthChange = () => {
+                try {
+                    if (typeof hub.broadcastState === 'function')
+                        hub.broadcastState(true);
+                }
+                catch {
+                    /* state broadcast is best-effort */
+                }
+            };
+            if (action === 'start') {
+                const res = await auth.start(id || rawProviderId);
+                if (res.ok && typeof res.openUrl === 'string') {
+                    if (!res.openUrl.startsWith('https://')) {
+                        return {
+                            ok: false,
+                            mode: 'free_auth',
+                            action: 'start',
+                            error: 'open_external_failed',
+                            session: res.session ?? null,
+                        };
+                    }
+                    try {
+                        await electron_1.shell.openExternal(res.openUrl);
+                    }
+                    catch {
+                        return {
+                            ok: false,
+                            mode: 'free_auth',
+                            action: 'start',
+                            error: 'open_external_failed',
+                            session: res.session ?? null,
+                        };
+                    }
+                }
+                broadcastFreeAuthChange();
+                return {
+                    ok: res.ok,
+                    mode: 'free_auth',
+                    action: 'start',
+                    ...(res.errorCode ? { error: res.errorCode } : {}),
+                    session: res.session ?? null,
+                };
+            }
+            if (action === 'reopen') {
+                const url = auth.getOpenUrl(typeof p.sessionId === 'string' ? p.sessionId : undefined);
+                if (typeof url !== 'string' || !url.startsWith('https://')) {
+                    return { ok: false, mode: 'free_auth', action: 'reopen', error: 'no_login_url' };
+                }
+                try {
+                    await electron_1.shell.openExternal(url);
+                }
+                catch {
+                    return { ok: false, mode: 'free_auth', action: 'reopen', error: 'open_external_failed' };
+                }
+                return { ok: true, mode: 'free_auth', action: 'reopen' };
+            }
+            if (action === 'submit') {
+                const res = await auth.submitManual(typeof p.sessionId === 'string' ? p.sessionId : '', { apiKey: p.apiKey, accountId: p.accountId });
+                broadcastFreeAuthChange();
+                return {
+                    ok: res.ok,
+                    mode: 'free_auth',
+                    action: 'submit',
+                    ...(res.errorCode ? { error: res.errorCode } : {}),
+                    session: res.session ?? null,
+                };
+            }
+            if (action === 'cancel') {
+                const res = auth.cancel(typeof p.sessionId === 'string' ? p.sessionId : undefined);
+                broadcastFreeAuthChange();
+                return {
+                    ok: res.ok,
+                    mode: 'free_auth',
+                    action: 'cancel',
+                    ...(res.errorCode ? { error: res.errorCode } : {}),
+                    session: res.session ?? null,
+                };
+            }
+            return { ok: false, mode: 'free_auth', action, error: 'invalid_action' };
+        }
         const requestedEdition = payloadObj?.edition !== undefined
             ? payloadObj.edition
             : typeof optionsOrEdition === 'string'
@@ -1371,12 +1804,12 @@ function registerCustomModelHandlers(hubOrGetter) {
                         ? {
                             kind: 'login_success',
                             status: 'success',
-                            message: '✓ WorkBuddy 登录成功',
+                            message: '✓ WorkBuddy signed in',
                         }
                         : {
                             kind: 'login_status',
                             status: 'error',
-                            message: '登录未完成：未检测到有效的本地凭据',
+                            message: 'Sign-in incomplete: no valid local credentials detected',
                         });
                 }
                 catch {
@@ -1392,7 +1825,7 @@ function registerCustomModelHandlers(hubOrGetter) {
                 emitSourceFlash({
                     kind: 'login_status',
                     status: 'pending',
-                    message: '正在验证 WorkBuddy 登录…',
+                    message: 'Verifying WorkBuddy sign-in…',
                 });
                 let result;
                 try {
@@ -1419,14 +1852,14 @@ function registerCustomModelHandlers(hubOrGetter) {
                     emitSourceFlash({
                         kind: 'login_status',
                         status: 'error',
-                        message: result?.error || result?.message || 'WorkBuddy 登录失败或已取消',
+                        message: result?.error || result?.message || 'WorkBuddy sign-in failed or was cancelled',
                     });
                 }
                 else {
                     emitSourceFlash({
                         kind: 'login_success',
                         status: 'success',
-                        message: '✓ WorkBuddy 登录成功',
+                        message: '✓ WorkBuddy signed in',
                     });
                 }
                 return {
@@ -1463,7 +1896,7 @@ function registerCustomModelHandlers(hubOrGetter) {
                                 kind: 'login_status',
                                 status: info.status,
                                 message: info.message ||
-                                    (info.status === 'pending' ? '正在跳转网页登录…' : 'WorkBuddy 登录失败或已取消'),
+                                    (info.status === 'pending' ? 'Redirecting to web sign-in…' : 'WorkBuddy sign-in failed or was cancelled'),
                             });
                         }
                     },
@@ -1567,13 +2000,13 @@ function registerCustomModelHandlers(hubOrGetter) {
                             kind: 'login_success',
                             edition: completedEdition,
                             status: 'success',
-                            message: '✓ WorkBuddy 登录成功',
+                            message: '✓ WorkBuddy signed in',
                         }
                         : {
                             kind: 'login_status',
                             edition: completedEdition,
                             status: 'error',
-                            message: '登录未完成：未检测到有效的本地凭据',
+                            message: 'Sign-in incomplete: no valid local credentials detected',
                         });
                 }
                 catch {
@@ -1592,7 +2025,7 @@ function registerCustomModelHandlers(hubOrGetter) {
                                 edition: info.edition,
                                 status: info.status,
                                 message: info.message ||
-                                    (info.status === 'pending' ? '正在跳转网页登录…' : 'WorkBuddy 登录失败或已取消'),
+                                    (info.status === 'pending' ? 'Redirecting to web sign-in…' : 'WorkBuddy sign-in failed or was cancelled'),
                             });
                         }
                     },

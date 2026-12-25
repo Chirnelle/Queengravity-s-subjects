@@ -117,6 +117,7 @@ interface Envelope {
   explicitFailure: boolean;
   code: number;
   message: string;
+  hasData: boolean;
   data: Record<string, unknown>;
 }
 
@@ -147,8 +148,9 @@ async function post(
   region: WorkbuddyCheckinRegion,
   pathName: string,
   cred: WorkbuddyCheckinCredential,
+  apiPrefix: string = WORKBUDDY_CHECKIN_API_PREFIX,
 ): Promise<Envelope> {
-  const url = `${WORKBUDDY_CHECKIN_REGION_PROFILES[region].billingBase}${WORKBUDDY_CHECKIN_API_PREFIX}/${pathName}`;
+  const url = `${WORKBUDDY_CHECKIN_REGION_PROFILES[region].billingBase}${apiPrefix}/${pathName}`;
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), REQUEST_TIMEOUT_MS);
   try {
@@ -173,11 +175,13 @@ async function post(
         explicitFailure: true,
         code: -1,
         message: 'Non-JSON response from check-in endpoint',
+        hasData: false,
         data: {},
       };
     }
     const { hasExplicitCode, code } = parseEnvelopeCode(json.code);
-    const data = asObj(json.data) ?? {};
+    const parsedData = asObj(json.data);
+    const data = parsedData ?? {};
     const explicitFailure =
       json.success === false ||
       json.ok === false ||
@@ -195,6 +199,7 @@ async function post(
       explicitFailure,
       code: effectiveCode,
       message: str(json.message) ?? str(json.msg) ?? (typeof json.error === 'string' ? json.error : ''),
+      hasData: parsedData !== null,
       data,
     };
   } finally {
@@ -309,4 +314,133 @@ export async function checkinWorkbuddySource(
   const region: WorkbuddyCheckinRegion = editionForSourceId(canonical);
   const profileDir = getWorkbuddyProfileDir(hubDir, canonical);
   return performWorkbuddyCheckin(region, readWorkbuddyCheckinCredential(profileDir), fetchFn, nowMs);
+}
+
+// ───────────────────────────── WorkBuddy user resource summary (REQ-049) ─────────────────────────────
+
+export interface WorkbuddyResourcePackage {
+  packageCode: string;
+  cycleTotalCapacity: number;
+  cycleRemainCapacity: number;
+  cycleUsedCapacity: number;
+  capacityUnit?: string;
+}
+
+export interface WorkbuddyResourceSummary {
+  ok: boolean;
+  outcome: 'ok' | 'auth_required' | 'unsupported' | 'retryable' | 'fatal';
+  region: WorkbuddyCheckinRegion;
+  packages: WorkbuddyResourcePackage[];
+  remainingCredits: number;
+  totalCredits: number;
+  usedCredits: number;
+  code?: number;
+  message?: string;
+}
+
+const round2 = (n: number): number => Math.round(n * 100) / 100;
+
+function capacityNumber(v: unknown): number {
+  if (typeof v === 'number' && Number.isFinite(v)) return Math.max(0, round2(v));
+  if (typeof v === 'string' && v.trim() !== '') {
+    const parsed = Number(v.trim());
+    if (Number.isFinite(parsed)) return Math.max(0, round2(parsed));
+  }
+  return 0;
+}
+
+function emptyResourceSummary(
+  region: WorkbuddyCheckinRegion,
+  outcome: WorkbuddyResourceSummary['outcome'],
+  message: string,
+  code?: number,
+): WorkbuddyResourceSummary {
+  return {
+    ok: false,
+    outcome,
+    region,
+    packages: [],
+    remainingCredits: 0,
+    totalCredits: 0,
+    usedCredits: 0,
+    ...(code !== undefined ? { code } : {}),
+    message,
+  };
+}
+
+/** Fetch the real WorkBuddy per-package resource summary (no `/v2` prefix). Never logs tokens. */
+export async function fetchWorkbuddyResourceSummary(
+  region: WorkbuddyCheckinRegion,
+  cred: WorkbuddyCheckinCredential | null,
+  fetchFn: CheckinFetch = (url, init) => fetch(url, init) as unknown as Promise<CheckinFetchResponse>,
+  now: number = Date.now(),
+): Promise<WorkbuddyResourceSummary> {
+  if (!cred || (Number.isFinite(cred.expiresAt) && cred.expiresAt! <= now)) {
+    return emptyResourceSummary(region, 'auth_required', 'WorkBuddy login required.');
+  }
+  let env: Envelope;
+  try {
+    env = await post(fetchFn, region, 'get-user-resource-summary', cred, '/billing/meter');
+  } catch {
+    // Generic message: never echo request headers/URLs that may carry credentials.
+    return emptyResourceSummary(region, 'retryable', 'WorkBuddy resource summary request failed; please retry.');
+  }
+  if (isAuthFail(env)) {
+    return emptyResourceSummary(region, 'auth_required', 'WorkBuddy login required.', env.hasExplicitCode ? env.code : undefined);
+  }
+  if (env.httpStatus === 404 || env.httpStatus === 405) {
+    return emptyResourceSummary(region, 'unsupported', 'Resource summary is not supported by this edition.', env.hasExplicitCode ? env.code : undefined);
+  }
+  if (env.httpStatus === 429 || env.httpStatus >= 500 || env.httpStatus === 0) {
+    return emptyResourceSummary(region, 'retryable', 'WorkBuddy resource summary request failed; please retry.', env.hasExplicitCode ? env.code : undefined);
+  }
+  if (!isOk(env) || !env.hasExplicitCode || !env.hasData) {
+    return emptyResourceSummary(region, 'fatal', 'Invalid WorkBuddy resource summary response.', env.hasExplicitCode ? env.code : undefined);
+  }
+
+  const rawPackages = Array.isArray(env.data.Packages)
+    ? env.data.Packages
+    : Array.isArray(env.data.packages)
+      ? env.data.packages
+      : [];
+  const packages: WorkbuddyResourcePackage[] = [];
+  for (const item of rawPackages) {
+    const obj = asObj(item);
+    if (!obj) continue;
+    const packageCode = str(obj.PackageCode) ?? str(obj.packageCode) ?? str(obj.Id) ?? str(obj.id);
+    if (!packageCode) continue;
+    const capacityUnit = str(obj.CapacityUnit) ?? str(obj.capacityUnit);
+    packages.push({
+      packageCode,
+      cycleTotalCapacity: capacityNumber(obj.CycleTotalCapacity ?? obj.cycleTotalCapacity),
+      cycleRemainCapacity: capacityNumber(obj.CycleRemainCapacity ?? obj.cycleRemainCapacity),
+      cycleUsedCapacity: capacityNumber(obj.CycleUsedCapacity ?? obj.cycleUsedCapacity),
+      ...(capacityUnit ? { capacityUnit } : {}),
+    });
+  }
+  const sum = (pick: (p: WorkbuddyResourcePackage) => number): number =>
+    round2(packages.reduce((acc, p) => acc + pick(p), 0));
+  return {
+    ok: true,
+    outcome: 'ok',
+    region,
+    packages,
+    remainingCredits: sum((p) => p.cycleRemainCapacity),
+    totalCredits: sum((p) => p.cycleTotalCapacity),
+    usedCredits: sum((p) => p.cycleUsedCapacity),
+    code: env.code,
+  };
+}
+
+/** Resolve the isolated profile of a virtual source and fetch its resource summary. */
+export async function fetchWorkbuddyResourceSummaryForSource(
+  hubDir: string,
+  sourceId: string | null | undefined,
+  fetchFn?: CheckinFetch,
+  nowMs: number = Date.now(),
+): Promise<WorkbuddyResourceSummary> {
+  const canonical = normalizeWorkbuddySourceId(sourceId) ?? 'workbuddy-cn';
+  const region: WorkbuddyCheckinRegion = editionForSourceId(canonical);
+  const cred = readWorkbuddyCheckinCredential(getWorkbuddyProfileDir(hubDir, canonical));
+  return fetchWorkbuddyResourceSummary(region, cred, fetchFn, nowMs);
 }

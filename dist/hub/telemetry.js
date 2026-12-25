@@ -368,6 +368,15 @@ class SubagentTelemetry {
             savedTokensEst: 0,
         };
         this.hasOrchestratorStats = false;
+        this.demiurgeStats = {
+            rejectedTooBroad: 0,
+            rejectedPathLocked: 0,
+            rejectedSaturated: 0,
+            stallAborts: 0,
+            circuitOpens: 0,
+            soloFallbacks: 0,
+        };
+        this.hasDemiurgeStats = false;
         this.now = options.now ?? (() => Date.now());
         this.hangingThresholdMs =
             typeof options.hangingThresholdMs === 'number' && options.hangingThresholdMs > 0
@@ -998,6 +1007,7 @@ class SubagentTelemetry {
             providerStats,
             ...(this.lastSessionTopBurn ? { lastSessionTopBurn: { ...this.lastSessionTopBurn } } : {}),
             ...(this.hasOrchestratorStats ? { orchestrator: { ...this.orchestratorStats } } : {}),
+            ...(this.hasDemiurgeStats ? { demiurgeMetrics: { ...this.demiurgeStats } } : {}),
             ...(orchestratorSummary ? { orchestratorSummary } : {}),
         };
     }
@@ -1011,6 +1021,13 @@ class SubagentTelemetry {
                 this.orchestratorStats[key] += value;
             }
         }
+    }
+    /** Demiurge — record admission/path-lock/stall/circuit counters without timers. */
+    recordDemiurgeMetric(metric, delta = 1) {
+        if (!Number.isFinite(delta) || delta === 0)
+            return;
+        this.hasDemiurgeStats = true;
+        this.demiurgeStats[metric] = Math.max(0, this.demiurgeStats[metric] + delta);
     }
 }
 exports.SubagentTelemetry = SubagentTelemetry;

@@ -8,6 +8,23 @@
  */
 import type { ApiFormat, HubState, ProviderConfig } from './types';
 export type FreeProviderProtocol = 'openai_compatible' | 'anthropic_compatible' | 'google_gemini' | 'template_openai';
+export type FreeAuthFlowKind = 'oauth_pkce_loopback' | 'guided_console' | 'guided_template_console';
+export interface FreeProviderAuthExtraField {
+    key: 'accountId';
+    label: string;
+    pattern: string;
+}
+export interface FreeProviderAuthSpec {
+    kind: FreeAuthFlowKind;
+    consoleUrl: string;
+    steps: string[];
+    extraFields?: FreeProviderAuthExtraField[];
+    pkce?: {
+        authUrl: string;
+        tokenUrl: string;
+        callbackPath: '/callback';
+    };
+}
 export interface FreeProviderBlueprint {
     id: string;
     label: string;
@@ -23,6 +40,7 @@ export interface FreeProviderBlueprint {
         isFree?: boolean;
     }>;
     notes?: string;
+    authSpec?: FreeProviderAuthSpec;
 }
 export declare const FREE_PROVIDER_BLUEPRINTS: readonly FreeProviderBlueprint[];
 export declare function findFreeProviderBlueprint(id: string): FreeProviderBlueprint | undefined;

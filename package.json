@@ -1,8 +1,8 @@
 {
   "name": "subjects-of-queengravity",
   "productName": "Subjects of Queengravity",
-  "version": "0.3.0",
-  "description": "Subjects of Queengravity — Antigravity >=2.41 Subagent Hub, DeepSeek HUD, and Electron addon patch",
+  "version": "0.3.1",
+  "description": "Subjects of Queengravity — Antigravity >=2.41 Subject Harness, DeepSeek HUD, and Electron addon patch",
   "repository": {
     "type": "git",
     "url": "https://github.com/Hazyfrost/Subjects-of-Queengravity"

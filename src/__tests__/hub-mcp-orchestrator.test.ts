@@ -60,10 +60,10 @@ const baseStats = {
   savedTokensEst: 120,
 };
 
-async function fixture(options: { waitResponses?: any[] } = {}) {
+async function fixture(options: { waitResponses?: any[]; advisorStatus?: any; advisorFacts?: any; stateMode?: string } = {}) {
   const dataDirectory = directory();
   const runtime = writeRuntime(dataDirectory);
-  const requests: Array<{ method?: string; url?: string; body?: any }> = [];
+  const requests: Array<{ method?: string; url?: string; body?: any; headers?: Record<string, any> }> = [];
   const waitResponses = options.waitResponses ?? [
     {
       ok: true,
@@ -110,22 +110,53 @@ async function fixture(options: { waitResponses?: any[] } = {}) {
     } catch {
       body = undefined;
     }
-    requests.push({ method: req.method, url: req.url, body });
+    requests.push({ method: req.method, url: req.url, body, headers: req.headers });
     res.setHeader('Content-Type', 'application/json');
     if (req.url === '/_hub/state') {
       res.end(
         JSON.stringify({
           version: 1,
-          state: { routing: { allowAgentPickEngine: true, lockedTarget: 'auto' } },
+          state: {
+            routing: { allowAgentPickEngine: true, lockedTarget: 'auto' },
+            ...(options.advisorStatus || options.stateMode
+              ? { architecture: { mode: options.stateMode ?? 'boss' } }
+              : {}),
+          },
+          ...(options.advisorStatus ? { advisor: options.advisorStatus } : {}),
         }),
       );
       return;
     }
-    if (req.method === 'GET' && req.url === '/_hub/orchestrator/capabilities') {
+    if (req.method === 'GET' && req.url === '/_hub/advisor/status') {
       res.end(
         JSON.stringify({
           ok: true,
-          architecture: { mode: 'orchestrator', blocked: false },
+          advisor: options.advisorStatus ?? { leadActive: false, leadScopes: [] },
+        }),
+      );
+      return;
+    }
+    if (req.method === 'GET' && req.url === '/_hub/advisor/facts') {
+      res.end(
+        JSON.stringify({
+          ok: true,
+          ...(options.advisorFacts ?? { facts: { workspace_id: 'ws_fixture' } }),
+        }),
+      );
+      return;
+    }
+    if (req.method === 'POST' && req.url === '/_hub/advisor/emergency-stop') {
+      res.end(JSON.stringify({ ok: true, stopped: true, reason: body?.reason ?? null }));
+      return;
+    }
+    if (req.method === 'GET' && req.url === '/_hub/orchestrator/capabilities') {
+      const sessionHeader = req.headers['x-agy-session-id'];
+      const capSession = typeof sessionHeader === 'string' && sessionHeader ? sessionHeader : null;
+      res.end(
+        JSON.stringify({
+          ok: true,
+          ...(capSession ? { sessionId: capSession } : {}),
+          architecture: { mode: capSession ? 'boss' : 'orchestrator', blocked: false },
           peerReview: null,
           routing: { allowAgentPickEngine: true, lockedTarget: 'auto' },
           workers: [],
@@ -167,10 +198,34 @@ async function fixture(options: { waitResponses?: any[] } = {}) {
   return { dataDirectory, runtime: updated, requests };
 }
 
-async function connect(dataDirectory: string, profile?: string) {
+async function connect(
+  dataDirectory: string,
+  profile?: string,
+  options: { sessionId?: string; env?: Record<string, string> } = {},
+) {
   const args = [script, '--data-dir', dataDirectory];
   if (profile) args.push('--profile', profile);
-  const transport = new StdioClientTransport({ command: process.execPath, args, stderr: 'pipe' });
+  if (options.sessionId) args.push('--session-id', options.sessionId);
+  const cleanEnv: Record<string, string> = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (typeof value === 'string') cleanEnv[key] = value;
+  }
+  for (const key of [
+    'AGY_SOLO',
+    'AGY_DELEGATION_DEPTH',
+    'AGY_SESSION_ID',
+    'AGY_CONVERSATION_ID',
+    'HUB_SESSION_ID',
+    'HUB_CONVERSATION_ID',
+  ]) {
+    delete cleanEnv[key];
+  }
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args,
+    stderr: 'pipe',
+    env: { ...cleanEnv, ...(options.env ?? {}) },
+  });
   const transcript: string[] = [];
   let stderr = '';
   transport.onmessage = (message) => transcript.push(JSON.stringify(message));
@@ -229,14 +284,38 @@ describe('Batch 2 — MCP orchestrator schema and CLI profile', () => {
     const second = buildOrchestratorTools(null);
     expect(first).not.toBe(second);
     expect(first[0].inputSchema.anyOf).toEqual([{ required: ['dag'] }, { required: ['goal', 'tasks'] }]);
-    expect(first[1].inputSchema.properties).toEqual({});
+    expect(first[1].inputSchema.properties).toEqual({
+      session_id: expect.objectContaining({ type: 'string' }),
+    });
     expect(first[2].inputSchema.required).toEqual(['run_id', 'task_id']);
     const instructions = buildHubInstructions(null, 'orchestrator');
     expect(instructions).toContain('submit_and_wait');
+    expect(instructions).toContain('DEMIURGE MANDATORY TOOL USE');
     expect(instructions).toContain('get_worker_capabilities');
     expect(instructions).toContain('read_manifest');
     expect(buildHubInstructions(null, 'all')).toContain('offload_fast_task');
     expect(buildHubInstructions(null, 'all')).toContain('submit_and_wait');
+    const allInstructions = buildHubInstructions(null, 'all');
+    expect(allInstructions).toContain('boss_advisor_status');
+    expect(allInstructions).toContain('boss_manager_inbox');
+    expect(allInstructions).toContain('boss_manager_claim');
+    expect(allInstructions).toContain('boss_manager_report');
+    expect(allInstructions).toContain('Gemini lead');
+    expect(buildHubInstructions(null, 'orchestrator')).toContain('boss_manager_report');
+  });
+
+  it('documents v4 advisor guard, payload and error-handling facts', () => {
+    const text = buildHubInstructions(null, 'all');
+    expect(text).toContain('compact target <=8KB, hard cap 16KB');
+    expect(text).toContain('MCP isError:false');
+    expect(text).toContain('All 7 boss_* tools accept optional session_id');
+    expect(text).toContain('works without a session as a global Hub Advisor kill switch');
+    expect(text).toContain('never returns 403 WRITE_PAUSED');
+    expect(text).toContain('502 REPORT_DELIVERY_FAILED');
+    expect(text).toContain('does not auto-abort claimed manager items');
+    expect(text).toContain('poll_once rejected before queueing');
+    expect(text).not.toContain('if reporting also returns 403 WRITE_PAUSED');
+    expect(text).not.toContain('report FAILED with the error code');
   });
 
   it('lists orchestrator tools online and falls back online/offline, including --profile all', async () => {
@@ -351,5 +430,92 @@ describe('Batch 2 — MCP orchestrator tool gateway', () => {
       expect(timeoutMs).toBeLessThanOrEqual(25000);
     }
     expect(transcript.join('\n')).not.toContain(f.runtime.token);
+  });
+});
+
+describe('Batch 2 — MCP session scoping, fallback and emergency stop', () => {
+  it('passes session_id for capabilities and rejects configured session mismatch', async () => {
+    const f = await fixture();
+    const { client } = await connect(f.dataDirectory, 'all');
+    const caps: any = await client.callTool({
+      name: 'get_worker_capabilities',
+      arguments: { session_id: 'sess-arg' },
+    });
+    expect(caps.isError).toBeUndefined();
+    const parsed = JSON.parse(caps.content[0].text);
+    expect(parsed).toMatchObject({ ok: true, sessionId: 'sess-arg', architecture: { mode: 'boss' } });
+    const capsReq = f.requests.find((r) => r.url === '/_hub/orchestrator/capabilities');
+    expect(capsReq?.headers?.['x-agy-session-id']).toBe('sess-arg');
+
+    const scoped = await connect(f.dataDirectory, 'all', { sessionId: 'sess-configured' });
+    const mismatch: any = await scoped.client.callTool({
+      name: 'get_worker_capabilities',
+      arguments: { session_id: 'sess-other' },
+    });
+    expect(mismatch.isError).toBe(true);
+    expect(mismatch.content[0].text).toMatch(/SESSION_OUT_OF_SCOPE|scoped to the current session/);
+    const advisorMismatch: any = await scoped.client.callTool({
+      name: 'boss_advisor_status',
+      arguments: { session_id: 'sess-other' },
+    });
+    expect(advisorMismatch.isError).toBe(true);
+    expect(advisorMismatch.content[0].text).toMatch(/SESSION_OUT_OF_SCOPE|scoped to the current session/);
+  });
+
+  it('infers a unique active lead scope for sessionless calls and emits SESSION_REQUIRED when ambiguous', async () => {
+    const f = await fixture({
+      advisorStatus: {
+        leadActive: true,
+        leadScopes: [{ allowedSessionIds: ['sess-lead'], primarySessionId: 'sess-lead' }],
+      },
+    });
+    const { client } = await connect(f.dataDirectory, 'all');
+    const caps: any = await client.callTool({ name: 'get_worker_capabilities', arguments: {} });
+    expect(caps.isError).toBeUndefined();
+    const parsed = JSON.parse(caps.content[0].text);
+    expect(parsed).toMatchObject({ ok: true, sessionId: 'sess-lead', architecture: { mode: 'boss' } });
+    const capsReq = f.requests.find((r) => r.url === '/_hub/orchestrator/capabilities');
+    expect(capsReq?.headers?.['x-agy-session-id']).toBe('sess-lead');
+
+    const status: any = await client.callTool({ name: 'boss_advisor_status', arguments: {} });
+    expect(status.isError).toBeUndefined();
+    expect(JSON.parse(status.content[0].text)).toMatchObject({ ok: true });
+    const stateReqs = f.requests.filter((r) => r.url === '/_hub/state');
+    expect(stateReqs.some((r) => r.headers?.['x-agy-session-id'] === 'sess-lead')).toBe(true);
+    const statusReq = f.requests.find(
+      (r) => r.url === '/_hub/advisor/status' && r.headers?.['x-agy-session-id'] === 'sess-lead',
+    );
+    expect(statusReq).toBeTruthy();
+
+    const ambiguous = await fixture({
+      advisorStatus: {
+        leadActive: true,
+        leadScopes: [{ allowedSessionIds: ['sess-A'] }, { allowedSessionIds: ['sess-B'] }],
+      },
+    });
+    const ambClient = (await connect(ambiguous.dataDirectory, 'all')).client;
+    const required: any = await ambClient.callTool({ name: 'boss_advisor_status', arguments: {} });
+    expect(required.isError).toBe(true);
+    expect(required.content[0].text).toMatch(/SESSION_REQUIRED|session_id is required/);
+  });
+
+  it('lets boss_advisor_emergency_stop run without a session or BOSS snapshot', async () => {
+    const f = await fixture();
+    const { client } = await connect(f.dataDirectory, 'all');
+    const stopped: any = await client.callTool({
+      name: 'boss_advisor_emergency_stop',
+      arguments: { reason: 'global stop' },
+    });
+    expect(stopped.isError).toBeUndefined();
+    expect(JSON.parse(stopped.content[0].text)).toMatchObject({
+      ok: true,
+      stopped: true,
+      reason: 'global stop',
+    });
+    const stopReq = f.requests.find(
+      (r) => r.method === 'POST' && r.url === '/_hub/advisor/emergency-stop',
+    );
+    expect(stopReq?.body).toEqual({ reason: 'global stop' });
+    expect(stopReq?.headers?.['x-agy-session-id']).toBeUndefined();
   });
 });

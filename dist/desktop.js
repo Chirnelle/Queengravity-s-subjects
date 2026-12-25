@@ -143,25 +143,31 @@ function install(getLanguageServerPort) {
         }
     };
     let pendingPort = 0;
-    void (0, index_1.initHubRuntime)({
-        dataDir: path.join(electron_1.app.getPath('home'), '.gemini', 'antigravity'),
-        loadCustomModels: proxy_1.loadCustomModels,
-        getDeepseekStats: deepseekMonitor_1.getDeepseekStats,
-        onDeepseekUsage: deepseekMonitor_1.recordExternalDeepseekUsage,
-        attachToExternalServer: true,
-        onStateBroadcast: (snapshot) => broadcastHubState(snapshot),
-        onLiveDeltaBroadcast: (delta) => broadcastHubLiveDelta(delta),
-        onFlashBroadcast: (event) => broadcast('hub:flash', event),
-        openExternal: (url) => electron_1.shell
-            .openExternal(url)
-            .then(() => true)
-            .catch(() => false),
-    })
-        .then((hub) => {
-        if (pendingPort)
-            hub.bindRuntimePort(pendingPort);
-    })
-        .catch((err) => console.error('[Hub] init failed:', err));
+    // On Windows, Electron's safeStorage.isEncryptionAvailable() only becomes
+    // true after the app has emitted "ready". Hub startup resolves custom model
+    // credentials (loadCustomModels), so it must run after ready; otherwise every
+    // OS-encrypted ("enc:") API key is rejected and those models disappear.
+    const startHubRuntime = () => {
+        void (0, index_1.initHubRuntime)({
+            dataDir: path.join(electron_1.app.getPath('home'), '.gemini', 'antigravity'),
+            loadCustomModels: proxy_1.loadCustomModels,
+            getDeepseekStats: deepseekMonitor_1.getDeepseekStats,
+            onDeepseekUsage: deepseekMonitor_1.recordExternalDeepseekUsage,
+            attachToExternalServer: true,
+            onStateBroadcast: (snapshot) => broadcastHubState(snapshot),
+            onLiveDeltaBroadcast: (delta) => broadcastHubLiveDelta(delta),
+            onFlashBroadcast: (event) => broadcast('hub:flash', event),
+            openExternal: (url) => electron_1.shell
+                .openExternal(url)
+                .then(() => true)
+                .catch(() => false),
+        })
+            .then((hub) => {
+            if (pendingPort)
+                hub.bindRuntimePort(pendingPort);
+        })
+            .catch((err) => console.error('[Hub] init failed:', err));
+    };
     (0, proxy_1.setHubHooks)?.({
         handleHttpRequest: (req, res) => {
             const hub = (0, index_1.getHubRuntime)();
@@ -237,6 +243,7 @@ function install(getLanguageServerPort) {
     // Registered before the vendor's ready callback, without replacing its startup,
     // updater, WSL integration, certificate policy, or window configuration.
     void electron_1.app.whenReady().then(() => {
+        startHubRuntime();
         electron_1.session.defaultSession.webRequest.onBeforeRequest((details, callback) => {
             const proxyPort = (0, proxy_1.getProxyPort)();
             const lsPort = getLanguageServerPort();

@@ -122,10 +122,16 @@ export declare class HubStateStore {
     private flashListeners;
     private localModelStatusProvider?;
     private watcher;
+    private persistTimer;
+    private persistDirty;
     private disposed;
+    private lastActiveSessionId;
     constructor(options: HubStateStoreOptions);
     private loadState;
     private persist;
+    /** Coalesce bursty per-line task log writes into a single atomic disk flush. */
+    private schedulePersist;
+    private flushPendingPersist;
     private computeVisible;
     private commit;
     /** Emit state + schema-dirty notifications synchronously to all listeners. */
@@ -232,6 +238,30 @@ export declare class HubStateStore {
     deleteProvider(providerId: string, opts?: DeleteProviderOptions): HubPublicSnapshot;
     /** Enable or disable a provider (globally or scoped to a single session per REQ-039). */
     setProviderDisabled(providerId: string, disabled: boolean, sessionIdInput?: string | null): HubState;
+    /** REQ-055 — replace the user-defined low-privacy provider group (global list of provider IDs). */
+    setLowPrivacyProviders(providerIds: unknown): HubState;
+    /**
+     * REQ-055 — one-click disable/enable all low-privacy providers for one session only.
+     * Never touches global disabledProviders or other sessions; effective resolution unions
+     * the session's disabled list with global lowPrivacyProviders while the flag is true.
+     */
+    setLowPrivacyDisabled(disabled: boolean, sessionIdInput: string): HubState;
+    /** REQ-059 — Read per-session Swarm settings (defaults: enabled=false, exclusiveWrite=true, allowWorkerSpawn=false). */
+    getSessionSwarmSettings(sessionIdInput?: string | null): {
+        enabled: boolean;
+        exclusiveWrite: boolean;
+        allowWorkerSpawn: boolean;
+    };
+    /** REQ-059 — Update per-session Swarm toggle / policy switches (HUD / IPC only). */
+    setSessionSwarmSettings(sessionIdInput: string | null | undefined, patch: {
+        enabled?: boolean;
+        exclusiveWrite?: boolean;
+        allowWorkerSpawn?: boolean;
+    }): HubState;
+    /** REQ-059 — Return the most recently touched Swarm session id (in-memory). */
+    getLastActiveSessionId(): string | null;
+    /** REQ-059 — Return all session ids that currently have Swarm enabled. */
+    getSwarmEnabledSessions(): string[];
     /** Update the user-defined subagent provider priority order and enabled flag (global or per-session REQ-039). */
     setProviderPriority(patch: Partial<ProviderPriorityConfig>, sessionIdInput?: string | null): HubState;
     /** Set or clear a per-subagent model override policy. */
@@ -239,6 +269,8 @@ export declare class HubStateStore {
     /** Set or clear a per-subagent default routing strategy. */
     setSubagentDefault(subagentKey: string, policy: SubagentDefaultPolicy | null): HubState;
     setCooldown(nodeKey: string, entry: CooldownEntry): HubState;
+    /** REQ-056 — clear all active cooldowns for a provider / IDE worker node keys. */
+    clearCooldownsForProvider(providerId: string): boolean;
     clearExpiredCooldowns(): boolean;
     isCoolingDown(nodeKey: string): boolean;
     updateQuota(snapshot: ProviderQuotaSnapshot): HubState;

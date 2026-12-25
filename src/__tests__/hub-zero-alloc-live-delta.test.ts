@@ -280,6 +280,39 @@ describe('hub snapshot fingerprint and live delta channel', () => {
     expect(deltas[0]!.version).toBe(1);
     expect(deltas[0]!.revision).toBeGreaterThanOrEqual(1);
   });
+
+  it('emits a tasks delta when only a task title changes', async () => {
+    const deltas: HubLiveDelta[] = [];
+    const runtime = await startRuntime({
+      onLiveDeltaBroadcast: (delta) => deltas.push(delta),
+    });
+    const startedAt = '2026-12-15T12:00:00.000Z';
+    const base = {
+      taskId: 'task-title-delta',
+      tool: 'delegate_heavy_subagent',
+      status: 'running',
+      title: 'Old title',
+      provider: 'deepseek',
+      model: 'deepseek-chat',
+      startedAt,
+      updatedAt: startedAt,
+      logs: [],
+    } as never;
+    const taskDeltas = () => deltas.filter((d) => d.tasks !== undefined);
+    runtime.store.upsertTask(base);
+    runtime.broadcastState(true);
+    expect(taskDeltas().pop()?.tasks?.find((t) => t.taskId === 'task-title-delta')?.title).toBe(
+      'Old title',
+    );
+    const taskDeltaCount = taskDeltas().length;
+
+    runtime.store.upsertTask({ ...(base as object), title: 'New title' } as never);
+    runtime.broadcastState(true);
+    expect(taskDeltas().length).toBe(taskDeltaCount + 1);
+    expect(taskDeltas().pop()?.tasks?.find((t) => t.taskId === 'task-title-delta')?.title).toBe(
+      'New title',
+    );
+  });
 });
 
 describe('desktop live-delta IPC and preload additive API', () => {

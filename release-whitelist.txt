@@ -722,3 +722,24 @@ src/hub/providers/providerCheckinSnapshot.ts
 src/hub/taskMetadata.ts
 src/hud/capsuleLiveDriver.ts
 src/hud/sessionBinding.ts
+
+# added by trace_runtime.py
+dist/hub/bossPolicy.js
+dist/hub/drivers/agyNativeDriver.js
+dist/hub/fileAnalysisRouter.js
+dist/hub/freeProviderAuth.js
+dist/hub/harnessConfig.js
+dist/hub/ide/config.js
+dist/hub/ide/traeBridgeServer.js
+dist/hub/ide/traeCdpDriver.js
+dist/hub/ide/traeSlimProfile.js
+dist/hub/ide/traeWorkerManager.js
+dist/hub/ide/types.js
+dist/hub/nativeEscalationPolicy.js
+dist/hub/nativeQuotaLedger.js
+dist/hub/nativeSubagentExecutor.js
+dist/hub/providerGroupScheduler.js
+dist/hub/swarm/board.js
+dist/hub/swarm/coordinator.js
+dist/hub/swarm/index.js
+dist/hub/swarm/types.js

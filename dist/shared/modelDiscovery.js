@@ -64,6 +64,7 @@ exports.isSafePublicHost = isSafePublicHost;
 exports.assertSafeTargetUrl = assertSafeTargetUrl;
 exports.redactSecrets = redactSecrets;
 exports.resolveFormat = resolveFormat;
+exports.workersAiAccountPath = workersAiAccountPath;
 exports.buildCandidateUrls = buildCandidateUrls;
 exports.buildAuthHeaders = buildAuthHeaders;
 exports.parseModelList = parseModelList;
@@ -341,9 +342,43 @@ function joinPath(base, suffix) {
     out.search = '';
     return out.toString();
 }
+/**
+ * Resolve the Cloudflare Workers AI account path (`/client/v4/accounts/<id>/ai`).
+ * Mirrors `src/providers.ts:workersAiAccountPath` without an Electron dependency,
+ * additionally recognizing Hub provider hints (`cloudflare_workers_ai`, `workers-ai`).
+ */
+function workersAiAccountPath(baseUrl, providerHint) {
+    let url;
+    try {
+        url = checkedUrl(baseUrl);
+    }
+    catch {
+        return undefined;
+    }
+    const hint = String(providerHint ?? '')
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '_');
+    const hintMatch = hint === 'cloudflare_workers_ai' || hint === 'workers_ai';
+    if (!hintMatch &&
+        !(url.origin === 'https://api.cloudflare.com' && /^\/client\/v4\/accounts\//i.test(url.pathname))) {
+        return undefined;
+    }
+    const match = url.pathname.match(/^(\/client\/v4\/accounts\/([^/]+)\/ai)\/v1(?:\/chat\/completions)?\/?$/i);
+    if (!match || !/^[a-f0-9]{32}$/i.test(match[2]))
+        return undefined;
+    return match[1];
+}
+const CLOUDFLARE_MODELS_ERROR = 'Cloudflare model catalog request failed — check the Account ID and Workers AI token permissions';
 /** Bounded, deduplicated candidate list (max 3) per protocol format. */
 function buildCandidateUrls(baseUrl, format, providerHint) {
     const base = checkedUrl(baseUrl);
+    const workersPath = workersAiAccountPath(base.toString(), providerHint);
+    if (workersPath) {
+        return [
+            `${base.origin}${workersPath}/models/search?format=openrouter&task=Text%20Generation&per_page=100&page=1`,
+        ];
+    }
     const stripped = new URL(base.toString());
     stripped.search = '';
     stripped.hash = '';
@@ -501,6 +536,18 @@ function parseModelList(data, format) {
     }
     return result;
 }
+/** Native Cloudflare Workers AI `/models/search` payload: `result[].name`, Text Generation only. */
+function parseCloudflareModelList(data) {
+    const items = Array.isArray(data.result) ? data.result : [];
+    const chatItems = items
+        .filter((item) => item?.name &&
+        (!item?.task?.name || item.task.name === 'Text Generation'))
+        .map((item) => ({
+        ...item,
+        id: String(item.name).replace(/^models\//, ''),
+    }));
+    return parseModelList({ result: chatItems }, 'openai');
+}
 function nextCursor(data, format) {
     if (format === 'anthropic' && data.has_more === true && typeof data.last_id === 'string' && data.last_id) {
         return { param: 'after_id', value: data.last_id };
@@ -645,6 +692,7 @@ async function discoverModels(input) {
     try {
         const base = checkedUrl(input.baseUrl);
         resolvedFormat = resolveFormat(input.apiFormat, base.toString(), input.providerHint);
+        const isWorkersAi = !!workersAiAccountPath(base.toString(), input.providerHint);
         const kind = input.kind ?? 'api';
         const guard = {
             kind,
@@ -675,6 +723,9 @@ async function discoverModels(input) {
                 warnings.push(redactSecrets(fetched.message || 'Endpoint unavailable', secrets));
                 continue;
             }
+            if (isWorkersAi && fetched.data.success === false) {
+                return fail('cloudflare_error', CLOUDFLARE_MODELS_ERROR, fetched.status);
+            }
             resolvedUrl = fetched.url;
             pageData = fetched.data;
             break;
@@ -690,7 +741,10 @@ async function discoverModels(input) {
                 warnings.push('Model discovery exceeded its 30-second time budget');
                 break;
             }
-            for (const model of parseModelList(pageData, resolvedFormat))
+            const pageModels = isWorkersAi
+                ? parseCloudflareModelList(pageData)
+                : parseModelList(pageData, resolvedFormat);
+            for (const model of pageModels)
                 models.set(model.id, model);
             if (models.size > 10000) {
                 warnings.push('Model catalog exceeds 10000 entries');

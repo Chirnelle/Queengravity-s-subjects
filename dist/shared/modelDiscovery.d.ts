@@ -119,6 +119,12 @@ export declare function assertSafeTargetUrl(url: string | URL, options: TargetGu
 /** Scrub known secrets plus common credential shapes from any outbound text. */
 export declare function redactSecrets(text: string, secrets?: Array<string | undefined>): string;
 export declare function resolveFormat(apiFormat: ApiFormat, baseUrl: string, providerHint?: string): ResolvedApiFormat;
+/**
+ * Resolve the Cloudflare Workers AI account path (`/client/v4/accounts/<id>/ai`).
+ * Mirrors `src/providers.ts:workersAiAccountPath` without an Electron dependency,
+ * additionally recognizing Hub provider hints (`cloudflare_workers_ai`, `workers-ai`).
+ */
+export declare function workersAiAccountPath(baseUrl: string, providerHint?: string): string | undefined;
 /** Bounded, deduplicated candidate list (max 3) per protocol format. */
 export declare function buildCandidateUrls(baseUrl: string, format: ResolvedApiFormat, providerHint?: string): string[];
 export declare function buildAuthHeaders(format: ResolvedApiFormat, apiKey?: string, customHeaders?: Record<string, string>): Record<string, string>;

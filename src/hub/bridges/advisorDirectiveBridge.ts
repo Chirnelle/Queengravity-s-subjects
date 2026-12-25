@@ -1,5 +1,5 @@
 /**
- * REQ-010 — Zero-trust, opt-in local bridge between Antigravity Subagent Hub
+ * REQ-010 — Zero-trust, opt-in local bridge between Antigravity Subject Harness
  * and the local Gemini-Advisor daemon (`127.0.0.1:28799`).
  *
  * Security & performance invariants:

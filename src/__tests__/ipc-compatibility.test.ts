@@ -117,6 +117,20 @@ function createFixture() {
       isWorkbuddyAuthLoggedIn,
       reconcileWorkbuddyAuthForProfile,
     },
+    './hub/drivers/qoderTraeCli': {
+      probeQoderTraeCliModels: vi.fn(() => ({ available: false, binaryPath: '', models: [], modelDetails: [] })),
+      resolveQoderTraeCliBinary: vi.fn(() => ({ available: false, command: 'qodercli', source: 'fallback' })),
+      qoderTraeFamilyOf: () => null,
+    },
+    './hub/providerGroups': {
+      ProviderGroupManager: class {
+        listGroups() { return []; }
+        toRecord() { return {}; }
+        upsertGroup(g: any) { return g; }
+        deleteGroup() { return false; }
+        async probeGroup() { return null; }
+      },
+    },
     './hub/providers/types': { parseProviderId },
     './hub/providerDelete': { deleteProviderForHub: vi.fn() },
     './hub/providerDiscovery': { discoverProviderModelsForHub: vi.fn() },
@@ -211,6 +225,8 @@ describe('standalone custom model addon', () => {
       'hub:refresh-quota',
       'hub:reload-config',
       'hub:abort-task',
+      'hub:get-task',
+      'hub:send-task-message',
       'hub:get-analytics',
       'hub:abort-activity',
       'hub:recover-activity',
@@ -218,6 +234,7 @@ describe('standalone custom model addon', () => {
       'hub:set-subagent-override',
       'hub:get-icon',
       'hub:set-provider-disabled',
+      'hub:set-low-privacy',
       'hub:set-provider-priority',
       'hub:update-provider-config',
       'hub:add-provider',
@@ -230,6 +247,8 @@ describe('standalone custom model addon', () => {
       'hub:workbuddy-snapshot',
       'hub:workbuddy-action',
       'hub:provider-checkin-action',
+      'hub:set-local-model-idle',
+      'hub:unload-local-model',
     ]);
     expect(fixture.exposed).toEqual({});
   });

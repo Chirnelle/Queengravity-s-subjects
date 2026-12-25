@@ -673,7 +673,7 @@ describe('bundled HUD preload', () => {
 
     popover.querySelector<HTMLElement>('[data-agy-hub-control="toggle-provider-disabled"][data-agy-hub-value="deepseek"]')!.click();
     await new Promise((r) => setTimeout(r, 10));
-    expect(ipc.invoke).toHaveBeenCalledWith('hub:set-provider-disabled', 'deepseek', true);
+    expect(ipc.invoke).toHaveBeenCalledWith('hub:set-provider-disabled', 'deepseek', true, null);
 
     popover.querySelector<HTMLElement>('[data-agy-hub-control="select-provider"][data-agy-hub-value="overview"]')!.click();
     await new Promise((r) => setTimeout(r, 10));

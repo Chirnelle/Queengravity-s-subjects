@@ -142,7 +142,7 @@ function resolveGeminiTeamCandidate(tier, ctx) {
         : [];
     const scored = [];
     for (const provider of ctx.providers) {
-        if (!provider || provider.driver === 'cli_subagent')
+        if (!provider || provider.driver === 'cli_subagent' || provider.driver === 'ide')
             continue;
         if ((0, types_1.isProviderDisabled)(effectiveState, provider.id))
             continue;

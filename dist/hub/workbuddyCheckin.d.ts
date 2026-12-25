@@ -52,4 +52,26 @@ export declare function buildCheckinHeaders(cred: WorkbuddyCheckinCredential): R
 export declare function performWorkbuddyCheckin(region: WorkbuddyCheckinRegion, cred: WorkbuddyCheckinCredential | null, fetchFn?: CheckinFetch, now?: number): Promise<WorkbuddyCheckinResult>;
 /** Convenience: resolve the isolated profile of a virtual source and run the check-in. */
 export declare function checkinWorkbuddySource(hubDir: string, sourceId: string | null | undefined, fetchFn?: CheckinFetch, nowMs?: number): Promise<WorkbuddyCheckinResult>;
+export interface WorkbuddyResourcePackage {
+    packageCode: string;
+    cycleTotalCapacity: number;
+    cycleRemainCapacity: number;
+    cycleUsedCapacity: number;
+    capacityUnit?: string;
+}
+export interface WorkbuddyResourceSummary {
+    ok: boolean;
+    outcome: 'ok' | 'auth_required' | 'unsupported' | 'retryable' | 'fatal';
+    region: WorkbuddyCheckinRegion;
+    packages: WorkbuddyResourcePackage[];
+    remainingCredits: number;
+    totalCredits: number;
+    usedCredits: number;
+    code?: number;
+    message?: string;
+}
+/** Fetch the real WorkBuddy per-package resource summary (no `/v2` prefix). Never logs tokens. */
+export declare function fetchWorkbuddyResourceSummary(region: WorkbuddyCheckinRegion, cred: WorkbuddyCheckinCredential | null, fetchFn?: CheckinFetch, now?: number): Promise<WorkbuddyResourceSummary>;
+/** Resolve the isolated profile of a virtual source and fetch its resource summary. */
+export declare function fetchWorkbuddyResourceSummaryForSource(hubDir: string, sourceId: string | null | undefined, fetchFn?: CheckinFetch, nowMs?: number): Promise<WorkbuddyResourceSummary>;
 //# sourceMappingURL=workbuddyCheckin.d.ts.map

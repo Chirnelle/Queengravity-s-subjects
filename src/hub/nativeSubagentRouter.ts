@@ -453,7 +453,7 @@ export function resolveTargetToCustomModel(
   for (const candidate of selectCandidates(options)) {
     // WorkBuddy CLI candidates are not saved custom models; skip so native
     // `invoke_subagent` never routes a CLI-only node to the proxy.
-    if (candidate.provider.driver === 'cli_subagent') continue;
+    if (candidate.provider.driver === 'cli_subagent' || candidate.provider.driver === 'ide') continue;
     const matched = matchHubCandidateToCustomModel(
       input.customModels,
       candidate.provider,

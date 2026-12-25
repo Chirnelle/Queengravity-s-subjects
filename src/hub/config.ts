@@ -103,8 +103,10 @@ export interface UpdateProviderConfigInput {
 export interface AddProviderInput {
   id?: string;
   label: string;
-  kind: 'api' | 'local';
-  baseUrl: string;
+  kind: 'api' | 'local' | 'ide';
+  baseUrl?: string;
+  /** REQ-056 — IDE worker adapter type (defaults to `trae` for `kind: 'ide'`). */
+  ideType?: string;
   apiKey?: string;
   defaultModel?: string;
   /** REQ-017 §3.4 — no longer hardcoded to `openai`. */
@@ -200,11 +202,14 @@ export interface OsDpapiHooks {
 
 let osDpapiHooks: OsDpapiHooks = {};
 const osMasterKeyCache = new Map<string, { signature: string; key: Buffer }>();
+const osDpapiFailureCache = new Map<string, number>();
+const OS_DPAPI_FAILURE_TTL_MS = 120_000;
 
 /** Inject a headless OS DPAPI decrypt seam (null restores the default PowerShell path). */
 export function setOsDpapiHooks(hooks: OsDpapiHooks | null): void {
   osDpapiHooks = hooks ?? {};
   osMasterKeyCache.clear();
+  osDpapiFailureCache.clear();
 }
 
 const DPAPI_BLOB_MAGIC = Buffer.from([0x01, 0x00, 0x00, 0x00]);
@@ -220,6 +225,20 @@ function unprotectDpapiRaw(blob: Buffer): Buffer | undefined {
   }
   // Only the real Windows OS path may invoke PowerShell; never run it in Vitest.
   if (process.platform !== 'win32' || process.env.VITEST === 'true') return undefined;
+  const failureKey = crypto.createHash('sha256').update(blob).digest('hex');
+  const retryAfterMs = osDpapiFailureCache.get(failureKey);
+  if (retryAfterMs !== undefined) {
+    if (Date.now() < retryAfterMs) return undefined;
+    osDpapiFailureCache.delete(failureKey);
+  }
+  const rememberFailure = (): undefined => {
+    if (osDpapiFailureCache.size >= 64) {
+      const oldest = osDpapiFailureCache.keys().next().value;
+      if (typeof oldest === 'string') osDpapiFailureCache.delete(oldest);
+    }
+    osDpapiFailureCache.set(failureKey, Date.now() + OS_DPAPI_FAILURE_TTL_MS);
+    return undefined;
+  };
   try {
     // stdin protocol: Node writes base64 text; Windows PowerShell's
     // [Console]::In has no ReadAllBytes(), so decode the text inside PowerShell.
@@ -237,13 +256,15 @@ function unprotectDpapiRaw(blob: Buffer): Buffer | undefined {
       maxBuffer: 1024 * 1024,
       windowsHide: true,
     });
-    if (res.error || res.status !== 0 || typeof res.stdout !== 'string') return undefined;
+    if (res.error || res.status !== 0 || typeof res.stdout !== 'string') return rememberFailure();
     const encoded = res.stdout.trim();
-    if (!encoded) return undefined;
+    if (!encoded) return rememberFailure();
     const decoded = Buffer.from(encoded, 'base64');
-    return decoded.length ? decoded : undefined;
+    if (!decoded.length) return rememberFailure();
+    osDpapiFailureCache.delete(failureKey);
+    return decoded;
   } catch {
-    return undefined;
+    return rememberFailure();
   }
 }
 
@@ -694,7 +715,8 @@ function mergeProviderModels(
 
 function normalizeProviderEntry(p: Record<string, unknown>): ProviderConfig {
   const id = String(p.id);
-  const driver = p.driver === 'cli_subagent' ? 'cli_subagent' : 'api_agent';
+  const driver =
+    p.driver === 'cli_subagent' ? 'cli_subagent' : p.driver === 'ide' ? 'ide' : 'api_agent';
   const quotaDriver =
     p.quota_driver === 'balance_api' ||
     p.quota_driver === 'rate_limit' ||
@@ -742,6 +764,27 @@ function normalizeProviderEntry(p: Record<string, unknown>): ProviderConfig {
       ? p.profileDirName.trim()
       : undefined;
 
+  const normalizedModels =
+    id === 'openrouter_free'
+      ? (() => {
+          const freeOnly = models.filter(
+            (m) =>
+              m.is_free === true ||
+              m.id.endsWith(':free') ||
+              (typeof m.price_per_1m_in === 'number' &&
+                m.price_per_1m_in === 0 &&
+                typeof m.price_per_1m_out === 'number' &&
+                m.price_per_1m_out === 0),
+          );
+          if (freeOnly.length > 0) return freeOnly;
+          return [
+            model('deepseek/deepseek-chat-v3-0324:free', 65536, { is_free: true }),
+            model('meta-llama/llama-3.3-70b-instruct:free', 65536, { is_free: true }),
+            model('qwen/qwen-2.5-72b-instruct:free', 32768, { is_free: true }),
+          ];
+        })()
+      : models;
+
   return {
     id,
     ...(typeof p.label === 'string' ? { label: p.label } : {}),
@@ -760,14 +803,16 @@ function normalizeProviderEntry(p: Record<string, unknown>): ProviderConfig {
     ...(p.category === 'official' ||
     p.category === 'cli' ||
     p.category === 'relay' ||
-    p.category === 'local'
+    p.category === 'local' ||
+    p.category === 'ide'
       ? { category: p.category }
       : {}),
+    ...(typeof p.ideType === 'string' && p.ideType.trim() ? { ideType: p.ideType.trim() } : {}),
     ...(workbuddySource ? { workbuddySource } : {}),
     ...(resetTimezone ? { resetTimezone } : {}),
     ...(profileDirName ? { profileDirName } : {}),
     ...(typeof p.userAdded === 'boolean' ? { userAdded: p.userAdded } : {}),
-    models,
+    models: normalizedModels,
   };
 }
 
@@ -1182,12 +1227,14 @@ function categoryForProvider(provider: ProviderConfig): ProviderCategory {
     provider.category === 'official' ||
     provider.category === 'cli' ||
     provider.category === 'relay' ||
-    provider.category === 'local'
+    provider.category === 'local' ||
+    provider.category === 'ide'
   ) {
     return provider.category;
   }
   const known = DEFAULT_PROVIDER_CATEGORIES[provider.id];
   if (known) return known;
+  if (provider.driver === 'ide') return 'ide';
   if (provider.driver === 'cli_subagent') return 'cli';
   if (LOCAL_PROVIDER_IDS.has(provider.id)) return 'local';
   return 'relay';
@@ -1251,7 +1298,17 @@ export function getVisibleProviders(
       ...(provider.workbuddySource ? { workbuddySource: provider.workbuddySource } : {}),
       ...(provider.resetTimezone ? { resetTimezone: provider.resetTimezone } : {}),
       ...(provider.profileDirName ? { profileDirName: provider.profileDirName } : {}),
+      ...(provider.ideType ? { ideType: provider.ideType } : {}),
     };
+    if (provider.driver === 'ide') {
+      // REQ-056 — IDE workers connect via local MCP/CDP and are configured by
+      // provider row presence (no API key / base URL required).
+      result.push({
+        ...common,
+        configured: true,
+      });
+      continue;
+    }
     if (provider.driver === 'cli_subagent') {
       // CLI providers are always listed so the UI can render an install guide,
       // but routing skips them when the CLI is unavailable. WorkBuddy keeps the
@@ -1518,10 +1575,15 @@ export function addProviderToConfigFile(
   }
   const label = typeof input.label === 'string' ? input.label.trim() : '';
   if (!label) throw new HubConfigError('label_required', 'label is required', 400);
-  if (input.kind !== 'api' && input.kind !== 'local') {
-    throw new HubConfigError('invalid_kind', "kind must be 'api' or 'local'", 400);
+  if (input.kind !== 'api' && input.kind !== 'local' && input.kind !== 'ide') {
+    throw new HubConfigError('invalid_kind', "kind must be 'api', 'local' or 'ide'", 400);
   }
-  const baseUrl = normalizeBaseUrl(input.baseUrl);
+  const isIde = input.kind === 'ide';
+  const baseUrl = isIde
+    ? typeof input.baseUrl === 'string' && input.baseUrl.trim()
+      ? normalizeBaseUrl(input.baseUrl)
+      : ''
+    : normalizeBaseUrl(input.baseUrl);
   if (input.apiKey !== undefined && typeof input.apiKey !== 'string') {
     throw new HubConfigError('invalid_api_key', 'apiKey must be a string', 400);
   }
@@ -1554,7 +1616,9 @@ export function addProviderToConfigFile(
   const modelId =
     typeof input.defaultModel === 'string' && input.defaultModel.trim()
       ? input.defaultModel.trim()
-      : 'default';
+      : isIde
+        ? 'trae-ide'
+        : 'default';
   const normalizedInputModels = Array.isArray(input.models)
     ? input.models
         .filter(
@@ -1566,22 +1630,44 @@ export function addProviderToConfigFile(
   const models: ProviderModelSpec[] = normalizedInputModels.length
     ? normalizedInputModels
     : [model(modelId, 32768)];
-  const provider: ProviderConfig = {
-    id,
-    label,
-    driver: 'api_agent',
-    quota_driver: input.kind === 'local' ? 'local_ledger' : 'rate_limit',
-    api_format: isApiFormat(input.apiFormat) ? input.apiFormat : 'openai',
-    base_url: baseUrl,
-    ...(encryptedKey
-      ? { apiKeyEnc: encryptedKey }
-      : keyTrimmed
-        ? { api_key_ref: `inline:${keyTrimmed}` }
-        : {}),
-    category: input.kind === 'local' ? 'local' : 'relay',
-    userAdded: true,
-    models: applyPricingPatch(models, input.pricing),
-  };
+  const ideType = isIde
+    ? typeof input.ideType === 'string' && input.ideType.trim()
+      ? input.ideType.trim()
+      : 'trae'
+    : undefined;
+  const provider: ProviderConfig = isIde
+    ? {
+        id,
+        label,
+        driver: 'ide',
+        quota_driver: 'local_ledger',
+        ...(ideType ? { ideType } : {}),
+        ...(baseUrl ? { base_url: baseUrl } : {}),
+        ...(encryptedKey
+          ? { apiKeyEnc: encryptedKey }
+          : keyTrimmed
+            ? { api_key_ref: `inline:${keyTrimmed}` }
+            : {}),
+        category: 'ide',
+        userAdded: true,
+        models: applyPricingPatch(models, input.pricing),
+      }
+    : {
+        id,
+        label,
+        driver: 'api_agent',
+        quota_driver: input.kind === 'local' ? 'local_ledger' : 'rate_limit',
+        api_format: isApiFormat(input.apiFormat) ? input.apiFormat : 'openai',
+        base_url: baseUrl,
+        ...(encryptedKey
+          ? { apiKeyEnc: encryptedKey }
+          : keyTrimmed
+            ? { api_key_ref: `inline:${keyTrimmed}` }
+            : {}),
+        category: input.kind === 'local' ? 'local' : 'relay',
+        userAdded: true,
+        models: applyPricingPatch(models, input.pricing),
+      };
   const cleanProvider = isSafeStorageAvailable() ? migrateProviderApiKey(provider).provider : provider;
   const nextConfig: ProvidersConfigFile = {
     version: 1,

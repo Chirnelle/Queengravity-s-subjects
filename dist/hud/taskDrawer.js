@@ -30,10 +30,10 @@ function providerMatchesFilter(value, filter) {
     return providerIdsAliasMatch(value, filter);
 }
 exports.RECENT_TASK_LIMIT = 5;
-exports.TASK_THINKING_UNAVAILABLE = '该供应商未返回思考过程';
+exports.TASK_THINKING_UNAVAILABLE = 'Thinking process not returned by this provider';
 function taskTitle(task) {
     if (!task)
-        return '未命名任务';
+        return 'Untitled task';
     const explicit = typeof task.title === 'string' ? task.title.trim() : '';
     if (explicit && explicit !== task.taskId)
         return explicit;
@@ -48,24 +48,24 @@ function taskTitle(task) {
             return line.length > 60 ? `${line.slice(0, 59)}…` : line;
     }
     const model = (0, types_1.shortName)(task.model, 24);
-    return model ? `${model} 任务` : '未命名任务';
+    return model ? `${model} task` : 'Untitled task';
 }
 function taskStatusLabel(status) {
     switch (status) {
         case 'running':
-            return '运行中 (running)';
+            return 'Running (running)';
         case 'queued':
-            return '排队中 (queued)';
+            return 'Queued (queued)';
         case 'completed':
-            return '已完成 (completed)';
+            return 'Completed (completed)';
         case 'failed':
-            return '失败 (failed)';
+            return 'Failed (failed)';
         case 'aborted':
-            return '已中止 (aborted)';
+            return 'Aborted (aborted)';
         case 'interrupted':
-            return '已中断 (interrupted)';
+            return 'Interrupted (interrupted)';
         default:
-            return String(status || '未知');
+            return String(status || 'Unknown');
     }
 }
 /** Format an ISO timestamp as local `MM-DD HH:mm:ss`; empty/invalid -> ''. */
@@ -96,7 +96,7 @@ function formatCompactedSavedTokens(savedTokensEst) {
     const text = k >= 10 ? String(Math.round(k)) : k.toFixed(1).replace(/\.0$/, '');
     return `~${text}k`;
 }
-/** Contract UI v3.6 §2 — subtle gray pill `Compressed ×N · 省 ~Xk` for compacted runs. */
+/** Contract UI v3.6 §2 — subtle gray pill `Compressed ×N · saves ~Xk` for compacted runs. */
 function renderCompactionBadge(run) {
     if (!run)
         return '';
@@ -107,7 +107,7 @@ function renderCompactionBadge(run) {
     const saved = formatCompactedSavedTokens(run.savedTokensEst);
     return (`<span class="agy-hub-compaction-badge" data-agy-compaction-count="${(0, types_1.esc)(String(count))}" ` +
         `title="Context compacted \u00d7${count} \u00b7 saved ${(0, types_1.esc)(saved)} tokens">` +
-        `Compressed \u00d7${(0, types_1.esc)(String(count))} \u00b7 \u7701 ${(0, types_1.esc)(saved)}</span>`);
+        `Compressed \u00d7${(0, types_1.esc)(String(count))} \u00b7 saves ${(0, types_1.esc)(saved)}</span>`);
 }
 /** Aggregate compaction metrics for a provider's task history rows. */
 function providerCompactionSummary(snapshot, providerId) {
@@ -179,12 +179,12 @@ function taskTimeText(task, now) {
     if (task.status === 'running' || task.status === 'queued') {
         const started = Date.parse(task.startedAt || '');
         if (!Number.isFinite(started))
-            return task.startedAt ? `开始 ${formatTaskTime(task.startedAt)}` : '';
+            return task.startedAt ? `Started ${formatTaskTime(task.startedAt)}` : '';
         const age = Math.max(0, Math.round((now - started) / 1000));
         return age ? `${age}s` : '';
     }
     const ended = formatTaskTime(task.endedAt || task.updatedAt || task.startedAt);
-    return ended ? `结束 ${ended}` : '结束时间未知';
+    return ended ? `Ended ${ended}` : 'End time unknown';
 }
 function contextCompactText(task) {
     const ctx = task.contextUsage;
@@ -214,7 +214,7 @@ function taskHtml(task, now) {
     const title = taskTitle(task);
     const providerLabel = (0, types_1.providerDisplayLabel)(task.provider);
     const providerGlyph = (0, types_1.providerIcon)(task.provider || '');
-    const model = task.model ? (0, types_1.shortName)(task.model, 24) : '模型未知';
+    const model = task.model ? (0, types_1.shortName)(task.model, 24) : 'Unknown model';
     const time = taskTimeText(task, now);
     const ctx = contextCompactText(task);
     const meta = [task.tier, spent, tokens, ctx, time].filter(Boolean).join(' \u00b7 ');
@@ -222,7 +222,7 @@ function taskHtml(task, now) {
     return (`<div class="agy-hub-task agy-hub-task--clickable" role="button" tabindex="0" ` +
         `data-agy-hub-task="${(0, types_1.esc)(task.taskId)}" data-agy-hub-status="${(0, types_1.esc)(task.status)}" ` +
         `data-agy-hub-control="task-open" data-agy-hub-value="${(0, types_1.esc)(task.taskId)}" ` +
-        `title="\u70B9\u51FB\u67E5\u770B\u4EFB\u52A1\u8BE6\u60C5 \u00b7 ID: ${(0, types_1.esc)(task.taskId)}">` +
+        `title="Click to view task details \u00b7 ID: ${(0, types_1.esc)(task.taskId)}">` +
         `<div class="agy-hub-task-head">` +
         `<span>${statusIcon(task.status)}</span>` +
         `<span class="agy-hub-task-title">${(0, types_1.esc)(title)}</span>` +
@@ -278,7 +278,7 @@ function activityHtml(activity, now, hasTask = false) {
         `>` +
         `<div class="agy-hub-task-head">` +
         `<span>${activityStatusIcon(activity.status)}</span>` +
-        `<span class="agy-hub-task-title">${(0, types_1.esc)(providerLabel)} \u00b7 ${(0, types_1.esc)((0, types_1.shortName)(activity.modelId, 22) || '模型未知')}</span>` +
+        `<span class="agy-hub-task-title">${(0, types_1.esc)(providerLabel)} \u00b7 ${(0, types_1.esc)((0, types_1.shortName)(activity.modelId, 22) || 'Unknown model')}</span>` +
         `<span class="agy-hub-task-status">${(0, types_1.esc)(activity.status)}</span>` +
         (active
             ? `<button type="button" class="agy-hub-abort" data-agy-hub-control="abort-activity" data-agy-hub-value="${(0, types_1.esc)(activity.id)}">Abort</button>`
@@ -293,14 +293,14 @@ function activityHtml(activity, now, hasTask = false) {
 }
 function renderMessages(messages) {
     if (!Array.isArray(messages) || messages.length === 0) {
-        return `<div class="agy-hub-task-detail-empty">暂无消息记录</div>`;
+        return `<div class="agy-hub-task-detail-empty">No messages yet</div>`;
     }
     return (`<div class="agy-hub-task-messages">` +
         messages
             .map((msg) => {
-            const role = msg?.role === 'assistant' ? '助手' : '用户';
+            const role = msg?.role === 'assistant' ? 'Assistant' : 'User';
             const at = formatTaskTime(msg?.at);
-            const truncated = msg?.truncated ? '（内容已截断）' : '';
+            const truncated = msg?.truncated ? ' (truncated)' : '';
             return (`<div class="agy-hub-task-message agy-hub-task-message--${msg?.role === 'assistant' ? 'assistant' : 'user'}">` +
                 `<div class="agy-hub-task-message-head">${(0, types_1.esc)(role)}${at ? ` \u00b7 ${(0, types_1.esc)(at)}` : ''}${(0, types_1.esc)(truncated)}</div>` +
                 `<div class="agy-hub-task-message-text">${(0, types_1.esc)(msg?.text ?? '')}</div>` +
@@ -314,16 +314,16 @@ function renderContextUsage(task) {
     const parts = [];
     const num = (v) => typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : undefined;
     if (!ctx)
-        return `<div class="agy-hub-task-detail-empty">上下文占用：未知（--）</div>`;
+        return `<div class="agy-hub-task-detail-empty">Context usage: unknown (--)</div>`;
     const used = num(ctx.usedTokens);
     const limit = num(ctx.limitTokens);
     const input = num(ctx.inputTokens) ?? num(task.tokens?.input);
     const output = num(ctx.outputTokens) ?? num(task.tokens?.output);
     const cached = num(ctx.cachedTokens) ?? num(task.tokens?.cached);
     if (used !== undefined)
-        parts.push(`已用 ${(0, types_1.formatTokens)(used)} tok`);
+        parts.push(`Used ${(0, types_1.formatTokens)(used)} tok`);
     if (limit !== undefined)
-        parts.push(`上限 ${(0, types_1.formatTokens)(limit)} tok`);
+        parts.push(`Limit ${(0, types_1.formatTokens)(limit)} tok`);
     if (used !== undefined && limit !== undefined && limit > 0) {
         parts.push(`${Math.round(Math.min(100, (used / limit) * 100))}%`);
     }
@@ -337,7 +337,7 @@ function renderContextUsage(task) {
     if (cached !== undefined)
         parts.push(`cached ${(0, types_1.formatTokens)(cached)}`);
     if (parts.length === 0)
-        return `<div class="agy-hub-task-detail-empty">上下文占用：未知（--）</div>`;
+        return `<div class="agy-hub-task-detail-empty">Context usage: unknown (--)</div>`;
     return `<div class="agy-hub-task-detail-text">${(0, types_1.esc)(parts.join(' \u00b7 '))}</div>`;
 }
 function renderTaskDetail(state, snapshot) {
@@ -345,18 +345,18 @@ function renderTaskDetail(state, snapshot) {
     const taskId = state.taskId;
     const task = detail?.task ?? snapshot;
     const closeBtn = `<button type="button" class="agy-hub-icon-btn agy-hub-wb-modal-close" data-agy-hub-control="task-close" ` +
-        `title="\u5173\u95ED (Esc)" aria-label="\u5173\u95ED">\u00d7</button>`;
+        `title="Close (Esc)" aria-label="Close">\u00d7</button>`;
     if (!task) {
         const message = state.loading
-            ? '正在加载任务详情…'
-            : state.error || '任务不存在或已被清理。';
+            ? 'Loading task details…'
+            : state.error || 'Task not found or already cleaned up.';
         return (`<div class="agy-hub-task-detail-layer">` +
             `<div class="agy-hub-task-detail-backdrop" data-agy-hub-control="task-close" data-agy-hub-task-detail-close="${(0, types_1.esc)(taskId)}"></div>` +
-            `<div class="agy-hub-task-detail" role="dialog" aria-modal="true" aria-label="任务详情" data-agy-hub-task-detail="${(0, types_1.esc)(taskId)}">` +
-            `<div class="agy-hub-task-detail-head"><div class="agy-hub-task-detail-title">任务详情</div>${closeBtn}</div>` +
+            `<div class="agy-hub-task-detail" role="dialog" aria-modal="true" aria-label="Task details" data-agy-hub-task-detail="${(0, types_1.esc)(taskId)}">` +
+            `<div class="agy-hub-task-detail-head"><div class="agy-hub-task-detail-title">Task details</div>${closeBtn}</div>` +
             `<div class="agy-hub-task-detail-empty">${(0, types_1.esc)(message)}</div>` +
             `<div class="agy-hub-task-detail-actions">` +
-            `<button type="button" class="agy-hub-btn agy-hub-btn--xs" data-agy-hub-control="task-refresh" data-agy-hub-value="${(0, types_1.esc)(taskId)}">\u5237\u65B0</button>` +
+            `<button type="button" class="agy-hub-btn agy-hub-btn--xs" data-agy-hub-control="task-refresh" data-agy-hub-value="${(0, types_1.esc)(taskId)}">Refresh</button>` +
             `</div>` +
             `</div>` +
             `</div>`);
@@ -364,8 +364,8 @@ function renderTaskDetail(state, snapshot) {
     const title = taskTitle(task);
     const active = task.status === 'running' || task.status === 'queued';
     const providerLabel = (0, types_1.providerDisplayLabel)(task.provider);
-    const model = task.model || '模型未知';
-    const started = formatTaskTime(task.startedAt) || '未知';
+    const model = task.model || 'Unknown model';
+    const started = formatTaskTime(task.startedAt) || 'Unknown';
     const ended = formatTaskTime(task.endedAt || (active ? '' : task.updatedAt || task.startedAt));
     const prompt = typeof task.prompt === 'string' && task.prompt.trim() ? task.prompt : '';
     const thinking = typeof task.thinking === 'string' && task.thinking.trim() ? task.thinking : '';
@@ -374,13 +374,13 @@ function renderTaskDetail(state, snapshot) {
     const canMessage = detail?.canMessage === true;
     const unsupportedReason = detail?.messageUnsupportedReason ||
         (active
-            ? '任务正在运行，当前供应商不支持实时干预；请先强制停止任务。'
-            : '该任务不支持发送后续消息。');
+            ? 'Task is running and this provider does not support live intervention. Stop the task first.'
+            : 'This task does not support follow-up messages.');
     const sendDisabled = !canMessage || state.sendBusy === true;
     const draft = state.draft ?? '';
     return (`<div class="agy-hub-task-detail-layer">` +
         `<div class="agy-hub-task-detail-backdrop" data-agy-hub-control="task-close" data-agy-hub-task-detail-close="${(0, types_1.esc)(taskId)}"></div>` +
-        `<div class="agy-hub-task-detail" role="dialog" aria-modal="true" aria-label="任务详情" data-agy-hub-task-detail="${(0, types_1.esc)(taskId)}" data-agy-hub-status="${(0, types_1.esc)(task.status)}">` +
+        `<div class="agy-hub-task-detail" role="dialog" aria-modal="true" aria-label="Task details" data-agy-hub-task-detail="${(0, types_1.esc)(taskId)}" data-agy-hub-status="${(0, types_1.esc)(task.status)}">` +
         `<div class="agy-hub-task-detail-head">` +
         `<div class="agy-hub-task-detail-title">${(0, types_1.esc)(title)}</div>` +
         closeBtn +
@@ -392,37 +392,37 @@ function renderTaskDetail(state, snapshot) {
         `</div>` +
         `<div class="agy-hub-task-detail-meta">` +
         `<span>ID: ${(0, types_1.esc)(task.taskId)}</span>` +
-        ` \u00b7 <span>开始 ${(0, types_1.esc)(started)}</span>` +
+        ` \u00b7 <span>Started ${(0, types_1.esc)(started)}</span>` +
         (active
             ? ''
-            : ` \u00b7 <span>结束 ${(0, types_1.esc)(ended || '未知')}</span>`) +
+            : ` \u00b7 <span>Ended ${(0, types_1.esc)(ended || 'Unknown')}</span>`) +
         `</div>` +
         `<div class="agy-hub-task-detail-body">` +
         `<details class="agy-hub-task-detail-section" open>` +
-        `<summary>任务内容</summary>` +
+        `<summary>Task content</summary>` +
         (prompt
             ? `<pre class="agy-hub-task-detail-pre">${(0, types_1.esc)(prompt)}</pre>`
-            : `<div class="agy-hub-task-detail-empty">未记录任务内容</div>`) +
+            : `<div class="agy-hub-task-detail-empty">No task content recorded</div>`) +
         `</details>` +
         `<div class="agy-hub-task-detail-section">` +
-        `<div class="agy-hub-task-detail-label">上下文占用</div>` +
+        `<div class="agy-hub-task-detail-label">Context usage</div>` +
         renderContextUsage(task) +
         `</div>` +
         `<details class="agy-hub-task-detail-section"${thinking ? ' open' : ''}>` +
-        `<summary>思考过程</summary>` +
+        `<summary>Thinking process</summary>` +
         (thinking
             ? `<pre class="agy-hub-task-detail-pre">${(0, types_1.esc)(thinking)}</pre>`
             : `<div class="agy-hub-task-detail-empty">${(0, types_1.esc)(thinkingReason)}</div>`) +
         `</details>` +
         `<div class="agy-hub-task-detail-section">` +
-        `<div class="agy-hub-task-detail-label">消息记录</div>` +
+        `<div class="agy-hub-task-detail-label">Messages</div>` +
         renderMessages(task.messages) +
         `</div>` +
         `<div class="agy-hub-task-detail-section">` +
-        `<div class="agy-hub-task-detail-label">日志</div>` +
+        `<div class="agy-hub-task-detail-label">Logs</div>` +
         (logs
             ? `<pre class="agy-hub-task-detail-pre agy-hub-task-detail-logs">${(0, types_1.esc)(logs)}</pre>`
-            : `<div class="agy-hub-task-detail-empty">暂无日志</div>`) +
+            : `<div class="agy-hub-task-detail-empty">No logs yet</div>`) +
         `</div>` +
         (task.error ? `<div class="agy-hub-task-detail-error">\u26A0 ${(0, types_1.esc)(task.error)}</div>` : '') +
         (state.error ? `<div class="agy-hub-task-detail-error" role="alert">${(0, types_1.esc)(state.error)}</div>` : '') +
@@ -431,14 +431,14 @@ function renderTaskDetail(state, snapshot) {
         `</div>` +
         `<div class="agy-hub-task-detail-foot">` +
         (active
-            ? `<button type="button" class="agy-hub-btn agy-hub-btn--danger agy-hub-btn--xs" data-agy-hub-control="abort" data-agy-hub-value="${(0, types_1.esc)(task.taskId)}">\u5F3A\u5236\u505C\u6B62</button>`
+            ? `<button type="button" class="agy-hub-btn agy-hub-btn--danger agy-hub-btn--xs" data-agy-hub-control="abort" data-agy-hub-value="${(0, types_1.esc)(task.taskId)}">Force stop</button>`
             : '') +
-        `<button type="button" class="agy-hub-btn agy-hub-btn--xs" data-agy-hub-control="task-refresh" data-agy-hub-value="${(0, types_1.esc)(task.taskId)}">\u5237\u65B0</button>` +
+        `<button type="button" class="agy-hub-btn agy-hub-btn--xs" data-agy-hub-control="task-refresh" data-agy-hub-value="${(0, types_1.esc)(task.taskId)}">Refresh</button>` +
         `</div>` +
         `<div class="agy-hub-task-send">` +
-        `<textarea class="agy-hub-task-send-input" data-agy-hub-input="task-message" rows="2" placeholder="${(0, types_1.esc)(canMessage ? '向该任务发送后续消息…' : '当前不可发送消息')}"${sendDisabled ? ' disabled' : ''}>${(0, types_1.esc)(draft)}</textarea>` +
+        `<textarea class="agy-hub-task-send-input" data-agy-hub-input="task-message" rows="2" placeholder="${(0, types_1.esc)(canMessage ? 'Send a follow-up message to this task…' : 'Messages unavailable')}"${sendDisabled ? ' disabled' : ''}>${(0, types_1.esc)(draft)}</textarea>` +
         `<div class="agy-hub-task-send-row">` +
-        `<button type="button" class="agy-hub-btn agy-hub-btn--xs" data-agy-hub-control="task-send" data-agy-hub-value="${(0, types_1.esc)(task.taskId)}"${sendDisabled ? ' disabled' : ''}>${state.sendBusy ? '发送中…' : '发送'}</button>` +
+        `<button type="button" class="agy-hub-btn agy-hub-btn--xs" data-agy-hub-control="task-send" data-agy-hub-value="${(0, types_1.esc)(task.taskId)}"${sendDisabled ? ' disabled' : ''}>${state.sendBusy ? 'Sending…' : 'Send'}</button>` +
         (!canMessage
             ? `<span class="agy-hub-task-send-reason">${(0, types_1.esc)(unsupportedReason)}</span>`
             : '') +

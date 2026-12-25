@@ -1746,7 +1746,7 @@ export const DISPATCHER_STAGES: readonly DispatcherStage[] = [
 ];
 
 export const DISPATCHER_DESCRIPTION =
-  '无状态低Token调度主控：拆解DAG、调用submit_and_wait、仲裁Escalation并汇总Manifest。';
+  'Stateless low-token Dispatcher main agent: decompose DAG, call submit_and_wait, arbitrate Escalation, and reduce Manifests.';
 
 export const DISPATCHER_ALLOWED_TOOLS = [
   'call_mcp_tool',
@@ -1772,44 +1772,44 @@ export const DISPATCHER_SYSTEM_PROMPT = [
   'timeoutSeconds exists in McpServerConfig, but -1 unlimited is unproven -> fallback',
   'to concise prompt + hooks + <=25s long-poll with progress heartbeats.',
   '',
-  '防漏口清单 (5 blind-control leak guards):',
-  '1) /context: 检查 Rules/MCP 占比；调度会话只挂 4 个声明工具 (3 个 orchestrator MCP 工具)。',
-  '2) 禁止在 PreInvocation 用 injectSteps 注入状态表。',
-  '3) 临时查细节使用 /btw。',
-  '4) 批次边界使用 /compact 或 /clear。',
-  '5) 调度主控思考档位固定为 low 或 medium。',
+  'Blind-control leak guard checklist (5 guards):',
+  '1) /context: check Rules/MCP ratio; dispatcher sessions mount only 4 declared tools (3 orchestrator MCP tools).',
+  '2) Never inject state tables via injectSteps in PreInvocation.',
+  '3) Use /btw for ad-hoc detail lookups.',
+  '4) Use /compact or /clear at batch boundaries.',
+  '5) Keep dispatcher thinking level fixed at low or medium.',
 ].join('\n');
 
 export const DISPATCHER_LEAK_GUARDS: readonly DispatcherLeakGuardItem[] = [
   {
     id: 'context_ratio',
     keyword: '/context',
-    label: '/context Rules/MCP 占比',
-    rule: '检查 /context 的 Rules/MCP 占比；调度会话只挂 4 个声明工具（call_mcp_tool + 3 个 orchestrator MCP 工具）。',
+    label: '/context Rules/MCP ratio',
+    rule: 'Check the Rules/MCP ratio in /context; dispatcher sessions mount only 4 declared tools (call_mcp_tool + 3 orchestrator MCP tools).',
   },
   {
     id: 'no_preinvocation_inject',
     keyword: 'injectSteps',
-    label: '禁止 PreInvocation.injectSteps 状态表',
-    rule: '禁止在 PreInvocation 钩子中用 injectSteps 注入状态表。',
+    label: 'No PreInvocation.injectSteps state tables',
+    rule: 'Do not inject state tables with injectSteps in PreInvocation hooks.',
   },
   {
     id: 'use_btw',
     keyword: '/btw',
-    label: '临时细节用 /btw',
-    rule: '临时查细节使用 /btw，减少主调度上下文污染。',
+    label: 'Use /btw for ad-hoc details',
+    rule: 'Use /btw for ad-hoc detail lookups to reduce main dispatcher context pollution.',
   },
   {
     id: 'compact_or_clear',
     keyword: '/compact',
-    label: '批次边界 /compact 或 /clear',
-    rule: '每个批次边界使用 /compact 或 /clear。',
+    label: '/compact or /clear at batch boundaries',
+    rule: 'Use /compact or /clear at every batch boundary.',
   },
   {
     id: 'fixed_thinking_level',
     keyword: 'low',
-    label: '思考档位固定 low/medium',
-    rule: '调度主控思考档位固定为 low 或 medium。',
+    label: 'Fixed thinking level low/medium',
+    rule: 'Keep dispatcher thinking level fixed at low or medium.',
   },
 ];
 
@@ -1824,7 +1824,7 @@ export const ANTIGRAVITY_241_PROBE: BlindControlProbeReport = {
       verdict: 'supported',
       detail:
         'Static binary inspection shows CodingAgentConfig fields exclude_default_components/agent_path/hooks_config and YAML tags mainAgent/subagent; agent docs list tools with native tool names.',
-      fallback: '若后续版本不解析这些字段，降级为精简指令 + .agents/hooks.json 强拦截。',
+      fallback: 'If later versions stop parsing these fields, fall back to concise instructions plus .agents/hooks.json hard guards.',
     },
     {
       feature: '.agents/hooks.json PreToolUse/PostToolUse on Windows',
@@ -1832,7 +1832,7 @@ export const ANTIGRAVITY_241_PROBE: BlindControlProbeReport = {
       verdict: 'supported',
       detail:
         'Embedded hooks docs specify cmd /c on Windows (sh -c on Unix), cwd = hooks.json directory, strict protojson stdout; workspace PreToolUse honors explicit decision deny while malformed/unknown output fails open.',
-      fallback: '若钩子配置被忽略，则保留精简提示词并人工核对工具清单与调用路径。',
+      fallback: 'If hook configuration is ignored, keep concise prompts and manually verify tool list and invocation path.',
     },
     {
       feature: 'PostToolUse stdin result for overflow truncation',
@@ -1840,7 +1840,7 @@ export const ANTIGRAVITY_241_PROBE: BlindControlProbeReport = {
       verdict: 'unverified',
       detail:
         'Embedded docs state the hook does not receive the original result, but PostToolHookArgs proto contains a result string and PostToolHookResult contains overwriteResult; runtime population is unproven by read-only probe.',
-      fallback: '若运行时 result 为空，钩子仅输出 {} 不覆盖结果，改用 read_manifest 有界摘要与工具层限额。',
+      fallback: 'If runtime result is empty, hooks output {} without overwriting the result; use bounded read_manifest summaries and tool-layer limits.',
     },
     {
       feature: 'McpServerConfig timeoutSeconds: -1 unlimited',
@@ -1848,13 +1848,13 @@ export const ANTIGRAVITY_241_PROBE: BlindControlProbeReport = {
       verdict: 'unverified',
       detail:
         'McpServerConfig proto contains timeout_seconds, but -1 unlimited semantics are not proven end-to-end by static read-only probe.',
-      fallback: '降级为 <=25s 长轮询 + MCP progress 心跳保活（scripts/hub-mcp-server.mjs 既有实现）。',
+      fallback: 'Fall back to <=25s long-poll plus MCP progress heartbeats (existing scripts/hub-mcp-server.mjs implementation).',
     },
   ],
   degradationPlan: [
-    '保留工作区级 .agents/agents/dispatcher.md 精简提示词（<400 token，仅 Plan -> Escalation -> Final Reduce）。',
-    '保留 .agents/hooks.json 双护栏：PreToolUse deny_direct_io（AGY_DISPATCHER_GUARD=1 开关）与 PostToolUse truncate_result（超 3000 字符脱敏落盘 .orchestrator/overflow，头 500 字回传，始终 exit 0）。',
-    'timeoutSeconds=-1 未证实时采用 <=25s 长轮询 + progress 心跳；仅改工作区级 .agents，不修改全局 ~/.gemini/config。',
+    'Keep workspace-level .agents/agents/dispatcher.md concise prompt (<400 tokens, Plan -> Escalation -> Final Reduce only).',
+    'Keep .agents/hooks.json dual guards: PreToolUse deny_direct_io (AGY_DISPATCHER_GUARD=1 toggle) and PostToolUse truncate_result (over 3000 chars redact to .orchestrator/overflow with first 500 chars returned, always exit 0).',
+    'While timeoutSeconds=-1 is unverified, use <=25s long-poll + progress heartbeats; modify only workspace-level .agents, never global ~/.gemini/config.',
   ],
 };
 
@@ -1870,7 +1870,7 @@ export const ANTIGRAVITY_242_PROBE: BlindControlProbeReport = {
       verdict: 'supported',
       detail:
         'Static 2.42.0 diff vs 2.41.3 confirms dist/languageServer.js, dist/lsDefaults.js, dist/utils.js, and dist/authBootstrap.js are byte-identical; dist/preload.js adds computer-preview/fg-stage helpers and dist/scriptJailLockdown.js isolates dedicated script-jail workers without altering Hub contextBridge APIs, theme/WCV hooks, or language_server.exe CloudCode endpoint patching.',
-      fallback: '若后续版本调整 dist/main.js 或 dist/preload.js 注入锚点，deploy.mjs --check 会在写入前阻断并要求先更新 runtime-patch.mjs。',
+      fallback: 'If later versions change dist/main.js or dist/preload.js injection anchors, deploy.mjs --check blocks before writing and requires updating runtime-patch.mjs first.',
     },
   ],
   degradationPlan: [...ANTIGRAVITY_241_PROBE.degradationPlan],

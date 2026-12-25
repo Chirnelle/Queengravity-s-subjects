@@ -111,8 +111,11 @@ const CATEGORY_LABELS = {
     cli: 'Agent CLI',
     relay: 'Relays',
     local: 'Local Models',
+    ide: 'IDE Worker',
 };
 function categoryOf(provider) {
+    if (provider.driver === 'ide' || provider.category === 'ide')
+        return 'ide';
     if (provider.category)
         return provider.category;
     if (provider.driver === 'cli_subagent')
@@ -122,6 +125,8 @@ function categoryOf(provider) {
     return 'official';
 }
 function providerKind(provider) {
+    if (provider.driver === 'ide' || categoryOf(provider) === 'ide')
+        return 'ide';
     const rawType = provider.type;
     if ((0, types_1.isWorkbuddyProviderId)(provider.id) ||
         categoryOf(provider) === 'cli' ||
@@ -171,14 +176,14 @@ function isProviderDisabled(deps, providerId) {
 }
 /** Contract UI v3.10 §1 & §3 — All 5 real CodeBuddy CLI login options. */
 exports.WORKBUDDY_LOGIN_OPTIONS = [
-    { edition: 'cn', title: '中国版 (CN)', subtitle: 'copilot.tencent.com · 国内区' },
-    { edition: 'intl', title: '国际版 (International)', subtitle: 'codebuddy.ai · 国际区' },
-    { edition: 'cloudhosted', title: '企业云托管 (Cloud-Hosted)', subtitle: '腾讯云企业托管版' },
-    { edition: 'selfhosted', title: '企业私有化 (Self-Hosted)', subtitle: '企业私有部署版' },
-    { edition: 'iOA', title: '腾讯 iOA (iOA)', subtitle: '内部办公网登录' },
+    { edition: 'cn', title: 'China (CN)', subtitle: 'copilot.tencent.com · China region' },
+    { edition: 'intl', title: 'International', subtitle: 'codebuddy.ai · International region' },
+    { edition: 'cloudhosted', title: 'Cloud-Hosted', subtitle: 'Tencent Cloud enterprise hosted' },
+    { edition: 'selfhosted', title: 'Self-Hosted', subtitle: 'Enterprise on-premise deployment' },
+    { edition: 'iOA', title: 'Tencent iOA (iOA)', subtitle: 'Internal office network login' },
 ];
 function getWorkbuddyEditionLabel(edition) {
-    return exports.WORKBUDDY_LOGIN_OPTIONS.find((opt) => opt.edition === edition)?.title ?? '中国版 (CN)';
+    return exports.WORKBUDDY_LOGIN_OPTIONS.find((opt) => opt.edition === edition)?.title ?? 'China (CN)';
 }
 function resolveWorkbuddyEdition(deps) {
     return (0, types_1.normalizeWorkbuddyEdition)(deps.snapshot?.state?.workbuddy?.edition);
@@ -237,11 +242,11 @@ function asModelsSnapshot(value, selectedModel) {
 }
 /** Contract P0 v1 §R5.2 — exact five-state auth labels. */
 const WORKBUDDY_AUTH_LABELS = {
-    connected_verified: '已验证',
-    unverified_local: '本地未验证',
-    auth_expired: '已失效',
-    account_restricted: '账号受限',
-    disconnected: '未登录',
+    connected_verified: 'Verified',
+    unverified_local: 'Unverified locally',
+    auth_expired: 'Expired',
+    account_restricted: 'Account restricted',
+    disconnected: 'Signed out',
 };
 function isWorkbuddyAuthState(value) {
     return (value === 'connected_verified' ||
@@ -418,14 +423,14 @@ function renderWorkbuddySourceSwitch(activeSourceId) {
         {
             edition: 'cn',
             sourceId: types_1.WORKBUDDY_SOURCE_CN,
-            label: '国内版',
-            title: 'WorkBuddy CN (国内版)',
+            label: 'CN',
+            title: 'WorkBuddy CN',
         },
         {
             edition: 'intl',
             sourceId: types_1.WORKBUDDY_SOURCE_INTL,
-            label: '国际版',
-            title: 'WorkBuddy INTL (国际版)',
+            label: 'International',
+            title: 'WorkBuddy INTL',
         },
     ];
     const buttons = options
@@ -455,24 +460,24 @@ function renderWorkbuddyLoginModal(deps, view) {
         ? `<button type="button" class="agy-hub-wb-region-btn agy-hub-active" data-agy-hub-control="wb-login-region" ` +
             `data-agy-hub-value="${wbView.sourceId}" data-agy-hub-source-id="${wbView.sourceId}" ` +
             `data-agy-hub-edition="${wbView.edition}" data-agy-hub-provider-id="${wbView.providerId}">` +
-            `<span class="agy-hub-wb-region-title">${(0, types_1.esc)(`WorkBuddy ${wbView.edition === 'intl' ? 'INTL (国际版)' : 'CN (国内版)'}`)}</span>` +
-            `<span class="agy-hub-wb-region-sub">${(0, types_1.esc)(wbView.edition === 'intl' ? 'codebuddy.ai · 国际区' : 'copilot.tencent.com · 国内区')}</span>` +
+            `<span class="agy-hub-wb-region-title">${(0, types_1.esc)(`WorkBuddy ${wbView.edition === 'intl' ? 'INTL' : 'CN'}`)}</span>` +
+            `<span class="agy-hub-wb-region-sub">${(0, types_1.esc)(wbView.edition === 'intl' ? 'codebuddy.ai · International region' : 'copilot.tencent.com · China region')}</span>` +
             `</button>`
         : exports.WORKBUDDY_LOGIN_OPTIONS.map((opt) => `<button type="button" class="agy-hub-wb-region-btn${currentEdition === opt.edition ? ' agy-hub-active' : ''}" data-agy-hub-control="wb-login-region" data-agy-hub-value="${opt.edition}">` +
             `<span class="agy-hub-wb-region-title">${(0, types_1.esc)(opt.title)}</span>` +
             `<span class="agy-hub-wb-region-sub">${(0, types_1.esc)(opt.subtitle)}</span>` +
             `</button>`).join('');
     return (`<div class="agy-hub-wb-modal-backdrop" data-agy-hub-control="wb-login-cancel" data-agy-wb-login-modal="open">` +
-        `<div class="agy-hub-wb-modal" role="dialog" aria-modal="true" aria-label="选择 WorkBuddy 登录方式">` +
+        `<div class="agy-hub-wb-modal" role="dialog" aria-modal="true" aria-label="Choose WorkBuddy sign-in method">` +
         `<div class="agy-hub-wb-modal-head">` +
-        `<div class="agy-hub-wb-modal-title">选择 WorkBuddy 登录方式</div>` +
-        `<button type="button" class="agy-hub-icon-btn agy-hub-wb-modal-close" data-agy-hub-control="wb-login-cancel" title="取消" aria-label="取消">\u00d7</button>` +
+        `<div class="agy-hub-wb-modal-title">Choose WorkBuddy sign-in method</div>` +
+        `<button type="button" class="agy-hub-icon-btn agy-hub-wb-modal-close" data-agy-hub-control="wb-login-cancel" title="Cancel" aria-label="Cancel">\u00d7</button>` +
         `</div>` +
         `<div class="agy-hub-wb-modal-options">` +
         optionsHtml +
         `</div>` +
         `<div class="agy-hub-wb-modal-foot">` +
-        `<button type="button" class="agy-hub-btn agy-hub-btn--sm" data-agy-hub-control="wb-login-cancel">取消</button>` +
+        `<button type="button" class="agy-hub-btn agy-hub-btn--sm" data-agy-hub-control="wb-login-cancel">Cancel</button>` +
         `</div>` +
         `</div>` +
         `</div>`);
@@ -508,7 +513,7 @@ function renderProviderHeader(deps, provider) {
     const providerSource = provider.source || ((0, types_1.isPresetDockProvider)(provider.id) || isWorkbuddy ? 'builtin' : 'custom_config');
     const providerDeletable = provider.deletable ?? providerSource === 'custom_config';
     const fetchStatus = deps.providerFetchStatus?.providerId === provider.id ? deps.providerFetchStatus : null;
-    const fetchBtn = kind === 'cli'
+    const fetchBtn = kind === 'cli' || kind === 'ide'
         ? ''
         : `<button type="button" class="agy-hub-btn agy-hub-btn--sm" data-agy-hub-control="provider-fetch-models" data-agy-hub-value="${(0, types_1.esc)(provider.id)}" title="Discover models from provider API">Fetch Models</button>` +
             (fetchStatus
@@ -754,6 +759,23 @@ function providerMetrics(deps, provider) {
 function renderConnectionCard(deps, provider) {
     const kind = providerKind(provider);
     const id = (0, types_1.esc)(provider.id);
+    if (kind === 'ide') {
+        const worker = deps.snapshot?.traeWorker;
+        const stateText = worker ? `${worker.state}${worker.listening ? ' · MCP listening' : ''}` : 'IDE worker';
+        const transport = provider.ideType ? `${provider.ideType.toUpperCase()} (CDP + MCP)` : 'IDE (CDP + MCP)';
+        return (`<div class="agy-hub-card agy-hub-connection-card" data-agy-provider-kind="ide" data-agy-ide-type="${(0, types_1.esc)(provider.ideType || '')}">` +
+            `<div class="agy-hub-card-title">Connection</div>` +
+            `<div class="agy-hub-ctrl-grid">` +
+            `<div class="agy-hub-ctrl-field"><span class="agy-hub-ctrl-label">Transport</span>` +
+            `<span class="agy-hub-connection-val">${(0, types_1.esc)(transport)}</span></div>` +
+            `<div class="agy-hub-ctrl-field"><span class="agy-hub-ctrl-label">Worker</span>` +
+            `<span class="agy-hub-connection-val">${(0, types_1.esc)(stateText)}</span></div>` +
+            `<div class="agy-hub-ctrl-field"><span class="agy-hub-ctrl-label">Callback Bridge</span>` +
+            `<span class="agy-hub-connection-val">${(0, types_1.esc)(worker?.bridgeUrl || 'not reported')}</span></div>` +
+            `</div>` +
+            `<div class="agy-hub-provider-status">IDE providers are driven by desktop CDP + local MCP callback. Manage config in the TRAE IDE Worker card on Overview.</div>` +
+            `</div>`);
+    }
     if (kind === 'cli') {
         if ((0, types_1.isProviderCheckinId)(provider.id)) {
             const rec = deps.snapshot?.providerCheckins?.[provider.id];
@@ -1018,8 +1040,8 @@ function renderWorkbuddyQuadBar(view) {
         }
     }
     const calibratedHtml = calibratedLabel
-        ? `<span class="agy-hub-wb-quad-sub agy-hub-wb-credits-calibrated" data-agy-wb-credits-calibrated="${(0, types_1.esc)(calibratedLabel)}">基于 ${(0, types_1.esc)(calibratedLabel)} 校准</span>`
-        : `<span class="agy-hub-wb-quad-sub agy-hub-wb-credits-calibrated" data-agy-wb-credits-calibrated="uncalibrated">未校准</span>`;
+        ? `<span class="agy-hub-wb-quad-sub agy-hub-wb-credits-calibrated" data-agy-wb-credits-calibrated="${(0, types_1.esc)(calibratedLabel)}">Calibrated from ${(0, types_1.esc)(calibratedLabel)}</span>`
+        : `<span class="agy-hub-wb-quad-sub agy-hub-wb-credits-calibrated" data-agy-wb-credits-calibrated="uncalibrated">Uncalibrated</span>`;
     const quadFreeQuotaEntries = quadExt?.freeQuotas
         ? Object.values(quadExt.freeQuotas).filter((entry) => Boolean(entry && typeof entry === 'object'))
         : [];
@@ -1061,8 +1083,8 @@ function renderWorkbuddyQuadBar(view) {
     const freeQuotaText = modelFreePct !== null ? `${modelFreePct}%` : formatFreeQuotaPercent(freeQuota);
     const freeQuotaSub = modelFreePct !== null
         ? modelFreeResetHm
-            ? `重置 ${modelFreeResetHm}`
-            : "重置 —"
+            ? `Reset ${modelFreeResetHm}`
+            : "Reset —"
         : freeQuota
             ? typeof freeQuota.used === 'number' && typeof freeQuota.limit === 'number'
                 ? `${freeQuota.used}/${freeQuota.limit}`
@@ -1088,7 +1110,7 @@ function renderWorkbuddyQuadBar(view) {
     const creditsNum = finiteCredits(quadTotalRemaining) ??
         finiteCredits(wbQuota?.balance) ??
         finiteCredits(wb?.officialCredits);
-    const creditsText = creditsNum !== null ? String(creditsNum) : '\u2014\uff08\u672a\u6821\u51c6\uff09';
+    const creditsText = creditsNum !== null ? String(creditsNum) : '\u2014 (uncalibrated)';
     const expSub = quad && quad.expiringSoonCredits !== null && quad.expiringSoonCredits > 0
         ? `<span class="agy-hub-wb-quad-sub agy-hub-wb-quad-sub--warn">\u26a0 exp &lt;48h (${(0, types_1.esc)(String(quad.expiringSoonCredits))})</span>`
         : `<span class="agy-hub-wb-quad-sub">\u2014</span>`;
@@ -1103,10 +1125,10 @@ function renderWorkbuddyQuadBar(view) {
     const checkinHtml = (() => {
         const checkinState = view.checkinState;
         if (!checkinState) {
-            return (`<span class="agy-hub-wb-quad-val">\u4eca\u65e5\u672a\u7b7e\u5230</span>` +
+            return (`<span class="agy-hub-wb-quad-val">Not checked in today</span>` +
                 `<span class="agy-hub-wb-quad-actions">` +
-                `<button type="button" class="agy-hub-btn agy-hub-btn--xs" data-agy-hub-control="wb-checkin-claim"${sourceAttrs}>\u6253\u5f00\u5ba2\u6237\u7aef\u7b7e\u5230</button>` +
-                `<button type="button" class="agy-hub-btn agy-hub-btn--xs" data-agy-hub-control="wb-checkin-dismiss"${sourceAttrs}${dismissedToday ? ' disabled aria-disabled="true"' : ''}>\u4eca\u65e5\u4e0d\u518d\u63d0\u9192</button>` +
+                `<button type="button" class="agy-hub-btn agy-hub-btn--xs" data-agy-hub-control="wb-checkin-claim"${sourceAttrs}>Open client to check in</button>` +
+                `<button type="button" class="agy-hub-btn agy-hub-btn--xs" data-agy-hub-control="wb-checkin-dismiss"${sourceAttrs}${dismissedToday ? ' disabled aria-disabled="true"' : ''}>Do not remind again today</button>` +
                 `</span>`);
         }
         let todayKey = '';
@@ -1122,37 +1144,37 @@ function renderWorkbuddyQuadBar(view) {
             todayKey = new Date().toISOString().slice(0, 10);
         }
         const fresh = checkinState.lastBizDate === todayKey;
-        let val = '\u4eca\u65e5\u672a\u7b7e\u5230';
-        let label = '\u7acb\u5373\u7b7e\u5230';
+        let val = 'Not checked in today';
+        let label = 'Check in now';
         let disabled = false;
         if (checkinState.running) {
-            val = '\u7b7e\u5230\u4e2d\u2026';
-            label = '\u7b7e\u5230\u4e2d';
+            val = 'Checking in...';
+            label = 'Checking in';
             disabled = true;
         }
         else if (fresh && (checkinState.status === 'signed' || checkinState.status === 'already_signed')) {
-            val = '\u4eca\u65e5\u5df2\u7b7e\u5230';
-            label = '\u5df2\u7b7e\u5230';
+            val = 'Checked in today';
+            label = 'Checked in';
             disabled = true;
         }
         else if (checkinState.status === 'auth_required') {
-            val = '\u9700\u91cd\u65b0\u767b\u5f55';
-            label = '\u6253\u5f00\u5ba2\u6237\u7aef\u7b7e\u5230';
+            val = 'Sign-in required again';
+            label = 'Open client to check in';
         }
         else if (checkinState.status === 'retry_waiting') {
-            val = '\u7b7e\u5230\u91cd\u8bd5\u4e2d';
+            val = 'Retrying check-in';
         }
         else if (checkinState.status === 'unsupported') {
-            val = '\u5f53\u524d\u7248\u672c\u4e0d\u652f\u6301';
+            val = 'Not supported in this version';
         }
         else if (checkinState.status === 'fatal') {
-            val = '\u7b7e\u5230\u5931\u8d25';
-            label = '\u91cd\u8bd5\u7b7e\u5230';
+            val = 'Check-in failed';
+            label = 'Retry check-in';
         }
         return (`<span class="agy-hub-wb-quad-val" data-agy-wb-checkin-status="${(0, types_1.esc)(checkinState.status)}">${val}</span>` +
             `<span class="agy-hub-wb-quad-actions">` +
             `<button type="button" class="agy-hub-btn agy-hub-btn--xs" data-agy-hub-control="wb-checkin-claim"${sourceAttrs}${disabled ? ' disabled aria-disabled="true"' : ''}>${label}</button>` +
-            `<button type="button" class="agy-hub-btn agy-hub-btn--xs" data-agy-hub-control="wb-checkin-dismiss"${sourceAttrs}${dismissedToday ? ' disabled aria-disabled="true"' : ''}>\u4eca\u65e5\u4e0d\u518d\u63d0\u9192</button>` +
+            `<button type="button" class="agy-hub-btn agy-hub-btn--xs" data-agy-hub-control="wb-checkin-dismiss"${sourceAttrs}${dismissedToday ? ' disabled aria-disabled="true"' : ''}>Do not remind again today</button>` +
             `</span>`);
     })();
     const credentialHealth = view.credentialHealth ?? quad?.credentialHealth;
@@ -1185,8 +1207,8 @@ function renderWorkbuddyQuadBar(view) {
         `<span class="agy-hub-wb-quad-lbl">Credits</span>` +
         `<span class="agy-hub-wb-quad-val agy-hub-tabular">${(0, types_1.esc)(creditsText)}</span>` +
         expSub +
-        `<span class="agy-hub-wb-quad-sub agy-hub-wb-credits-detail" data-agy-wb-today-actual="true">今日实扣 ${(0, types_1.esc)(todayActualText)} pts</span>` +
-        `<span class="agy-hub-wb-quad-sub agy-hub-wb-credits-detail" data-agy-wb-today-free-saved="true">免费抵扣省 ${(0, types_1.esc)(todayFreeSavedText)} pts</span>` +
+        `<span class="agy-hub-wb-quad-sub agy-hub-wb-credits-detail" data-agy-wb-today-actual="true">Today charged ${(0, types_1.esc)(todayActualText)} pts</span>` +
+        `<span class="agy-hub-wb-quad-sub agy-hub-wb-credits-detail" data-agy-wb-today-free-saved="true">Free covered ${(0, types_1.esc)(todayFreeSavedText)} pts</span>` +
         calibratedHtml +
         `</div>` +
         `<div class="agy-hub-wb-quad-item">` +
@@ -1208,9 +1230,9 @@ function renderWorkbuddyQuadBar(view) {
         `<span class="agy-hub-wb-quad-val"><span class="agy-hub-dot ${healthDotCls}" aria-hidden="true"></span> ${(0, types_1.esc)(healthStatus)}</span>` +
         `<span class="agy-hub-wb-quad-sub" data-agy-wb-quad-auth-label="true">${(0, types_1.esc)(authLabel)}</span>` +
         `<button type="button" class="agy-hub-btn agy-hub-btn--xs" data-agy-hub-control="wb-health-reset"${sourceAttrs}>Re-check</button>` +
-        `<button type="button" class="agy-hub-btn agy-hub-btn--xs" data-agy-hub-control="wb-verify"${sourceAttrs}>测试连接</button>` +
-        `<button type="button" class="agy-hub-btn agy-hub-btn--xs" data-agy-hub-control="wb-logout"${sourceAttrs}>断开登录</button>` +
-        `<button type="button" class="agy-hub-btn agy-hub-btn--xs" data-agy-hub-control="wb-switch-account"${sourceAttrs}>切换账号</button>` +
+        `<button type="button" class="agy-hub-btn agy-hub-btn--xs" data-agy-hub-control="wb-verify"${sourceAttrs}>Test connection</button>` +
+        `<button type="button" class="agy-hub-btn agy-hub-btn--xs" data-agy-hub-control="wb-logout"${sourceAttrs}>Sign out</button>` +
+        `<button type="button" class="agy-hub-btn agy-hub-btn--xs" data-agy-hub-control="wb-switch-account"${sourceAttrs}>Switch account</button>` +
         credentialWarningHtml +
         `</div>` +
         `</div>`);
@@ -1271,8 +1293,8 @@ function renderWorkbuddyFreeQuotaSubRow(model, quota, view) {
             model.resetTimezone;
         const resetTimezone = (0, types_1.normalizeHudResetTimezone)(quotaTz, view.resetTimezone || 'Asia/Shanghai');
         return (`<div class="agy-hub-wb-fq-sub agy-hub-wb-fq-sub--exhausted" data-agy-free-quota-mode="${(0, types_1.esc)(mode)}" data-agy-free-quota-state="exhausted" data-agy-wb-reset-at="${(0, types_1.esc)(resetAt || '')}" data-agy-wb-reset-tz="${(0, types_1.esc)(resetTimezone)}"${sourceAttrs}>` +
-            `<span class="agy-hub-wb-fq-status">今日免费已尽 · ${(0, types_1.esc)(formatResetHm(resetAt, resetTimezone))} 重置</span>` +
-            `<button type="button" class="agy-hub-btn agy-hub-btn--xs agy-hub-wb-fq-unlock" data-agy-hub-control="free-quota-reset-day" data-agy-hub-value="${(0, types_1.esc)(model.id)}"${sourceAttrs} title="解锁今日免费额度">↻ 解锁</button>` +
+            `<span class="agy-hub-wb-fq-status">Today's free quota used · resets at ${(0, types_1.esc)(formatResetHm(resetAt, resetTimezone))}</span>` +
+            `<button type="button" class="agy-hub-btn agy-hub-btn--xs agy-hub-wb-fq-unlock" data-agy-hub-control="free-quota-reset-day" data-agy-hub-value="${(0, types_1.esc)(model.id)}"${sourceAttrs} title="Unlock today's free quota">↻ Unlock</button>` +
             `</div>`);
     }
     if (mode === 'server_exact' && quota) {
@@ -1301,7 +1323,7 @@ function renderWorkbuddyFreeQuotaSubRow(model, quota, view) {
         }
         return (`<div class="agy-hub-wb-fq-sub" data-agy-free-quota-mode="server_exact"${pct === undefined ? '' : ` data-agy-free-quota-pct="${pct}"`} title="Server exact quota">` +
             `<span class="agy-hub-wb-fq-bar agy-hub-wb-fq-bar--solid" aria-hidden="true"><span class="agy-hub-wb-fq-fill" style="width:${pct ?? 0}%"></span></span>` +
-            `<span class="agy-hub-wb-fq-status">剩 ${(0, types_1.esc)(pctText)}${(0, types_1.esc)(detail)}</span>` +
+            `<span class="agy-hub-wb-fq-status">${(0, types_1.esc)(pctText)} left${(0, types_1.esc)(detail)}</span>` +
             `</div>`);
     }
     if (mode === 'learned_estimate' && quota) {
@@ -1323,7 +1345,7 @@ function renderWorkbuddyFreeQuotaSubRow(model, quota, view) {
             const amber = ratio + 1e-9 >= threshold || quota.nearLimitWarned === true || model.nearLimitWarned === true;
             const sampleCount = quota.learnedCap?.sampleCount ??
                 (Array.isArray(quota.recentSamples) ? quota.recentSamples.length : 0);
-            const status = `今日 ${(0, types_1.formatTokens)(used)} / 估~${(0, types_1.formatTokens)(cap.value)}`;
+            const status = `Today ${(0, types_1.formatTokens)(used)} / est. ~${(0, types_1.formatTokens)(cap.value)}`;
             const tooltip = `${cap.source === 'manual' ? 'Manual cap override' : 'Learned estimate'} · ` +
                 `~${(0, types_1.formatTokens)(cap.value)} ${unit.replace(/_/g, ' ')} from ${sampleCount} sample${sampleCount === 1 ? '' : 's'}`;
             return (`<div class="agy-hub-wb-fq-sub${amber ? ' agy-hub-wb-fq-sub--amber' : ''}" data-agy-free-quota-mode="learned_estimate" data-agy-free-quota-pct="${pct}"${amber ? ' data-agy-free-quota-warn="true"' : ''} title="${(0, types_1.esc)(tooltip)}">` +
@@ -1338,7 +1360,7 @@ function renderWorkbuddyFreeQuotaSubRow(model, quota, view) {
             ? quota.usedTotalTokens
             : 0;
     return (`<div class="agy-hub-wb-fq-sub agy-hub-wb-fq-sub--uncalibrated" data-agy-free-quota-mode="uncalibrated">` +
-        `<span class="agy-hub-wb-fq-status">今日已用 ${(0, types_1.esc)((0, types_1.formatTokens)(used))} · 上限待首轮触限校准</span>` +
+        `<span class="agy-hub-wb-fq-status">Today used ${(0, types_1.esc)((0, types_1.formatTokens)(used))} · limit pending first-hit calibration</span>` +
         `</div>`);
 }
 function renderWorkbuddyModelPicker(deps, view, fallbackSelected) {
@@ -1420,9 +1442,9 @@ function renderCliRegionSwitch(family, activeProviderId, cnId = `${family}-cn`, 
     return (`<div class="agy-hub-wb-switch" role="group" aria-label="${(0, types_1.esc)(title)}" data-agy-region-switch="${(0, types_1.esc)(family)}" data-agy-region-active="${isCn ? 'cn' : 'global'}" style="margin:2px 0 4px;padding:2px;min-height:28px;">` +
         `<span class="agy-hub-wb-switch-thumb" style="transform:translateX(${isCn ? '0' : '100%'});z-index:0;pointer-events:none;" aria-hidden="true"></span>` +
         `<button type="button" class="agy-hub-wb-switch-opt${isCn ? ' agy-hub-active' : ''}" style="position:relative;z-index:1;padding:4px 8px;line-height:1.2;" ` +
-        `data-agy-hub-control="select-provider" data-agy-hub-value="${(0, types_1.esc)(cnId)}" aria-pressed="${isCn ? 'true' : 'false'}">国内版 CN</button>` +
+        `data-agy-hub-control="select-provider" data-agy-hub-value="${(0, types_1.esc)(cnId)}" aria-pressed="${isCn ? 'true' : 'false'}">CN Edition</button>` +
         `<button type="button" class="agy-hub-wb-switch-opt${!isCn ? ' agy-hub-active' : ''}" style="position:relative;z-index:1;padding:4px 8px;line-height:1.2;" ` +
-        `data-agy-hub-control="select-provider" data-agy-hub-value="${(0, types_1.esc)(globalId)}" aria-pressed="${!isCn ? 'true' : 'false'}">国际版 Global</button>` +
+        `data-agy-hub-control="select-provider" data-agy-hub-value="${(0, types_1.esc)(globalId)}" aria-pressed="${!isCn ? 'true' : 'false'}">Global Edition</button>` +
         `</div>`);
 }
 /** Detect if a CLI provider belongs to a dual-region (CN + Global/INTL) pair. */
@@ -1572,18 +1594,18 @@ function renderCapabilityCard(deps, taskDrawerHtml) {
         const thinking = settings.thinkingLevel || 'off';
         const checkinStatus = checkinRec?.running === true ? 'running' : checkinRec?.status;
         const checkinStatusText = checkinStatus === 'running'
-            ? '签到中…'
+            ? 'Checking in…'
             : checkinStatus === 'signed' || checkinStatus === 'already_signed' || checkinStatus === 'checked_in'
-                ? '今日已签到'
+                ? 'Checked in today'
                 : checkinStatus === 'auth_required'
-                    ? '需登录'
+                    ? 'Sign-in required'
                     : checkinStatus === 'retry_waiting'
-                        ? '等待重试'
+                        ? 'Retry pending'
                         : checkinStatus === 'unsupported'
-                            ? '不支持签到'
+                            ? 'Not supported'
                             : checkinStatus === 'fatal' || checkinStatus === 'error'
-                                ? '签到异常'
-                                : '今日未签到';
+                                ? 'Check-in error'
+                                : 'Not checked in today';
         const cliReady = provider.configured === true;
         const healthDotCls = cliReady ? 'agy-hub-dot--ok' : 'agy-hub-dot--warn';
         const cliStats = deps.snapshot?.providerStats?.[provider.id];
@@ -1611,16 +1633,16 @@ function renderCapabilityCard(deps, taskDrawerHtml) {
             `<span class="agy-hub-wb-quad-lbl">Check-in</span>` +
             `<span class="agy-hub-wb-quad-val">${(0, types_1.esc)(checkinStatusText)}</span>` +
             `<span class="agy-hub-wb-quad-actions">` +
-            `<button type="button" class="agy-hub-btn agy-hub-btn--xs" data-agy-hub-control="provider-checkin" data-agy-hub-value="${(0, types_1.esc)(provider.id)}">立即签到</button>` +
-            `<button type="button" class="agy-hub-btn agy-hub-btn--xs" data-agy-hub-control="provider-checkin-refresh" data-agy-hub-value="${(0, types_1.esc)(provider.id)}">刷新额度</button>` +
+            `<button type="button" class="agy-hub-btn agy-hub-btn--xs" data-agy-hub-control="provider-checkin" data-agy-hub-value="${(0, types_1.esc)(provider.id)}">Check in now</button>` +
+            `<button type="button" class="agy-hub-btn agy-hub-btn--xs" data-agy-hub-control="provider-checkin-refresh" data-agy-hub-value="${(0, types_1.esc)(provider.id)}">Refresh quota</button>` +
             `</span>` +
             `</div>` +
             `<div class="agy-hub-wb-quad-item" data-agy-wb-quad="health">` +
             `<span class="agy-hub-wb-quad-lbl">Health</span>` +
             `<span class="agy-hub-wb-quad-val"><span class="agy-hub-dot ${healthDotCls}" aria-hidden="true"></span> ${cliReady ? 'ready' : 'missing'}</span>` +
             `<span class="agy-hub-wb-quad-sub">${(0, types_1.esc)(accountName)}</span>` +
-            `<button type="button" class="agy-hub-btn agy-hub-btn--xs" data-agy-hub-control="provider-import-local" data-agy-hub-value="${(0, types_1.esc)(provider.id)}">导入本地登录</button>` +
-            `<button type="button" class="agy-hub-btn agy-hub-btn--xs" data-agy-hub-control="provider-cli-probe" data-agy-hub-value="${(0, types_1.esc)(provider.id)}">探测 CLI</button>` +
+            `<button type="button" class="agy-hub-btn agy-hub-btn--xs" data-agy-hub-control="provider-import-local" data-agy-hub-value="${(0, types_1.esc)(provider.id)}">Import local login</button>` +
+            `<button type="button" class="agy-hub-btn agy-hub-btn--xs" data-agy-hub-control="provider-cli-probe" data-agy-hub-value="${(0, types_1.esc)(provider.id)}">Probe CLI</button>` +
             `</div>` +
             `</div>` +
             checkinDetailCard +
@@ -1894,8 +1916,8 @@ function renderHubPanel(deps, taskDrawerHtml) {
             `</div>`);
     }
     if (selected === 'deepseek') {
-        return renderDeepseekCard(deps);
+        return renderDeepseekCard(deps) + (0, overviewPanel_1.renderFreeAuthModal)(deps);
     }
-    return renderCapabilityCard(deps, taskDrawerHtml);
+    return renderCapabilityCard(deps, taskDrawerHtml) + (0, overviewPanel_1.renderFreeAuthModal)(deps);
 }
 //# sourceMappingURL=providerCards.js.map

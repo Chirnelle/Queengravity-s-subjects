@@ -16,6 +16,43 @@ export declare class WorkspaceLock {
     activeCount(cwd?: string): number;
 }
 /**
+ * Demiurge path-level write lock. Allows concurrent tasks with disjoint
+ * allowedPaths in the same repository and fails fast (409 PATH_LOCKED) when
+ * normalized absolute paths overlap (exact or parent/child prefix).
+ */
+export interface PathWriteLockMeta {
+    taskId: string;
+    sessionId?: string;
+}
+export interface PathWriteLockLease {
+    paths: string[];
+    release(): void;
+}
+export type PathWriteLockResult = {
+    ok: true;
+    lease: PathWriteLockLease;
+} | {
+    ok: false;
+    conflictPath: string;
+    holderTaskId: string;
+    elapsedMs: number;
+};
+export declare class PathWriteLock {
+    private readonly holders;
+    private readonly now;
+    constructor(options?: {
+        now?: () => number;
+    });
+    private normalized;
+    private findConflict;
+    tryAcquire(cwd: string, paths: string[], meta: PathWriteLockMeta): PathWriteLockResult;
+    getActiveConflicts(cwd: string, paths: string[]): Array<{
+        path: string;
+        holderTaskId: string;
+    }>;
+    activeCount(cwd?: string): number;
+}
+/**
  * REQ-002 — fail-fast, per-WorkBuddy-profile lock. Distinct WorkBuddy
  * editions/profiles/accounts may run concurrently; dispatch to the SAME
  * profile must fail fast rather than queue. Node stdlib only.

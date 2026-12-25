@@ -33,7 +33,7 @@ var __importStar = (this && this.__importStar) || (function () {
     };
 })();
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.TaskManager = exports.TaskManagerError = void 0;
+exports.TaskManager = exports.DemiurgeAdmissionTracker = exports.TaskManagerError = void 0;
 /**
  * Task orchestration (Contract v1 §3-§4): policy -> workspace lock -> context
  * packing -> candidate selection -> fallback execution -> quota accounting.
@@ -41,17 +41,19 @@ exports.TaskManager = exports.TaskManagerError = void 0;
  * Node stdlib only; no Electron imports.
  */
 const node_crypto_1 = require("node:crypto");
+const fs = __importStar(require("node:fs"));
 const os = __importStar(require("node:os"));
 const path = __importStar(require("node:path"));
 const apiAgent_1 = require("./drivers/apiAgent");
 const qoderTraeCli_1 = require("./drivers/qoderTraeCli");
 const cliSubagent_1 = require("./drivers/cliSubagent");
+const types_1 = require("./ide/types");
 const config_1 = require("./config");
 const fallbackRouter_1 = require("./fallbackRouter");
 const routingPlan_1 = require("./routingPlan");
 const contractV1_1 = require("./contractV1");
 const costRouter_1 = require("./costRouter");
-const types_1 = require("./types");
+const types_2 = require("./types");
 const workbuddyProfiles_1 = require("./workbuddyProfiles");
 const timezone_1 = require("./timezone");
 const workbuddyFreeQuota_1 = require("./workbuddyFreeQuota");
@@ -59,6 +61,59 @@ const analytics_1 = require("./analytics");
 const taskMetadata_1 = require("./taskMetadata");
 const workspaceLock_1 = require("./workspaceLock");
 const contextCompactor_1 = require("./contextCompactor");
+const DIRTY_FINGERPRINT_MAX_BYTES = 2 * 1024 * 1024; // 2 MiB
+function fingerprintAllowedPath(cwd, rawPath) {
+    try {
+        const absPath = path.isAbsolute(rawPath) ? rawPath : path.resolve(cwd, rawPath);
+        if (!fs.existsSync(absPath)) {
+            return { exists: false, size: 0, sha256: '' };
+        }
+        const stat = fs.statSync(absPath);
+        if (!stat.isFile()) {
+            return { exists: true, size: stat.size, sha256: `nonfile:${stat.mtimeMs}` };
+        }
+        if (stat.size > DIRTY_FINGERPRINT_MAX_BYTES) {
+            return { exists: true, size: stat.size, sha256: `oversize:${stat.size}:${stat.mtimeMs}` };
+        }
+        const buf = fs.readFileSync(absPath);
+        const sha256 = (0, node_crypto_1.createHash)('sha256').update(buf).digest('hex');
+        return { exists: true, size: stat.size, sha256 };
+    }
+    catch {
+        return { exists: false, size: 0, sha256: '' };
+    }
+}
+function captureAllowedPathsBaseline(cwd, allowedPaths) {
+    const baseline = new Map();
+    for (const p of allowedPaths) {
+        baseline.set(p, fingerprintAllowedPath(cwd, p));
+    }
+    return baseline;
+}
+function computeDirtyPathDiff(cwd, allowedPaths, baseline) {
+    const changedEntries = [];
+    for (const p of allowedPaths) {
+        const before = baseline.get(p) ?? { exists: false, size: 0, sha256: '' };
+        const after = fingerprintAllowedPath(cwd, p);
+        const changed = before.exists !== after.exists ||
+            before.size !== after.size ||
+            before.sha256 !== after.sha256;
+        if (changed) {
+            changedEntries.push({
+                path: p,
+                sha256: after.exists ? after.sha256 : 'deleted',
+            });
+        }
+    }
+    if (changedEntries.length === 0) {
+        return { actualChangedPaths: [], actualDiffHash: '' };
+    }
+    changedEntries.sort((a, b) => a.path.localeCompare(b.path));
+    const actualChangedPaths = changedEntries.map((e) => e.path);
+    const hashInput = changedEntries.map((e) => `${e.path}:${e.sha256}`).join('\n');
+    const actualDiffHash = (0, node_crypto_1.createHash)('sha256').update(hashInput, 'utf8').digest('hex');
+    return { actualChangedPaths, actualDiffHash };
+}
 function pickThinking(source) {
     if (!source || typeof source !== 'object')
         return undefined;
@@ -127,6 +182,27 @@ function classifyFallbackError(error) {
     const code = typeof e.code === 'string' ? e.code : '';
     const message = typeof e.message === 'string' ? e.message : '';
     const retryAfterSec = typeof e.retryAfterSec === 'number' ? e.retryAfterSec : undefined;
+    if (error instanceof types_1.TraeWorkerError) {
+        switch (code) {
+            case 'QUOTA_EXHAUSTED':
+            case 'RATE_LIMITED':
+            case 'COOLDOWN':
+                return {
+                    kind: code === 'QUOTA_EXHAUSTED' ? 'quota_exhausted' : '429',
+                    ...(retryAfterSec !== undefined ? { retryAfterSec } : {}),
+                };
+            case 'TIMEOUT':
+                return { kind: 'timeout', ...(retryAfterSec !== undefined ? { retryAfterSec } : {}) };
+            case 'BRIDGE_UNAVAILABLE':
+            case 'CDP_UNAVAILABLE':
+            case 'TARGET_NOT_FOUND':
+            case 'DISPATCH_FAILED':
+            case 'LAUNCH_FAILED':
+                return { kind: '503', ...(retryAfterSec !== undefined ? { retryAfterSec } : {}) };
+            default:
+                return { kind: 'error', ...(retryAfterSec !== undefined ? { retryAfterSec } : {}) };
+        }
+    }
     if (error instanceof cliSubagent_1.CliSubagentError) {
         if (e.errorCategory === 'quota_exhausted' || code === 'QUOTA_EXHAUSTED') {
             return { kind: 'quota_exhausted', ...(retryAfterSec !== undefined ? { retryAfterSec } : {}) };
@@ -149,7 +225,9 @@ function classifyFallbackError(error) {
         }
         return { kind: 'error', ...(retryAfterSec !== undefined ? { retryAfterSec } : {}) };
     }
-    if (code === 'quota_exhausted' || /quota[_ ]?exhausted|credits?\s+exhausted|quota[_\s-]?balance[_\s-]?exhausted|insufficient[_ ]?(balance|quota|credits)|额度(?:已)?用尽|余额不足/i.test(message)) {
+    if (status === 402 ||
+        code === 'quota_exhausted' ||
+        /quota[_ ]?exhausted|credits?\s+exhausted|quota[_\s-]?balance[_\s-]?exhausted|insufficient[_ ]?(balance|quota|credits)|in_flight_budget_exhausted|openrouter_credits|requires more credits|exceed your available credits|can only afford|payment required|额度(?:已)?用尽|余额不足/i.test(message)) {
         return { kind: 'quota_exhausted', ...(retryAfterSec !== undefined ? { retryAfterSec } : {}) };
     }
     if (status === 429 || code === 'rate_limit' || /rate[_ ]?limit|too many requests/i.test(message)) {
@@ -171,6 +249,22 @@ function classifyFallbackError(error) {
         return { kind: '503', ...(retryAfterSec !== undefined ? { retryAfterSec } : {}) };
     }
     return { kind: 'error', ...(retryAfterSec !== undefined ? { retryAfterSec } : {}) };
+}
+const UPSTREAM_ERROR_HINT = 'Upstream provider error (not a Hub route error); do not retry immediately; check provider cooldown/model or switch provider.';
+function upstreamStatusOf(error, details) {
+    const candidate = (error ?? {});
+    for (const value of [candidate.status, candidate.statusCode, details.upstream_status]) {
+        if (typeof value === 'number' && Number.isFinite(value))
+            return value;
+    }
+    return undefined;
+}
+function isUpstreamProviderError(error, details, rawCode) {
+    if (error instanceof apiAgent_1.ApiAgentError || error instanceof cliSubagent_1.CliSubagentError)
+        return true;
+    if (typeof details.upstream_status === 'number')
+        return true;
+    return rawCode === 'http' || rawCode === 'CLI_FAILED';
 }
 function classifyTerminalTaskError(error) {
     const e = (error ?? {});
@@ -246,8 +340,190 @@ function defaultCooldownSec(kind) {
         default: return 60;
     }
 }
+const DISPATCH_GUARD_CODES = new Set([
+    'PATH_LOCKED',
+    'DUPLICATE_INFLIGHT',
+    'DIRTY_PATHS_UNVERIFIED',
+    'HUB_SATURATED',
+    'SESSION_CIRCUIT_OPEN',
+]);
+/**
+ * Demiurge fairness admission + per-session circuit breaker. Pure in-memory
+ * bookkeeping with injectable clock for deterministic tests.
+ */
+class DemiurgeAdmissionTracker {
+    constructor(options = {}) {
+        this.active = new Map();
+        this.outcomes = new Map();
+        this.maxConcurrent = Math.max(1, Math.floor(options.maxConcurrent ?? 4));
+        this.maxPerSession = Math.max(1, Math.floor(options.maxPerSession ?? 2));
+        this.circuitOpenMs = Math.max(1000, Math.floor(options.circuitOpenMs ?? 90000));
+        this.failureWindowMs = Math.max(1000, Math.floor(options.failureWindowMs ?? 900000));
+        this.now = options.now ?? (() => Date.now());
+    }
+    prune(state, now) {
+        state.entries = state.entries.filter((entry) => now - entry.at <= this.failureWindowMs);
+        if (state.openUntil !== undefined && state.openUntil <= now) {
+            state.openUntil = undefined;
+            state.consecutive = 0;
+        }
+    }
+    evictStaleOutcomes(now) {
+        for (const [sid, st] of this.outcomes) {
+            this.prune(st, now);
+            if (st.entries.length === 0 && st.openUntil === undefined && !this.active.has(sid)) {
+                this.outcomes.delete(sid);
+            }
+        }
+        while (this.outcomes.size > 128) {
+            const oldest = this.outcomes.keys().next().value;
+            if (typeof oldest !== 'string')
+                break;
+            this.outcomes.delete(oldest);
+        }
+    }
+    getCircuit(sessionId, nowMs = this.now()) {
+        const now = nowMs;
+        const state = this.outcomes.get(sessionId);
+        if (!state) {
+            return { open: false, consecutiveFailures: 0, failuresInWindow: 0, totalInWindow: 0, failureRate: 0 };
+        }
+        this.prune(state, now);
+        if (state.entries.length === 0 && state.openUntil === undefined && !this.active.has(sessionId)) {
+            this.outcomes.delete(sessionId);
+        }
+        const failures = state.entries.filter((entry) => !entry.ok).length;
+        const total = state.entries.length;
+        const open = Boolean(state.openUntil !== undefined && state.openUntil > now);
+        return {
+            open,
+            ...(open && state.openUntil !== undefined
+                ? { openUntil: state.openUntil, openUntilIso: new Date(state.openUntil).toISOString() }
+                : {}),
+            consecutiveFailures: state.consecutive,
+            failuresInWindow: failures,
+            totalInWindow: total,
+            failureRate: total > 0 ? failures / total : 0,
+        };
+    }
+    check(sessionId, architectureMode, nowMs = this.now(), busyChannels = []) {
+        if (architectureMode !== 'demiurge')
+            return { ok: true };
+        const now = nowMs;
+        const circuit = this.getCircuit(sessionId, now);
+        if (circuit.open) {
+            return {
+                ok: false,
+                code: 'SESSION_CIRCUIT_OPEN',
+                status: 503,
+                details: {
+                    ...(circuit.openUntil !== undefined ? { openUntil: circuit.openUntil } : {}),
+                    ...(circuit.openUntilIso ? { openUntilIso: circuit.openUntilIso } : {}),
+                    consecutiveFailures: circuit.consecutiveFailures,
+                    failuresInWindow: circuit.failuresInWindow,
+                    suggestedAction: 'solo_fallback',
+                    fallbackAction: 'solo_immediate',
+                    hint: 'Fall back to Solo immediately; do NOT call schedule to wait for cooldown.',
+                },
+            };
+        }
+        let totalActive = 0;
+        let activeSessions = 0;
+        for (const activeSet of this.active.values()) {
+            if (activeSet.size > 0) {
+                activeSessions += 1;
+                totalActive += activeSet.size;
+            }
+        }
+        const sessionActive = this.active.get(sessionId)?.size ?? 0;
+        const freeSlots = Math.max(0, this.maxConcurrent - totalActive);
+        const fairCap = Math.max(1, Math.min(this.maxPerSession, Math.ceil(Math.max(1, freeSlots) / Math.max(1, activeSessions))));
+        if (totalActive >= this.maxConcurrent || sessionActive >= fairCap) {
+            return {
+                ok: false,
+                code: 'HUB_SATURATED',
+                status: 503,
+                details: {
+                    retryAfterMs: 5000,
+                    busyChannels,
+                    activeTasks: totalActive,
+                    activeSessions,
+                    sessionActive,
+                    sessionCap: fairCap,
+                    suggestedAction: 'solo_or_wait',
+                },
+            };
+        }
+        return { ok: true };
+    }
+    start(sessionId, taskId) {
+        let activeSet = this.active.get(sessionId);
+        if (!activeSet) {
+            activeSet = new Set();
+            this.active.set(sessionId, activeSet);
+        }
+        activeSet.add(taskId);
+    }
+    finish(sessionId, taskId) {
+        const activeSet = this.active.get(sessionId);
+        if (!activeSet)
+            return;
+        activeSet.delete(taskId);
+        if (activeSet.size === 0)
+            this.active.delete(sessionId);
+    }
+    recordOutcome(sessionId, ok, nowMs = this.now()) {
+        const now = nowMs;
+        if (this.outcomes.size > 128)
+            this.evictStaleOutcomes(now);
+        let state = this.outcomes.get(sessionId);
+        if (!state) {
+            state = { consecutive: 0, entries: [] };
+            this.outcomes.set(sessionId, state);
+        }
+        this.prune(state, now);
+        state.entries.push({ at: now, ok });
+        this.prune(state, now);
+        if (ok) {
+            state.consecutive = 0;
+            return { circuitOpened: false };
+        }
+        state.consecutive += 1;
+        const failures = state.entries.filter((entry) => !entry.ok).length;
+        const total = state.entries.length;
+        const shouldOpen = state.consecutive >= 3 || (total >= 4 && failures / total > 0.5);
+        if (shouldOpen) {
+            const alreadyOpen = state.openUntil !== undefined && state.openUntil > now;
+            state.openUntil = now + this.circuitOpenMs;
+            return { circuitOpened: !alreadyOpen };
+        }
+        return { circuitOpened: false };
+    }
+    reset(sessionId) {
+        this.outcomes.delete(sessionId);
+    }
+    activeCount(sessionId) {
+        if (sessionId !== undefined)
+            return this.active.get(sessionId)?.size ?? 0;
+        let count = 0;
+        for (const activeSet of this.active.values())
+            count += activeSet.size;
+        return count;
+    }
+}
+exports.DemiurgeAdmissionTracker = DemiurgeAdmissionTracker;
 class TaskManager {
     constructor(options) {
+        this.inflightTargets = new Map();
+        this.dirtyTargets = new Map();
+        this.demiurgeMetrics = {
+            rejectedTooBroad: 0,
+            rejectedPathLocked: 0,
+            rejectedSaturated: 0,
+            stallAborts: 0,
+            circuitOpens: 0,
+            soloFallbacks: 0,
+        };
         this.controllers = new Map();
         this.store = options.store;
         this.quota = options.quota;
@@ -256,12 +532,21 @@ class TaskManager {
         this.hubDir = options.hubDir;
         this.lock = options.lock ?? new workspaceLock_1.WorkspaceLock();
         this.profileLock = options.profileLock ?? new workspaceLock_1.WorkbuddyProfileLock();
+        this.pathLock = options.pathLock ?? new workspaceLock_1.PathWriteLock({ now: options.now });
+        this.demiurgeScheduler =
+            options.demiurgeScheduler ??
+                new DemiurgeAdmissionTracker({
+                    ...(options.now ? { now: options.now } : {}),
+                    ...(options.maxConcurrentTasks !== undefined ? { maxConcurrent: options.maxConcurrentTasks } : {}),
+                    ...(options.maxConcurrentPerSession !== undefined ? { maxPerSession: options.maxConcurrentPerSession } : {}),
+                });
         this.providerAccounts = options.providerAccounts;
         this.resolveDeps = options.resolveDeps ?? {};
         this.cliReady = options.cliReady === true;
         this.cliBinary = options.cliBinary;
         this.runCliTask = options.runCliTask ?? cliSubagent_1.runCliSubagentTask;
         this.runQoderTraeTask = options.runQoderTraeTask ?? qoderTraeCli_1.runQoderTraeCliTask;
+        this.traeWorker = options.traeWorker;
         this.fetchImpl = options.fetch;
         this.now = options.now ?? Date.now;
         this.telemetry = options.telemetry;
@@ -280,6 +565,38 @@ class TaskManager {
     /** REQ-028: Read-only snapshot of busy non-concurrent CLI channels (zero secrets). */
     getBusyChannels(nowMs) {
         return this.profileLock.listBusy(nowMs ?? this.now());
+    }
+    getDemiurgeMetrics() {
+        return { ...this.demiurgeMetrics };
+    }
+    recordDemiurgeMetric(metric, delta = 1) {
+        const amount = Number.isFinite(delta) ? delta : 0;
+        if (amount === 0)
+            return;
+        const next = Math.max(0, this.demiurgeMetrics[metric] + amount);
+        const applied = next - this.demiurgeMetrics[metric];
+        this.demiurgeMetrics[metric] = next;
+        if (applied > 0)
+            this.telemetry?.recordDemiurgeMetric?.(metric, applied);
+    }
+    checkDemiurgeAdmission(options = {}) {
+        const sessionId = options.sessionId || 'default';
+        const decision = this.demiurgeScheduler.check(sessionId, options.architectureMode ?? 'demiurge', options.nowMs ?? this.now(), this.getBusyChannels());
+        if (!decision.ok) {
+            const denied = decision;
+            if (denied.code === 'HUB_SATURATED')
+                this.recordDemiurgeMetric('rejectedSaturated');
+            else
+                this.recordDemiurgeMetric('soloFallbacks');
+            return denied;
+        }
+        return decision;
+    }
+    getSessionCircuit(sessionId, nowMs) {
+        return this.demiurgeScheduler.getCircuit(sessionId || 'default', nowMs ?? this.now());
+    }
+    resetSessionCircuit(sessionId) {
+        this.demiurgeScheduler.reset(sessionId || 'default');
     }
     /**
      * REQ-028: Pick the first idle isolated CLI account slot for a Qoder/Trae provider.
@@ -413,7 +730,7 @@ class TaskManager {
         if (!tier)
             return false;
         const tiers = this.store.getConfigs().tiers.tiers;
-        const tierConfig = tiers[tier] ?? tiers[(0, types_1.normalizeLockedTarget)(tier)];
+        const tierConfig = tiers[tier] ?? tiers[(0, types_2.normalizeLockedTarget)(tier)];
         return (tierConfig?.chain.some((entry) => entry === 'workbuddy_cli' ||
             entry.startsWith('workbuddy:') ||
             entry.startsWith('wb-cn:') ||
@@ -451,14 +768,14 @@ class TaskManager {
                     return found;
             }
         }
-        if (sourceId === types_1.WORKBUDDY_SOURCE_CN && this.workbuddyModels)
+        if (sourceId === types_2.WORKBUDDY_SOURCE_CN && this.workbuddyModels)
             return this.workbuddyModels;
         return undefined;
     }
     getWorkbuddyRoutingModels(nowMs) {
         const bySource = {};
         let hasAny = false;
-        for (const sourceId of types_1.WORKBUDDY_SOURCE_IDS) {
+        for (const sourceId of types_2.WORKBUDDY_SOURCE_IDS) {
             const manager = this.getWorkbuddyModelsManager(sourceId);
             if (!manager)
                 continue;
@@ -502,7 +819,7 @@ class TaskManager {
             (0, workbuddyProfiles_1.normalizeWorkbuddySourceId)(p.id) === source);
     }
     resolveResetTimezone(sourceId, state, provider, manager) {
-        const fallback = sourceId === types_1.WORKBUDDY_SOURCE_INTL
+        const fallback = sourceId === types_2.WORKBUDDY_SOURCE_INTL
             ? timezone_1.DEFAULT_RESET_TIMEZONE_INTL
             : timezone_1.DEFAULT_RESET_TIMEZONE_CN;
         const sourceState = (0, costRouter_1.resolveWorkbuddySourceState)(state, sourceId);
@@ -513,8 +830,14 @@ class TaskManager {
     }
     async run(tool, request) {
         const initialState = this.store.getState();
+        const pinnedProviderId = typeof request.pinnedProviderId === 'string' && request.pinnedProviderId.trim()
+            ? request.pinnedProviderId.trim()
+            : undefined;
+        const pinnedMode = pinnedProviderId !== undefined;
+        const noInternalFailover = pinnedMode && request.disableInternalFailover !== false;
         const routingSessionId = request.routing_session_id ?? request.session_id;
-        const effectiveInitialState = (0, types_1.resolveEffectiveStateForSession)(initialState, routingSessionId);
+        const sessionKey = routingSessionId ?? 'default';
+        const effectiveInitialState = (0, types_2.resolveEffectiveStateForSession)(initialState, routingSessionId);
         const architecturePolicy = (0, contractV1_1.resolveArchitecturePolicy)(effectiveInitialState.architecture);
         const architectureSnippetSuffix = architecturePolicy.customPromptSnippet
             ? (0, contractV1_1.architecturePromptSuffix)(architecturePolicy.customPromptSnippet)
@@ -527,8 +850,20 @@ class TaskManager {
         const requestedMaxTurns = typeof request.maxTurns === 'number' && Number.isFinite(request.maxTurns) && request.maxTurns >= 1
             ? Math.floor(request.maxTurns)
             : undefined;
-        const maxTurnCandidates = [requestedMaxTurns, architecturePolicy.maxSubagentTurns].filter((value) => typeof value === 'number' && Number.isFinite(value) && value >= 1);
+        const maxTurnCandidates = [requestedMaxTurns, architecturePolicy.maxSubagentTurns, architecturePolicy.maxTurnsCap].filter((value) => typeof value === 'number' && Number.isFinite(value) && value >= 1);
         const effectiveMaxTurns = maxTurnCandidates.length > 0 ? Math.min(...maxTurnCandidates) : undefined;
+        const demiurgeMode = architecturePolicy.mode === 'demiurge';
+        const effectiveDeadlineMs = typeof request.deadlineMs === 'number' && Number.isFinite(request.deadlineMs) && request.deadlineMs > 0
+            ? (demiurgeMode ? Math.min(request.deadlineMs, architecturePolicy.maxDeadlineMs ?? 180000) : request.deadlineMs)
+            : (demiurgeMode ? 150000 : undefined);
+        const effectiveStallTimeoutMs = typeof request.stallTimeoutMs === 'number' && Number.isFinite(request.stallTimeoutMs) && request.stallTimeoutMs > 0
+            ? request.stallTimeoutMs
+            : (demiurgeMode ? 90000 : undefined);
+        let watchdogReason;
+        let deadlineTimer;
+        let stallTimer;
+        let watchdogsArmed = false;
+        let touchProgress = () => undefined;
         const initialConfigs = this.store.getConfigs();
         const initialNow = this.now();
         const triedCandidates = [];
@@ -567,7 +902,7 @@ class TaskManager {
                     out.push(id);
                 };
                 for (const provider of configs.providers.providers) {
-                    if ((0, types_1.isProviderDisabled)(state, provider.id))
+                    if ((0, types_2.isProviderDisabled)(state, provider.id))
                         continue;
                     const sourceId = this.resolveSourceIdForProvider(provider, provider.id);
                     const providerIsCli = Boolean(sourceId) ||
@@ -582,9 +917,9 @@ class TaskManager {
                         }
                         if (!this.cliReady)
                             continue;
-                        const canonical = sourceId ?? (0, workbuddyProfiles_1.normalizeWorkbuddySourceId)(provider.id) ?? types_1.WORKBUDDY_SOURCE_CN;
+                        const canonical = sourceId ?? (0, workbuddyProfiles_1.normalizeWorkbuddySourceId)(provider.id) ?? types_2.WORKBUDDY_SOURCE_CN;
                         const wb = (0, costRouter_1.resolveWorkbuddySourceState)(state, canonical) ??
-                            (canonical === types_1.WORKBUDDY_SOURCE_CN ? state.workbuddy : undefined);
+                            (canonical === types_2.WORKBUDDY_SOURCE_CN ? state.workbuddy : undefined);
                         if (wb && wb.enabled === false)
                             continue;
                         if ((0, costRouter_1.isWorkbuddySourceDisabled)(state, canonical, provider.id))
@@ -606,7 +941,7 @@ class TaskManager {
             }
         };
         const buildErrorDetails = (extra = {}) => {
-            const state = (0, types_1.resolveEffectiveStateForSession)(this.store.getState(), routingSessionId);
+            const state = (0, types_2.resolveEffectiveStateForSession)(this.store.getState(), routingSessionId);
             const disabled = Array.isArray(state.disabledProviders) ? [...state.disabledProviders] : [];
             return {
                 tried_candidates: [...new Set(triedCandidates)],
@@ -655,6 +990,7 @@ class TaskManager {
             ...(initialRoutingModels ? { workbuddyModels: initialRoutingModels } : {}),
             now: initialNow,
             ...(routingSessionId ? { sessionId: routingSessionId } : {}),
+            ...(pinnedProviderId ? { pinnedProviderId, disableInternalFailover: noInternalFailover } : {}),
         }, initialState, initialConfigs);
         const decision = plan.decisionMeta;
         for (const entry of plan.decisionMeta.skipped) {
@@ -671,7 +1007,7 @@ class TaskManager {
                     status: 409,
                     details: {
                         ...baseDetails,
-                        hint: decision.hint ?? 'Switch the Subagent Hub architecture away from Solo to dispatch subagents.',
+                        hint: decision.hint ?? 'Switch the Subject Harness architecture away from Solo to dispatch subagents.',
                     },
                 });
             }
@@ -709,10 +1045,13 @@ class TaskManager {
                     }),
                 });
             }
+            if (decision.rejectedCode === 'DEEPSEEK_SUBAGENT_FORBIDDEN') {
+                throw new TaskManagerError('DEEPSEEK_SUBAGENT_FORBIDDEN', decision.reason || 'DeepSeek providers are forbidden for subagent dispatch.', { status: 422, details: baseDetails });
+            }
             throw new TaskManagerError('NO_CANDIDATES', decision.reason || `No eligible provider for target "${decision.target}".`, { status: 422, details: baseDetails });
         }
         const target = decision.target;
-        const explicitSingleTarget = plan.scope.isExplicitSingleTarget;
+        const explicitSingleTarget = plan.scope.isExplicitSingleTarget || pinnedMode;
         const explicitLock = plan.scope.isExplicitLock;
         const cliSingleLock = plan.scope.isCliSingleLock;
         let task;
@@ -753,6 +1092,37 @@ class TaskManager {
                 externalSignal.addEventListener('abort', onExternalAbort, { once: true });
         }
         this.controllers.set(task.taskId, controller);
+        const armStallTimer = () => {
+            if (effectiveStallTimeoutMs === undefined)
+                return;
+            if (stallTimer)
+                clearTimeout(stallTimer);
+            stallTimer = setTimeout(() => {
+                if (controller.signal.aborted)
+                    return;
+                watchdogReason = 'STALL_TIMEOUT';
+                controller.abort();
+            }, effectiveStallTimeoutMs);
+            stallTimer.unref?.();
+        };
+        touchProgress = () => {
+            if (!watchdogsArmed || controller.signal.aborted)
+                return;
+            armStallTimer();
+        };
+        const armWatchdogs = () => {
+            watchdogsArmed = true;
+            if (effectiveDeadlineMs !== undefined) {
+                deadlineTimer = setTimeout(() => {
+                    if (controller.signal.aborted)
+                        return;
+                    watchdogReason = 'DEADLINE_EXCEEDED';
+                    controller.abort();
+                }, effectiveDeadlineMs);
+                deadlineTimer.unref?.();
+            }
+            touchProgress();
+        };
         this.patchTask(task.taskId, {
             status: 'running',
             ...(decision.providerId ? { provider: decision.providerId } : {}),
@@ -770,6 +1140,7 @@ class TaskManager {
         let lastCostUsd;
         let lastCostCny;
         let lastCreditsSpent;
+        let lastFailedKey;
         const beginTelemetry = (providerId, modelId) => {
             if (!this.telemetry || activityStarted)
                 return;
@@ -795,10 +1166,49 @@ class TaskManager {
             const effectiveTierId = request.tier ?? decision.tier;
             const tierConfig = (effectiveTierId ? initialConfigs.tiers.tiers[effectiveTierId] : undefined) ??
                 (effectiveTierId
-                    ? initialConfigs.tiers.tiers[(0, types_1.normalizeLockedTarget)(effectiveTierId)]
+                    ? initialConfigs.tiers.tiers[(0, types_2.normalizeLockedTarget)(effectiveTierId)]
                     : undefined);
             const fallbackOn = tierConfig?.fallback_on ?? DEFAULT_FALLBACK_ON;
             const timeoutMs = tierConfig?.timeout_ms;
+            const throwPinnedNoFailover = (error, nodeKey, kind, overrideRetryAfterSec, overrideCode, extraDetails) => {
+                const retryAfterSec = typeof overrideRetryAfterSec === 'number' && Number.isFinite(overrideRetryAfterSec) && overrideRetryAfterSec > 0
+                    ? overrideRetryAfterSec
+                    : defaultCooldownSec(kind);
+                const until = iso(this.now() + retryAfterSec * 1000);
+                this.store.setCooldown(nodeKey, { until, reason: kind, retryAfterSec });
+                this.log(task.taskId, `cooldown: ${nodeKey} (${kind})`);
+                this.telemetry?.updateActivity(activityId, { retryIncrement: 1 });
+                const rawCode = typeof error?.code === 'string'
+                    ? error.code.trim()
+                    : '';
+                const status = errorStatus(error);
+                const genericCode = rawCode && !['http', 'error', 'ApiAgentError', 'CliSubagentError'].includes(rawCode) ? rawCode : '';
+                const code = overrideCode ||
+                    genericCode ||
+                    (kind === '429'
+                        ? 'UPSTREAM_HTTP_429'
+                        : kind === 'quota_exhausted'
+                            ? 'QUOTA_EXHAUSTED'
+                            : rawCode || 'PINNED_PROVIDER_FAILED');
+                const message = error instanceof Error ? error.message : String(error);
+                throw new TaskManagerError(code, message, {
+                    status: code === 'WORKBUDDY_PROFILE_BUSY' || code === 'CLI_PROFILE_BUSY'
+                        ? 409
+                        : kind === '429' || kind === 'quota_exhausted'
+                            ? 429
+                            : status && status >= 400
+                                ? status
+                                : 503,
+                    details: {
+                        ...buildErrorDetails({ failed_candidate: nodeKey }),
+                        ...(extraDetails ?? {}),
+                        errorCode: code,
+                        retryAfterSec,
+                        retryAfterMs: retryAfterSec * 1000,
+                        failure_kind: kind,
+                    },
+                });
+            };
             const selected = plan.candidates.map((c) => ({
                 nodeKey: c.nodeKey,
                 provider: c.provider,
@@ -807,7 +1217,7 @@ class TaskManager {
                 ...(c.workbuddySource ? { workbuddySource: c.workbuddySource } : {}),
             }));
             const seenCandidates = new Set();
-            const candidates = [];
+            const deduped = [];
             for (const candidate of selected) {
                 if (!candidate || !candidate.provider || !candidate.model)
                     continue;
@@ -817,8 +1227,48 @@ class TaskManager {
                 if (seenCandidates.has(key))
                     continue;
                 seenCandidates.add(key);
-                candidates.push(candidate);
-                if (candidates.length >= MAX_RELAY_CANDIDATES)
+                deduped.push(candidate);
+            }
+            // Interleave candidates across providers (round-robin, up to 2 per provider
+            // on the first pass) so one provider with dozens of models cannot monopolize
+            // MAX_RELAY_CANDIDATES and starve healthy fallback providers.
+            const candidates = [];
+            const perProviderQueues = new Map();
+            const providerOrder = [];
+            for (const candidate of deduped) {
+                const pid = candidate.provider.id;
+                let queue = perProviderQueues.get(pid);
+                if (!queue) {
+                    queue = [];
+                    perProviderQueues.set(pid, queue);
+                    providerOrder.push(pid);
+                }
+                queue.push(candidate);
+            }
+            const MAX_PER_PROVIDER_PRIMARY = 2;
+            for (let round = 0; round < MAX_PER_PROVIDER_PRIMARY && candidates.length < MAX_RELAY_CANDIDATES; round += 1) {
+                for (const pid of providerOrder) {
+                    if (candidates.length >= MAX_RELAY_CANDIDATES)
+                        break;
+                    const queue = perProviderQueues.get(pid);
+                    const next = queue?.shift();
+                    if (next)
+                        candidates.push(next);
+                }
+            }
+            while (candidates.length < MAX_RELAY_CANDIDATES) {
+                let progressed = false;
+                for (const pid of providerOrder) {
+                    if (candidates.length >= MAX_RELAY_CANDIDATES)
+                        break;
+                    const queue = perProviderQueues.get(pid);
+                    const next = queue?.shift();
+                    if (next) {
+                        candidates.push(next);
+                        progressed = true;
+                    }
+                }
+                if (!progressed)
                     break;
             }
             if (!candidates.length) {
@@ -828,6 +1278,7 @@ class TaskManager {
                 });
             }
             let lastError;
+            const failedProvidersInTask = new Set();
             for (let index = 0; index < candidates.length; index += 1) {
                 if (controller.signal.aborted) {
                     if (lastError !== undefined)
@@ -835,6 +1286,10 @@ class TaskManager {
                     throw new cliSubagent_1.CliSubagentError('ABORTED', 'Task aborted.');
                 }
                 const candidate = candidates[index];
+                if (failedProvidersInTask.has(candidate.provider.id)) {
+                    skippedReasons.push(`skipped: ${candidate.nodeKey} (provider_cooldown)`);
+                    continue;
+                }
                 const freshState = this.store.getState();
                 const freshConfigs = this.store.getConfigs();
                 const freshProvider = freshConfigs.providers.providers.find((p) => p.id === candidate.provider.id) ??
@@ -851,7 +1306,7 @@ class TaskManager {
                         freshProvider.driver === 'cli_subagent' ||
                         (0, workbuddyProfiles_1.normalizeWorkbuddySourceId)(freshProvider.id) !== null);
                 const effectiveSourceId = candidateIsCli
-                    ? (resolvedSourceId ?? types_1.WORKBUDDY_SOURCE_CN)
+                    ? (resolvedSourceId ?? types_2.WORKBUDDY_SOURCE_CN)
                     : undefined;
                 const nodeKey = `${freshProvider.id}:${candidate.model.id}`;
                 const modelWindow = candidateWindow(candidate);
@@ -861,7 +1316,7 @@ class TaskManager {
                     skippedReasons.push(reason);
                     continue;
                 }
-                const disabled = (0, types_1.isProviderDisabled)(freshState, freshProvider.id) ||
+                const disabled = (0, types_2.isProviderDisabled)(freshState, freshProvider.id) ||
                     (effectiveSourceId
                         ? (0, costRouter_1.isWorkbuddySourceDisabled)(freshState, effectiveSourceId, freshProvider.id)
                         : false);
@@ -939,7 +1394,7 @@ class TaskManager {
                             wbModelMeta.badge === 'free_now' ||
                             Boolean(wbModelMeta?.freeQuota) ||
                             wbModelMeta.freeQuotaMode !== undefined
-                        : sourceId === types_1.WORKBUDDY_SOURCE_CN
+                        : sourceId === types_2.WORKBUDDY_SOURCE_CN
                             ? cliModel === 'Hy4 flash' || cliModel === 'hy4flash-free'
                             : false;
                     const explicitWorkbuddyLock = !freshState.routing.allowAgentPickEngine ||
@@ -993,6 +1448,10 @@ class TaskManager {
                                 busyChannels: this.profileLock.listBusy(this.now()),
                             }),
                         });
+                        if (pinnedMode && noInternalFailover) {
+                            this.log(task.taskId, `blocked: WORKBUDDY_PROFILE_BUSY (${sourceId}, holder=${busy.holderTaskId})`);
+                            throwPinnedNoFailover(busyError, `${sourceId}:${cliModel}`, 'profile_busy', Math.max(1, Math.ceil((busy.retryAfterMs ?? 30000) / 1000)), 'WORKBUDDY_PROFILE_BUSY', { provider: sourceId, holderTaskId: busy.holderTaskId });
+                        }
                         if (!explicitSingleTarget) {
                             const reason = `skipped: ${sourceId}:${cliModel} (profile_busy_avoided, holder=${busy.holderTaskId})`;
                             this.log(task.taskId, reason);
@@ -1039,6 +1498,7 @@ class TaskManager {
                             ...(profileDir ? { profileDir } : {}),
                             ...(this.hubDir ? { hubDir: this.hubDir } : {}),
                             onProgress: (info) => {
+                                touchProgress();
                                 const t = info.totals;
                                 const cur = {
                                     input: Math.max(0, t.input),
@@ -1376,6 +1836,9 @@ class TaskManager {
                             this.telemetry?.updateActivity(activityId, { retryIncrement: 1 });
                             continue;
                         }
+                        if (pinnedMode && noInternalFailover) {
+                            throwPinnedNoFailover(error, nodeKey, kind, retryAfterSec);
+                        }
                         if (explicitSingleTarget || !shouldFallback(kind, fallbackOn))
                             throw error;
                         lastError = error;
@@ -1443,6 +1906,10 @@ class TaskManager {
                                 busyChannels: this.profileLock.listBusy(this.now()),
                             }),
                         });
+                        if (pinnedMode && noInternalFailover) {
+                            this.log(task.taskId, `blocked: CLI_PROFILE_BUSY (${freshProvider.id}, holder=${busySlot.holderTaskId})`);
+                            throwPinnedNoFailover(busyErr, nodeKey, 'profile_busy', Math.max(1, Math.ceil(busySlot.retryAfterMs / 1000)), 'CLI_PROFILE_BUSY', { providerId: freshProvider.id, holderTaskId: busySlot.holderTaskId });
+                        }
                         if (!explicitSingleTarget) {
                             const reason = `skipped: ${nodeKey} (profile_busy_avoided, holder=${busySlot.holderTaskId})`;
                             this.log(task.taskId, reason);
@@ -1482,6 +1949,7 @@ class TaskManager {
                             permissionMode: qtPermissionMode,
                             ...(timeoutMs ? { timeoutMs } : {}),
                             signal: controller.signal,
+                            onProgress: () => touchProgress(),
                         });
                         const resolvedModel = qtResult.model || candidate.model.id;
                         const usage = {
@@ -1532,9 +2000,18 @@ class TaskManager {
                                     : qtErr?.code === 'CLI_TIMEOUT'
                                         ? 'timeout'
                                         : 'provider_error';
+                        if (pinnedMode && noInternalFailover) {
+                            const pinRetryRaw = error?.retryAfterSec;
+                            const pinRetryAfterSec = typeof pinRetryRaw === 'number' && Number.isFinite(pinRetryRaw) && pinRetryRaw > 0
+                                ? pinRetryRaw
+                                : defaultCooldownSec(kind);
+                            const pinCode = qtErr?.code || error?.code;
+                            throwPinnedNoFailover(error, nodeKey, kind, pinRetryAfterSec, typeof pinCode === 'string' && pinCode ? pinCode : undefined);
+                        }
                         if (explicitSingleTarget || !shouldFallback(kind, fallbackOn))
                             throw error;
                         lastError = error;
+                        lastFailedKey = nodeKey;
                         const until = iso(this.now() + defaultCooldownSec(kind) * 1000);
                         this.store.setCooldown(nodeKey, { until, reason: kind });
                         this.log(task.taskId, `cooldown: ${nodeKey} (${kind})`);
@@ -1545,6 +2022,115 @@ class TaskManager {
                     }
                     finally {
                         qtProfileLease.release();
+                    }
+                }
+                // ---- IDE worker candidate branch (REQ-056: TRAE desktop CDP + MCP callback) ----
+                if (freshProvider.driver === 'ide') {
+                    const ideWorker = this.traeWorker;
+                    if (!ideWorker) {
+                        const unavailable = new TaskManagerError('TRAE_WORKER_UNAVAILABLE', 'TRAE IDE worker manager is not available in this Hub runtime.', { status: 503 });
+                        if (explicitSingleTarget)
+                            throw unavailable;
+                        lastError = unavailable;
+                        skippedReasons.push(`skipped: ${nodeKey} (trae_worker_unavailable)`);
+                        continue;
+                    }
+                    if (ideWorker.isCoolingDown()) {
+                        const cooldownErr = new types_1.TraeWorkerError('TRAE_WORKER_COOLDOWN', 'TRAE IDE worker is cooling down; route to another provider.', { status: 429, errorCategory: 'rate_limit' });
+                        if (explicitSingleTarget) {
+                            throw new TaskManagerError('TRAE_WORKER_COOLDOWN', cooldownErr.message, {
+                                status: 429,
+                                details: buildErrorDetails({ failed_candidate: nodeKey, failure_kind: '429' }),
+                            });
+                        }
+                        lastError = cooldownErr;
+                        const reason = `skipped: ${nodeKey} (trae_cooldown)`;
+                        this.log(task.taskId, reason);
+                        skippedReasons.push(reason);
+                        continue;
+                    }
+                    triedCandidates.push(nodeKey);
+                    this.log(task.taskId, `attempt: ${nodeKey} (ide/trae)`);
+                    chosenProviderId = freshProvider.id;
+                    chosenModelId = candidate.model.id;
+                    chosenContextWindow = candidateWindow(candidate) || undefined;
+                    this.patchTask(task.taskId, { provider: freshProvider.id, model: candidate.model.id });
+                    beginTelemetry(freshProvider.id, candidate.model.id);
+                    try {
+                        const ideResult = await ideWorker.runTask({
+                            taskId: task.taskId,
+                            providerId: freshProvider.id,
+                            modelId: candidate.model.id,
+                            prompt: effectivePrompt,
+                            workspacePath: request.cwd ?? task.cwd ?? process.cwd(),
+                            allowedFiles: request.allowedPaths ?? request.files ?? [],
+                            ...(timeoutMs ? { timeoutMs } : {}),
+                            signal: controller.signal,
+                            onProgress: (progress) => {
+                                this.log(task.taskId, `progress: ${progress.stage}${progress.note ? ` - ${progress.note}` : ''}`);
+                                touchProgress();
+                            },
+                        });
+                        const usage = {
+                            input: ideResult.tokens?.input ?? 0,
+                            output: ideResult.tokens?.output ?? 0,
+                        };
+                        lastUsage = usage;
+                        const spent = '0';
+                        const sessionId = request.session_id || (0, node_crypto_1.randomUUID)();
+                        this.telemetry?.updateActivity(activityId, {
+                            inputTokens: usage.input,
+                            outputTokens: usage.output,
+                        });
+                        const final = {
+                            taskId: task.taskId,
+                            text: ideResult.text || ideResult.summary || '',
+                            metaLine: '',
+                            provider: freshProvider.id,
+                            model: candidate.model.id,
+                            spent,
+                            tokens: usage,
+                            sessionId,
+                            compactionCount: 0,
+                            savedTokensEst: 0,
+                        };
+                        final.metaLine = metaFooter(final);
+                        this.patchTask(task.taskId, {
+                            status: 'completed',
+                            provider: freshProvider.id,
+                            model: candidate.model.id,
+                            spent,
+                            tokens: usage,
+                            sessionId,
+                            endedAt: iso(this.now()),
+                        });
+                        this.log(task.taskId, `completed: ${nodeKey} (ide/trae${ideResult.status === 'partial' ? ' partial' : ''})`);
+                        return final;
+                    }
+                    catch (error) {
+                        if (controller.signal.aborted ||
+                            (error instanceof types_1.TraeWorkerError && error.code === 'ABORTED')) {
+                            throw error;
+                        }
+                        const { kind, retryAfterSec } = classifyFallbackError(error);
+                        if (pinnedMode && noInternalFailover) {
+                            throwPinnedNoFailover(error, nodeKey, kind, retryAfterSec);
+                        }
+                        if (explicitSingleTarget || !shouldFallback(kind, fallbackOn))
+                            throw error;
+                        lastError = error;
+                        lastFailedKey = nodeKey;
+                        const until = iso(this.now() + (retryAfterSec ?? defaultCooldownSec(kind)) * 1000);
+                        this.store.setCooldown(nodeKey, {
+                            until,
+                            reason: kind,
+                            ...(retryAfterSec !== undefined ? { retryAfterSec } : {}),
+                        });
+                        this.log(task.taskId, `cooldown: ${nodeKey} (${kind})`);
+                        this.telemetry?.updateActivity(activityId, { retryIncrement: 1 });
+                        if (candidates[index + 1] && !controller.signal.aborted)
+                            continue;
+                        throw error;
                     }
                 }
                 // ---- API provider candidate branch ----
@@ -1606,7 +2192,10 @@ class TaskManager {
                             : {}),
                         signal: controller.signal,
                         ...(timeoutMs ? { timeoutMs } : {}),
-                        ...(this.fetchImpl ? { fetch: this.fetchImpl } : {}),
+                        fetch: ((...args) => {
+                            touchProgress();
+                            return (this.fetchImpl ?? fetch)(...args);
+                        }),
                     });
                     if (apiResult.modifiedFiles?.length) {
                         this.log(task.taskId, `modified_files: ${apiResult.modifiedFiles.join(', ')}`);
@@ -1676,6 +2265,7 @@ class TaskManager {
                     return final;
                 }
                 catch (error) {
+                    lastFailedKey = nodeKey;
                     const status = errorStatus(error);
                     this.telemetry?.recordProviderError(activityId, {
                         ...(status !== undefined ? { status } : {}),
@@ -1712,24 +2302,37 @@ class TaskManager {
                         this.telemetry?.updateActivity(activityId, { retryIncrement: 1 });
                         continue;
                     }
+                    if (pinnedMode && noInternalFailover) {
+                        const pinStatus = error?.status;
+                        throwPinnedNoFailover(error, nodeKey, kind, retryAfterSec, typeof pinStatus === 'number' && pinStatus >= 400 ? `UPSTREAM_HTTP_${pinStatus}` : undefined);
+                    }
                     if (!shouldFallback(kind, fallbackOn))
                         throw error;
                     lastError = error;
-                    const cooldownKey = nodeKey;
-                    const until = iso(this.now() + (retryAfterSec ?? 60) * 1000);
-                    this.store.setCooldown(cooldownKey, {
+                    const providerScoped = (0, fallbackRouter_1.isProviderScopedFailure)(error, kind);
+                    const effectiveCooldownSec = providerScoped
+                        ? retryAfterSec ?? ((0, fallbackRouter_1.isTransientInFlightBudgetError)(error) ? 60 : 900)
+                        : retryAfterSec ?? 60;
+                    const cooldownKey = providerScoped ? `${freshProvider.id}:*` : nodeKey;
+                    const until = iso(this.now() + effectiveCooldownSec * 1000);
+                    const cooldownPayload = {
                         until,
                         reason: kind,
-                        ...(retryAfterSec !== undefined ? { retryAfterSec } : {}),
-                    });
+                        retryAfterSec: effectiveCooldownSec,
+                    };
+                    this.store.setCooldown(nodeKey, cooldownPayload);
+                    if (providerScoped) {
+                        this.store.setCooldown(`${freshProvider.id}:*`, cooldownPayload);
+                        failedProvidersInTask.add(freshProvider.id);
+                    }
                     this.store.emitFlash({
                         kind: 'fallback',
                         text: `Cooling down ${cooldownKey} (${kind})`,
-                        provider: cooldownKey.split(':')[0],
+                        provider: freshProvider.id,
                     });
                     this.log(task.taskId, `cooldown: ${cooldownKey} (${kind})`);
                     this.telemetry?.updateActivity(activityId, { retryIncrement: 1 });
-                    const next = candidates[index + 1];
+                    const next = candidates.slice(index + 1).find((c) => !failedProvidersInTask.has(c.provider.id));
                     if (next && !controller.signal.aborted) {
                         this.store.emitFlash({
                             kind: 'fallback',
@@ -1756,8 +2359,73 @@ class TaskManager {
             const detail = skippedReasons.length ? ` (${skippedReasons.join('; ')})` : '';
             throw new TaskManagerError('NO_CANDIDATES', `No eligible provider for target "${target}".${detail}`, { status: 422, details: buildErrorDetails({ target }) });
         };
+        let pathLockLease;
+        let inflightKey;
+        let taskTracked = false;
+        let allowedPathsBaseline;
+        let trackedAllowedPaths = [];
         try {
-            const result = request.cwd ? await this.lock.withLock(request.cwd, runBody, { signal: controller.signal }) : await runBody();
+            armWatchdogs();
+            this.demiurgeScheduler.start(sessionKey, task.taskId);
+            taskTracked = true;
+            const allowedPaths = Array.isArray(request.allowedPaths)
+                ? request.allowedPaths.filter((p) => typeof p === 'string' && p.trim() !== '')
+                : [];
+            if (allowedPaths.length > 0) {
+                const lockCwd = request.cwd || '';
+                inflightKey = `${sessionKey}|${lockCwd.toLowerCase()}|${[...allowedPaths].sort().join(',')}`;
+                const holderTaskId = this.inflightTargets.get(inflightKey);
+                if (holderTaskId && holderTaskId !== task.taskId) {
+                    throw new TaskManagerError('DUPLICATE_INFLIGHT', `Same session/workspace target already has an in-flight task (${holderTaskId}).`, {
+                        status: 409,
+                        details: {
+                            holderTaskId,
+                            allowedPaths,
+                            hint: 'Wait for the in-flight task or abort_subagent before re-dispatching the same target.',
+                        },
+                    });
+                }
+                const dirty = this.dirtyTargets.get(inflightKey);
+                if (dirty && request.acknowledgeDirty !== true) {
+                    throw new TaskManagerError('DIRTY_PATHS_UNVERIFIED', `Previous task (${dirty.taskId}) on the same paths ended with unverified dirty writes.`, {
+                        status: 409,
+                        details: {
+                            holderTaskId: dirty.taskId,
+                            dirtyPaths: dirty.dirtyPaths,
+                            partialWriteState: 'dirty_unverified',
+                            hint: 'Verify/clean the files or pass acknowledgeDirty=true to proceed.',
+                        },
+                    });
+                }
+                if (dirty && request.acknowledgeDirty === true)
+                    this.dirtyTargets.delete(inflightKey);
+                const acquired = this.pathLock.tryAcquire(lockCwd, allowedPaths, {
+                    taskId: task.taskId,
+                    sessionId: sessionKey,
+                });
+                if (!acquired.ok) {
+                    const conflict = acquired;
+                    this.recordDemiurgeMetric('rejectedPathLocked');
+                    throw new TaskManagerError('PATH_LOCKED', `Allowed paths are locked by another task: ${conflict.conflictPath}`, {
+                        status: 409,
+                        details: {
+                            conflictPath: conflict.conflictPath,
+                            holderTaskId: conflict.holderTaskId,
+                            elapsedMs: conflict.elapsedMs,
+                            suggestedAction: 'wait_or_disjoint_paths',
+                        },
+                    });
+                }
+                pathLockLease = acquired.lease;
+                this.inflightTargets.set(inflightKey, task.taskId);
+                trackedAllowedPaths = allowedPaths;
+                if (request.cwd) {
+                    allowedPathsBaseline = captureAllowedPathsBaseline(request.cwd, allowedPaths);
+                }
+            }
+            const result = request.cwd && !pathLockLease
+                ? await this.lock.withLock(request.cwd, runBody, { signal: controller.signal })
+                : await runBody();
             const usage = lastUsage ?? { input: 0, output: 0 };
             const currentTask = this.store.getState().tasks.find((t) => t.taskId === task.taskId);
             const contextUsage = (0, taskMetadata_1.buildTaskContextUsage)(usage, chosenContextWindow);
@@ -1816,6 +2484,10 @@ class TaskManager {
                     }
                 }
             }
+            if (inflightKey)
+                this.dirtyTargets.delete(inflightKey);
+            if (demiurgeMode)
+                this.demiurgeScheduler.recordOutcome(sessionKey, true);
             return result;
         }
         catch (error) {
@@ -1844,14 +2516,102 @@ class TaskManager {
                     errorMessage: message,
                 });
             }
+            const computeFailureDirtyDetails = (markDirty) => {
+                if (!markDirty && !allowedPathsBaseline)
+                    return {};
+                if (allowedPathsBaseline && request.cwd && trackedAllowedPaths.length > 0) {
+                    const { actualChangedPaths, actualDiffHash } = computeDirtyPathDiff(request.cwd, trackedAllowedPaths, allowedPathsBaseline);
+                    const dirtyPaths = actualChangedPaths.length > 0 ? actualChangedPaths : [...trackedAllowedPaths];
+                    if (markDirty && inflightKey) {
+                        this.dirtyTargets.set(inflightKey, {
+                            taskId: task.taskId,
+                            dirtyPaths,
+                            at: this.now(),
+                        });
+                    }
+                    return {
+                        actualChangedPaths,
+                        actualDiffHash,
+                        partialWriteState: actualChangedPaths.length > 0 ? 'dirty_modified' : 'clean',
+                        dirtyPaths,
+                    };
+                }
+                if (markDirty) {
+                    const dirtyPaths = [...(request.allowedPaths ?? [])];
+                    if (inflightKey) {
+                        this.dirtyTargets.set(inflightKey, {
+                            taskId: task.taskId,
+                            dirtyPaths,
+                            at: this.now(),
+                        });
+                    }
+                    return {
+                        actualChangedPaths: [],
+                        actualDiffHash: '',
+                        partialWriteState: 'clean',
+                        dirtyPaths,
+                    };
+                }
+                return {};
+            };
             if (error instanceof TaskManagerError) {
-                if (!error.details) {
-                    throw new TaskManagerError(error.code, error.message, {
-                        ...(error.status !== undefined ? { status: error.status } : {}),
-                        details: buildErrorDetails(),
+                const errorCode = error.code;
+                const countsForCircuit = demiurgeMode && !(typeof errorCode === 'string' && DISPATCH_GUARD_CODES.has(errorCode));
+                if (countsForCircuit) {
+                    const outcome = this.demiurgeScheduler.recordOutcome(sessionKey, false);
+                    if (outcome.circuitOpened)
+                        this.recordDemiurgeMetric('circuitOpens');
+                }
+                const shouldMarkDirty = Boolean(pathLockLease && inflightKey && (aborted || watchdogReason));
+                const failurePathDetails = computeFailureDirtyDetails(shouldMarkDirty);
+                if (watchdogReason) {
+                    const wdCode = watchdogReason;
+                    const wdMessage = wdCode === 'STALL_TIMEOUT'
+                        ? `Task stalled: no progress for ${effectiveStallTimeoutMs ?? 0}ms; aborted (STALL_TIMEOUT).`
+                        : `Task exceeded deadline ${effectiveDeadlineMs ?? 0}ms; aborted (DEADLINE_EXCEEDED).`;
+                    if (wdCode === 'STALL_TIMEOUT')
+                        this.recordDemiurgeMetric('stallAborts');
+                    throw new TaskManagerError(wdCode, wdMessage, {
+                        status: 504,
+                        details: {
+                            ...buildErrorDetails(),
+                            ...failurePathDetails,
+                            ...(effectiveDeadlineMs !== undefined ? { deadlineMs: effectiveDeadlineMs } : {}),
+                            ...(effectiveStallTimeoutMs !== undefined ? { stallTimeoutMs: effectiveStallTimeoutMs } : {}),
+                            hint: 'Do not retry blindly; check task status / partial writes before resuming or fall back to solo.',
+                        },
                     });
                 }
-                throw error;
+                throw new TaskManagerError(error.code, error.message, {
+                    ...(error.status !== undefined ? { status: error.status } : {}),
+                    details: { ...(error.details ?? buildErrorDetails()), ...failurePathDetails },
+                });
+            }
+            const rawCodeForCircuit = error?.code;
+            if (demiurgeMode && !(typeof rawCodeForCircuit === 'string' && DISPATCH_GUARD_CODES.has(rawCodeForCircuit))) {
+                const outcome = this.demiurgeScheduler.recordOutcome(sessionKey, false);
+                if (outcome.circuitOpened)
+                    this.recordDemiurgeMetric('circuitOpens');
+            }
+            const shouldMarkGenericDirty = Boolean(pathLockLease && inflightKey && (aborted || watchdogReason));
+            const genericPathDetails = computeFailureDirtyDetails(shouldMarkGenericDirty);
+            if (watchdogReason) {
+                const wdCode = watchdogReason;
+                const wdMessage = wdCode === 'STALL_TIMEOUT'
+                    ? `Task stalled: no progress for ${effectiveStallTimeoutMs ?? 0}ms; aborted (STALL_TIMEOUT).`
+                    : `Task exceeded deadline ${effectiveDeadlineMs ?? 0}ms; aborted (DEADLINE_EXCEEDED).`;
+                if (wdCode === 'STALL_TIMEOUT')
+                    this.recordDemiurgeMetric('stallAborts');
+                throw new TaskManagerError(wdCode, wdMessage, {
+                    status: 504,
+                    details: {
+                        ...buildErrorDetails(),
+                        ...genericPathDetails,
+                        ...(effectiveDeadlineMs !== undefined ? { deadlineMs: effectiveDeadlineMs } : {}),
+                        ...(effectiveStallTimeoutMs !== undefined ? { stallTimeoutMs: effectiveStallTimeoutMs } : {}),
+                        hint: 'Do not retry blindly; check task status / partial writes before resuming or fall back to solo.',
+                    },
+                });
             }
             const rawDetails = error?.details;
             const extraDetails = rawDetails && typeof rawDetails === 'object' && !Array.isArray(rawDetails)
@@ -1864,12 +2624,74 @@ class TaskManager {
                     ? error.name
                     : 'TASK_FAILED';
             const status = errorStatus(error);
+            if (isUpstreamProviderError(error, extraDetails, rawCode)) {
+                const upstreamStatus = upstreamStatusOf(error, extraDetails);
+                const normalizedCode = rawCode === 'http' && upstreamStatus !== undefined
+                    ? `UPSTREAM_HTTP_${upstreamStatus}`
+                    : typeof rawCode === 'string' && rawCode.trim()
+                        ? rawCode.trim()
+                        : 'UPSTREAM_ERROR';
+                const retryable = upstreamStatus === 429 ||
+                    upstreamStatus === 503 ||
+                    rawCode === 'rate_limit' ||
+                    rawCode === 'quota_exhausted' ||
+                    rawCode === 'timeout';
+                const baseDetails = buildErrorDetails();
+                const extraTried = Array.isArray(extraDetails.tried_candidates)
+                    ? extraDetails.tried_candidates.filter((item) => typeof item === 'string')
+                    : [];
+                const baseTried = Array.isArray(baseDetails.tried_candidates)
+                    ? baseDetails.tried_candidates.filter((item) => typeof item === 'string')
+                    : [];
+                const triedFromDetails = extraTried.length ? extraTried : baseTried;
+                const triedLast = triedFromDetails.length && typeof triedFromDetails[triedFromDetails.length - 1] === 'string'
+                    ? triedFromDetails[triedFromDetails.length - 1]
+                    : undefined;
+                const failedCandidate = typeof extraDetails.failed_candidate === 'string' && extraDetails.failed_candidate
+                    ? extraDetails.failed_candidate
+                    : triedLast || lastFailedKey;
+                const triedCandidatesForError = [
+                    ...new Set([
+                        ...baseTried,
+                        ...extraTried,
+                        ...(failedCandidate ? [failedCandidate] : []),
+                    ]),
+                ];
+                const availableProviders = Array.isArray(extraDetails.available_providers)
+                    ? extraDetails.available_providers
+                    : baseDetails.available_providers;
+                throw new TaskManagerError(normalizedCode, message, {
+                    status: retryable ? 503 : 502,
+                    details: {
+                        ...baseDetails,
+                        ...extraDetails,
+                        ...genericPathDetails,
+                        ...(failedCandidate ? { failed_candidate: failedCandidate } : {}),
+                        tried_candidates: triedCandidatesForError,
+                        available_providers: availableProviders,
+                        failure_kind: 'api/network',
+                        ...(upstreamStatus !== undefined ? { upstream_status: upstreamStatus } : {}),
+                        hint: UPSTREAM_ERROR_HINT,
+                    },
+                });
+            }
             throw new TaskManagerError(code, message, {
                 ...(status !== undefined ? { status } : {}),
-                details: { ...buildErrorDetails(), ...extraDetails },
+                details: { ...buildErrorDetails(), ...extraDetails, ...genericPathDetails },
             });
         }
         finally {
+            watchdogsArmed = false;
+            if (deadlineTimer)
+                clearTimeout(deadlineTimer);
+            if (stallTimer)
+                clearTimeout(stallTimer);
+            pathLockLease?.release();
+            if (inflightKey && this.inflightTargets.get(inflightKey) === task.taskId) {
+                this.inflightTargets.delete(inflightKey);
+            }
+            if (taskTracked)
+                this.demiurgeScheduler.finish(sessionKey, task.taskId);
             externalSignal?.removeEventListener('abort', onExternalAbort);
             this.controllers.delete(task.taskId);
         }
@@ -1882,11 +2704,11 @@ class TaskManager {
     }
     resolveResumeTarget(task) {
         if (!task.sessionId) {
-            return { ok: false, reason: '该任务没有可恢复的会话（sessionId），无法发送后续消息。' };
+            return { ok: false, reason: 'This task has no resumable session (sessionId), so follow-up messages cannot be sent.' };
         }
         const providerId = task.provider;
         if (!providerId) {
-            return { ok: false, reason: '该任务缺少供应商信息，无法恢复会话。' };
+            return { ok: false, reason: 'This task is missing provider info, so the session cannot be resumed.' };
         }
         if ((0, workbuddyProfiles_1.normalizeWorkbuddySourceId)(providerId) || providerId === 'workbuddy') {
             return { ok: true, sessionId: task.sessionId };
@@ -1905,7 +2727,7 @@ class TaskManager {
         if (driver === 'cli_subagent') {
             return { ok: true, sessionId: task.sessionId };
         }
-        return { ok: false, reason: '该供应商不支持会话恢复（resume），无法发送后续消息。' };
+        return { ok: false, reason: 'This provider does not support session resume, so follow-up messages cannot be sent.' };
     }
     getTaskDetail(taskId) {
         const raw = this.store.getState().tasks.find((t) => t.taskId === taskId);
@@ -1925,8 +2747,8 @@ class TaskManager {
                 ? {}
                 : {
                     messageUnsupportedReason: active
-                        ? '任务正在运行，当前供应商不支持实时干预；请先强制停止任务。'
-                        : ('reason' in resume ? resume.reason : '该任务不支持发送后续消息。'),
+                        ? 'Task is running and this provider does not support live intervention. Stop the task first.'
+                        : ('reason' in resume ? resume.reason : 'This task does not support follow-up messages.'),
                 }),
             thinkingUnavailableReason: thinkingReason,
         };
@@ -1934,11 +2756,11 @@ class TaskManager {
     async sendTaskMessage(taskId, rawMessage, options = {}) {
         const task = this.store.getState().tasks.find((t) => t.taskId === taskId);
         if (!task) {
-            return { ok: false, httpStatus: 404, taskId, code: 'task_not_found', error: '任务不存在。' };
+            return { ok: false, httpStatus: 404, taskId, code: 'task_not_found', error: 'Task not found.' };
         }
         const message = typeof rawMessage === 'string' ? rawMessage.trim() : '';
         if (!message) {
-            return { ok: false, httpStatus: 400, taskId, code: 'task_message_empty', error: '消息内容不能为空。' };
+            return { ok: false, httpStatus: 400, taskId, code: 'task_message_empty', error: 'Message content cannot be empty.' };
         }
         if (this.controllers.has(taskId) || task.status === 'queued' || task.status === 'running') {
             return {
@@ -1946,7 +2768,7 @@ class TaskManager {
                 httpStatus: 409,
                 taskId,
                 code: 'task_busy',
-                error: '任务正在运行，当前供应商不支持实时干预；请先强制停止任务。',
+                error: 'Task is running and this provider does not support live intervention. Stop the task first.',
             };
         }
         const resume = this.resolveResumeTarget(task);
@@ -1956,7 +2778,7 @@ class TaskManager {
                 httpStatus: 422,
                 taskId,
                 code: 'task_message_unsupported',
-                error: 'reason' in resume ? resume.reason : '该任务不支持发送后续消息。',
+                error: 'reason' in resume ? resume.reason : 'This task does not support follow-up messages.',
             };
         }
         const nowIso = iso(this.now());

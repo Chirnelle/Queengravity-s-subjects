@@ -100,7 +100,7 @@ function fetchGoogleUserInfo(accessToken, signal) {
                 headers: {
                     Authorization: `Bearer ${accessToken}`,
                     Accept: 'application/json',
-                    'User-Agent': 'antigravity-add-model',
+                    'User-Agent': 'subjects-of-queengravity',
                 },
             }, (res) => {
                 const chunks = [];

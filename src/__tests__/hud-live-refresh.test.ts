@@ -316,6 +316,29 @@ describe('HUD 1s live refresh and uninterrupted live animations', () => {
     expect(channelCalls('hub:get-state')).toBe(stateAfterDestroy);
   });
 
+  it('pauses legacy background polling while the window is blurred and resumes on focus', async () => {
+    const currentSnap = makeSnapshot();
+    const currentStats = makeStats();
+    const { win, flush, tick, channelCalls } = makeHub({
+      'deepseek:get-stats': () => currentStats,
+      'hub:get-state': () => currentSnap,
+    });
+    await flush();
+    expect(channelCalls('deepseek:get-stats')).toBe(1);
+    expect(channelCalls('hub:get-state')).toBe(1);
+
+    win.dispatchEvent(new win.Event('blur'));
+    await tick(20_000);
+    expect(channelCalls('deepseek:get-stats')).toBe(1);
+    expect(channelCalls('hub:get-state')).toBe(1);
+
+    win.dispatchEvent(new win.Event('focus'));
+    await flush();
+    await tick(1_000);
+    expect(channelCalls('deepseek:get-stats')).toBeGreaterThan(1);
+    expect(channelCalls('hub:get-state')).toBeGreaterThan(1);
+  });
+
   it('polls every 5s with capsule-only updates when closed and forces an immediate refresh on open', async () => {
     let currentSnap = makeSnapshot({ visualState: makeVisual('idle') });
     let currentStats = makeStats();

@@ -77,6 +77,8 @@ export const PROVIDER_LOGIN_URLS: Record<string, string> = {
   mistral_free: 'https://console.mistral.ai/api-keys/',
   siliconflow_free: 'https://cloud.siliconflow.cn/account/ak',
   opencode_go: 'https://opencode.ai/',
+  freeai_free: 'https://www.freeai.com/',
+  freeai: 'https://www.freeai.com/',
   opencode: 'https://opencode.ai/',
   openai: 'https://platform.openai.com/api-keys',
   anthropic: 'https://console.anthropic.com/settings/keys',
@@ -113,7 +115,7 @@ export const WORKBUDDY_ICON_SLUGS = [
   'tencentcloud-color',
 ] as const;
 
-/** LobeHub colored slug for Subagent Hub / Overview icon. */
+/** LobeHub colored slug for Subject Harness / Overview icon. */
 export const OVERVIEW_ICON_SLUG = 'antigravity-color';
 
 const PRESET_ICON_SLUGS: Record<string, string> = {

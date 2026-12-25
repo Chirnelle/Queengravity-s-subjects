@@ -105,7 +105,15 @@ export async function refreshProviderPricingForHub(params: RefreshProviderPricin
 
   const provider: ProviderConfig | undefined = params.store.getConfigs().providers.providers.find(p => p.id === id || p.id === rawId);
   if (!provider) throw new HubConfigError('provider_not_found', 'Provider not found: ' + id, 404);
-  if (provider.driver === 'cli_subagent') throw new HubConfigError('unsupported_provider', 'CLI providers do not have a pricing catalog', 400);
+  if (provider.driver === 'cli_subagent' || provider.driver === 'ide') {
+    throw new HubConfigError(
+      'unsupported_provider',
+      provider.driver === 'ide'
+        ? 'IDE providers do not have a pricing catalog'
+        : 'CLI providers do not have a pricing catalog',
+      400,
+    );
+  }
 
   const catalog = await ensureCatalog(params.hubDir, deps);
   const catalogResult = await catalog.refresh({ force: params.force !== false });
@@ -198,7 +206,7 @@ export async function autoRefreshProviderPricingForHub(
   const staleCatalog = catalog.getState().stale === true;
 
   const eligible = candidates.filter((provider) => {
-    if (provider.driver === 'cli_subagent') return false;
+    if (provider.driver === 'cli_subagent' || provider.driver === 'ide') return false;
     const key = resolveProviderApiKey(provider, deps.env ? { env: deps.env } : {});
     if (!key && provider.category !== 'local') return false;
     if (!hasMissingPricing(provider) && !staleCatalog) return false;

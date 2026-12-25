@@ -2,6 +2,8 @@
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.estimateRequestTokens = estimateRequestTokens;
 exports.selectCandidates = selectCandidates;
+exports.isTransientInFlightBudgetError = isTransientInFlightBudgetError;
+exports.isProviderScopedFailure = isProviderScopedFailure;
 exports.executeWithFallback = executeWithFallback;
 const routingPlan_1 = require("./routingPlan");
 /** Rough token estimate: ~3.5 chars/token plus prior history tokens. */
@@ -38,13 +40,36 @@ function selectCandidates(options) {
  * `kind` is always one of: '429' | '503' | 'timeout' | 'quota_exhausted' |
  * 'context' | 'error'.
  */
+const QUOTA_EXHAUSTED_MESSAGE_RE = /quota[_ ]?exhausted|credits?\s+exhausted|quota[_\s-]?balance[_\s-]?exhausted|insufficient[_ ]?(balance|quota|credits)|in_flight_budget_exhausted|openrouter_credits|requires more credits|exceed your available credits|can only afford|payment required|额度(?:已)?用尽|余额不足/i;
+const TRANSIENT_IN_FLIGHT_BUDGET_RE = /in_flight_budget_exhausted|openrouter_in_flight_budget|in-flight requests settle/i;
+function isTransientInFlightBudgetError(error) {
+    const e = (error ?? {});
+    const message = typeof e.message === 'string' ? e.message : '';
+    return TRANSIENT_IN_FLIGHT_BUDGET_RE.test(message);
+}
+function isProviderScopedFailure(error, kind) {
+    const e = (error ?? {});
+    const status = typeof e.status === 'number'
+        ? e.status
+        : typeof e.statusCode === 'number'
+            ? e.statusCode
+            : undefined;
+    const message = typeof e.message === 'string' ? e.message : '';
+    if (kind === 'quota_exhausted')
+        return true;
+    if (status === 402 || status === 401 || status === 403)
+        return true;
+    if (QUOTA_EXHAUSTED_MESSAGE_RE.test(message))
+        return true;
+    return false;
+}
 function classifyError(error) {
     const e = (error ?? {});
     const status = typeof e.status === 'number' ? e.status : undefined;
     const code = typeof e.code === 'string' ? e.code : '';
     const message = typeof e.message === 'string' ? e.message : '';
     const retryAfterSec = typeof e.retryAfterSec === 'number' ? e.retryAfterSec : undefined;
-    if (code === 'quota_exhausted' || /quota[_ ]?exhausted|insufficient[_ ]?(balance|quota|credits)/i.test(message))
+    if (status === 402 || code === 'quota_exhausted' || QUOTA_EXHAUSTED_MESSAGE_RE.test(message))
         return { kind: 'quota_exhausted', retryAfterSec };
     if (status === 429 || code === 'rate_limit' || /rate[_ ]?limit|too many requests/i.test(message))
         return { kind: '429', retryAfterSec };

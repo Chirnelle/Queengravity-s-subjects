@@ -18,7 +18,7 @@ import {
   MAX_LOG_BYTES,
   TASK_NAME,
 } from '../../scripts/auto-adapt.mjs';
-import { fingerprint, stateDirectory } from '../../scripts/deploy.mjs';
+import { deploy as deployPatch, fingerprint, REQUIRED_BUILD_FILES, stateDirectory } from '../../scripts/deploy.mjs';
 
 vi.setConfig({ testTimeout: 30000 });
 
@@ -60,6 +60,41 @@ async function makeApp(root: string, version = '2.41.1') {
   return resources;
 }
 
+async function makeDeployableApp(root: string, version = '2.42.0') {
+  const source = fs.mkdtempSync(path.join(root, 'deployable-vendor-'));
+  put(path.join(source, 'package.json'), JSON.stringify({ version, main: 'dist/main.js' }));
+  put(
+    path.join(source, 'dist/main.js'),
+    `// original ${version}\nconst electron_1 = require('electron');\nelectron_1.app.whenReady().then(async () => { /* vendor boot */ });\n`,
+  );
+  put(
+    path.join(source, 'dist/preload.js'),
+    `// original preload\nconst electron_1 = require('electron');\nelectron_1.contextBridge.exposeInMainWorld('wsl', { getState: () => electron_1.ipcRenderer.invoke('wsl:get-state') });\n`,
+  );
+  put(
+    path.join(source, 'dist/languageServer.js'),
+    `// original server\nfunction startLanguageServer(port, csrf, options = {}) {\n const { headless, wsl } = options;\n return new Promise((resolve, reject) => {\n const args = ['--https_server_port', String(port), '--api_server_url', 'https://generativelanguage.googleapis.com', '--cloud_code_endpoint', 'https://daily-cloudcode-pa.googleapis.com', '--enable_sidecars'];\n resolve({ port, args });\n });\n}\n`,
+  );
+  const resources = path.join(root, `deployable-resources-${version}`);
+  fs.mkdirSync(resources, { recursive: true });
+  await asar.createPackageWithOptions(source, path.join(resources, 'app.asar'), {});
+  put(path.join(resources, 'bin/language_server.exe'), Buffer.from(`MZ\0vendor-language-server ${version}\0`));
+  asar.uncache(path.join(resources, 'app.asar'));
+  return resources;
+}
+
+async function appendExternalPreloadOverlay(
+  root: string,
+  resources: string,
+  block = '\n/* AG-ADVISOR-OVERLAY-START v1 */\n(function () { window.__externalOverlay = true; })();\n/* AG-ADVISOR-OVERLAY-END v1 */\n',
+) {
+  const source = path.join(root, 'external-overlay');
+  asar.extractAll(path.join(resources, 'app.asar'), source);
+  fs.appendFileSync(path.join(source, 'dist/preload.js'), block);
+  await asar.createPackageWithOptions(source, path.join(resources, 'app.asar'), {});
+  asar.uncacheAll();
+}
+
 function stateRecord(version: string, original: any, patched: any) {
   const slug =
     String(version)
@@ -79,6 +114,12 @@ function writeState(resources: string, stateHome: string, record: any) {
 function readAutoConfig(resources: string, stateHome: string) {
   const dir = stateDirectory(resources, { stateHome });
   return JSON.parse(fs.readFileSync(path.join(dir, 'auto-adapt.json'), 'utf8'));
+}
+
+function readArchiveText(resources: string, filename: string) {
+  const archive = path.join(resources, 'app.asar');
+  asar.uncache(archive);
+  return asar.extractFile(archive, path.normalize(filename)).toString('utf8');
 }
 
 function baseEnv(root: string) {
@@ -173,6 +214,62 @@ describe('auto-adapt status and quick signature', () => {
     const unpatched = getAutoAdaptStatus(options);
     expect(unpatched.status).toBe('needs-adapt');
     expect(unpatched.condition).toBe('unpatched');
+  });
+
+  it('treats a deployment with a trailing external preload overlay as patched and skips redeploy', async () => {
+    const root = newRoot();
+    const resources = await makeDeployableApp(root);
+    const stateHome = path.join(root, 'state-home');
+    const build = path.join(root, 'build');
+    for (const file of REQUIRED_BUILD_FILES) put(path.join(build, file), `// patch ${file}\n`);
+    const options = { resources, stateHome, dist: build, platform: 'win32', env: baseEnv(root) };
+    await deployPatch(options);
+    await appendExternalPreloadOverlay(root, resources);
+    const before = fingerprint(resources);
+
+    const { runner, calls } = makeRunner();
+    const cli = { ...options, runner };
+    const status = getAutoAdaptStatus(cli);
+    expect(status.status).toBe('patched');
+    expect(status.condition).toBe('patched');
+    expect(status.needsAdapt).toBe(false);
+    expect(status.overlayed).toBe(true);
+    expect(status.reason).toContain('trailing external preload overlay');
+    expect(status.quickSignatureRefreshed).toBe(true);
+    expect(readAutoConfig(resources, stateHome).quickSignature).toEqual(computeQuickSignature(resources));
+
+    const code = applyAutoAdapt({ ...cli, quiet: true });
+    expect(code).toBe(0);
+    expect(calls.some((call) => call.command === process.execPath && call.args.some((arg) => String(arg).includes('deploy.mjs')))).toBe(
+      false,
+    );
+    expect(fingerprint(resources)).toEqual(before);
+
+    const again = getAutoAdaptStatus(cli);
+    expect(again.status).toBe('patched');
+    expect(again.quickSignatureMatched).toBe(true);
+  });
+
+  it('treats a corrupted external preload suffix as needs-adapt and heals it with a clean deploy', async () => {
+    const root = newRoot();
+    const resources = await makeDeployableApp(root);
+    const stateHome = path.join(root, 'state-home');
+    const build = path.join(root, 'build');
+    for (const file of REQUIRED_BUILD_FILES) put(path.join(build, file), `// patch ${file}\n`);
+    const options = { resources, stateHome, dist: build, platform: 'win32', env: baseEnv(root) };
+    await deployPatch(options);
+    await appendExternalPreloadOverlay(root, resources, '\nfunction ( { this is not valid javascript\n');
+    const { runner } = makeRunner();
+    const cli = { ...options, runner };
+    const status = getAutoAdaptStatus(cli);
+    expect(status.status).toBe('needs-adapt');
+    expect(status.condition).toBe('changed');
+    expect(status.needsAdapt).toBe(true);
+
+    await deployPatch(options);
+    const healed = getAutoAdaptStatus(cli);
+    expect(healed.status).toBe('patched');
+    expect(readArchiveText(resources, 'dist/preload.js')).not.toContain('this is not valid javascript');
   });
 
   it('detects an update, preserves --patch-language-server and persists quickSignature after success', async () => {
@@ -283,6 +380,60 @@ describe('auto-adapt status and quick signature', () => {
 
     const config = readAutoConfig(resources, stateHome);
     expect(config.patchedVersion).toBe('2.41.3');
+    expect(config.patchLanguageServer).toBe(true);
+    expect(config.quickSignature).toEqual(computeQuickSignature(resources));
+    expect(config.lastResult.status).toBe('patched');
+
+    const after = getAutoAdaptStatus(options);
+    expect(after.status).toBe('patched');
+    expect(after.quickSignatureMatched).toBe(true);
+  });
+
+  it('re-patches a 2.42.0 update from a 2.41.3 patched state and keeps the language-server patch', async () => {
+    const root = newRoot();
+    const resources = await makeApp(root, '2.42.0');
+    const stateHome = path.join(root, 'state-home');
+    const stateDir = writeState(
+      resources,
+      stateHome,
+      stateRecord(
+        '2.41.3',
+        { archive: sha('2413-orig-archive'), unpacked: sha('2413-orig-unpacked'), binary: sha('2413-orig-binary') },
+        { archive: sha('2413-patched-archive'), unpacked: sha('2413-patched-unpacked'), binary: sha('2413-patched-binary') },
+      ),
+    );
+    put(
+      path.join(stateDir, 'auto-adapt.json'),
+      JSON.stringify({
+        patchedVersion: '2.41.3',
+        quickSignature: { archive: null, binary: null, unpacked: { present: false, digest: null, entries: 0, truncated: false } },
+        patchLanguageServer: true,
+      }),
+    );
+    const { runner, calls } = makeRunner((command) => {
+      if (command === process.execPath) {
+        const current = fingerprint(resources);
+        writeState(resources, stateHome, stateRecord('2.42.0', current, current));
+        return { status: 0, stdout: 'PATCH INSTALLED: standalone 2.42.0', stderr: '' };
+      }
+      return { status: 0, stdout: '', stderr: '' };
+    });
+    const options = { resources, stateHome, runner, platform: 'win32', env: baseEnv(root) };
+    const status = getAutoAdaptStatus(options);
+    expect(status.status).toBe('needs-adapt');
+    expect(status.condition).toBe('update-detected');
+    expect(status.installedVersion).toBe('2.42.0');
+    expect(status.patchedVersion).toBe('2.41.3');
+
+    const code = applyAutoAdapt({ ...options, quiet: true });
+    expect(code).toBe(0);
+    const deployCalls = calls.filter((call) => call.command === process.execPath);
+    expect(deployCalls).toHaveLength(1);
+    expect(deployCalls[0].args).toContain('--patch-language-server');
+    expect(deployCalls[0].args).not.toContain('--restore');
+
+    const config = readAutoConfig(resources, stateHome);
+    expect(config.patchedVersion).toBe('2.42.0');
     expect(config.patchLanguageServer).toBe(true);
     expect(config.quickSignature).toEqual(computeQuickSignature(resources));
     expect(config.lastResult.status).toBe('patched');
@@ -843,7 +994,7 @@ describe('auto-adapt CLI', () => {
       cwd: REPO,
       encoding: 'utf8',
       timeout: 60000,
-      env: { ...process.env, ANTIGRAVITY_ADDON_STATE_DIR: stateHome },
+      env: { ...process.env, QUEENGRAVITY_STATE_DIR: stateHome },
     });
     expect([0, 10]).toContain(statusRun.status);
     expect(statusRun.stdout).toContain('auto-adapt status:');

@@ -78,7 +78,7 @@ export { FileBlackboardStore };
  */
 export declare const DISPATCHER_PROMPT_BUDGET_TOKENS = 400;
 export declare const DISPATCHER_STAGES: readonly DispatcherStage[];
-export declare const DISPATCHER_DESCRIPTION = "\u65E0\u72B6\u6001\u4F4EToken\u8C03\u5EA6\u4E3B\u63A7\uFF1A\u62C6\u89E3DAG\u3001\u8C03\u7528submit_and_wait\u3001\u4EF2\u88C1Escalation\u5E76\u6C47\u603BManifest\u3002";
+export declare const DISPATCHER_DESCRIPTION = "Stateless low-token Dispatcher main agent: decompose DAG, call submit_and_wait, arbitrate Escalation, and reduce Manifests.";
 export declare const DISPATCHER_ALLOWED_TOOLS: readonly ["call_mcp_tool", "mcp__orchestrator__submit_and_wait", "mcp__orchestrator__get_worker_capabilities", "mcp__orchestrator__read_manifest"];
 export declare const DISPATCHER_THINKING_LEVEL: DispatcherThinkingLevel;
 export declare const DISPATCHER_SYSTEM_PROMPT: string;

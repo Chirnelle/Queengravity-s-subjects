@@ -38,6 +38,8 @@ exports.readWorkbuddyCheckinCredential = readWorkbuddyCheckinCredential;
 exports.buildCheckinHeaders = buildCheckinHeaders;
 exports.performWorkbuddyCheckin = performWorkbuddyCheckin;
 exports.checkinWorkbuddySource = checkinWorkbuddySource;
+exports.fetchWorkbuddyResourceSummary = fetchWorkbuddyResourceSummary;
+exports.fetchWorkbuddyResourceSummaryForSource = fetchWorkbuddyResourceSummaryForSource;
 const fs = __importStar(require("node:fs"));
 const workbuddyProfiles_1 = require("./workbuddyProfiles");
 exports.WORKBUDDY_CHECKIN_API_PREFIX = '/v2/billing/meter';
@@ -114,8 +116,8 @@ function hasPositiveCheckinProof(data) {
     }
     return false;
 }
-async function post(fetchFn, region, pathName, cred) {
-    const url = `${exports.WORKBUDDY_CHECKIN_REGION_PROFILES[region].billingBase}${exports.WORKBUDDY_CHECKIN_API_PREFIX}/${pathName}`;
+async function post(fetchFn, region, pathName, cred, apiPrefix = exports.WORKBUDDY_CHECKIN_API_PREFIX) {
+    const url = `${exports.WORKBUDDY_CHECKIN_REGION_PROFILES[region].billingBase}${apiPrefix}/${pathName}`;
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), REQUEST_TIMEOUT_MS);
     try {
@@ -141,11 +143,13 @@ async function post(fetchFn, region, pathName, cred) {
                 explicitFailure: true,
                 code: -1,
                 message: 'Non-JSON response from check-in endpoint',
+                hasData: false,
                 data: {},
             };
         }
         const { hasExplicitCode, code } = parseEnvelopeCode(json.code);
-        const data = asObj(json.data) ?? {};
+        const parsedData = asObj(json.data);
+        const data = parsedData ?? {};
         const explicitFailure = json.success === false ||
             json.ok === false ||
             typeof json.error === 'string' ||
@@ -162,6 +166,7 @@ async function post(fetchFn, region, pathName, cred) {
             explicitFailure,
             code: effectiveCode,
             message: str(json.message) ?? str(json.msg) ?? (typeof json.error === 'string' ? json.error : ''),
+            hasData: parsedData !== null,
             data,
         };
     }
@@ -269,5 +274,95 @@ async function checkinWorkbuddySource(hubDir, sourceId, fetchFn, nowMs = Date.no
     const region = (0, workbuddyProfiles_1.editionForSourceId)(canonical);
     const profileDir = (0, workbuddyProfiles_1.getWorkbuddyProfileDir)(hubDir, canonical);
     return performWorkbuddyCheckin(region, readWorkbuddyCheckinCredential(profileDir), fetchFn, nowMs);
+}
+const round2 = (n) => Math.round(n * 100) / 100;
+function capacityNumber(v) {
+    if (typeof v === 'number' && Number.isFinite(v))
+        return Math.max(0, round2(v));
+    if (typeof v === 'string' && v.trim() !== '') {
+        const parsed = Number(v.trim());
+        if (Number.isFinite(parsed))
+            return Math.max(0, round2(parsed));
+    }
+    return 0;
+}
+function emptyResourceSummary(region, outcome, message, code) {
+    return {
+        ok: false,
+        outcome,
+        region,
+        packages: [],
+        remainingCredits: 0,
+        totalCredits: 0,
+        usedCredits: 0,
+        ...(code !== undefined ? { code } : {}),
+        message,
+    };
+}
+/** Fetch the real WorkBuddy per-package resource summary (no `/v2` prefix). Never logs tokens. */
+async function fetchWorkbuddyResourceSummary(region, cred, fetchFn = (url, init) => fetch(url, init), now = Date.now()) {
+    if (!cred || (Number.isFinite(cred.expiresAt) && cred.expiresAt <= now)) {
+        return emptyResourceSummary(region, 'auth_required', 'WorkBuddy login required.');
+    }
+    let env;
+    try {
+        env = await post(fetchFn, region, 'get-user-resource-summary', cred, '/billing/meter');
+    }
+    catch {
+        // Generic message: never echo request headers/URLs that may carry credentials.
+        return emptyResourceSummary(region, 'retryable', 'WorkBuddy resource summary request failed; please retry.');
+    }
+    if (isAuthFail(env)) {
+        return emptyResourceSummary(region, 'auth_required', 'WorkBuddy login required.', env.hasExplicitCode ? env.code : undefined);
+    }
+    if (env.httpStatus === 404 || env.httpStatus === 405) {
+        return emptyResourceSummary(region, 'unsupported', 'Resource summary is not supported by this edition.', env.hasExplicitCode ? env.code : undefined);
+    }
+    if (env.httpStatus === 429 || env.httpStatus >= 500 || env.httpStatus === 0) {
+        return emptyResourceSummary(region, 'retryable', 'WorkBuddy resource summary request failed; please retry.', env.hasExplicitCode ? env.code : undefined);
+    }
+    if (!isOk(env) || !env.hasExplicitCode || !env.hasData) {
+        return emptyResourceSummary(region, 'fatal', 'Invalid WorkBuddy resource summary response.', env.hasExplicitCode ? env.code : undefined);
+    }
+    const rawPackages = Array.isArray(env.data.Packages)
+        ? env.data.Packages
+        : Array.isArray(env.data.packages)
+            ? env.data.packages
+            : [];
+    const packages = [];
+    for (const item of rawPackages) {
+        const obj = asObj(item);
+        if (!obj)
+            continue;
+        const packageCode = str(obj.PackageCode) ?? str(obj.packageCode) ?? str(obj.Id) ?? str(obj.id);
+        if (!packageCode)
+            continue;
+        const capacityUnit = str(obj.CapacityUnit) ?? str(obj.capacityUnit);
+        packages.push({
+            packageCode,
+            cycleTotalCapacity: capacityNumber(obj.CycleTotalCapacity ?? obj.cycleTotalCapacity),
+            cycleRemainCapacity: capacityNumber(obj.CycleRemainCapacity ?? obj.cycleRemainCapacity),
+            cycleUsedCapacity: capacityNumber(obj.CycleUsedCapacity ?? obj.cycleUsedCapacity),
+            ...(capacityUnit ? { capacityUnit } : {}),
+        });
+    }
+    const sum = (pick) => round2(packages.reduce((acc, p) => acc + pick(p), 0));
+    return {
+        ok: true,
+        outcome: 'ok',
+        region,
+        packages,
+        remainingCredits: sum((p) => p.cycleRemainCapacity),
+        totalCredits: sum((p) => p.cycleTotalCapacity),
+        usedCredits: sum((p) => p.cycleUsedCapacity),
+        code: env.code,
+    };
+}
+/** Resolve the isolated profile of a virtual source and fetch its resource summary. */
+async function fetchWorkbuddyResourceSummaryForSource(hubDir, sourceId, fetchFn, nowMs = Date.now()) {
+    const canonical = (0, workbuddyProfiles_1.normalizeWorkbuddySourceId)(sourceId) ?? 'workbuddy-cn';
+    const region = (0, workbuddyProfiles_1.editionForSourceId)(canonical);
+    const cred = readWorkbuddyCheckinCredential((0, workbuddyProfiles_1.getWorkbuddyProfileDir)(hubDir, canonical));
+    return fetchWorkbuddyResourceSummary(region, cred, fetchFn, nowMs);
 }
 //# sourceMappingURL=workbuddyCheckin.js.map

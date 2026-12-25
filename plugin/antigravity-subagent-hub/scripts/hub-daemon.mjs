@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Standalone out-of-process Subagent Hub daemon (P0).
+ * Standalone out-of-process Subject Harness daemon (P0).
  *
  * Runs the pure-Node Hub runtime (`dist/hub/index.js`) outside Antigravity's
  * `app.asar` so `subagent-hub` MCP calls keep working even right after an

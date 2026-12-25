@@ -267,6 +267,8 @@ export interface RunApiAgentOptions {
   allowedWritePaths?: string[];
   /** REQ-010: Optional custom denylist hook for local tool paths. */
   denyPath?: (rel: string, abs: string, op: 'read' | 'write') => boolean;
+  /** REQ-059: Optional Swarm board bridge for interconnected Swarm workers. */
+  swarm?: import('./apiAgentTools').LocalToolSwarmBridge;
 }
 
 interface ParsedResponse {
@@ -296,6 +298,7 @@ function buildBody(
   }
   return {
     model: modelId,
+    max_tokens: 4096,
     messages: [{ role: 'user', content: userText }],
   };
 }
@@ -373,6 +376,7 @@ function buildMessagesBody(
   }
   return {
     model: modelId,
+    max_tokens: 4096,
     messages: messages.map(toWireMessage),
   };
 }
@@ -588,6 +592,7 @@ export async function runApiAgentTask(options: RunApiAgentOptions): Promise<ApiA
         ...(options.writeDomain ? { writeDomain: options.writeDomain } : {}),
         ...(options.allowedWritePaths ? { allowedWritePaths: options.allowedWritePaths } : {}),
         ...(options.denyPath ? { denyPath: options.denyPath } : {}),
+        ...(options.swarm ? { swarm: options.swarm } : {}),
       }
     : null;
   const maxToolTurns = localToolsActive
@@ -595,7 +600,10 @@ export async function runApiAgentTask(options: RunApiAgentOptions): Promise<ApiA
     : 1;
 
   if (localToolsActive && toolCtx) {
-    const toolOpts = readOnly ? { readOnly: true } : {};
+    const toolOpts = {
+      ...(readOnly ? { readOnly: true } : {}),
+      ...(options.swarm ? { swarmEnabled: true, swarmAllowSpawn: Boolean(options.swarm.spawnHelper) } : {}),
+    };
     const sysNote = buildLocalToolsSystemNote(toolCtx.cwd, allowShell, toolOpts);
     if (format === 'anthropic') {
       body.tools = getAnthropicToolSchemas(allowShell, toolOpts);

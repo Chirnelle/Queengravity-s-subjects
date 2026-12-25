@@ -10,6 +10,7 @@ export interface OrchestratorTaskBridge {
 }
 export interface CreateWorkerExecutorOptions {
     tasks: OrchestratorTaskBridge | TaskManager;
+    cwd?: string;
     onRawOutput?: (runId: string, taskId: string, rawText: string, summary: string) => void;
 }
 export declare function createTaskManagerWorkerExecutor(options: CreateWorkerExecutorOptions): WorkerExecutor;

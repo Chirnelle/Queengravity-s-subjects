@@ -14,6 +14,8 @@ import {
   clampVisualCount,
   esc,
   hudLookupProviderEntry,
+  hudDualRegionFamilyMatch,
+  hudDualRegionFamilyOf,
   hudProviderIdsMatch,
   hudProviderLookupKeys,
   hudWorkbuddyGroupMatch,
@@ -265,11 +267,9 @@ export function renderSourceDock(deps: SourceDockDeps): string {
     dockIds.has(activeId) ||
     dockProviders.some(
       (p) =>
+        hudProviderIdsMatch(p.id, activeId) ||
         hudWorkbuddyGroupMatch(p.id, activeId) ||
-        ((p.id === 'qoder-cn' || p.id === 'qoder-global') &&
-          (activeId === 'qoder-cn' || activeId === 'qoder-global')) ||
-        ((p.id === 'trae-cn' || p.id === 'trae-global') &&
-          (activeId === 'trae-cn' || activeId === 'trae-global')),
+        hudDualRegionFamilyMatch(p.id, activeId),
     );
   const viewingNonPreset = activeId !== 'overview' && !activeInDock;
   const errorCount = Number(deps.errorAgentCount || 0);
@@ -375,6 +375,38 @@ export function renderSourceDock(deps: SourceDockDeps): string {
         SUPERELLIPSE_RING_SVG +
         statusDot(status) +
         wbAlertDot +
+        `</button>`
+      );
+    }
+    const dualFamily = hudDualRegionFamilyOf(provider.id);
+    if (dualFamily) {
+      const activeInFamily = hudDualRegionFamilyMatch(provider.id, activeId);
+      const displayProvider = activeInFamily
+        ? providerList.find((p) => p.id === activeId) ?? provider
+        : provider;
+      const buttonValue =
+        activeInFamily && displayProvider.id === activeId ? activeId : displayProvider.id;
+      const isActive = hudDualRegionFamilyMatch(provider.id, activeId);
+      const isDisabled =
+        isProviderDisabled(buttonValue) ||
+        isProviderDisabled(displayProvider.id) ||
+        [...disabledSet].some((id) => hudDualRegionFamilyOf(id) === dualFamily);
+      const classes = ['agy-hub-dock-btn'];
+      if (isActive) classes.push('agy-hub-dock-btn--active');
+      if (isDisabled) classes.push('agy-hub-dock-btn--disabled');
+      const status = deps.providerStatus
+        ? hudLookupProviderEntry(deps.providerStatus, displayProvider.id)
+        : undefined;
+      const label = dualFamily === 'qoder' ? 'Qoder' : 'Trae';
+      const title = isDisabled ? `${label} (Disabled)` : label;
+      return (
+        `<button type="button" class="${classes.join(' ')}" ` +
+        `data-agy-hub-control="select-provider" data-agy-hub-value="${esc(buttonValue)}" ` +
+        `data-agy-hub-unified-family="${dualFamily}" ` +
+        `title="${esc(title)}" aria-label="${esc(title)}">` +
+        `<span class="agy-hub-dock-shape">${renderIconSlot(displayProvider.id, label, deps.iconUrls, displayProvider.endpoint)}</span>` +
+        SUPERELLIPSE_RING_SVG +
+        statusDot(status) +
         `</button>`
       );
     }

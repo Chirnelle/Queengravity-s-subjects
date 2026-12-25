@@ -8,18 +8,23 @@ import { createHash } from 'node:crypto';
 import * as asar from '@electron/asar';
 import {
   deploy,
+  detectExternalPreloadOverlay,
   fingerprint,
   inspectForUpdate,
+  packPreservingUnpacked,
   parseArgs,
   preflight,
   REQUIRED_BUILD_FILES,
   stateDirectory,
+  stateHome,
 } from '../../scripts/deploy.mjs';
 import {
   legacySharedLsDefaults,
   legacySharedLsServer,
   sharedLs2413Defaults,
   sharedLs2413Server,
+  sharedLs2420Defaults,
+  sharedLs2420Server,
   sharedLsDefaults,
   sharedLsServer,
 } from './fixtures/shared-ls-runtime';
@@ -66,16 +71,40 @@ function state(resources: string) {
   return JSON.parse(fs.readFileSync(path.join(stateDirectory(resources), 'state.json'), 'utf8'));
 }
 
+/** Simulates a cooperating patch tool (Gemini-Advisor) appending its preload block. */
+async function appendExternalPreloadOverlay(f: { root: string; resources: string }) {
+  const source = path.join(f.root, 'external-overlay');
+  asar.extractAll(path.join(f.resources, 'app.asar'), source);
+  fs.appendFileSync(
+    path.join(source, 'dist/preload.js'),
+    '\n/* AG-ADVISOR-OVERLAY-START v1 */\n(function () { window.__externalOverlay = true; })();\n/* AG-ADVISOR-OVERLAY-END v1 */\n',
+  );
+  await asar.createPackageWithOptions(source, path.join(f.resources, 'app.asar'), { unpackDir: 'native' });
+  asar.uncacheAll();
+}
+
+async function appendBrokenPreloadSuffix(f: { root: string; resources: string }) {
+  const source = path.join(f.root, 'broken-overlay');
+  asar.extractAll(path.join(f.resources, 'app.asar'), source);
+  fs.appendFileSync(path.join(source, 'dist/preload.js'), '\nfunction ( { this is not valid javascript\n');
+  await asar.createPackageWithOptions(source, path.join(f.resources, 'app.asar'), { unpackDir: 'native' });
+  asar.uncacheAll();
+}
+
 async function installVendor(
   root: string,
   resources: string,
   version = '2.0.1',
   main = 'dist/main.js',
   unpackDir = 'native',
-  sharedDefaults: boolean | 'legacy' | '2413' = false,
+  sharedDefaults: boolean | 'legacy' | '2413' | '2420' = false,
 ) {
   const source = fs.mkdtempSync(path.join(root, 'vendor-'));
-  put(path.join(source, 'package.json'), JSON.stringify({ version, main, vendorField: 'retain me' }));
+  const pkg =
+    sharedDefaults === '2420'
+      ? { version, main, desktopName: 'antigravity-app.desktop', vendorField: 'retain me' }
+      : { version, main, vendorField: 'retain me' };
+  put(path.join(source, 'package.json'), JSON.stringify(pkg));
   put(
     path.join(source, main),
     `// original ${version}\nconst electron_1 = require('electron');\nelectron_1.app.whenReady().then(async () => { /* vendor boot */ });\n`,
@@ -91,14 +120,21 @@ async function installVendor(
   put(path.join(source, 'dist/ipcHandlers.js'), '// vendor WSL and IPC handlers\n');
   if (sharedDefaults) {
     const legacy = sharedDefaults === 'legacy';
-    const modern = sharedDefaults === '2413';
+    const modern2413 = sharedDefaults === '2413';
+    const modern2420 = sharedDefaults === '2420';
     put(
       path.join(source, 'dist/languageServer.js'),
-      legacy ? legacySharedLsServer : modern ? sharedLs2413Server : sharedLsServer,
+      legacy ? legacySharedLsServer : modern2420 ? sharedLs2420Server : modern2413 ? sharedLs2413Server : sharedLsServer,
     );
     put(
       path.join(source, 'dist/lsDefaults.js'),
-      legacy ? legacySharedLsDefaults : modern ? sharedLs2413Defaults : sharedLsDefaults,
+      legacy
+        ? legacySharedLsDefaults
+        : modern2420
+          ? sharedLs2420Defaults
+          : modern2413
+            ? sharedLs2413Defaults
+            : sharedLsDefaults,
     );
   }
   put(path.join(source, 'dist/utils.js'), '// vendor window and certificate settings\n');
@@ -173,6 +209,28 @@ describe('standalone deployment with real ASAR fixtures', () => {
     expect(fingerprint(f.resources)).toEqual(original);
   });
 
+  it('checks, deploys, reapplies, upgrades from 2.41.3, and restores the 2.42.0 shared-defaults layout', async () => {
+    const f = await fixture();
+    await installVendor(f.root, f.resources, '2.41.3', 'dist/main.js', 'native', '2413');
+    await deploy(f);
+    await installVendor(f.root, f.resources, '2.42.0', 'dist/main.js', 'native', '2420');
+    const original2420 = fingerprint(f.resources);
+    expect((await deploy({ ...f, check: true })).action).toBe('check');
+    expect(fingerprint(f.resources)).toEqual(original2420);
+    await deploy(f);
+    expect(readArchive(f.resources, 'dist/lsDefaults.js')).toBe(sharedLs2420Defaults);
+    expect(readArchive(f.resources, 'dist/languageServer.js')).toContain('args[args.indexOf(flag) + 1]');
+    await deploy(f);
+    expect(readArchive(f.resources, 'dist/languageServer.js').match(/const __antigravityModelPatchUrl/g)).toHaveLength(
+      1,
+    );
+    const pkg = JSON.parse(readArchive(f.resources, 'package.json'));
+    expect(pkg.version).toBe('2.42.0');
+    expect(pkg.desktopName).toBe('antigravity-app.desktop');
+    await deploy({ resources: f.resources, restore: true });
+    expect(fingerprint(f.resources)).toEqual(original2420);
+  });
+
   it('checks, deploys and restores the 2.32/2.33 shared-defaults layout', async () => {
     const f = await fixture();
     await installVendor(f.root, f.resources, '2.33.0', 'dist/main.js', 'native', 'legacy');
@@ -198,6 +256,62 @@ describe('standalone deployment with real ASAR fixtures', () => {
         expect(packaged.has(dependency), `${file} requires missing addon module ${dependency}`).toBe(true);
       }
     }
+  });
+
+  it('auto-discovers every runtime JS in dist while skipping bundled hud sources', () => {
+    const dist = path.resolve('dist');
+    const discovered: string[] = [];
+    const skipAtAnyDepth = new Set(['node_modules', '__mocks__', '__tests__', 'fixtures']);
+    const walkDist = (directory: string, relative = '') => {
+      for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+        const rel = relative ? `${relative}/${entry.name}` : entry.name;
+        if (entry.isDirectory()) {
+          if (skipAtAnyDepth.has(entry.name) || (!relative && entry.name === 'hud')) continue;
+          walkDist(path.join(directory, entry.name), rel);
+        } else if (entry.isFile() && entry.name.endsWith('.js') && !/\.(?:test|spec)\.js$/.test(entry.name)) {
+          discovered.push(rel);
+        }
+      }
+    };
+    walkDist(dist);
+    expect(discovered.length).toBeGreaterThan(100);
+    for (const file of discovered) expect(REQUIRED_BUILD_FILES, `missing auto-discovered ${file}`).toContain(file);
+    expect(REQUIRED_BUILD_FILES).toContain('hub/fileAnalysisRouter.js');
+    expect(REQUIRED_BUILD_FILES.some((file) => file.startsWith('hud/'))).toBe(false);
+  });
+
+  it('refuses a build with an unresolved relative module before writing any file', async () => {
+    const f = await fixture();
+    const original = fingerprint(f.resources);
+    put(path.join(f.dist, 'desktop.js'), "module.exports = require('./missingRuntimeModule');\n");
+    await expect(deploy(f)).rejects.toThrow(/BUILD_INCOMPLETE.*desktop\.js -> \.\/missingRuntimeModule/);
+    expect(fingerprint(f.resources)).toEqual(original);
+    expect(fs.existsSync(stateDirectory(f.resources))).toBe(false);
+    expect(fs.readdirSync(f.resources).some((item) => item.startsWith('.antigravity-patch-'))).toBe(false);
+    expect(fs.existsSync(path.join(f.resources, '.antigravity-app-patch.lock'))).toBe(false);
+  });
+
+  it('refuses a packaged candidate archive that is missing a required runtime module', async () => {
+    const f = await fixture();
+    const original = fingerprint(f.resources);
+    await expect(
+      deploy(f, {
+        pack: async (source, target, entries) => {
+          fs.rmSync(path.join(source, 'dist', 'modelPatch', 'desktop.js'));
+          const previous = process.cwd();
+          process.chdir(source);
+          try {
+            await packPreservingUnpacked(source, target, entries);
+          } finally {
+            process.chdir(previous);
+          }
+        },
+      }),
+    ).rejects.toThrow(/PACK_INVALID.*dist\/main\.js -> \.\/modelPatch\/desktop/);
+    expect(fingerprint(f.resources)).toEqual(original);
+    expect(fs.existsSync(path.join(stateDirectory(f.resources), 'state.json'))).toBe(false);
+    expect(fs.readdirSync(f.resources).some((item) => item.startsWith('.antigravity-patch-'))).toBe(false);
+    expect(fs.existsSync(path.join(f.resources, '.antigravity-app-patch.lock'))).toBe(false);
   });
   it('checks a recognized install without writing anything', async () => {
     const f = await fixture();
@@ -304,6 +418,18 @@ describe('standalone deployment with real ASAR fixtures', () => {
 
   // #66: a full copy of the app inside resources made the vendor updater fail on Windows paths
   // that exceed 260 characters, and restoring did not remove it.
+  it('keeps restore data in its own state directory', () => {
+    const previous = process.env.QUEENGRAVITY_STATE_DIR;
+    delete process.env.QUEENGRAVITY_STATE_DIR;
+    try {
+      const directory = stateHome();
+      expect(path.basename(directory)).toBe('subjects-of-queengravity');
+    } finally {
+      if (previous === undefined) delete process.env.QUEENGRAVITY_STATE_DIR;
+      else process.env.QUEENGRAVITY_STATE_DIR = previous;
+    }
+  });
+
   it('keeps restore data outside the installation and removes it after a restore', async () => {
     const f = await fixture();
     const original = fingerprint(f.resources);
@@ -414,6 +540,95 @@ describe('standalone deployment with real ASAR fixtures', () => {
     await deploy({ resources: f.resources, restore: true });
     expect(fingerprint(f.resources)).toEqual(original);
     expect(fs.existsSync(path.join(stateDirectory(f.resources), 'state.json'))).toBe(false);
+  });
+
+  it('keeps a trailing external preload overlay when re-deploying over it', async () => {
+    const f = await fixture();
+    const original = fingerprint(f.resources);
+    await deploy(f);
+    const clean = state(f.resources);
+    await appendExternalPreloadOverlay(f);
+    const overlaid = fingerprint(f.resources);
+    expect(overlaid.archive).not.toBe(clean.patched.archive);
+
+    const detected = detectExternalPreloadOverlay(f.resources, { dist: f.dist });
+    expect(detected).not.toBeNull();
+    expect(detected.suffix.toString('utf8')).toContain('AG-ADVISOR-OVERLAY-START');
+    const checked = preflight(f);
+    expect(checked.overlaid).toBe(true);
+    expect(checked.vendorFiles.archive).not.toBe(path.join(f.resources, 'app.asar'));
+    expect(checked.runtimePatch.get('dist/preload.js').toString('utf8')).not.toContain('AG-ADVISOR-OVERLAY-START');
+    expect(checked.externalOverlaySuffix.toString('utf8')).toContain('AG-ADVISOR-OVERLAY-START');
+    expect(inspectForUpdate({ resources: f.resources, dist: f.dist }).status).toBe('managed');
+
+    await deploy(f);
+    const merged = state(f.resources);
+    expect(merged.original).toEqual(original);
+    expect(merged.original).toEqual(clean.original);
+    const reference = path.join(stateDirectory(f.resources), 'patched.asar');
+    expect(fs.existsSync(reference)).toBe(true);
+    expect(createHash('sha256').update(fs.readFileSync(reference)).digest('hex')).toBe(merged.patched.archive);
+    expect(detectExternalPreloadOverlay(f.resources, { dist: f.dist })).not.toBeNull();
+    expect(fingerprint(f.resources).archive).not.toBe(merged.patched.archive);
+    const preload = readArchive(f.resources, 'dist/preload.js');
+    expect(preload.indexOf('AG-ADVISOR-OVERLAY-START')).toBeGreaterThan(
+      preload.indexOf('antigravity-model-patch: vendor-runtime-v1'),
+    );
+    expect(preload.match(/AG-ADVISOR-OVERLAY-START/g)).toHaveLength(1);
+    expect(readArchive(f.resources, 'dist/main.js').match(/modelPatch\/desktop/g)).toHaveLength(1);
+
+    await deploy(f);
+    expect(readArchive(f.resources, 'dist/preload.js').match(/AG-ADVISOR-OVERLAY-START/g)).toHaveLength(1);
+    const combinedHash = fingerprint(f.resources).archive;
+    expect(preflight(f).overlaid).toBe(true);
+
+    // A rebuild changes dist; re-deploying must still recognize the overlay
+    // against the cached clean reference and keep the external suffix.
+    put(path.join(f.dist, 'customPreload.js'), '// rebuilt custom preload\n');
+    await deploy(f);
+    expect(readArchive(f.resources, 'dist/modelPatch/customPreload.js')).toBe('// rebuilt custom preload\n');
+    const rebuiltPreload = readArchive(f.resources, 'dist/preload.js');
+    expect(rebuiltPreload).toContain('// rebuilt custom preload');
+    expect(rebuiltPreload.match(/AG-ADVISOR-OVERLAY-START/g)).toHaveLength(1);
+    expect(fingerprint(f.resources).archive).not.toBe(combinedHash);
+    expect(preflight(f).overlaid).toBe(true);
+
+    await deploy({ resources: f.resources, dist: f.dist, restore: true });
+    expect(fingerprint(f.resources)).toEqual(original);
+  });
+
+  it('restores a deployment that carries a recognized external preload overlay', async () => {
+    const f = await fixture();
+    const original = fingerprint(f.resources);
+    await deploy(f);
+    await appendExternalPreloadOverlay(f);
+    expect(fingerprint(f.resources).archive).not.toBe(state(f.resources).patched.archive);
+    await deploy({ resources: f.resources, dist: f.dist, restore: true });
+    expect(fingerprint(f.resources)).toEqual(original);
+    expectNoRestoreData(f.resources);
+  });
+
+  it('drops a corrupted external preload suffix on redeploy instead of preserving broken code', async () => {
+    const f = await fixture();
+    const original = fingerprint(f.resources);
+    await deploy(f);
+    await appendBrokenPreloadSuffix(f);
+    const detected = detectExternalPreloadOverlay(f.resources, { dist: f.dist });
+    expect(detected).not.toBeNull();
+    expect(detected.validSuffix).toBe(false);
+    const checked = preflight(f);
+    expect(checked.overlaid).toBe(true);
+    expect(checked.externalOverlaySuffix).toBeNull();
+
+    await deploy(f);
+    const preload = readArchive(f.resources, 'dist/preload.js');
+    expect(preload).not.toContain('this is not valid javascript');
+    expect(preload).toContain('/* antigravity-model-patch: vendor-runtime-v1 */');
+    expect(fingerprint(f.resources)).toEqual(state(f.resources).patched);
+    expect(state(f.resources).original).toEqual(original);
+
+    await deploy({ resources: f.resources, dist: f.dist, restore: true });
+    expect(fingerprint(f.resources)).toEqual(original);
   });
 
   it('recovers the vendor runtime when upgrading a recorded legacy overlay installation', async () => {

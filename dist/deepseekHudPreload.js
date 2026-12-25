@@ -1201,7 +1201,7 @@ function flashLabel(event) {
     if (event.kind === 'fuse')
         return `\u{1F6A8} ${event.text}`;
     if (event.kind === 'login_success')
-        return event.message || event.text || '\u2713 WorkBuddy 登录成功';
+        return event.message || event.text || '\u2713 WorkBuddy signed in';
     if (event.kind === 'login_status')
         return event.message || event.text;
     return `\u26A0 ${event.text}`;
@@ -1450,11 +1450,15 @@ function createFloatingHub(deps) {
     let connectionCheckBusy = false;
     let connectionCheckModal = null;
     let groupModalOpen = false;
+    let swarmModalOpen = false;
     let groupModalQuery = '';
     let groupBatchStatus = '';
     let groupSelectedIds = [];
     let groupDraftName = 'free-pool';
     let groupProbeStatus = {};
+    let groupDispatchTasks = '';
+    let groupHoverTip = null;
+    let groupHoverTipTarget = null;
     let freeBatchStatus = '';
     let providerAuthBusy = null;
     let providerAuthStatus = {};
@@ -1502,6 +1506,10 @@ function createFloatingHub(deps) {
     let liveDeltaApplied = 0;
     let lastRenderKey = '';
     let statsFreshFromSnapshotAt = 0;
+    let freeAuthDismissedSessionId = null;
+    let freeAuthAutoOpenKey = '';
+    let freeAuthCountdownTimer;
+    let openPopoverImpl = null;
     // Live-delta subscription, visual/cooldown caches, leaf DOM cache, and live motion driver.
     let lastLiveDeltaRevision = 0;
     let deltaSubscribed = false;
@@ -1595,6 +1603,9 @@ function createFloatingHub(deps) {
     let providerPriceEditModelId = '';
     let providerContextMenu = null;
     let priorityModalOpen = false;
+    let lowPrivacyStatus = '';
+    let traeWorkerBusy = false;
+    let traeWorkerStatusText = '';
     function activeWorkbuddySourceId() {
         return (0, types_1.resolveHudActiveWorkbuddySource)(snapshot, selectedProviderId);
     }
@@ -2056,6 +2067,82 @@ function createFloatingHub(deps) {
             leafWrites++;
         }
     };
+    const GROUP_HOVER_TIP_Z_INDEX = '2147483003';
+    const ensureGroupHoverTip = () => {
+        if (groupHoverTip && groupHoverTip.isConnected)
+            return groupHoverTip;
+        if (!doc.body)
+            return null;
+        groupHoverTip = doc.createElement('div');
+        groupHoverTip.className = 'agy-hub-group-hover-tip';
+        groupHoverTip.setAttribute('role', 'tooltip');
+        groupHoverTip.style.zIndex = GROUP_HOVER_TIP_Z_INDEX;
+        doc.body.appendChild(groupHoverTip);
+        return groupHoverTip;
+    };
+    const hideGroupHoverTip = () => {
+        groupHoverTipTarget = null;
+        if (!groupHoverTip)
+            return;
+        groupHoverTip.classList.remove('agy-hub-group-hover-tip--visible');
+        groupHoverTip.textContent = '';
+    };
+    const removeGroupHoverTip = () => {
+        groupHoverTipTarget = null;
+        if (!groupHoverTip)
+            return;
+        groupHoverTip.remove();
+        groupHoverTip = null;
+    };
+    const positionGroupHoverTip = (tip, x, y) => {
+        const vw = win.innerWidth || 0;
+        const vh = win.innerHeight || 0;
+        const rect = tip.getBoundingClientRect ? tip.getBoundingClientRect() : null;
+        const tipW = (rect && rect.width) || tip.offsetWidth || 0;
+        const tipH = (rect && rect.height) || tip.offsetHeight || 0;
+        const pad = 8;
+        let left = x + 12;
+        let top = y + 14;
+        if (vw > 0 && tipW > 0 && left + tipW > vw - pad)
+            left = vw - tipW - pad;
+        if (vh > 0 && tipH > 0 && top + tipH > vh - pad)
+            top = y - tipH - 8;
+        if (left < pad)
+            left = pad;
+        if (top < pad)
+            top = pad;
+        tip.style.left = `${Math.round(left)}px`;
+        tip.style.top = `${Math.round(top)}px`;
+    };
+    const showGroupHoverTip = (tile, event) => {
+        const label = (tile.getAttribute('data-agy-group-full-label') || '').trim();
+        if (!label) {
+            hideGroupHoverTip();
+            return;
+        }
+        const tip = ensureGroupHoverTip();
+        if (!tip)
+            return;
+        if (groupHoverTipTarget !== tile) {
+            groupHoverTipTarget = tile;
+            tip.textContent = label;
+        }
+        tip.classList.add('agy-hub-group-hover-tip--visible');
+        const pointer = event;
+        const tileRect = tile.getBoundingClientRect ? tile.getBoundingClientRect() : null;
+        const hasClientPoint = typeof pointer.clientX === 'number' &&
+            typeof pointer.clientY === 'number' &&
+            (pointer.clientX !== 0 || pointer.clientY !== 0);
+        const x = hasClientPoint ? pointer.clientX : tileRect ? tileRect.left : 0;
+        const y = hasClientPoint ? pointer.clientY : tileRect ? tileRect.bottom : 0;
+        positionGroupHoverTip(tip, x, y);
+    };
+    const findGroupHoverTile = (event) => {
+        const raw = event.target;
+        if (!raw || typeof raw.closest !== 'function')
+            return null;
+        return raw.closest('.agy-hub-group-tile[data-agy-group-full-label]');
+    };
     const invalidateSnapshotDerivedCaches = () => {
         visualCacheDirty = true;
         cooldownSigDirty = true;
@@ -2349,14 +2436,105 @@ function createFloatingHub(deps) {
         const ds = snapshot.deepseekStats;
         return Boolean(ds && typeof ds === 'object' && ds.session && ds.today);
     };
+    const FREE_AUTH_ACTIVE_PHASES = new Set([
+        'awaiting_user',
+        'exchanging',
+        'verifying',
+    ]);
+    const currentFreeAuthSession = () => {
+        const session = snapshot?.freeAuthSession ?? null;
+        if (!session) {
+            freeAuthDismissedSessionId = null;
+            return null;
+        }
+        if (freeAuthDismissedSessionId && freeAuthDismissedSessionId !== session.sessionId) {
+            freeAuthDismissedSessionId = null;
+        }
+        if (freeAuthDismissedSessionId === session.sessionId)
+            return null;
+        return session;
+    };
+    const clearFreeAuthCountdown = () => {
+        if (freeAuthCountdownTimer !== undefined) {
+            clearInterval(freeAuthCountdownTimer);
+            freeAuthCountdownTimer = undefined;
+        }
+    };
+    const syncFreeAuthCountdown = () => {
+        const session = currentFreeAuthSession();
+        const popoverOpen = Boolean(popover && popover.classList.contains('agy-ds-pop-open'));
+        const needed = Boolean(!stopped &&
+            !doc.hidden &&
+            windowFocused &&
+            popover &&
+            popoverOpen &&
+            popoverRenderedOnce &&
+            session &&
+            FREE_AUTH_ACTIVE_PHASES.has(session.phase));
+        if (!needed) {
+            clearFreeAuthCountdown();
+            return;
+        }
+        if (freeAuthCountdownTimer !== undefined)
+            return;
+        freeAuthCountdownTimer = setInterval(() => {
+            if (stopped ||
+                doc.hidden ||
+                !windowFocused ||
+                !popover ||
+                !popover.classList.contains('agy-ds-pop-open')) {
+                syncFreeAuthCountdown();
+                return;
+            }
+            const current = currentFreeAuthSession();
+            if (!current || !FREE_AUTH_ACTIVE_PHASES.has(current.phase)) {
+                syncFreeAuthCountdown();
+                return;
+            }
+            const remaining = Math.max(0, Math.ceil((current.expiresAt - nowFn()) / 1000));
+            const nextText = `${remaining}s`;
+            const countdowns = popover.querySelectorAll('[data-agy-free-auth-countdown="true"]');
+            countdowns.forEach((el) => {
+                if (el.textContent !== nextText)
+                    el.textContent = nextText;
+            });
+        }, 1000);
+    };
+    const maybeAutoOpenFreeAuth = () => {
+        const session = snapshot?.freeAuthSession;
+        if (!session || session.promptUser !== true)
+            return false;
+        if (session.phase === 'enrolled' ||
+            session.phase === 'cancelled' ||
+            session.phase === 'timed_out') {
+            return false;
+        }
+        if (freeAuthDismissedSessionId === session.sessionId)
+            return false;
+        const key = `${session.sessionId}:${session.phase}`;
+        if (key === freeAuthAutoOpenKey)
+            return false;
+        freeAuthAutoOpenKey = key;
+        if (popover && !popover.classList.contains('agy-ds-pop-open')) {
+            popoverDirty = true;
+            openPopoverImpl?.();
+            return true;
+        }
+        if (popover) {
+            popoverDirty = true;
+            return false;
+        }
+        return false;
+    };
     const buildRenderKey = (now) => {
         const snap = snapshot;
         const statsKey = hashString(statsSignature(latestStats));
         const revision = snapshotRevisionOf(snap);
+        currentFreeAuthSession();
         if (revision !== null) {
             // v28: push-driven revision key — no per-tick full snapshot digest and no
             // timeBucket; time-dependent text is patched by the lightweight 1s tick.
-            return `rev:${revision}|stats:${statsKey}`;
+            return `rev:${revision}|fa:${hashUnknown(snap?.freeAuthSession ?? null)}|fad:${freeAuthDismissedSessionId ?? ''}|stats:${statsKey}`;
         }
         // Compatibility fallback for revision-less (legacy) snapshots: digest key
         // fields only, and include timeBucket only when real live/countdown UI exists
@@ -2647,6 +2825,7 @@ function createFloatingHub(deps) {
         const snap = snapshot;
         const stats = latestStats;
         const wb = snap?.state?.workbuddy;
+        currentFreeAuthSession();
         let sig = `s:${snap ? 1 : 0}|sel:${selectedProviderId}|mr:${metricRange}|se:${statsExpanded ? 1 : 0}` +
             `|an:${analyticsRange},${analyticsMetric},${analyticsLoading ? 1 : 0}` +
             `|wb:${wbModelDropdownOpen ? 1 : 0},${wbEditingModelId ?? ''},${wbLoginModalOpen ? 1 : 0},${wbLoginStatus ?? ''},${wbLoginStatusKind ?? ''}` +
@@ -2656,8 +2835,22 @@ function createFloatingHub(deps) {
             `|cm:${hashUnknown(providerContextMenu)}|pm:${priorityModalOpen ? 1 : 0}` +
             `|ss:${activeSessionId ?? ''},${hudScopeMode}|sq:${providerSearchQuery}` +
             `|cc:${connectionCheckBusy ? 1 : 0},${hashUnknown(connectionCheckModal)}` +
-            `|grp:${groupModalOpen ? 1 : 0},${groupModalQuery},${groupBatchStatus},${groupDraftName},${groupSelectedIds.join(',')},${hashUnknown(groupProbeStatus)},${hashUnknown(snap?.state?.providerGroups)}|fbs:${freeBatchStatus}` +
-            `|pa:${providerAuthBusy ?? ''},${hashUnknown(providerAuthStatus)}`;
+            `|grp:${groupModalOpen ? 1 : 0},${groupModalQuery},${groupBatchStatus},${groupDraftName},${groupDispatchTasks},${groupSelectedIds.join(',')},${hashUnknown(groupProbeStatus)},${hashUnknown(snap?.state?.providerGroups)},${hashUnknown(snap?.providerGroupRuntime ?? null)}|fbs:${freeBatchStatus}` +
+            `|pa:${providerAuthBusy ?? ''},${hashUnknown(providerAuthStatus)}` +
+            `|sw:${swarmModalOpen ? 1 : 0},${(() => {
+                const sid = activeSessionId || 'default';
+                const sw = snap?.state
+                    ?.sessionSettings?.[sid];
+                const en = sw?.swarmEnabled === true ? 1 : 0;
+                const ex = typeof sw?.swarmExclusiveWrite === 'boolean' ? (sw.swarmExclusiveWrite ? 1 : 0) : 1;
+                const sp = sw?.swarmAllowWorkerSpawn === true ? 1 : 0;
+                return `${en},${ex},${sp}`;
+            })()},${hashUnknown(snap?.swarm ?? null)}` +
+            `|fa:${hashUnknown(snap?.freeAuthSession ?? null)}|fad:${freeAuthDismissedSessionId ?? ''}` +
+            `|lp:${hashUnknown(snap?.state?.lowPrivacyProviders)},${snap?.state?.lowPrivacyDisabledForSession ? 1 : 0},${hashUnknown(activeSessionId
+                ? snap?.state
+                    ?.sessionSettings?.[activeSessionId]?.lowPrivacyDisabled === true
+                : false)},${lowPrivacyStatus}|tw:${traeWorkerBusy ? 1 : 0},${traeWorkerStatusText},${hashUnknown(snap?.traeWorker ?? null)}`;
         if (taskDetailState)
             sig += `|td:${hashUnknown(taskDetailState)}`;
         if (workbuddySnapshot)
@@ -2784,6 +2977,7 @@ function createFloatingHub(deps) {
                     status: dotEl ? dotEl.className.replace('agy-hub-dock-dot agy-hub-dock-dot--', '') : undefined,
                     unifiedWorkbuddy: btn.getAttribute('data-agy-hub-wb-unified') === 'true' ||
                         (hasPerSourceWb && (0, types_1.isHudWorkbuddyAlias)(id)),
+                    dualFamily: (0, types_1.hudDualRegionFamilyOf)(btn.getAttribute('data-agy-hub-unified-family')) ?? undefined,
                 });
             }
         }
@@ -2833,6 +3027,7 @@ function createFloatingHub(deps) {
                 dotEl,
                 dotClass: dotEl?.getAttribute('class') ?? '',
                 unifiedWorkbuddy: row.getAttribute('data-agy-hub-wb-unified') === 'true',
+                dualFamily: (0, types_1.hudDualRegionFamilyOf)(row.getAttribute('data-agy-hub-unified-family')) ?? undefined,
             });
         }
         const snap = snapshot;
@@ -3329,6 +3524,49 @@ function createFloatingHub(deps) {
             }
         }
         for (const leaf of cachedProviderRows) {
+            if (leaf.dualFamily) {
+                const family = leaf.dualFamily;
+                const familyProviders = (snap.providers ?? []).filter((p) => (0, types_1.hudDualRegionFamilyOf)(p.id) === family);
+                const selectedInFamily = (0, types_1.hudDualRegionFamilyMatch)(selectedProviderId, family);
+                const provider = selectedInFamily
+                    ? (snap.providers ?? []).find((p) => p.id === selectedProviderId) ?? familyProviders[0]
+                    : (snap.providers ?? []).find((p) => p.id === leaf.id) ?? familyProviders[0];
+                if (!provider)
+                    continue;
+                if (leaf.nameEl)
+                    writeLeafText(leaf.nameEl, family === 'qoder' ? 'Qoder' : 'Trae');
+                const status = computeOverviewRowStatus(provider, snap, now);
+                const active = (0, types_1.hudDualRegionFamilyMatch)(provider.id, selectedProviderId);
+                const rowClass = `agy-hub-prov-row` +
+                    (active ? ' agy-hub-prov-row--active' : '') +
+                    (status.cooling ? ' agy-hub-cooldown' : '');
+                writeLeafClassExact(leaf.row, rowClass);
+                if (leaf.statusEl)
+                    writeLeafText(leaf.statusEl, status.meta);
+                if (leaf.dotEl) {
+                    const dotClass = !provider.configured
+                        ? 'agy-hub-dot--idle'
+                        : status.cooling
+                            ? 'agy-hub-dot--cooldown'
+                            : 'agy-hub-dot--ok';
+                    const nextDot = `agy-hub-dot ${dotClass}`;
+                    if (leaf.dotClass !== nextDot) {
+                        writeLeafClassExact(leaf.dotEl, nextDot);
+                        leaf.dotClass = nextDot;
+                    }
+                }
+                if (selectedInFamily && provider.id !== leaf.id) {
+                    const selectBtn = leaf.row.querySelector('[data-agy-hub-control="select-provider"][data-agy-hub-value]');
+                    if (selectBtn)
+                        writeLeafAttr(selectBtn, 'data-agy-hub-value', provider.id);
+                    const pinBtn = leaf.row.querySelector('[data-agy-hub-control="pin"]');
+                    if (pinBtn)
+                        writeLeafAttr(pinBtn, 'data-agy-hub-value', provider.id);
+                    writeLeafAttr(leaf.row, 'data-agy-hub-provider-id', provider.id);
+                    leaf.id = provider.id;
+                }
+                continue;
+            }
             if (leaf.unifiedWorkbuddy) {
                 const activeWbSource = activeWorkbuddySourceId();
                 const provider = (snap.providers ?? []).find((p) => (0, types_1.hudProviderIdsMatch)(p.id, activeWbSource)) ??
@@ -3397,7 +3635,8 @@ function createFloatingHub(deps) {
             const overviewActive = selectedProviderId === 'overview';
             const viewingNonPreset = selectedProviderId !== 'overview' &&
                 !pinned.includes(selectedProviderId) &&
-                !pinned.some((id) => (0, types_1.hudWorkbuddyGroupMatch)(id, selectedProviderId));
+                !pinned.some((id) => (0, types_1.hudWorkbuddyGroupMatch)(id, selectedProviderId) ||
+                    (0, types_1.hudDualRegionFamilyMatch)(id, selectedProviderId));
             const overviewClasses = 'agy-hub-dock-btn agy-hub-rail-overview agy-hub-keystone' +
                 (overviewActive ? ' agy-hub-dock-btn--active' : '') +
                 (viewingNonPreset ? ' agy-hub-dock-parent' : '');
@@ -3467,25 +3706,59 @@ function createFloatingHub(deps) {
             }
             const disabledIds = snap.state?.disabledProviders ?? [];
             for (const leaf of cachedDockButtons) {
-                const isUnifiedWorkbuddyLeaf = leaf.unifiedWorkbuddy === true ||
-                    ((snap.providers ?? []).some((p) => p.id === types_1.WORKBUDDY_SOURCE_CN || p.id === types_1.WORKBUDDY_SOURCE_INTL) &&
-                        (0, types_1.isHudWorkbuddyAlias)(leaf.id));
-                const provider = isUnifiedWorkbuddyLeaf
-                    ? ((snap.providers ?? []).find((p) => (0, types_1.hudProviderIdsMatch)(p.id, leaf.id)) ??
-                        (snap.providers ?? []).find((p) => (0, types_1.isWorkbuddyProviderId)(p.id)))
-                    : (snap.providers ?? []).find((p) => p.id === leaf.id) ||
-                        (snap.providers ?? []).find((p) => (0, types_1.hudProviderIdsMatch)(p.id, leaf.id));
+                const leafFamily = leaf.dualFamily;
+                const isDualFamilyLeaf = leafFamily !== undefined;
+                const isUnifiedWorkbuddyLeaf = !isDualFamilyLeaf &&
+                    (leaf.unifiedWorkbuddy === true ||
+                        ((snap.providers ?? []).some((p) => p.id === types_1.WORKBUDDY_SOURCE_CN || p.id === types_1.WORKBUDDY_SOURCE_INTL) &&
+                            (0, types_1.isHudWorkbuddyAlias)(leaf.id)));
+                let provider;
+                if (isDualFamilyLeaf) {
+                    const familyProviders = (snap.providers ?? []).filter((p) => (0, types_1.hudDualRegionFamilyOf)(p.id) === leafFamily);
+                    if ((0, types_1.hudDualRegionFamilyMatch)(selectedProviderId, leafFamily)) {
+                        provider =
+                            (snap.providers ?? []).find((p) => p.id === selectedProviderId) ??
+                                familyProviders[0];
+                        if (provider) {
+                            writeLeafAttr(leaf.btn, 'data-agy-hub-value', selectedProviderId);
+                            leaf.id = selectedProviderId;
+                        }
+                    }
+                    else {
+                        provider =
+                            (snap.providers ?? []).find((p) => p.id === leaf.id) ?? familyProviders[0];
+                    }
+                }
+                else {
+                    provider = isUnifiedWorkbuddyLeaf
+                        ? ((snap.providers ?? []).find((p) => (0, types_1.hudProviderIdsMatch)(p.id, leaf.id)) ??
+                            (snap.providers ?? []).find((p) => (0, types_1.isWorkbuddyProviderId)(p.id)))
+                        : (snap.providers ?? []).find((p) => p.id === leaf.id) ||
+                            (snap.providers ?? []).find((p) => (0, types_1.hudProviderIdsMatch)(p.id, leaf.id));
+                }
                 if (!provider)
                     continue;
-                const disabled = disabledIds.includes(provider.id) ||
-                    disabledIds.some((id) => (0, types_1.hudProviderIdsMatch)(id, provider.id));
-                const label = isUnifiedWorkbuddyLeaf ? 'WorkBuddy' : provider.label || provider.id;
+                const disabled = isDualFamilyLeaf
+                    ? disabledIds.includes(provider.id) ||
+                        disabledIds.some((id) => (0, types_1.hudProviderIdsMatch)(id, provider.id) ||
+                            (0, types_1.hudDualRegionFamilyMatch)(id, provider.id))
+                    : disabledIds.includes(provider.id) ||
+                        disabledIds.some((id) => (0, types_1.hudProviderIdsMatch)(id, provider.id));
+                const label = isDualFamilyLeaf
+                    ? leafFamily === 'qoder'
+                        ? 'Qoder'
+                        : 'Trae'
+                    : isUnifiedWorkbuddyLeaf
+                        ? 'WorkBuddy'
+                        : provider.label || provider.id;
                 const title = disabled ? `${label} (Disabled)` : label;
                 writeLeafAttr(leaf.btn, 'title', title);
                 writeLeafAttr(leaf.btn, 'aria-label', title);
-                const isActive = isUnifiedWorkbuddyLeaf
-                    ? (0, types_1.hudWorkbuddyGroupMatch)(provider.id, selectedProviderId)
-                    : provider.id === selectedProviderId || (0, types_1.hudProviderIdsMatch)(provider.id, selectedProviderId);
+                const isActive = isDualFamilyLeaf
+                    ? (0, types_1.hudDualRegionFamilyMatch)(provider.id, selectedProviderId)
+                    : isUnifiedWorkbuddyLeaf
+                        ? (0, types_1.hudWorkbuddyGroupMatch)(provider.id, selectedProviderId)
+                        : provider.id === selectedProviderId || (0, types_1.hudProviderIdsMatch)(provider.id, selectedProviderId);
                 const btnClass = 'agy-hub-dock-btn' +
                     (isActive ? ' agy-hub-dock-btn--active' : '') +
                     (disabled ? ' agy-hub-dock-btn--disabled' : '');
@@ -3542,21 +3815,27 @@ function createFloatingHub(deps) {
     };
     const renderPopover = (options = {}) => {
         renderPopoverCalls++;
-        if (!popover)
+        hideGroupHoverTip();
+        if (!popover) {
+            syncFreeAuthCountdown();
             return;
+        }
         syncTaskDetailFromSnapshot();
         const isOpen = popover.classList.contains('agy-ds-pop-open');
         const now = nowFn();
         if (popoverRenderedOnce && !isOpen && closedPopoverRenderBudget <= 0) {
             popoverDirty = true;
             // Background pushes/ticks must leave the closed popover DOM untouched.
-            if (options.background === true)
+            if (options.background === true) {
+                syncFreeAuthCountdown();
                 return;
+            }
             if (mountedShell && mountedShell.isConnected && snapshot) {
                 patchOpenPopoverValues(now);
                 if (liveMotionAttachDirty)
                     attachLiveMotionRoots();
             }
+            syncFreeAuthCountdown();
             return;
         }
         const visualState = getResolvedVisualState(now) ?? undefined;
@@ -3566,6 +3845,7 @@ function createFloatingHub(deps) {
             if (liveMotionAttachDirty)
                 attachLiveMotionRoots();
             popoverDirty = false;
+            syncFreeAuthCountdown();
             return;
         }
         const prevBody = popover.querySelector('.agy-hub-panel-body');
@@ -3616,14 +3896,20 @@ function createFloatingHub(deps) {
             connectionCheckBusy,
             connectionCheckModal,
             groupModalOpen,
+            swarmModalOpen,
             groupModalQuery,
             groupBatchStatus,
             groupSelectedIds,
             groupDraftName,
             groupProbeStatus,
+            groupDispatchTasks,
             freeBatchStatus,
             providerAuthBusy: providerAuthBusy ?? undefined,
             providerAuthStatus,
+            freeAuthSession: currentFreeAuthSession(),
+            lowPrivacyStatus,
+            traeWorkerBusy,
+            traeWorkerStatusText,
         };
         let freshDockHtml = '';
         let freshPanelHtml = '';
@@ -3647,6 +3933,7 @@ function createFloatingHub(deps) {
             lastPopoverStructureSig = '';
             popoverDirty = false;
             popoverRenderedOnce = snapshot !== null;
+            syncFreeAuthCountdown();
             return;
         }
         const existingShell = mountedShell && mountedShell.isConnected ? mountedShell : popover.querySelector('.agy-hub-shell');
@@ -3727,6 +4014,7 @@ function createFloatingHub(deps) {
         }
         popoverDirty = false;
         popoverRenderedOnce = snapshot !== null;
+        syncFreeAuthCountdown();
     };
     const renderAnalyticsWindow = () => {
         if (!analyticsPopover)
@@ -4354,8 +4642,10 @@ function createFloatingHub(deps) {
             }
         }
         const openPopover = () => {
-            if (!popover || !badge)
+            if (!popover || !badge) {
+                syncFreeAuthCountdown();
                 return;
+            }
             (0, styles_1.ensureHudStyle)(doc);
             applyTheme();
             popover.classList.add('agy-ds-pop-open');
@@ -4385,8 +4675,10 @@ function createFloatingHub(deps) {
                 void pullHubState(true);
                 poll(true);
             }
+            syncFreeAuthCountdown();
         };
         const hidePopover = () => {
+            hideGroupHoverTip();
             const wasOpen = !!popover?.classList.contains('agy-ds-pop-open');
             badge?.classList.remove('agy-ds-open');
             popover?.classList.remove('agy-ds-pop-open');
@@ -4400,7 +4692,9 @@ function createFloatingHub(deps) {
                 if (popoverRenderedOnce)
                     attachLiveMotionRoots();
             }
+            syncFreeAuthCountdown();
         };
+        openPopoverImpl = openPopover;
         const dispatchHubControl = (control, value, rawValue, sourceAttr) => {
             closedPopoverRenderBudget++;
             void onHubControl(control, value, rawValue, sourceAttr).finally(() => {
@@ -4505,6 +4799,11 @@ function createFloatingHub(deps) {
                 renderPopover();
                 return;
             }
+            if (raw.dataset?.agyHubInput === 'group-dispatch-tasks') {
+                groupDispatchTasks = String(raw.value || '');
+                renderPopover();
+                return;
+            }
             if (raw.dataset?.agyHubInput !== 'add-provider-model-search')
                 return;
             const q = String(raw.value || '').trim().toLowerCase();
@@ -4514,7 +4813,7 @@ function createFloatingHub(deps) {
                 opt.style.display = !q || mid.includes(q) ? '' : 'none';
             });
         });
-        doc.addEventListener('click', (event) => {
+        bind(doc, 'click', (event) => {
             if (!providerContextMenu)
                 return;
             const raw = event.target;
@@ -4523,7 +4822,7 @@ function createFloatingHub(deps) {
             providerContextMenu = null;
             renderPopover();
         });
-        doc.addEventListener('keydown', (event) => {
+        bind(doc, 'keydown', (event) => {
             const key = event.key;
             if (key === 'Escape' || key === 'Esc') {
                 if (taskDetailState) {
@@ -4533,10 +4832,19 @@ function createFloatingHub(deps) {
                     closedPopoverRenderBudget = Math.max(0, closedPopoverRenderBudget - 1);
                     return;
                 }
+                if (swarmModalOpen) {
+                    swarmModalOpen = false;
+                    closedPopoverRenderBudget++;
+                    renderPopover();
+                    closedPopoverRenderBudget = Math.max(0, closedPopoverRenderBudget - 1);
+                    return;
+                }
                 if (groupModalOpen) {
                     groupModalOpen = false;
                     groupModalQuery = '';
                     groupBatchStatus = '';
+                    groupDispatchTasks = '';
+                    hideGroupHoverTip();
                     closedPopoverRenderBudget++;
                     renderPopover();
                     closedPopoverRenderBudget = Math.max(0, closedPopoverRenderBudget - 1);
@@ -4588,6 +4896,40 @@ function createFloatingHub(deps) {
         };
         void findBar;
         void hideChartTooltip;
+        // REQ-046 — floating full-name tooltip for provider group tiles.
+        const onGroupTileHoverIn = (event) => {
+            const tile = findGroupHoverTile(event);
+            if (!tile)
+                return;
+            showGroupHoverTip(tile, event);
+        };
+        const onGroupTileHoverMove = (event) => {
+            const tile = findGroupHoverTile(event);
+            if (!tile || tile !== groupHoverTipTarget)
+                return;
+            const tip = groupHoverTip;
+            if (!tip || !tip.classList.contains('agy-hub-group-hover-tip--visible'))
+                return;
+            const pointer = event;
+            positionGroupHoverTip(tip, pointer.clientX || 0, pointer.clientY || 0);
+        };
+        const onGroupTileHoverOut = (event) => {
+            const tile = findGroupHoverTile(event);
+            if (!tile)
+                return;
+            const related = event.relatedTarget;
+            if (related && tile.contains(related))
+                return;
+            hideGroupHoverTip();
+        };
+        bind(popover, 'pointerover', onGroupTileHoverIn);
+        bind(popover, 'mouseover', onGroupTileHoverIn);
+        bind(popover, 'pointermove', onGroupTileHoverMove);
+        bind(popover, 'mousemove', onGroupTileHoverMove);
+        bind(popover, 'pointerout', onGroupTileHoverOut);
+        bind(popover, 'mouseout', onGroupTileHoverOut);
+        bind(popover, 'pointerleave', () => hideGroupHoverTip());
+        bind(popover, 'mouseleave', () => hideGroupHoverTip());
         let lastRectKey = '';
         let lastOpacityCheck = 0;
         let lastOpacity = null;
@@ -4799,6 +5141,7 @@ function createFloatingHub(deps) {
             liveMotion?.setFocused(windowFocused);
             if (doc.hidden) {
                 stopTracker();
+                syncFreeAuthCountdown();
                 return;
             }
             lastComposerScanAt = 0;
@@ -4814,8 +5157,10 @@ function createFloatingHub(deps) {
             if (statsExpanded) {
                 (0, analyticsPopover_1.positionAnalyticsPopover)(analyticsPopover, popover, win.innerWidth, win.innerHeight);
             }
-            if (!revisionedHub)
+            if (!revisionedHub) {
+                syncFreeAuthCountdown();
                 return;
+            }
             const now = nowFn();
             if (now - lastResumeRefreshAt < 500)
                 return;
@@ -4823,11 +5168,13 @@ function createFloatingHub(deps) {
             lastHubStateAt = now;
             void pullHubState(true);
             poll(true);
+            syncFreeAuthCountdown();
         };
         bind(win, 'blur', () => {
             windowFocused = false;
             liveMotion?.setFocused(false);
             stopTracker();
+            syncFreeAuthCountdown();
         });
         bind(win, 'focus', () => {
             if (stopped || !badge)
@@ -4835,6 +5182,7 @@ function createFloatingHub(deps) {
             windowFocused = true;
             liveMotion?.setFocused(true);
             resumeUi();
+            syncFreeAuthCountdown();
         });
         bind(doc, 'visibilitychange', () => {
             if (stopped || !badge)
@@ -4844,11 +5192,13 @@ function createFloatingHub(deps) {
                 liveMotion?.setHidden(true);
                 liveMotion?.setFocused(false);
                 stopTracker();
+                syncFreeAuthCountdown();
                 return;
             }
             windowFocused = true;
             liveMotion?.setHidden(false);
             resumeUi();
+            syncFreeAuthCountdown();
         });
         // Manual cleanup fallback for environments without AbortController.
         manualLifecycleCleanup = () => {
@@ -4865,6 +5215,8 @@ function createFloatingHub(deps) {
         startTracker();
     }
     function removeBadge() {
+        clearFreeAuthCountdown();
+        openPopoverImpl = null;
         unsubscribeLiveDelta();
         if (liveMotion) {
             lastAnimationFrames = liveMotion.diagnostics.framesRendered;
@@ -4918,6 +5270,7 @@ function createFloatingHub(deps) {
             popover.remove();
         if (analyticsPopover)
             analyticsPopover.remove();
+        removeGroupHoverTip();
         badge = null;
         popover = null;
         analyticsPopover = null;
@@ -5075,7 +5428,7 @@ function createFloatingHub(deps) {
         resetWbLoginStatusForSource(sourceId);
         const edition = (0, types_1.editionForHudWorkbuddySource)(sourceId);
         wbLoginPendingEditionBySource = { ...wbLoginPendingEditionBySource, [sourceId]: edition };
-        setWbLoginStatusForSource(sourceId, '\u6b63\u5728\u8df3\u8f6c\u7f51\u9875\u767b\u5f55\u2026', 'pending', 15000);
+        setWbLoginStatusForSource(sourceId, 'Redirecting to web sign-in\u2026', 'pending', 15000);
         const loginRes = (await ipc.invoke((0, types_1.hubIpcChannel)('open-provider-login'), {
             providerId: sourceId,
             sourceId,
@@ -5088,12 +5441,12 @@ function createFloatingHub(deps) {
             wbLoginPendingEditionBySource = nextPending;
             if (sourceId === types_1.WORKBUDDY_SOURCE_CN)
                 wbLoginPendingEdition = null;
-            setWbLoginStatusForSource(sourceId, `\u2713 WorkBuddy \u767b\u5f55\u6210\u529f\uff08${(0, providerCards_1.getWorkbuddyEditionLabel)(resolvedEd)}\uff09`, 'success', 8000);
+            setWbLoginStatusForSource(sourceId, `\u2713 WorkBuddy signed in (${(0, providerCards_1.getWorkbuddyEditionLabel)(resolvedEd)})`, 'success', 8000);
             void pullHubState();
             void loadWorkbuddySnapshot(sourceId);
         }
         else if (loginRes && loginRes.ok === false) {
-            setWbLoginStatusForSource(sourceId, loginRes.message || 'WorkBuddy \u767b\u5f55\u5931\u8d25', 'error', 6000);
+            setWbLoginStatusForSource(sourceId, loginRes.message || 'WorkBuddy sign-in failed', 'error', 6000);
         }
     }
     function analyticsTarget() {
@@ -5195,18 +5548,113 @@ function createFloatingHub(deps) {
                     renderPopover();
                     return;
                 }
+                case 'swarm-toggle': {
+                    const sid = activeSessionId || 'default';
+                    const map = snapshot?.state?.sessionSettings;
+                    const cur = map?.[sid]?.swarmEnabled === true;
+                    try {
+                        const res = (await ipc.invoke((0, types_1.hubIpcChannel)('swarm-action'), 'set-enabled', {
+                            sessionId: sid,
+                            enabled: !cur,
+                        }));
+                        if (res?.snapshot) {
+                            applySnapshot(res.snapshot, false);
+                        }
+                        else {
+                            void pullHubState(false);
+                        }
+                    }
+                    catch {
+                        /* ignore */
+                    }
+                    renderPopover({ force: true });
+                    return;
+                }
+                case 'swarm-exclusive-write': {
+                    const sid = activeSessionId || 'default';
+                    const map = snapshot?.state?.sessionSettings;
+                    const cur = typeof map?.[sid]?.swarmExclusiveWrite === 'boolean' ? map[sid].swarmExclusiveWrite : true;
+                    try {
+                        const res = (await ipc.invoke((0, types_1.hubIpcChannel)('swarm-action'), 'set-policy', {
+                            sessionId: sid,
+                            exclusiveWrite: !cur,
+                        }));
+                        if (res?.snapshot)
+                            applySnapshot(res.snapshot, false);
+                        else
+                            void pullHubState(false);
+                    }
+                    catch {
+                        /* ignore */
+                    }
+                    renderPopover({ force: true });
+                    return;
+                }
+                case 'swarm-allow-spawn': {
+                    const sid = activeSessionId || 'default';
+                    const map = snapshot?.state?.sessionSettings;
+                    const cur = map?.[sid]?.swarmAllowWorkerSpawn === true;
+                    try {
+                        const res = (await ipc.invoke((0, types_1.hubIpcChannel)('swarm-action'), 'set-policy', {
+                            sessionId: sid,
+                            allowWorkerSpawn: !cur,
+                        }));
+                        if (res?.snapshot)
+                            applySnapshot(res.snapshot, false);
+                        else
+                            void pullHubState(false);
+                    }
+                    catch {
+                        /* ignore */
+                    }
+                    renderPopover({ force: true });
+                    return;
+                }
+                case 'swarm-modal-open': {
+                    swarmModalOpen = true;
+                    renderPopover({ force: true });
+                    return;
+                }
+                case 'swarm-modal-close': {
+                    swarmModalOpen = false;
+                    renderPopover({ force: true });
+                    return;
+                }
+                case 'swarm-stop-run': {
+                    const runId = value.trim();
+                    if (runId) {
+                        try {
+                            const res = (await ipc.invoke((0, types_1.hubIpcChannel)('swarm-action'), 'stop-run', {
+                                runId,
+                                reason: 'hud_stopped',
+                            }));
+                            if (res?.snapshot)
+                                applySnapshot(res.snapshot, false);
+                            else
+                                void pullHubState(false);
+                        }
+                        catch {
+                            /* ignore */
+                        }
+                    }
+                    renderPopover({ force: true });
+                    return;
+                }
                 case 'toggle-group-select': {
                     if (groupModalOpen) {
                         groupModalOpen = false;
                         groupSelectedIds = [];
                         groupModalQuery = '';
                         groupBatchStatus = '';
+                        groupDispatchTasks = '';
+                        hideGroupHoverTip();
                         renderPopover();
                         return;
                     }
                     groupModalOpen = true;
                     groupModalQuery = '';
                     groupBatchStatus = '';
+                    groupDispatchTasks = '';
                     groupDraftName = groupDraftName || 'free-pool';
                     groupSelectedIds = (0, overviewPanel_1.computeDefaultGroupSelection)(snapshot, snapshot?.providers || [], selectedProviderId);
                     renderPopover();
@@ -5216,6 +5664,8 @@ function createFloatingHub(deps) {
                     groupModalOpen = false;
                     groupModalQuery = '';
                     groupBatchStatus = '';
+                    groupDispatchTasks = '';
+                    hideGroupHoverTip();
                     renderPopover();
                     return;
                 }
@@ -5353,6 +5803,232 @@ function createFloatingHub(deps) {
                     renderPopover();
                     return;
                 }
+                case 'start-free-auth': {
+                    const providerId = String(value || '').trim();
+                    if (!providerId)
+                        return;
+                    freeAuthDismissedSessionId = null;
+                    freeAuthAutoOpenKey = '';
+                    try {
+                        const res = await ipc.invoke((0, types_1.hubIpcChannel)('open-provider-login'), {
+                            providerId,
+                            mode: 'free_auth',
+                            action: 'start',
+                        });
+                        if (res && res.session && snapshot) {
+                            snapshot = { ...snapshot, freeAuthSession: res.session };
+                            invalidateSnapshotDerivedCaches();
+                        }
+                    }
+                    catch {
+                        /* best-effort; never log secret material */
+                    }
+                    void pullHubState(true);
+                    renderPopover({ force: true });
+                    syncFreeAuthCountdown();
+                    maybeAutoOpenFreeAuth();
+                    return;
+                }
+                case 'reopen-free-auth': {
+                    const session = snapshot?.freeAuthSession;
+                    if (!session)
+                        return;
+                    try {
+                        await ipc.invoke((0, types_1.hubIpcChannel)('open-provider-login'), {
+                            providerId: session.providerId,
+                            sessionId: session.sessionId,
+                            mode: 'free_auth',
+                            action: 'reopen',
+                        });
+                    }
+                    catch {
+                        /* best-effort */
+                    }
+                    return;
+                }
+                case 'paste-free-auth-key': {
+                    try {
+                        const nav = win.navigator;
+                        const clipboard = nav?.clipboard;
+                        const readText = clipboard?.readText;
+                        if (typeof readText === 'function') {
+                            const text = await readText.call(clipboard);
+                            const trimmed = typeof text === 'string' ? text.trim() : '';
+                            if (trimmed) {
+                                const input = popover?.querySelector('[data-agy-hub-input="free-auth-key"]');
+                                if (input) {
+                                    input.value = trimmed;
+                                    try {
+                                        input.focus();
+                                    }
+                                    catch {
+                                        /* ignore focus errors */
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    catch {
+                        /* clipboard unavailable or permission denied */
+                    }
+                    return;
+                }
+                case 'submit-free-auth': {
+                    const session = snapshot?.freeAuthSession;
+                    if (!session)
+                        return;
+                    const modalRoot = popover?.querySelector('[data-agy-free-auth-modal="open"]');
+                    const options = modalRoot?.querySelector('.agy-hub-wb-modal-options');
+                    const showError = (msg) => {
+                        if (!options)
+                            return;
+                        let errorEl = options.querySelector('[data-agy-free-auth-error="true"]');
+                        if (!errorEl) {
+                            errorEl = options.ownerDocument.createElement('div');
+                            errorEl.setAttribute('data-agy-free-auth-error', 'true');
+                            options.appendChild(errorEl);
+                        }
+                        errorEl.textContent = msg;
+                    };
+                    const clearError = () => {
+                        options?.querySelector('[data-agy-free-auth-error="true"]')?.remove();
+                    };
+                    const focusInput = (input) => {
+                        try {
+                            input?.focus();
+                        }
+                        catch {
+                            /* ignore focus errors */
+                        }
+                    };
+                    const keyInput = popover?.querySelector('[data-agy-hub-input="free-auth-key"]');
+                    const apiKey = (keyInput?.value || '').trim();
+                    if (!apiKey) {
+                        showError('API key is required.');
+                        keyInput?.setAttribute('aria-invalid', 'true');
+                        focusInput(keyInput);
+                        return;
+                    }
+                    const extraFields = Array.isArray(session.extraFields) ? session.extraFields : [];
+                    let accountInput = null;
+                    let accountId = '';
+                    for (const field of extraFields) {
+                        const input = popover?.querySelector(`[data-agy-hub-input="free-auth-extra-${field.key}"]`) ?? null;
+                        const value = (input?.value || '').trim();
+                        let invalid = !value;
+                        if (!invalid && field.pattern) {
+                            try {
+                                invalid = !new RegExp(field.pattern).test(value);
+                            }
+                            catch {
+                                invalid = true;
+                            }
+                        }
+                        if (invalid) {
+                            showError(field.key === 'accountId'
+                                ? 'Enter a valid 32-character hexadecimal Cloudflare Account ID.'
+                                : `Invalid ${field.label || field.key}.`);
+                            input?.setAttribute('aria-invalid', 'true');
+                            focusInput(input);
+                            return;
+                        }
+                        if (field.key === 'accountId') {
+                            accountInput = input;
+                            accountId = value;
+                        }
+                    }
+                    clearError();
+                    if (keyInput)
+                        keyInput.removeAttribute('aria-invalid');
+                    for (const field of extraFields) {
+                        popover
+                            ?.querySelector(`[data-agy-hub-input="free-auth-extra-${field.key}"]`)
+                            ?.removeAttribute('aria-invalid');
+                    }
+                    const statusSpan = modalRoot?.querySelector('[data-agy-free-auth-status="true"] span');
+                    const prevStatus = statusSpan?.textContent;
+                    if (statusSpan)
+                        statusSpan.textContent = 'Verifying key…';
+                    const submitBtn = modalRoot?.querySelector('[data-agy-hub-control="submit-free-auth"]');
+                    const prevBtn = submitBtn?.textContent;
+                    if (submitBtn) {
+                        submitBtn.disabled = true;
+                        submitBtn.textContent = 'Verifying…';
+                    }
+                    const restoreFeedback = () => {
+                        if (submitBtn) {
+                            submitBtn.disabled = false;
+                            submitBtn.textContent = prevBtn ?? null;
+                        }
+                        if (statusSpan)
+                            statusSpan.textContent = prevStatus ?? null;
+                    };
+                    let verified = false;
+                    try {
+                        const res = await ipc.invoke((0, types_1.hubIpcChannel)('open-provider-login'), {
+                            providerId: session.providerId,
+                            sessionId: session.sessionId,
+                            mode: 'free_auth',
+                            action: 'submit',
+                            apiKey,
+                            ...(accountId ? { accountId } : {}),
+                        });
+                        if (res && res.ok !== false && res.session) {
+                            verified = true;
+                            if (snapshot) {
+                                snapshot = { ...snapshot, freeAuthSession: res.session };
+                                invalidateSnapshotDerivedCaches();
+                            }
+                        }
+                    }
+                    catch {
+                        /* never surface or log secret-bearing errors */
+                    }
+                    if (!verified) {
+                        restoreFeedback();
+                        showError('Verification failed. Check the API key and Account ID and try again.');
+                        return;
+                    }
+                    restoreFeedback();
+                    if (keyInput)
+                        keyInput.value = '';
+                    if (accountInput)
+                        accountInput.value = '';
+                    void pullHubState(true);
+                    renderPopover({ force: true });
+                    syncFreeAuthCountdown();
+                    return;
+                }
+                case 'cancel-free-auth': {
+                    const session = snapshot?.freeAuthSession;
+                    if (!session)
+                        return;
+                    try {
+                        const res = await ipc.invoke((0, types_1.hubIpcChannel)('open-provider-login'), {
+                            providerId: session.providerId,
+                            sessionId: session.sessionId,
+                            mode: 'free_auth',
+                            action: 'cancel',
+                        });
+                        if (res && res.session && snapshot) {
+                            snapshot = { ...snapshot, freeAuthSession: res.session };
+                            invalidateSnapshotDerivedCaches();
+                        }
+                    }
+                    catch {
+                        /* best-effort */
+                    }
+                    void pullHubState(true);
+                    renderPopover({ force: true });
+                    syncFreeAuthCountdown();
+                    return;
+                }
+                case 'close-free-auth': {
+                    freeAuthDismissedSessionId = snapshot?.freeAuthSession?.sessionId || '__closed__';
+                    renderPopover({ force: true });
+                    syncFreeAuthCountdown();
+                    return;
+                }
                 case 'pick-free-blueprint': {
                     const bp = overviewPanel_1.HUD_FREE_BLUEPRINTS.find((b) => b.id === value);
                     if (!bp)
@@ -5468,6 +6144,115 @@ function createFloatingHub(deps) {
                     renderPopover();
                     return;
                 }
+                case 'group-sync-eligible': {
+                    const rawGid = String(value || groupDraftName || 'free-pool').trim() || 'free-pool';
+                    const gid = rawGid.toLowerCase().replace(/[^a-z0-9_-]/g, '-').slice(0, 64) || 'free-pool';
+                    groupBatchStatus = `Syncing eligible providers for "${gid}"\u2026`;
+                    renderPopover();
+                    try {
+                        const res = await ipc.invoke((0, types_1.hubIpcChannel)('set-provider-priority'), {
+                            groupAction: 'sync_eligible',
+                            groupId: gid,
+                        });
+                        if (res && (res.ok === false || res.success === false)) {
+                            groupBatchStatus = `Sync failed: ${res.message || res.error || 'unknown error'}`;
+                            renderPopover();
+                            return;
+                        }
+                        const added = Array.isArray(res?.added)
+                            ? res.added.filter((x) => typeof x === 'string')
+                            : [];
+                        const skipped = Array.isArray(res?.skipped) ? res.skipped : [];
+                        if (added.length > 0) {
+                            groupSelectedIds = Array.from(new Set([...groupSelectedIds, ...added]));
+                        }
+                        groupBatchStatus =
+                            added.length > 0
+                                ? `Added ${added.length} eligible: ${added.join(', ')}${skipped.length > 0 ? ` (${skipped.length} skipped)` : ''}`
+                                : `No new eligible providers${skipped.length > 0 ? ` (${skipped.length} skipped)` : ''}`;
+                    }
+                    catch (err) {
+                        groupBatchStatus = `Sync failed: ${err instanceof Error ? err.message : 'unknown error'}`;
+                    }
+                    void pullHubState(true);
+                    renderPopover();
+                    return;
+                }
+                case 'group-dispatch-start': {
+                    const rawGid = String(value || groupDraftName || 'free-pool').trim() || 'free-pool';
+                    const gid = rawGid.toLowerCase().replace(/[^a-z0-9_-]/g, '-').slice(0, 64) || 'free-pool';
+                    const textarea = popover?.querySelector('[data-role="group-dispatch-tasks"], [data-agy-hub-input="group-dispatch-tasks"]');
+                    groupDispatchTasks = String(textarea ? textarea.value : groupDispatchTasks || '');
+                    const tasks = groupDispatchTasks
+                        .split(/\r?\n/)
+                        .map((line) => line.trim())
+                        .filter((line) => line.length > 0);
+                    if (tasks.length === 0) {
+                        groupBatchStatus = 'Enter at least one task (one per line)';
+                        renderPopover();
+                        return;
+                    }
+                    groupBatchStatus = `Dispatching ${tasks.length} task(s) in "${gid}"\u2026`;
+                    renderPopover();
+                    try {
+                        const sid = effectiveScopeSessionId();
+                        const res = await ipc.invoke((0, types_1.hubIpcChannel)('set-provider-priority'), {
+                            groupAction: 'dispatch',
+                            groupId: gid,
+                            tasks,
+                            ...(sid ? { sessionId: sid } : {}),
+                        });
+                        if (res && (res.ok === false || res.success === false)) {
+                            const skippedOnError = Array.isArray(res?.skippedProviders) ? res.skippedProviders : [];
+                            const skipNote = skippedOnError.length > 0
+                                ? ` \u00b7 skipped: ${skippedOnError
+                                    .slice(0, 4)
+                                    .map((s) => `${s.id}(${s.reason})`)
+                                    .join(', ')}`
+                                : '';
+                            groupBatchStatus = `Dispatch failed: ${res.message || res.error || 'unknown error'}${skipNote}`;
+                            renderPopover();
+                            return;
+                        }
+                        const accepted = Number(res?.acceptedTasks) || tasks.length;
+                        const eligible = Array.isArray(res?.eligibleProviders) ? res.eligibleProviders : [];
+                        const skipped = Array.isArray(res?.skippedProviders) ? res.skippedProviders : [];
+                        groupBatchStatus = `Dispatched ${accepted} task(s) across ${eligible.length} provider(s) \u00b7 job ${String(res?.jobId || '')}${skipped.length > 0 ? ` \u00b7 skipped ${skipped.length}` : ''}`;
+                    }
+                    catch (err) {
+                        groupBatchStatus = `Dispatch failed: ${err instanceof Error ? err.message : 'unknown error'}`;
+                    }
+                    void pullHubState(true);
+                    renderPopover();
+                    return;
+                }
+                case 'group-dispatch-cancel': {
+                    const jobId = String(value ||
+                        popover?.querySelector('[data-action="group-dispatch-cancel"]')?.dataset?.agyGroupJobId ||
+                        '').trim();
+                    if (!jobId)
+                        return;
+                    groupBatchStatus = `Cancelling job ${jobId}\u2026`;
+                    renderPopover();
+                    try {
+                        const res = await ipc.invoke((0, types_1.hubIpcChannel)('set-provider-priority'), {
+                            groupAction: 'cancel_job',
+                            jobId,
+                        });
+                        if (res && (res.ok === false || res.success === false)) {
+                            groupBatchStatus = `Cancel failed: ${res.message || res.error || 'unknown error'}`;
+                            renderPopover();
+                            return;
+                        }
+                        groupBatchStatus = `Cancelled job ${jobId}`;
+                    }
+                    catch (err) {
+                        groupBatchStatus = `Cancel failed: ${err instanceof Error ? err.message : 'unknown error'}`;
+                    }
+                    void pullHubState(true);
+                    renderPopover();
+                    return;
+                }
                 case 'close-connection-check': {
                     connectionCheckModal = null;
                     renderPopover();
@@ -5503,7 +6288,7 @@ function createFloatingHub(deps) {
                         else {
                             failures.push({
                                 providerId: 'hub',
-                                label: 'Subagent Hub',
+                                label: 'Subject Harness',
                                 reason: String(res?.error || 'Connection probe returned no results'),
                             });
                         }
@@ -5511,7 +6296,7 @@ function createFloatingHub(deps) {
                     catch (err) {
                         failures.push({
                             providerId: 'hub',
-                            label: 'Subagent Hub',
+                            label: 'Subject Harness',
                             reason: err instanceof Error ? err.message : 'Connection check failed',
                         });
                     }
@@ -5530,6 +6315,7 @@ function createFloatingHub(deps) {
                 case 'toggle-session-scope': {
                     const nextMode = value === 'global' ? 'global' : value === 'session' ? 'session' : hudScopeMode === 'session' ? 'global' : 'session';
                     hudScopeMode = nextMode;
+                    lowPrivacyStatus = '';
                     await pullHubState(false);
                     renderPopover();
                     return;
@@ -5739,7 +6525,7 @@ function createFloatingHub(deps) {
                 }
                 case 'add-provider-kind': {
                     captureAddProviderDraft();
-                    addProviderKind = value === 'local' ? 'local' : 'api';
+                    addProviderKind = value === 'local' ? 'local' : value === 'ide' ? 'ide' : 'api';
                     addProviderFetchError = '';
                     blurPopoverFocus();
                     renderPopover();
@@ -5773,6 +6559,12 @@ function createFloatingHub(deps) {
                 }
                 case 'add-provider-fetch-models': {
                     captureAddProviderDraft();
+                    if (addProviderKind === 'ide') {
+                        addProviderFetchError = 'IDE workers connect via local MCP/CDP and do not expose an HTTP model list';
+                        blurPopoverFocus();
+                        renderPopover();
+                        return;
+                    }
                     const baseUrl = readPopoverInput('[data-agy-hub-input="add-provider-base-url"]');
                     const apiKey = readPopoverInput('[data-agy-hub-input="add-provider-api-key"]');
                     const name = readPopoverInput('[data-agy-hub-input="add-provider-name"]');
@@ -5831,16 +6623,19 @@ function createFloatingHub(deps) {
                     if (defaultModel && models.length > 0 && !models.some((m) => m.id === defaultModel)) {
                         models.unshift({ id: defaultModel, context_window: 32768 });
                     }
-                    if (!label || !baseUrl)
+                    if (!label || (addProviderKind !== 'ide' && !baseUrl))
                         return;
                     const payload = {
                         label,
                         kind: addProviderKind,
-                        baseUrl,
+                        ...(addProviderKind !== 'ide' && baseUrl ? { baseUrl } : {}),
                         ...(addProviderKind === 'api' && apiKey ? { apiKey } : {}),
+                        ...(addProviderKind === 'ide' ? { ideType: 'trae' } : {}),
                         ...(defaultModel ? { defaultModel } : {}),
-                        ...(addProviderApiFormat && addProviderApiFormat !== 'auto' ? { apiFormat: addProviderApiFormat } : {}),
-                        ...(models.length > 0 ? { models } : {}),
+                        ...(addProviderKind !== 'ide' && addProviderApiFormat && addProviderApiFormat !== 'auto'
+                            ? { apiFormat: addProviderApiFormat }
+                            : {}),
+                        ...(addProviderKind !== 'ide' && models.length > 0 ? { models } : {}),
                     };
                     const res = await ipc.invoke((0, types_1.hubIpcChannel)('add-provider'), payload);
                     if (!res || res.success !== false) {
@@ -5885,6 +6680,7 @@ function createFloatingHub(deps) {
                 case 'pin': {
                     const current = snapshot?.state.ui?.pinnedSlots ?? [];
                     let next;
+                    const pinFamily = (0, types_1.hudDualRegionFamilyOf)(id);
                     if ((0, types_1.isWorkbuddyProviderId)(id) || (0, types_1.isHudWorkbuddyAlias)(id)) {
                         const hasPinnedWorkbuddy = current.some((slot) => (0, types_1.isHudWorkbuddyAlias)(slot));
                         if (hasPinnedWorkbuddy) {
@@ -5895,6 +6691,18 @@ function createFloatingHub(deps) {
                             next = current.includes(canonicalSource)
                                 ? current
                                 : [...current, canonicalSource].slice(-sourceDock_1.MAX_DOCK_PRESETS);
+                        }
+                    }
+                    else if (pinFamily) {
+                        const hasPinnedFamily = current.some((slot) => (0, types_1.hudDualRegionFamilyOf)(slot) === pinFamily);
+                        if (hasPinnedFamily) {
+                            next = current.filter((slot) => (0, types_1.hudDualRegionFamilyOf)(slot) !== pinFamily);
+                        }
+                        else {
+                            const targetId = (0, types_1.hudDualRegionFamilyOf)(selectedProviderId) === pinFamily ? selectedProviderId : id;
+                            next = current.includes(targetId)
+                                ? current
+                                : [...current, targetId].slice(-sourceDock_1.MAX_DOCK_PRESETS);
                         }
                     }
                     else {
@@ -6346,7 +7154,7 @@ function createFloatingHub(deps) {
                     if (!message) {
                         taskDetailState = {
                             ...taskDetailState,
-                            sendError: '消息内容不能为空。',
+                            sendError: 'Message cannot be empty.',
                             sendNotice: undefined,
                         };
                         renderPopover({ force: true });
@@ -6370,7 +7178,7 @@ function createFloatingHub(deps) {
                                 ...taskDetailState,
                                 sendBusy: false,
                                 draft: '',
-                                sendNotice: '消息已发送。',
+                                sendNotice: 'Message sent.',
                             };
                             void pullHubState();
                         }
@@ -6378,7 +7186,7 @@ function createFloatingHub(deps) {
                             taskDetailState = {
                                 ...taskDetailState,
                                 sendBusy: false,
-                                sendError: String(res?.error || res?.code || '发送失败'),
+                                sendError: String(res?.error || res?.code || 'Send failed'),
                             };
                         }
                     }
@@ -6388,7 +7196,7 @@ function createFloatingHub(deps) {
                         taskDetailState = {
                             ...taskDetailState,
                             sendBusy: false,
-                            sendError: error instanceof Error && error.message ? error.message : String(error || '发送失败'),
+                            sendError: error instanceof Error && error.message ? error.message : String(error || 'Send failed'),
                         };
                     }
                     await fetchTaskDetail(taskId);
@@ -6502,7 +7310,7 @@ function createFloatingHub(deps) {
                         const targetSource = activeWorkbuddySourceId();
                         wbLoginPendingEdition = edition;
                         wbLoginPendingEditionBySource = { ...wbLoginPendingEditionBySource, [targetSource]: edition };
-                        setWbLoginStatusForSource(targetSource, '正在跳转网页登录…', 'pending', 15000);
+                        setWbLoginStatusForSource(targetSource, 'Redirecting to web login…', 'pending', 15000);
                         const loginRes = (await ipc.invoke((0, types_1.hubIpcChannel)('open-provider-login'), {
                             providerId: 'workbuddy',
                             edition,
@@ -6510,12 +7318,12 @@ function createFloatingHub(deps) {
                         if (loginRes?.loggedIn === true) {
                             const resolvedEd = (0, types_1.normalizeWorkbuddyEdition)(loginRes.edition ?? edition);
                             wbLoginPendingEdition = null;
-                            setWbLoginStatusForSource(targetSource, `\u2713 WorkBuddy 登录成功（${(0, providerCards_1.getWorkbuddyEditionLabel)(resolvedEd)}）`, 'success', 8000);
+                            setWbLoginStatusForSource(targetSource, `\u2713 WorkBuddy signed in (${(0, providerCards_1.getWorkbuddyEditionLabel)(resolvedEd)})`, 'success', 8000);
                             void pullHubState();
                             void loadWorkbuddySnapshot(targetSource);
                         }
                         else if (loginRes && loginRes.ok === false) {
-                            setWbLoginStatusForSource(targetSource, loginRes.message || 'WorkBuddy 登录失败', 'error', 6000);
+                            setWbLoginStatusForSource(targetSource, loginRes.message || 'WorkBuddy sign-in failed', 'error', 6000);
                         }
                         return;
                     }
@@ -6678,6 +7486,89 @@ function createFloatingHub(deps) {
                     await ipc.invoke((0, types_1.hubIpcChannel)('set-provider-disabled'), id, !currentlyDisabled, effectiveScopeSessionId());
                     break;
                 }
+                case 'toggle-low-privacy': {
+                    const sid = effectiveScopeSessionId();
+                    if (!sid) {
+                        lowPrivacyStatus = 'Low-privacy toggle needs an active conversation in Session scope.';
+                        renderPopover();
+                        return;
+                    }
+                    const members = Array.isArray(snapshot?.state?.lowPrivacyProviders)
+                        ? snapshot.state.lowPrivacyProviders.filter((v) => typeof v === 'string' && v.trim().length > 0)
+                        : [];
+                    if (members.length === 0) {
+                        lowPrivacyStatus = 'Low-Privacy Group is empty — check providers under Low-Privacy Group first.';
+                        renderPopover();
+                        return;
+                    }
+                    const sessionFlag = snapshot?.state?.sessionSettings?.[sid]?.lowPrivacyDisabled === true;
+                    const currentlyOn = snapshot?.state?.lowPrivacyDisabledForSession === true || sessionFlag;
+                    try {
+                        const res = await ipc.invoke((0, types_1.hubIpcChannel)('set-low-privacy'), {
+                            disabled: !currentlyOn,
+                            sessionId: sid,
+                        });
+                        if (res && (res.ok === false || res.success === false)) {
+                            lowPrivacyStatus = `Low-privacy toggle failed: ${res.message || res.error || 'unknown error'}`;
+                        }
+                        else {
+                            if (res?.state && snapshot) {
+                                snapshot = { ...snapshot, state: res.state };
+                                invalidateSnapshotDerivedCaches();
+                            }
+                            lowPrivacyStatus = '';
+                        }
+                    }
+                    catch (err) {
+                        lowPrivacyStatus = `Low-privacy toggle failed: ${err instanceof Error ? err.message : String(err || 'unknown error')}`;
+                    }
+                    void pullHubState(true);
+                    renderPopover();
+                    return;
+                }
+                case 'toggle-low-privacy-member': {
+                    const pid = String(id || '').trim();
+                    if (!pid)
+                        return;
+                    const current = new Set(Array.isArray(snapshot?.state?.lowPrivacyProviders)
+                        ? snapshot.state.lowPrivacyProviders.filter((v) => typeof v === 'string' && v.trim().length > 0)
+                        : []);
+                    if (current.has(pid))
+                        current.delete(pid);
+                    else
+                        current.add(pid);
+                    const providerIds = [...current].sort();
+                    const sid = effectiveScopeSessionId();
+                    try {
+                        const res = await ipc.invoke((0, types_1.hubIpcChannel)('set-low-privacy'), {
+                            providerIds,
+                            ...(sid ? { sessionId: sid } : {}),
+                        });
+                        if (res && (res.ok === false || res.success === false)) {
+                            lowPrivacyStatus = `Low-Privacy Group update failed: ${res.message || res.error || 'unknown error'}`;
+                        }
+                        else {
+                            if (res?.state && snapshot) {
+                                snapshot = { ...snapshot, state: res.state };
+                                invalidateSnapshotDerivedCaches();
+                            }
+                            else if (snapshot) {
+                                snapshot = {
+                                    ...snapshot,
+                                    state: { ...snapshot.state, lowPrivacyProviders: providerIds },
+                                };
+                                invalidateSnapshotDerivedCaches();
+                            }
+                            lowPrivacyStatus = '';
+                        }
+                    }
+                    catch (err) {
+                        lowPrivacyStatus = `Low-Privacy Group update failed: ${err instanceof Error ? err.message : String(err || 'unknown error')}`;
+                    }
+                    void pullHubState(true);
+                    renderPopover();
+                    return;
+                }
                 case 'wb-verify':
                 case 'wb-logout':
                 case 'wb-switch-account': {
@@ -6692,14 +7583,14 @@ function createFloatingHub(deps) {
                         : { sourceId: src };
                     try {
                         if (action === 'verify') {
-                            setWbLoginStatusForSource(src, '正在测试连接…', 'pending', 15000);
+                            setWbLoginStatusForSource(src, 'Testing connection…', 'pending', 15000);
                         }
                         else if (action === 'login') {
                             resetWbLoginStatusForSource(src);
-                            setWbLoginStatusForSource(src, '正在切换账号…', 'pending', 15000);
+                            setWbLoginStatusForSource(src, 'Switching account…', 'pending', 15000);
                         }
                         else {
-                            setWbLoginStatusForSource(src, '正在断开登录…', 'pending', 15000);
+                            setWbLoginStatusForSource(src, 'Disconnecting…', 'pending', 15000);
                         }
                         const res = (await ipc.invoke((0, types_1.hubIpcChannel)('workbuddy-action'), action, payload));
                         const ok = Boolean(res && res.ok !== false && res.success !== false);
@@ -6707,13 +7598,13 @@ function createFloatingHub(deps) {
                             if (!applyWorkbuddyV2Snapshot(src, res))
                                 void loadWorkbuddySnapshot(src);
                             if (action === 'verify') {
-                                setWbLoginStatusForSource(src, '✓ 连接正常', 'success', 6000);
+                                setWbLoginStatusForSource(src, '✓ Connected', 'success', 6000);
                             }
                             else if (action === 'logout') {
-                                setWbLoginStatusForSource(src, '已断开登录', 'success', 6000);
+                                setWbLoginStatusForSource(src, 'Disconnected', 'success', 6000);
                             }
                             else {
-                                setWbLoginStatusForSource(src, '✓ 切换账号成功', 'success', 8000);
+                                setWbLoginStatusForSource(src, '✓ Account switched', 'success', 8000);
                             }
                         }
                         else {
@@ -6722,7 +7613,7 @@ function createFloatingHub(deps) {
                                 res?.error ||
                                 res?.result?.error ||
                                 res?.result?.message ||
-                                '操作失败';
+                                'Operation failed';
                             setWbLoginStatusForSource(src, errorText, 'error', 6000);
                         }
                         await pullHubState();
@@ -6731,9 +7622,278 @@ function createFloatingHub(deps) {
                     catch (error) {
                         const msg = error instanceof Error && error.message
                             ? error.message
-                            : String(error || '操作失败');
+                            : String(error || 'Operation failed');
                         setWbLoginStatusForSource(src, msg, 'error', 6000);
                     }
+                    return;
+                }
+                case 'trae-worker-save': {
+                    if (traeWorkerBusy)
+                        return;
+                    const exePath = readPopoverInput('[data-agy-hub-input="trae-exe-path"]');
+                    const cdpPortRaw = readPopoverInput('[data-agy-hub-input="trae-cdp-port"]');
+                    const mcpPortRaw = readPopoverInput('[data-agy-hub-input="trae-mcp-port"]');
+                    const selectorsPath = readPopoverInput('[data-agy-hub-input="trae-selectors-path"]');
+                    const userDataDir = readPopoverInput('[data-agy-hub-input="trae-user-data-dir"]');
+                    const extensionsDir = readPopoverInput('[data-agy-hub-input="trae-extensions-dir"]');
+                    const lifecycleEl = popover?.querySelector('[data-agy-hub-input="trae-lifecycle-mode"]');
+                    const idleTtlSecRaw = readPopoverInput('[data-agy-hub-input="trae-idle-ttl-sec"]');
+                    const offscreenEl = popover?.querySelector('[data-agy-hub-input="trae-offscreen-window"]');
+                    const slimEl = popover?.querySelector('[data-agy-hub-input="trae-slim-profile"]');
+                    const profileSeedDir = readPopoverInput('[data-agy-hub-input="trae-profile-seed-dir"]');
+                    const lightweightEl = popover?.querySelector('[data-agy-hub-input="trae-lightweight-mode"]');
+                    const payload = {
+                        exePath,
+                        lightweightMode: Boolean(lightweightEl?.checked),
+                        userDataDir,
+                        extensionsDir,
+                        offscreenWindow: Boolean(offscreenEl?.checked),
+                        slimProfile: Boolean(slimEl?.checked),
+                        profileSeedDir,
+                    };
+                    if (cdpPortRaw)
+                        payload.cdpPort = Number(cdpPortRaw);
+                    if (mcpPortRaw)
+                        payload.mcpPort = Number(mcpPortRaw);
+                    if (selectorsPath)
+                        payload.selectorsPath = selectorsPath;
+                    if (lifecycleEl && (lifecycleEl.value === 'on_demand' || lifecycleEl.value === 'persistent')) {
+                        payload.lifecycleMode = lifecycleEl.value;
+                    }
+                    if (idleTtlSecRaw) {
+                        const idleSec = Number(idleTtlSecRaw);
+                        if (Number.isFinite(idleSec) && idleSec > 0)
+                            payload.idleTtlMs = Math.round(idleSec * 1000);
+                    }
+                    traeWorkerBusy = true;
+                    traeWorkerStatusText = 'Saving TRAE worker config...';
+                    blurPopoverFocus();
+                    renderPopover();
+                    try {
+                        const res = await ipc.invoke((0, types_1.hubIpcChannel)('trae-worker-action'), 'config', payload);
+                        const ok = Boolean(res && res.success !== false && res.ok !== false);
+                        traeWorkerStatusText = ok
+                            ? 'TRAE worker config saved.'
+                            : `Save failed: ${(res && (res.error || res.message)) || 'unknown error'}`;
+                    }
+                    catch (err) {
+                        traeWorkerStatusText = `Save failed: ${err instanceof Error ? err.message : String(err || 'unknown error')}`;
+                    }
+                    finally {
+                        traeWorkerBusy = false;
+                    }
+                    await pullHubState();
+                    renderPopover();
+                    return;
+                }
+                case 'trae-worker-save-selectors': {
+                    if (traeWorkerBusy)
+                        return;
+                    const area = popover?.querySelector('[data-agy-hub-input="trae-selectors-json"]');
+                    const raw = area ? area.value.trim() : '';
+                    if (!raw) {
+                        traeWorkerStatusText = 'Paste trae-selectors.json content first.';
+                        renderPopover();
+                        return;
+                    }
+                    traeWorkerBusy = true;
+                    traeWorkerStatusText = 'Saving selectors...';
+                    renderPopover();
+                    try {
+                        const res = await ipc.invoke((0, types_1.hubIpcChannel)('trae-worker-action'), 'selectors', {
+                            content: raw,
+                        });
+                        const ok = Boolean(res && res.success !== false && res.ok !== false);
+                        if (ok) {
+                            const c = res?.selectors?.counts;
+                            traeWorkerStatusText =
+                                'Selectors saved and hot-reloaded.' +
+                                    (c
+                                        ? ` (newChat ${c.newChat}, chatInput ${c.chatInput}, sendButton ${c.sendButton}, stopButton ${c.stopButton}, lastReply ${c.lastReply})`
+                                        : '');
+                            if (area)
+                                area.value = '';
+                        }
+                        else {
+                            traeWorkerStatusText = `Selectors save failed: ${(res && (res.error || res.message)) || 'invalid JSON'}`;
+                        }
+                    }
+                    catch (err) {
+                        traeWorkerStatusText = `Selectors save failed: ${err instanceof Error ? err.message : String(err || 'unknown error')}`;
+                    }
+                    finally {
+                        traeWorkerBusy = false;
+                    }
+                    await pullHubState();
+                    renderPopover();
+                    return;
+                }
+                case 'trae-worker-launch': {
+                    if (traeWorkerBusy)
+                        return;
+                    traeWorkerBusy = true;
+                    traeWorkerStatusText = 'Launching TRAE with CDP...';
+                    blurPopoverFocus();
+                    renderPopover();
+                    try {
+                        const res = await ipc.invoke((0, types_1.hubIpcChannel)('trae-worker-action'), 'launch');
+                        const ok = Boolean(res && res.success !== false && res.ok !== false);
+                        if (ok) {
+                            const args = Array.isArray(res.args) ? res.args.join(' ') : '';
+                            traeWorkerStatusText = `TRAE launch requested${typeof res.pid === 'number' ? ` (pid ${res.pid})` : ''}${args ? `: ${args}` : ''}`;
+                        }
+                        else {
+                            traeWorkerStatusText = `Launch failed: ${(res && (res.error || res.message)) || 'unknown error'}`;
+                        }
+                    }
+                    catch (err) {
+                        traeWorkerStatusText = `Launch failed: ${err instanceof Error ? err.message : String(err || 'unknown error')}`;
+                    }
+                    finally {
+                        traeWorkerBusy = false;
+                    }
+                    await pullHubState();
+                    renderPopover();
+                    return;
+                }
+                case 'trae-worker-self-check': {
+                    if (traeWorkerBusy)
+                        return;
+                    traeWorkerBusy = true;
+                    traeWorkerStatusText = 'Running TRAE worker self-check...';
+                    blurPopoverFocus();
+                    renderPopover();
+                    try {
+                        const res = await ipc.invoke((0, types_1.hubIpcChannel)('trae-worker-action'), 'self-check');
+                        const r = res && res.result;
+                        if (r) {
+                            const cdp = r.cdp?.ok ? 'OK' : `FAIL${r.cdp?.error ? ` (${r.cdp.error})` : ''}`;
+                            const mcp = r.mcp?.ok ? 'OK' : `FAIL${r.mcp?.error ? ` (${r.mcp.error})` : ''}`;
+                            const sel = r.selectors?.ok
+                                ? 'OK'
+                                : `FAIL${r.selectors?.error ? ` (${r.selectors.error})` : ''}`;
+                            traeWorkerStatusText = `Self-check ${r.ok ? 'passed' : 'failed'}: CDP ${cdp}; MCP ${mcp}; Selectors ${sel}`;
+                        }
+                        else {
+                            traeWorkerStatusText = `Self-check failed: ${(res && (res.error || res.message)) || 'no result'}`;
+                        }
+                    }
+                    catch (err) {
+                        traeWorkerStatusText = `Self-check failed: ${err instanceof Error ? err.message : String(err || 'unknown error')}`;
+                    }
+                    finally {
+                        traeWorkerBusy = false;
+                    }
+                    await pullHubState();
+                    renderPopover();
+                    return;
+                }
+                case 'trae-worker-copy-mcp': {
+                    if (traeWorkerBusy)
+                        return;
+                    traeWorkerBusy = true;
+                    traeWorkerStatusText = 'Preparing .trae/mcp.json...';
+                    blurPopoverFocus();
+                    renderPopover();
+                    try {
+                        const res = await ipc.invoke((0, types_1.hubIpcChannel)('trae-worker-action'), 'mcp-config');
+                        const json = typeof res?.json === 'string'
+                            ? res.json
+                            : res?.mcpConfig
+                                ? JSON.stringify(res.mcpConfig, null, 2)
+                                : '';
+                        if (!json) {
+                            traeWorkerStatusText = `Copy failed: ${(res && (res.error || res.message)) || 'no config returned'}`;
+                        }
+                        else {
+                            let copied = false;
+                            try {
+                                const nav = win.navigator;
+                                const writeText = nav?.clipboard?.writeText;
+                                if (typeof writeText === 'function') {
+                                    await writeText.call(nav?.clipboard, json);
+                                    copied = true;
+                                }
+                            }
+                            catch {
+                                copied = false;
+                            }
+                            if (!copied) {
+                                try {
+                                    const area = doc.createElement('textarea');
+                                    area.value = json;
+                                    area.setAttribute('readonly', 'true');
+                                    area.style.position = 'fixed';
+                                    area.style.opacity = '0';
+                                    doc.body.appendChild(area);
+                                    area.select();
+                                    copied = doc.execCommand('copy');
+                                    doc.body.removeChild(area);
+                                }
+                                catch {
+                                    copied = false;
+                                }
+                            }
+                            traeWorkerStatusText = copied
+                                ? 'Copied .trae/mcp.json to clipboard (paste into <workspace>/.trae/mcp.json).'
+                                : 'Clipboard unavailable; copy the local MCP config from the panel manually.';
+                        }
+                    }
+                    catch (err) {
+                        traeWorkerStatusText = `Copy failed: ${err instanceof Error ? err.message : String(err || 'unknown error')}`;
+                    }
+                    finally {
+                        traeWorkerBusy = false;
+                    }
+                    renderPopover();
+                    return;
+                }
+                case 'trae-worker-rotate-token': {
+                    if (traeWorkerBusy)
+                        return;
+                    traeWorkerBusy = true;
+                    traeWorkerStatusText = 'Rotating local token...';
+                    blurPopoverFocus();
+                    renderPopover();
+                    try {
+                        const res = await ipc.invoke((0, types_1.hubIpcChannel)('trae-worker-action'), 'rotate-token');
+                        const ok = Boolean(res && res.success !== false && res.ok !== false);
+                        traeWorkerStatusText = ok
+                            ? 'Local token rotated. Copy .trae/mcp.json again and update TRAE.'
+                            : `Rotate failed: ${(res && (res.error || res.message)) || 'unknown error'}`;
+                    }
+                    catch (err) {
+                        traeWorkerStatusText = `Rotate failed: ${err instanceof Error ? err.message : String(err || 'unknown error')}`;
+                    }
+                    finally {
+                        traeWorkerBusy = false;
+                    }
+                    await pullHubState();
+                    renderPopover();
+                    return;
+                }
+                case 'trae-worker-clear-cooldown': {
+                    if (traeWorkerBusy)
+                        return;
+                    traeWorkerBusy = true;
+                    traeWorkerStatusText = 'Clearing TRAE cooldown...';
+                    blurPopoverFocus();
+                    renderPopover();
+                    try {
+                        const res = await ipc.invoke((0, types_1.hubIpcChannel)('trae-worker-action'), 'clear-cooldown');
+                        const ok = Boolean(res && res.success !== false && res.ok !== false);
+                        traeWorkerStatusText = ok
+                            ? 'TRAE worker cooldown cleared.'
+                            : `Clear cooldown failed: ${(res && (res.error || res.message)) || 'unknown error'}`;
+                    }
+                    catch (err) {
+                        traeWorkerStatusText = `Clear cooldown failed: ${err instanceof Error ? err.message : String(err || 'unknown error')}`;
+                    }
+                    finally {
+                        traeWorkerBusy = false;
+                    }
+                    await pullHubState();
+                    renderPopover();
                     return;
                 }
                 default:
@@ -6794,7 +7954,7 @@ function createFloatingHub(deps) {
                 taskDetailState = {
                     ...taskDetailState,
                     loading: false,
-                    error: String(res?.error || res?.code || '任务不存在或已被清理。'),
+                    error: String(res?.error || res?.code || 'Task not found or already cleaned up.'),
                 };
             }
         }
@@ -6804,7 +7964,7 @@ function createFloatingHub(deps) {
             taskDetailState = {
                 ...taskDetailState,
                 loading: false,
-                error: error instanceof Error && error.message ? error.message : String(error || '无法加载任务详情'),
+                error: error instanceof Error && error.message ? error.message : String(error || 'Unable to load task details'),
             };
         }
         renderPopover({ force: true });
@@ -6860,11 +8020,14 @@ function createFloatingHub(deps) {
         const now = nowFn();
         if (!firstSeen)
             firstSeen = now;
+        const autoOpened = maybeAutoOpenFreeAuth();
         const renderKey = buildRenderKey(now);
-        if (badge && renderKey === lastRenderKey)
+        if (badge && renderKey === lastRenderKey && !autoOpened)
             return;
         renderBadge();
         renderPopover({ background });
+        if (autoOpened)
+            syncFreeAuthCountdown();
         positionBadge();
         lastRenderKey = renderKey;
     }
@@ -7017,7 +8180,7 @@ function createFloatingHub(deps) {
             if (sourceId === types_1.WORKBUDDY_SOURCE_CN)
                 wbLoginPendingEdition = null;
             void loginEdition;
-            setWbLoginStatusForSource(sourceId, `\u2713 WorkBuddy 登录成功（${(0, providerCards_1.getWorkbuddyEditionLabel)(resolvedEd)}）`, 'success', 8000);
+            setWbLoginStatusForSource(sourceId, `\u2713 WorkBuddy signed in (${(0, providerCards_1.getWorkbuddyEditionLabel)(resolvedEd)})`, 'success', 8000);
             void pullHubState();
             void loadWorkbuddySnapshot(sourceId);
         };
@@ -7030,7 +8193,7 @@ function createFloatingHub(deps) {
                 applyLoginSuccess();
             }
             else if (event.status === 'error') {
-                setWbLoginStatusForSource(sourceId, event.message || event.text || 'WorkBuddy 登录失败', 'error', 6000);
+                setWbLoginStatusForSource(sourceId, event.message || event.text || 'WorkBuddy sign-in failed', 'error', 6000);
             }
             else if (event.status === 'pending' && (event.message || event.text)) {
                 setWbLoginStatusForSource(sourceId, event.message || event.text, 'pending', 15000);
@@ -7272,6 +8435,7 @@ function createFloatingHub(deps) {
             if (activeSessionId === resolved.sessionId)
                 return;
             activeSessionId = resolved.sessionId;
+            lowPrivacyStatus = '';
             if (hudScopeMode === 'session') {
                 void pullHubState(false);
             }
@@ -7284,6 +8448,10 @@ function createFloatingHub(deps) {
     void pullHubState();
     const destroy = () => {
         stopped = true;
+        clearFreeAuthCountdown();
+        freeAuthDismissedSessionId = null;
+        freeAuthAutoOpenKey = '';
+        openPopoverImpl = null;
         capsuleLiveDriver?.destroy();
         capsuleLiveDriver = null;
         sessionBinder?.stop();
@@ -9323,6 +10491,7 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.CAPSULE_METRIC_OPTIONS = exports.ARCHITECTURE_MODE_OPTIONS = exports.METRIC_RANGE_OPTIONS = exports.HUD_FREE_BLUEPRINTS = void 0;
 exports.parseHudFreeBatchKeys = parseHudFreeBatchKeys;
 exports.activeRoutingTier = activeRoutingTier;
+exports.resolveSessionSwarmSettings = resolveSessionSwarmSettings;
 exports.renderRoutingStrip = renderRoutingStrip;
 exports.activeRoutingMode = activeRoutingMode;
 exports.renderRoutingModeToggle = renderRoutingModeToggle;
@@ -9344,7 +10513,10 @@ exports.computeAllGroupProviderIds = computeAllGroupProviderIds;
 exports.mergeProviderPriorityOrder = mergeProviderPriorityOrder;
 exports.normalizeCapsuleMetric = normalizeCapsuleMetric;
 exports.renderLocalModelIdleCard = renderLocalModelIdleCard;
+exports.renderSwarmCard = renderSwarmCard;
+exports.renderSwarmModal = renderSwarmModal;
 exports.renderOverviewPanel = renderOverviewPanel;
+exports.renderFreeAuthModal = renderFreeAuthModal;
 exports.renderProviderContextMenu = renderProviderContextMenu;
 const types_1 = __agyRequire("types");
 const sourceDock_1 = __agyRequire("sourceDock");
@@ -9387,7 +10559,7 @@ function parseHudFreeBatchKeys(rawText) {
     }
     return { items, unmatched };
 }
-/** REQ-035 — 18 built-in free API provider blueprints (self-contained for HUD bundle). */
+/** REQ-035 / REQ-055 — 19 built-in free API provider blueprints (self-contained for HUD bundle). */
 exports.HUD_FREE_BLUEPRINTS = [
     { id: 'google_gemini', label: 'Google AI Studio', apiFormat: 'google', baseUrl: 'https://generativelanguage.googleapis.com/v1beta', defaultModel: 'gemini-2.5-flash' },
     { id: 'nvidia_nim', label: 'NVIDIA NIM', apiFormat: 'openai', baseUrl: 'https://integrate.api.nvidia.com/v1', defaultModel: 'deepseek-ai/deepseek-r1' },
@@ -9407,12 +10579,14 @@ exports.HUD_FREE_BLUEPRINTS = [
     { id: 'mistral_free', label: 'Mistral (Free)', apiFormat: 'openai', baseUrl: 'https://api.mistral.ai/v1', defaultModel: 'codestral-latest' },
     { id: 'siliconflow_free', label: 'SiliconFlow (Free)', apiFormat: 'openai', baseUrl: 'https://api.siliconflow.cn/v1', defaultModel: 'Qwen/Qwen2.5-7B-Instruct' },
     { id: 'opencode_go', label: 'OpenCode Go', apiFormat: 'openai', baseUrl: 'https://opencode.ai/inference/go/v1', defaultModel: 'opencode-go-default' },
+    { id: 'freeai_free', label: 'FreeAI.com (Free)', apiFormat: 'openai', baseUrl: 'https://www.freeai.com/api/v1', defaultModel: 'auto/coding:free' },
 ];
 const CATEGORY_LABELS = {
     official: 'Official API',
     cli: 'Agent CLI',
     relay: 'Relays',
     local: 'Local Models',
+    ide: 'IDE Worker',
 };
 function toIconMap(iconUrls) {
     if (!iconUrls)
@@ -9430,6 +10604,8 @@ function iconMap(deps) {
     return toIconMap(deps.iconUrls);
 }
 function categoryOf(provider) {
+    if (provider.driver === 'ide' || provider.category === 'ide')
+        return 'ide';
     if (provider.category)
         return provider.category;
     if (provider.driver === 'cli_subagent')
@@ -9462,10 +10638,23 @@ function activeRoutingTier(snapshot) {
         return null;
     return normalizeRoutingTierTarget(routing.lockedTarget);
 }
-/** Contract UI v3.3 §3.1 — 2-state sliding routing tier toggle (`Free First` ⇄ `Workhorse`). */
-function renderRoutingStrip(snapshot) {
+/** REQ-059 — Resolve per-session Swarm settings from HubPublicSnapshot. */
+function resolveSessionSwarmSettings(snapshot, sessionId) {
+    const sid = typeof sessionId === 'string' && sessionId.trim() ? sessionId.trim() : 'default';
+    const map = snapshot?.state
+        ?.sessionSettings;
+    const entry = map && typeof map === 'object' ? map[sid] : undefined;
+    return {
+        enabled: entry?.swarmEnabled === true,
+        exclusiveWrite: typeof entry?.swarmExclusiveWrite === 'boolean' ? entry.swarmExclusiveWrite : true,
+        allowWorkerSpawn: entry?.swarmAllowWorkerSpawn === true,
+    };
+}
+/** Contract UI v3.3 §3.1 — 2-state sliding routing tier toggle (`Free First` ⇄ `Workhorse`) + REQ-059 Swarm toggle. */
+function renderRoutingStrip(snapshot, sessionId) {
     const routing = snapshot?.state?.routing;
     const active = activeRoutingTier(snapshot);
+    const swarmCfg = resolveSessionSwarmSettings(snapshot, sessionId);
     const unlocked = routing
         ? typeof routing.allowAgentPickEngine === 'boolean'
             ? routing.allowAgentPickEngine
@@ -9487,12 +10676,19 @@ function renderRoutingStrip(snapshot) {
         ? `<span class="agy-hub-tier-locked-note" title="Locked routing target">Locked: ${(0, types_1.esc)(lockedTarget)}</span>` +
             `<button type="button" class="agy-hub-tier-unlock" data-agy-hub-control="routing-unlock" title="Switch routing back to Agent Auto">Unlock</button>`
         : '';
+    const swarmToggle = `<button type="button" class="agy-hub-swarm-toggle${swarmCfg.enabled ? ' agy-swarm-on' : ''}" ` +
+        `data-agy-hub-control="swarm-toggle" aria-pressed="${swarmCfg.enabled ? 'true' : 'false'}" ` +
+        `title="Per-session Swarm mode (excludes IDE subagents)">` +
+        `<span class="agy-hub-swarm-dot" aria-hidden="true"></span>` +
+        `<span>Swarm ${swarmCfg.enabled ? 'ON' : 'OFF'}</span>` +
+        `</button>`;
     return (`<div class="agy-hub-routing-strip">` +
         `<div class="agy-hub-tier-toggle" role="group" aria-label="Routing Tier" data-agy-active-tier="${active ?? 'none'}"` +
         `${lockedTarget ? ` data-agy-locked-target="${(0, types_1.esc)(lockedTarget)}"` : ''}>` +
         `<span class="agy-hub-tier-thumb" style="${thumbStyle}" aria-hidden="true"></span>` +
         options +
         `</div>` +
+        swarmToggle +
         lockedNote +
         `</div>`);
 }
@@ -9587,7 +10783,7 @@ function renderMetricsCard(opts) {
 }
 exports.ARCHITECTURE_MODE_OPTIONS = [
     { id: 'solo', label: 'Solo', hint: 'Main agent only \u2014 no subagent dispatch' },
-    { id: 'demiurge', label: 'Demiurge', hint: 'Subagents as isolated tools; no peer chatter' },
+    { id: 'demiurge', label: 'Demiurge', hint: 'Forced tool use: Hub MCP only; no direct work' },
     { id: 'orchestrator', label: 'Orchestrator', hint: 'Planned DAG with parallel workers' },
     { id: 'boss', label: 'BOSS', hint: 'Dispatch and verify only' },
     { id: 'custom', label: 'Custom', hint: 'User-defined structured rules' },
@@ -9687,6 +10883,9 @@ function renderArchitectureBar(snapshotOrDeps) {
     const hudScopeMode = snapshotOrDeps && typeof snapshotOrDeps === 'object' && 'hudScopeMode' in snapshotOrDeps
         ? (snapshotOrDeps.hudScopeMode ?? 'session')
         : 'session';
+    const lowPrivacyStatus = snapshotOrDeps && typeof snapshotOrDeps === 'object' && 'lowPrivacyStatus' in snapshotOrDeps
+        ? String(snapshotOrDeps.lowPrivacyStatus ?? '').trim()
+        : '';
     const shortSid = (0, sessionBinding_1.formatShortSessionId)(activeSessionId);
     const effectiveScope = shortSid && hudScopeMode === 'session' ? 'session' : 'global';
     const sessionScopeHtml = shortSid
@@ -9701,6 +10900,34 @@ function renderArchitectureBar(snapshotOrDeps) {
                 : '') +
             `</div>`
         : '';
+    const lowPrivacyMembers = Array.isArray(snapshot?.state?.lowPrivacyProviders)
+        ? snapshot.state.lowPrivacyProviders.filter((v) => typeof v === 'string' && v.trim().length > 0)
+        : [];
+    const lowPrivacySessionEntry = effectiveScope === 'session' && activeSessionId
+        ? snapshot?.state?.sessionSettings?.[activeSessionId]
+        : undefined;
+    const lowPrivacyActive = effectiveScope === 'session' &&
+        Boolean(activeSessionId) &&
+        (snapshot?.state?.lowPrivacyDisabledForSession === true ||
+            lowPrivacySessionEntry?.lowPrivacyDisabled === true);
+    const lowPrivacyToggleAvailable = effectiveScope === 'session' && Boolean(activeSessionId);
+    const lowPrivacyTitle = !lowPrivacyToggleAvailable
+        ? 'Low-privacy protection is per conversation. Open a conversation (Session scope) to toggle it.'
+        : lowPrivacyMembers.length === 0
+            ? 'Low-Privacy Group is empty. Check providers under "Low-Privacy Group" in the provider list first.'
+            : lowPrivacyActive
+                ? `Low-privacy protection ON for this conversation: ${lowPrivacyMembers.length} provider(s) disabled. Click to restore them in this conversation only.`
+                : `One-click disable ${lowPrivacyMembers.length} low-privacy provider(s) in this conversation only (other conversations unaffected).`;
+    const lowPrivacyRow = `<div class="agy-hub-privacy-row" data-agy-low-privacy-row="true">` +
+        `<button type="button" class="agy-hub-arch-mode-btn agy-hub-low-privacy-btn${lowPrivacyActive ? ' agy-hub-active' : ''}" ` +
+        `data-agy-hub-control="toggle-low-privacy" data-agy-low-privacy-active="${lowPrivacyActive ? 'true' : 'false'}" ` +
+        `data-agy-low-privacy-count="${lowPrivacyMembers.length}" aria-pressed="${lowPrivacyActive ? 'true' : 'false'}"` +
+        `${lowPrivacyToggleAvailable ? '' : ' disabled'} title="${(0, types_1.esc)(lowPrivacyTitle)}">` +
+        `Low-Privacy: ${lowPrivacyActive ? 'On' : 'Off'}${lowPrivacyMembers.length > 0 ? ` (${lowPrivacyMembers.length})` : ''}</button>` +
+        (lowPrivacyStatus
+            ? `<span class="agy-hub-low-privacy-status" data-agy-low-privacy-status="true">${(0, types_1.esc)(lowPrivacyStatus)}</span>`
+            : '') +
+        `</div>`;
     const archOpts = { activeSessionId, hudScopeMode: effectiveScope };
     const arch = activeArchitectureState(snapshot, archOpts);
     const primaryModeButtons = PRIMARY_ARCHITECTURE_MODES.map((modeId) => {
@@ -9721,6 +10948,7 @@ function renderArchitectureBar(snapshotOrDeps) {
         primaryModeButtons +
         `</div>` +
         sessionScopeHtml +
+        lowPrivacyRow +
         `<details class="agy-hub-arch-dropdown" data-agy-arch-dropdown="true"${customActive ? ' open' : ''}>` +
         `<summary class="agy-hub-arch-dropdown-summary">` +
         `<span>Architecture &amp; Rules</span>` +
@@ -9736,7 +10964,7 @@ function renderArchitectureBar(snapshotOrDeps) {
         renderBossAdvisorBadge(snapshot, archOpts) +
         `</section>`);
 }
-/** REQ-010 — compact BOSS · Gemini 主导 status badge (read-only; zero new IPC). */
+/** REQ-010 — compact BOSS · Gemini Lead status badge (read-only; zero new IPC). */
 function renderBossAdvisorBadge(snapshotOrDeps, opts) {
     const deps = snapshotOrDeps && typeof snapshotOrDeps === 'object' && 'snapshot' in snapshotOrDeps
         ? snapshotOrDeps
@@ -9755,23 +10983,23 @@ function renderBossAdvisorBadge(snapshotOrDeps, opts) {
     if (!advisor.initialized && !advisor.leadActive && !advisor.enabled)
         return '';
     const stateLabel = advisor.state === 'running'
-        ? '执行中'
+        ? 'Running'
         : advisor.state === 'idle'
-            ? '待命'
+            ? 'Standby'
             : advisor.state === 'paused_kill_switch'
-                ? '急停暂停'
+                ? 'Emergency paused'
                 : advisor.state === 'paused_circuit_breaker'
-                    ? '熔断暂停'
-                    : '未启用';
-    const linkLabel = advisor.connected ? '已连接' : '未连接';
-    const leadLabel = advisor.leadActive ? '主导中' : '';
+                    ? 'Circuit-broken pause'
+                    : 'Disabled';
+    const linkLabel = advisor.connected ? 'Connected' : 'Offline';
+    const leadLabel = advisor.leadActive ? 'Leading' : '';
     const meta = [leadLabel, stateLabel, linkLabel].filter(Boolean).join(' · ');
     return (`<span class="agy-hub-boss-badge${advisor.leadActive ? ' agy-hub-boss-badge--live' : ''}" ` +
         `data-agy-boss-badge="true" data-agy-boss-state="${(0, types_1.esc)(advisor.state)}" ` +
         `data-agy-boss-lead="${advisor.leadActive ? 'true' : 'false'}" ` +
         `data-agy-boss-connected="${advisor.connected ? 'true' : 'false'}" ` +
-        `title="Gemini 主导 · Antigravity 中层管理者 · ${(0, types_1.esc)(meta)}">` +
-        `BOSS · Gemini 主导<span class="agy-hub-boss-badge-meta">${(0, types_1.esc)(meta)}</span></span>`);
+        `title="Gemini Lead · Antigravity Middle Manager · ${(0, types_1.esc)(meta)}">` +
+        `BOSS · Gemini Lead<span class="agy-hub-boss-badge-meta">${(0, types_1.esc)(meta)}</span></span>`);
 }
 function bossAdvisorShortId(value) {
     const raw = String(value || '').trim();
@@ -9802,27 +11030,27 @@ function renderBossManagerCard(snapshotOrDeps, opts) {
         return '';
     }
     const metaParts = [
-        `官桥 ${advisor.connected ? '已连接' : '离线'}`,
-        `模式 ${advisor.managerMode === 'unattended_executor' ? '无人值守执行器' : '中层管理者'}`,
-        advisor.allowWriteEdits ? '允许写入' : '只读计划',
+        `Bridge ${advisor.connected ? 'Connected' : 'Offline'}`,
+        `Mode ${advisor.managerMode === 'unattended_executor' ? 'Unattended Executor' : 'Middle Manager'}`,
+        advisor.allowWriteEdits ? 'Write enabled' : 'Read-only plan',
     ];
     if (advisor.activeDirectiveId)
-        metaParts.push(`当前指令 ${bossAdvisorShortId(advisor.activeDirectiveId)}`);
+        metaParts.push(`Current directive ${bossAdvisorShortId(advisor.activeDirectiveId)}`);
     if (advisor.lastReport) {
-        metaParts.push(`最近回报 ${advisor.lastReport.status} ${bossAdvisorShortId(advisor.lastReport.directiveId)}`);
+        metaParts.push(`Last report ${advisor.lastReport.status} ${bossAdvisorShortId(advisor.lastReport.directiveId)}`);
     }
     const rows = items
         .map((item) => {
-        const statusLabel = item.status === 'claimed' ? '已认领' : '待认领';
+        const statusLabel = item.status === 'claimed' ? 'Claimed' : 'Pending';
         const criteria = Array.isArray(item.acceptanceCriteria) ? item.acceptanceCriteria.slice(0, 3) : [];
         const criterionHtml = criteria.length
             ? `<ul class="agy-hub-boss-item-criteria">${criteria.map((line) => `<li>${(0, types_1.esc)(String(line))}</li>`).join('')}</ul>`
             : '';
         const scopeMeta = [
-            `指令 ${bossAdvisorShortId(item.directiveId)}`,
-            item.sessionId ? `会话 ${(0, types_1.esc)((0, sessionBinding_1.formatShortSessionId)(item.sessionId) || bossAdvisorShortId(item.sessionId))}` : '',
-            `权限 ${item.permissionMode === 'acceptEdits' ? 'acceptEdits' : 'plan'}`,
-            item.claimedBy ? `认领者 ${(0, types_1.esc)(bossAdvisorShortId(item.claimedBy))}` : '',
+            `Directive ${bossAdvisorShortId(item.directiveId)}`,
+            item.sessionId ? `Session ${(0, types_1.esc)((0, sessionBinding_1.formatShortSessionId)(item.sessionId) || bossAdvisorShortId(item.sessionId))}` : '',
+            `Permission ${item.permissionMode === 'acceptEdits' ? 'acceptEdits' : 'plan'}`,
+            item.claimedBy ? `Claimed by ${(0, types_1.esc)(bossAdvisorShortId(item.claimedBy))}` : '',
         ]
             .filter(Boolean)
             .join(' · ');
@@ -9844,11 +11072,11 @@ function renderBossManagerCard(snapshotOrDeps, opts) {
     return (`<section class="agy-hub-card agy-hub-boss-card" data-agy-boss-manager-card="true" ` +
         `data-agy-boss-card-lead="${advisor.leadActive ? 'true' : 'false'}">` +
         `<div class="agy-hub-boss-card-head">` +
-        `<span class="agy-hub-boss-card-title">Gemini 主导 · 中层管理者待办</span>` +
-        `<span class="agy-hub-boss-card-counts" data-agy-boss-manager-counts="true">待认领 ${pending} · 已认领 ${claimed}</span>` +
+        `<span class="agy-hub-boss-card-title">Gemini Lead · Manager Queue</span>` +
+        `<span class="agy-hub-boss-card-counts" data-agy-boss-manager-counts="true">Pending ${pending} · Claimed ${claimed}</span>` +
         `</div>` +
         `<div class="agy-hub-boss-card-meta">${metaParts.map((part) => `<span>${(0, types_1.esc)(part)}</span>`).join('')}</div>` +
-        (rows || `<div class="agy-hub-boss-card-empty">暂无待办指令；新指令由 Hub 推送更新。</div>`) +
+        (rows || `<div class="agy-hub-boss-card-empty">No pending directives. New directives arrive via Hub push.</div>`) +
         `</section>`);
 }
 /** REQ-015 MVP2+ — read-only MainAgent status strip (mode, owner, context budget, takeover candidates). */
@@ -9899,11 +11127,11 @@ function renderOverviewHeader(deps) {
     const pillClass = errors > 0 ? 'agy-hub-pill--err' : active > 0 ? 'agy-hub-pill--active' : 'agy-hub-pill--idle';
     const pillText = errors > 0 ? `${errors} error${errors === 1 ? '' : 's'}` : active > 0 ? `${active} active` : 'Idle';
     return (`<header class="agy-hub-panel-head">` +
-        `<div class="agy-hub-panel-title">Subagent Hub</div>` +
+        `<div class="agy-hub-panel-title">Subject Harness</div>` +
         `<span class="agy-hub-pill ${pillClass}">${(0, types_1.esc)(pillText)}</span>` +
         `<span class="agy-hub-head-spacer"></span>` +
         renderRoutingModeToggle(deps.snapshot) +
-        renderRoutingStrip(deps.snapshot) +
+        renderRoutingStrip(deps.snapshot, deps.activeSessionId) +
         `<button type="button" class="agy-hub-icon-btn" data-agy-hub-control="refresh-hub" title="Refresh" aria-label="Refresh">\u21bb</button>` +
         `<span class="agy-hub-head-rate agy-hub-tabular" title="Live tok/s rate" aria-label="Token rate" data-agy-head-rate="overview">${(0, types_1.esc)(formatTokenSpeed(resolveTokenSpeed(deps)))}</span>` +
         `</header>`);
@@ -10182,6 +11410,67 @@ function computeAllGroupProviderIds(snapshot, providers, selectedProviderId = ''
     }
     return out;
 }
+const GROUP_ELIGIBILITY_BADGES = {
+    READY: { label: 'READY', tone: 'ready', title: 'Eligible for group dispatch', color: '#6ee7b7', border: 'rgba(52,211,153,0.45)', bg: 'rgba(52,211,153,0.14)' },
+    DISABLED: { label: 'DISABLED', tone: 'muted', title: 'Provider is disabled', color: '#cbd5e1', border: 'rgba(203,213,225,0.35)', bg: 'rgba(203,213,225,0.12)' },
+    DEEPSEEK_FORBIDDEN: { label: 'BLOCKED', tone: 'bad', title: 'DeepSeek is forbidden in provider groups', color: '#fca5a5', border: 'rgba(248,113,113,0.45)', bg: 'rgba(248,113,113,0.14)' },
+    AUTH_REQUIRED: { label: 'AUTH', tone: 'warn', title: 'Login or authorization required', color: '#fcd34d', border: 'rgba(251,191,36,0.45)', bg: 'rgba(251,191,36,0.14)' },
+    UNCONFIGURED: { label: 'NO KEY', tone: 'warn', title: 'No API key configured', color: '#fcd34d', border: 'rgba(251,191,36,0.45)', bg: 'rgba(251,191,36,0.14)' },
+    QUOTA_EXHAUSTED: { label: 'QUOTA', tone: 'bad', title: 'Quota exhausted or negative balance', color: '#fca5a5', border: 'rgba(248,113,113,0.45)', bg: 'rgba(248,113,113,0.14)' },
+    COOLDOWN_ACTIVE: { label: 'COOLDOWN', tone: 'warn', title: 'Cooling down after recent failure', color: '#fcd34d', border: 'rgba(251,191,36,0.45)', bg: 'rgba(251,191,36,0.14)' },
+    PAUSED: { label: 'PAUSED', tone: 'muted', title: 'Paused after repeated failures', color: '#cbd5e1', border: 'rgba(203,213,225,0.35)', bg: 'rgba(203,213,225,0.12)' },
+};
+function resolveTileEligibility(entry, snapshot) {
+    const eligibility = snapshot?.providerGroupRuntime?.eligibility;
+    if (!eligibility)
+        return undefined;
+    const ids = [groupEntryMenuId(entry), entry.provider.id, ...groupEntryFamilyIds(entry)];
+    let first;
+    for (const id of ids) {
+        const ev = eligibility[id];
+        if (!ev)
+            continue;
+        if (ev.eligible)
+            return ev;
+        if (!first)
+            first = ev;
+    }
+    return first;
+}
+function renderGroupJobProgress(activeJob, displayJob) {
+    if (!displayJob)
+        return '';
+    const total = Math.max(0, Number(displayJob.total) || 0);
+    const done = Math.min(total, Math.max(0, Number(displayJob.done) || 0));
+    const failed = Math.max(0, Number(displayJob.failed) || 0);
+    const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
+    const providerIds = Array.from(new Set([
+        ...Object.keys(displayJob.byProvider || {}),
+        ...Object.keys(displayJob.inFlightByProvider || {}),
+    ]));
+    const chips = providerIds
+        .map((pid) => {
+        const count = Math.max(0, Number(displayJob.byProvider?.[pid]) || 0);
+        const inFlight = Math.max(0, Number(displayJob.inFlightByProvider?.[pid]) || 0);
+        return (`<span class="agy-hub-group-job-chip" data-agy-group-job-provider="${(0, types_1.esc)(pid)}" data-agy-group-job-count="${count}" data-agy-group-job-inflight="${inFlight}" style="font-size:9px;padding:1px 5px;border-radius:999px;border:1px solid rgba(255,255,255,0.16);background:rgba(255,255,255,0.06);font-variant-numeric:tabular-nums;">` +
+            `${(0, types_1.esc)(pid)} ${count}${inFlight > 0 ? ` (+${inFlight} running)` : ''}` +
+            `</span>`);
+    })
+        .join('');
+    const cancelBtn = activeJob
+        ? `<button type="button" class="agy-hub-btn agy-hub-btn--sm" data-agy-hub-control="group-dispatch-cancel" data-action="group-dispatch-cancel" data-agy-group-job-id="${(0, types_1.esc)(displayJob.jobId)}" data-agy-hub-value="${(0, types_1.esc)(displayJob.jobId)}" title="Cancel active group dispatch job">Cancel</button>`
+        : '';
+    return (`<div class="agy-hub-group-job" data-agy-group-job="${(0, types_1.esc)(displayJob.jobId)}" data-agy-group-job-status="${(0, types_1.esc)(displayJob.status)}" style="display:flex;flex-direction:column;gap:3px;">` +
+        `<div style="display:flex;align-items:center;gap:6px;">` +
+        `<div role="progressbar" aria-label="Group dispatch progress" aria-valuemin="0" aria-valuemax="${total}" aria-valuenow="${done}" data-agy-group-job-progress="true" style="flex:1 1 auto;height:6px;border-radius:999px;background:rgba(255,255,255,0.12);overflow:hidden;">` +
+        `<div style="width:${pct}%;height:100%;background:currentColor;opacity:0.55;"></div>` +
+        `</div>` +
+        `<span style="font-size:10px;font-variant-numeric:tabular-nums;white-space:nowrap;">${done} / ${total}${failed > 0 ? ` · ${failed} failed` : ''} · ${(0, types_1.esc)(displayJob.status)}</span>` +
+        cancelBtn +
+        `</div>` +
+        (chips ? `<div style="display:flex;flex-wrap:wrap;gap:3px;">${chips}</div>` : '') +
+        `</div>`);
+}
 function renderProviderGroupModal(deps, entries, icons) {
     const selectedSet = new Set(deps.groupSelectedIds || []);
     const allIds = entries.map((e) => groupEntryMenuId(e));
@@ -10203,17 +11492,44 @@ function renderProviderGroupModal(deps, entries, icons) {
         const cat = categoryOf(entry.provider);
         const checkedTile = selectedSet.has(id);
         const dotClass = overviewDotClassForProvider(entry.provider, deps.snapshot, deps.now);
-        return (`<label class="agy-hub-group-tile" data-agy-group-tile="${(0, types_1.esc)(id)}" style="display:flex;align-items:center;gap:4px;min-width:0;padding:3px 5px;border-radius:6px;border:1px solid var(--agy-hairline,rgba(255,255,255,0.1));font-size:10.5px;cursor:pointer;">` +
+        const eligibility = resolveTileEligibility(entry, deps.snapshot);
+        const badge = eligibility
+            ? (GROUP_ELIGIBILITY_BADGES[eligibility.reason] ?? GROUP_ELIGIBILITY_BADGES.PAUSED)
+            : undefined;
+        const badgeHtml = eligibility && badge
+            ? `<span class="agy-hub-group-elig-badge agy-hub-group-elig-badge--${badge.tone}" data-agy-group-eligibility="${(0, types_1.esc)(eligibility.reason)}" title="${(0, types_1.esc)(badge.title)}" style="flex:none;font-size:8.5px;font-weight:700;letter-spacing:0.02em;padding:0 4px;border-radius:999px;border:1px solid ${badge.border};background:${badge.bg};color:${badge.color};white-space:nowrap;">${(0, types_1.esc)(badge.label)}</span>`
+            : '';
+        return (`<label class="agy-hub-group-tile" data-agy-group-tile="${(0, types_1.esc)(id)}" data-agy-group-full-label="${(0, types_1.esc)(label)}" style="display:flex;align-items:center;gap:4px;min-width:0;padding:3px 5px;border-radius:6px;border:1px solid var(--agy-hairline,rgba(255,255,255,0.1));font-size:10.5px;cursor:pointer;">` +
             `<input type="checkbox" class="agy-hub-group-chk" data-agy-hub-control="toggle-group-member" data-agy-hub-value="${(0, types_1.esc)(id)}"${checkedTile ? ' checked' : ''} aria-label="Include ${(0, types_1.esc)(label)}" style="margin:0;flex:none;" />` +
             (0, sourceDock_1.renderIconSlot)(entry.provider.id, label, icons, entry.provider.endpoint, 'agy-hub-icon-slot--sm') +
             `<span class="agy-hub-dot ${dotClass}" aria-hidden="true"></span>` +
             `<span class="agy-hub-group-tile-label" style="flex:1 1 auto;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${(0, types_1.esc)(label)}</span>` +
             `<span class="agy-hub-group-tile-cat" style="flex:none;font-size:9px;opacity:0.7;">${(0, types_1.esc)(CATEGORY_LABELS[cat] || '')}</span>` +
+            badgeHtml +
             `</label>`);
     })
         .join('');
     const noneDisabled = checked === 0 ? ' disabled' : '';
     const batchStatus = String(deps.groupBatchStatus || '').trim();
+    const taskText = String(deps.groupDispatchTasks ?? '');
+    const taskLines = taskText
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean);
+    const rawGroupName = String(deps.groupDraftName || 'free-pool').trim() || 'free-pool';
+    const dispatchGroupId = rawGroupName.toLowerCase().replace(/[^a-z0-9_-]/g, '-').slice(0, 64) || 'free-pool';
+    const runtime = deps.snapshot?.providerGroupRuntime;
+    const activeJobs = Array.isArray(runtime?.activeJobs) ? runtime.activeJobs : [];
+    const recentJobs = Array.isArray(runtime?.recentJobs) ? runtime.recentJobs : [];
+    const activeJob = activeJobs.find((job) => job.groupId === dispatchGroupId) ?? null;
+    const displayJob = activeJob ?? recentJobs.find((job) => job.groupId === dispatchGroupId) ?? null;
+    const groupsForScope = deps.snapshot?.state?.providerGroups;
+    const scopeEntry = groupsForScope
+        ? (groupsForScope[dispatchGroupId] ?? Object.values(groupsForScope).find((g) => g?.id === dispatchGroupId))
+        : undefined;
+    const taskScopeLabel = String(scopeEntry?.taskScope || 'readonly_and_simple');
+    const dispatchDisabled = taskLines.length === 0 ? ' disabled' : '';
+    const jobHtml = renderGroupJobProgress(activeJob, displayJob);
     return (`<div class="agy-hub-group-modal-backdrop">` +
         `<div class="agy-hub-card agy-hub-group-modal" data-agy-hub-modal="provider-group" role="dialog" aria-modal="true" aria-label="Provider Group (Blacklist Mode)" style="padding:8px;display:flex;flex-direction:column;gap:6px;border:1px solid var(--agy-border,rgba(255,255,255,0.16));box-shadow:0 8px 24px rgba(0,0,0,0.28);">` +
         `<div class="agy-hub-group-modal-head" style="display:flex;align-items:center;gap:6px;">` +
@@ -10228,6 +11544,7 @@ function renderProviderGroupModal(deps, entries, icons) {
         `<input type="search" class="agy-hub-input" data-agy-hub-input="group-modal-query" placeholder="Filter providers..." value="${(0, types_1.esc)(deps.groupModalQuery || '')}" aria-label="Filter group providers" style="flex:1 1 auto;min-width:0;font-size:10.5px;padding:3px 6px;" />` +
         `<button type="button" class="agy-hub-btn agy-hub-btn--sm" data-agy-hub-control="select-all-group-members">All</button>` +
         `<button type="button" class="agy-hub-btn agy-hub-btn--sm" data-agy-hub-control="select-none-group-members">Clear</button>` +
+        `<button type="button" class="agy-hub-btn agy-hub-btn--sm" data-agy-hub-control="group-sync-eligible" data-action="group-sync-eligible" data-agy-group-id="${(0, types_1.esc)(dispatchGroupId)}" data-agy-hub-value="${(0, types_1.esc)(dispatchGroupId)}" title="Add eligible logged-in / free providers to this group">Sync Eligible</button>` +
         `</div>` +
         `<div class="agy-hub-group-grid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(132px,1fr));gap:4px;max-height:220px;overflow:auto;">` +
         (tiles || `<div class="agy-hub-empty" style="font-size:10.5px;opacity:0.75;">No matching providers</div>`) +
@@ -10239,6 +11556,20 @@ function renderProviderGroupModal(deps, entries, icons) {
         `<button type="button" class="agy-hub-btn agy-hub-btn--sm" data-agy-hub-control="enable-selected-providers"${noneDisabled}>Enable Selected</button>` +
         `<button type="button" class="agy-hub-btn agy-hub-btn--sm" data-agy-hub-control="disable-selected-providers"${noneDisabled}>Disable Selected</button>` +
         `<button type="button" class="agy-hub-btn agy-hub-btn--sm" data-agy-hub-control="close-group-modal">Cancel</button>` +
+        `</div>` +
+        `<div class="agy-hub-group-dispatch" data-agy-group-dispatch="true" style="display:flex;flex-direction:column;gap:4px;border-top:1px solid rgba(255,255,255,0.08);padding-top:5px;">` +
+        `<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:10px;">` +
+        `<strong style="font-size:10.5px;">Batch Dispatch</strong>` +
+        `<span data-agy-group-scope="true" style="opacity:0.8;">Scope: ${(0, types_1.esc)(taskScopeLabel)}</span>` +
+        `</div>` +
+        `<textarea class="agy-hub-input" data-role="group-dispatch-tasks" data-agy-hub-input="group-dispatch-tasks" rows="2" placeholder="One real task per line (max 32)" aria-label="Batch dispatch tasks" style="width:100%;font-size:10px;resize:vertical;padding:3px 6px;">${(0, types_1.esc)(taskText)}</textarea>` +
+        `<div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;">` +
+        `<button type="button" class="agy-hub-btn agy-hub-btn--sm agy-hub-btn--primary" data-agy-hub-control="group-dispatch-start" data-action="group-dispatch-start" data-agy-group-id="${(0, types_1.esc)(dispatchGroupId)}" data-agy-hub-value="${(0, types_1.esc)(dispatchGroupId)}"${dispatchDisabled} title="Dispatch tasks across eligible providers in this group">Dispatch (${taskLines.length})</button>` +
+        (taskLines.length === 0
+            ? `<span data-agy-group-dispatch-hint="empty" style="font-size:9.5px;opacity:0.78;">Enter at least one task (one per line)</span>`
+            : `<span data-agy-group-dispatch-hint="ready" style="font-size:9.5px;opacity:0.78;">${taskLines.length} task${taskLines.length === 1 ? '' : 's'} ready</span>`) +
+        `</div>` +
+        jobHtml +
         `</div>` +
         `<div class="agy-hub-group-modal-status" role="status" data-agy-group-batch-status="true" style="font-size:10px;opacity:0.9;min-height:0;">${(0, types_1.esc)(batchStatus)}</div>` +
         `</div>` +
@@ -10255,7 +11586,12 @@ function cooldownUntil(provider, snapshot) {
     return undefined;
 }
 function renderAddProviderForm(deps) {
-    const kind = deps.addProviderKind === 'local' ? 'local' : 'api';
+    const kind = deps.addProviderKind === 'local'
+        ? 'local'
+        : deps.addProviderKind === 'ide'
+            ? 'ide'
+            : 'api';
+    const isIde = kind === 'ide';
     const draft = deps.addProviderDraft || {};
     const apiFormat = deps.addProviderApiFormat || 'auto';
     const discovered = deps.addProviderDiscoveredModels || [];
@@ -10290,14 +11626,17 @@ function renderAddProviderForm(deps) {
         `<select class="agy-hub-select" name="kind" data-agy-hub-control="add-provider-kind">` +
         `<option value="api"${kind === 'api' ? ' selected' : ''}>API</option>` +
         `<option value="local"${kind === 'local' ? ' selected' : ''}>Local</option>` +
+        `<option value="ide"${kind === 'ide' ? ' selected' : ''}>IDE (MCP / CDP)</option>` +
         `</select></label>` +
         `<label class="agy-hub-ctrl-field"><span class="agy-hub-ctrl-label">Name</span>` +
         `<input class="agy-hub-input" type="text" name="label" data-agy-hub-input="add-provider-name" ` +
         `placeholder="Provider name" value="${(0, types_1.esc)(draft.name || '')}" /></label>` +
-        `<label class="agy-hub-ctrl-field agy-hub-add-span"><span class="agy-hub-ctrl-label">Base URL</span>` +
-        `<input class="agy-hub-input" type="url" name="baseUrl" data-agy-hub-input="add-provider-base-url" ` +
-        `placeholder="https://api.example.com/v1" value="${(0, types_1.esc)(draft.baseUrl || '')}" /></label>` +
-        apiKeyField +
+        (isIde
+            ? `<div class="agy-hub-ctrl-field agy-hub-add-span"><div class="agy-hub-provider-status">IDE workers connect via local MCP + CDP and do not use an HTTP endpoint or API key. Configure the TRAE IDE Worker card on Overview first.</div></div>`
+            : `<label class="agy-hub-ctrl-field agy-hub-add-span"><span class="agy-hub-ctrl-label">Base URL</span>` +
+                `<input class="agy-hub-input" type="url" name="baseUrl" data-agy-hub-input="add-provider-base-url" ` +
+                `placeholder="https://api.example.com/v1" value="${(0, types_1.esc)(draft.baseUrl || '')}" /></label>` +
+                apiKeyField) +
         `<label class="agy-hub-ctrl-field"><span class="agy-hub-ctrl-label">API Format</span>` +
         `<select class="agy-hub-select" name="apiFormat" data-agy-hub-control="add-provider-api-format">${formatOptions}</select></label>` +
         `<div class="agy-hub-ctrl-field agy-hub-add-span"><div class="agy-hub-add-actions">` +
@@ -10413,7 +11752,7 @@ function renderProviderRows(deps) {
         const rowSource = p.source || ((0, types_1.isPresetDockProvider)(p.id) || (0, types_1.isHudWorkbuddyAlias)(p.id) ? 'builtin' : 'custom_config');
         const menuId = unifiedWorkbuddy ? valueId : p.id;
         const rowDeletable = p.deletable ?? rowSource === 'custom_config';
-        return (`<div class="${rowClass}" data-agy-hub-provider-id="${(0, types_1.esc)(menuId)}" data-agy-hub-source="${(0, types_1.esc)(rowSource)}" data-agy-hub-provider-label="${(0, types_1.esc)(label)}" data-agy-hub-driver="${(0, types_1.esc)(p.driver || '')}" data-agy-hub-deletable="${rowDeletable ? 'true' : 'false'}"${unifiedWorkbuddy ? ' data-agy-hub-wb-unified="true"' : ''}>` +
+        return (`<div class="${rowClass}" data-agy-hub-provider-id="${(0, types_1.esc)(menuId)}" data-agy-hub-source="${(0, types_1.esc)(rowSource)}" data-agy-hub-provider-label="${(0, types_1.esc)(label)}" data-agy-hub-driver="${(0, types_1.esc)(p.driver || '')}" data-agy-hub-deletable="${rowDeletable ? 'true' : 'false'}"${unifiedWorkbuddy ? ' data-agy-hub-wb-unified="true"' : ''}${unifiedFamily ? ` data-agy-hub-unified-family="${(0, types_1.esc)(unifiedFamily)}"` : ''}>` +
             `<button type="button" class="agy-hub-prov-main" data-agy-hub-control="select-provider" data-agy-hub-value="${(0, types_1.esc)(valueId)}">` +
             (0, sourceDock_1.renderIconSlot)(p.id, label, icons, p.endpoint, 'agy-hub-icon-slot--sm') +
             `<span class="agy-hub-prov-name">${(0, types_1.esc)(label)}</span>` +
@@ -10479,6 +11818,9 @@ function renderProviderRows(deps) {
                 `<button type="button" class="agy-hub-btn agy-hub-btn--xs" ` +
                 `data-agy-hub-control="open-free-key-url" data-agy-hub-value="${(0, types_1.esc)(bp.id)}" ` +
                 `title="Open ${(0, types_1.esc)(bp.label)} API Key console" style="font-size:9px;padding:2px 4px;">Key↗</button>` +
+                `<button type="button" class="agy-hub-btn agy-hub-btn--xs agy-hub-btn--primary" ` +
+                `data-agy-hub-control="start-free-auth" data-agy-hub-value="${(0, types_1.esc)(bp.id)}" ` +
+                `title="One-click sign-in for ${(0, types_1.esc)(bp.label)} and add to free-pool">One-click sign-in</button>` +
                 `</span>`);
         })
             .join('') +
@@ -10528,12 +11870,37 @@ function renderProviderRows(deps) {
                 .join('') +
             `</div>`
         : '';
+    const lowPrivacySet = new Set(Array.isArray(deps.snapshot?.state?.lowPrivacyProviders)
+        ? deps.snapshot.state.lowPrivacyProviders.filter((v) => typeof v === 'string' && v.trim().length > 0)
+        : []);
+    const lowPrivacyTiles = providers
+        .map((p) => {
+        const pid = p.id;
+        const label = p.label || pid;
+        const checked = lowPrivacySet.has(pid);
+        const cat = categoryOf(p);
+        return (`<label class="agy-hub-group-tile" data-agy-low-privacy-item="${(0, types_1.esc)(pid)}" data-agy-low-privacy-full-label="${(0, types_1.esc)(label)}" title="${(0, types_1.esc)(label)}" style="display:flex;align-items:center;gap:4px;min-width:0;padding:3px 5px;border-radius:6px;border:1px solid var(--agy-hairline,rgba(255,255,255,0.1));font-size:10.5px;cursor:pointer;">` +
+            `<input type="checkbox" class="agy-hub-group-chk" data-agy-hub-control="toggle-low-privacy-member" data-agy-hub-value="${(0, types_1.esc)(pid)}"${checked ? ' checked' : ''} aria-label="Mark ${(0, types_1.esc)(label)} as low-privacy" style="margin:0;flex:none;" />` +
+            (0, sourceDock_1.renderIconSlot)(p.id, label, icons, p.endpoint, 'agy-hub-icon-slot--sm') +
+            `<span style="flex:1 1 auto;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${(0, types_1.esc)(label)}</span>` +
+            `<span style="flex:none;font-size:9px;opacity:0.7;">${(0, types_1.esc)(CATEGORY_LABELS[cat] || '')}</span>` +
+            `</label>`);
+    })
+        .join('');
+    const lowPrivacyGroupHtml = `<details class="agy-hub-low-privacy-group" data-agy-low-privacy-group="true" style="margin-top:6px;font-size:11px;">` +
+        `<summary style="cursor:pointer;opacity:0.88;">Low-Privacy Group (${lowPrivacySet.size} provider${lowPrivacySet.size === 1 ? '' : 's'} — check to add)</summary>` +
+        `<div style="font-size:10px;opacity:0.78;margin-top:4px;">Checked providers are disabled together in a conversation when its Low-Privacy button is ON. Other conversations stay untouched.</div>` +
+        `<div class="agy-hub-low-privacy-grid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(132px,1fr));gap:4px;margin-top:6px;max-height:180px;overflow:auto;">` +
+        (lowPrivacyTiles || `<div class="agy-hub-empty" style="font-size:10.5px;opacity:0.75;">No providers available</div>`) +
+        `</div>` +
+        `</details>`;
     return (`<div class="agy-hub-card agy-hub-providers-card">` +
         toolbarHtml +
         listHtml +
         connModalHtml +
         groupModalHtml +
         groupsHtml +
+        lowPrivacyGroupHtml +
         freeCatalogHint +
         `<div class="agy-hub-prov-footer">${addToggle}${groupBtn}${priorityBtn}</div>` +
         (addOpen ? renderAddProviderForm(deps) : '') +
@@ -10904,6 +12271,215 @@ function renderLocalModelIdleCard(snapshot, now = Date.now()) {
         `<div class="agy-hub-local-idle-list">${rows}</div>` +
         `</div>`);
 }
+function renderTraeWorkerPanel(deps) {
+    const worker = deps.snapshot?.traeWorker;
+    if (!worker)
+        return '';
+    const busy = deps.traeWorkerBusy === true;
+    const disabled = busy ? ' disabled aria-busy="true"' : '';
+    const state = worker.state || 'stopped';
+    const active = worker.activeTask;
+    const activeHtml = active
+        ? `<div class="agy-hub-provider-status">Active task: ${(0, types_1.esc)(active.taskId)}` +
+            (active.providerId ? ` via ${(0, types_1.esc)(active.providerId)}` : '') +
+            (active.modelId ? `/${(0, types_1.esc)(active.modelId)}` : '') +
+            ` · stage ${(0, types_1.esc)(active.stage)} · heartbeat ${(0, types_1.esc)(active.lastHeartbeatAt)}` +
+            (active.note ? ` · ${(0, types_1.esc)(active.note)}` : '') +
+            `</div>`
+        : `<div class="agy-hub-provider-status">No active TRAE task · queue ${worker.queueLength ?? 0}</div>`;
+    const cooldown = worker.cooldown;
+    const cooldownHtml = cooldown
+        ? `<div class="agy-hub-provider-status agy-hub-provider-status--error">Cooldown until ${(0, types_1.esc)(cooldown.until)} (${(0, types_1.esc)(cooldown.reason)}` +
+            (cooldown.retryAfterSec ? `, retry after ${cooldown.retryAfterSec}s` : '') +
+            `) · timeout streak ${worker.timeoutStreak ?? 0}</div>`
+        : '';
+    const errors = [
+        worker.bridgeError ? `Bridge: ${worker.bridgeError}` : '',
+        worker.lastError ? `Last error: ${worker.lastError}` : '',
+    ].filter(Boolean);
+    const errorHtml = errors.length
+        ? `<div class="agy-hub-provider-status agy-hub-provider-status--error">${(0, types_1.esc)(errors.join(' | '))}</div>`
+        : '';
+    const sub = worker.lastSubmission;
+    const subHtml = sub
+        ? `<div class="agy-hub-provider-status">Last submission: ${(0, types_1.esc)(sub.taskId)} · ${(0, types_1.esc)(sub.status)} · ${(0, types_1.esc)(sub.submittedAt)} — ${(0, types_1.esc)(sub.summary)}` +
+            (sub.changedFiles.length ? ` (${sub.changedFiles.length} changed file(s))` : '') +
+            `</div>`
+        : '';
+    const sel = worker.selectors;
+    const selCounts = sel?.counts;
+    const selHtml = `<div class="agy-hub-provider-status${sel && !sel.ok ? ' agy-hub-provider-status--error' : sel?.ok ? ' agy-hub-provider-status--ok' : ''}">` +
+        `Selectors: ${sel?.ok ? 'OK' : 'NOT READY'} · ${(0, types_1.esc)(sel?.path || worker.selectorsPath || 'trae-selectors.json')}` +
+        (selCounts
+            ? ` · newChat ${selCounts.newChat}, chatInput ${selCounts.chatInput}, sendButton ${selCounts.sendButton}, stopButton ${selCounts.stopButton}, lastReply ${selCounts.lastReply}`
+            : '') +
+        (sel?.error ? ` · ${(0, types_1.esc)(sel.error)}` : '') +
+        `</div>`;
+    const check = worker.lastSelfCheck;
+    const checkHtml = check
+        ? `<div class="agy-hub-provider-status${check.ok ? ' agy-hub-provider-status--ok' : ' agy-hub-provider-status--error'}">Last self-check: ${check.ok ? 'PASS' : 'FAIL'} · CDP ${check.cdp.ok ? 'OK' : `FAIL${check.cdp.error ? ` (${(0, types_1.esc)(check.cdp.error)})` : ''}`} · MCP ${check.mcp.ok ? 'OK' : `FAIL${check.mcp.error ? ` (${(0, types_1.esc)(check.mcp.error)})` : ''}`} · Selectors ${check.selectors.ok ? 'OK' : 'FAIL'}</div>`
+        : '';
+    const launch = worker.lastLaunch;
+    const launchHtml = launch
+        ? `<div class="agy-hub-provider-status">Last launch: ${launch.pid ? `pid ${launch.pid}` : 'no pid'} · ${(0, types_1.esc)((launch.args || []).join(' '))}${launch.error ? ` · ${(0, types_1.esc)(launch.error)}` : ''}</div>`
+        : '';
+    const lifecycleMode = worker.lifecycleMode === 'persistent' ? 'persistent' : 'on_demand';
+    const idleTtlSec = Math.max(1, Math.round((worker.idleTtlMs ?? 180000) / 1000));
+    const offscreenEnabled = worker.offscreenWindow !== false;
+    const slimEnabled = Boolean(worker.slimProfile);
+    const lifecycleBits = [
+        `Lifecycle: ${lifecycleMode} (idle TTL ${idleTtlSec}s)`,
+        `offscreen window: ${offscreenEnabled ? 'on' : 'off'}`,
+        `slim profile: ${slimEnabled ? 'on' : 'off'}`,
+    ];
+    if (worker.managedPid != null)
+        lifecycleBits.push(`managed pid ${worker.managedPid}`);
+    if (worker.idleDeadlineAt)
+        lifecycleBits.push(`idle deadline ${worker.idleDeadlineAt}`);
+    if (worker.effectiveProfileDir)
+        lifecycleBits.push(`profile ${worker.effectiveProfileDir}`);
+    if (worker.effectiveExtensionsDir)
+        lifecycleBits.push(`extensions ${worker.effectiveExtensionsDir}`);
+    if (worker.lastIdleKill)
+        lifecycleBits.push(`last idle kill ${worker.lastIdleKill.at}${worker.lastIdleKill.reason ? ` (${worker.lastIdleKill.reason})` : ''}`);
+    if (worker.lastColdStart)
+        lifecycleBits.push(`last cold start ${worker.lastColdStart.at}`);
+    const lifecycleHtml = `<div class="agy-hub-provider-status" data-agy-trae-lifecycle="true">${(0, types_1.esc)(lifecycleBits.join(' · '))}</div>`;
+    const statusText = deps.traeWorkerStatusText?.trim() || '';
+    const btn = (control, label, title) => `<button type="button" class="agy-hub-btn agy-hub-btn--sm" data-agy-hub-control="${control}" title="${(0, types_1.esc)(title)}"${disabled}>${(0, types_1.esc)(label)}</button>`;
+    const input = (name, label, value, placeholder, type = 'text') => `<label class="agy-hub-ctrl-field"><span class="agy-hub-ctrl-label">${(0, types_1.esc)(label)}</span>` +
+        `<input class="agy-hub-input" type="${type}" data-agy-hub-input="${name}" placeholder="${(0, types_1.esc)(placeholder)}" value="${(0, types_1.esc)(value)}" /></label>`;
+    const checkbox = (name, label, checked) => `<label class="agy-hub-ctrl-field"><span class="agy-hub-ctrl-label">${(0, types_1.esc)(label)}</span>` +
+        `<input type="checkbox" data-agy-hub-input="${name}"${checked ? ' checked' : ''} /></label>`;
+    return (`<div class="agy-hub-card" data-agy-hub-card="trae-worker" data-agy-trae-worker-state="${(0, types_1.esc)(state)}">` +
+        `<div class="agy-hub-card-title">TRAE IDE Worker (CDP + MCP Callback) ` +
+        `<span class="agy-hub-cat-pill">${(0, types_1.esc)(state.toUpperCase())}</span></div>` +
+        `<div class="agy-hub-provider-status">MCP bridge: ${worker.listening ? 'listening' : 'not listening'} · ${(0, types_1.esc)(worker.bridgeUrl)} · CDP ${(0, types_1.esc)(worker.cdpUrl)} · single-flight</div>` +
+        `<div class="agy-hub-provider-status">Local token: ${(0, types_1.esc)(worker.tokenMasked || '(none)')}${worker.hasLocalToken ? ' (stored securely in trae-worker.json)' : ''}</div>` +
+        activeHtml +
+        cooldownHtml +
+        lifecycleHtml +
+        errorHtml +
+        subHtml +
+        launchHtml +
+        selHtml +
+        checkHtml +
+        `<div class="agy-hub-ctrl-grid">` +
+        input('trae-exe-path', 'TRAE executable path', worker.exePath || '', '<path>/TRAE.exe') +
+        input('trae-cdp-port', 'CDP port', String(worker.cdpPort ?? 9222), '9222', 'number') +
+        input('trae-mcp-port', 'MCP port', String(worker.mcpPort ?? 18765), '18765', 'number') +
+        input('trae-selectors-path', 'Selectors file path', worker.selectorsPath || '', 'trae-selectors.json') +
+        input('trae-user-data-dir', 'User data dir (optional)', worker.userDataDir || '', '<path>/user-data') +
+        input('trae-extensions-dir', 'Extensions dir (optional)', worker.extensionsDir || '', '<path>/extensions') +
+        checkbox('trae-lightweight-mode', 'Lightweight mode (--disable-gpu, 512MB heap)', Boolean(worker.lightweightMode)) +
+        `<label class="agy-hub-ctrl-field"><span class="agy-hub-ctrl-label">Lifecycle mode</span>` +
+        `<select class="agy-hub-select" data-agy-hub-input="trae-lifecycle-mode">` +
+        `<option value="on_demand"${lifecycleMode === 'on_demand' ? ' selected' : ''}>On-demand (idle reaper)</option>` +
+        `<option value="persistent"${lifecycleMode === 'persistent' ? ' selected' : ''}>Persistent</option>` +
+        `</select></label>` +
+        input('trae-idle-ttl-sec', 'Idle TTL (sec)', String(idleTtlSec), '180', 'number') +
+        checkbox('trae-offscreen-window', 'Off-screen window (no focus steal)', offscreenEnabled) +
+        checkbox('trae-slim-profile', 'Slim profile (empty extensions + low-cost settings)', slimEnabled) +
+        input('trae-profile-seed-dir', 'Profile seed dir (optional)', worker.profileSeedDir || '', '<path>/Trae CN') +
+        `</div>` +
+        `<div class="agy-hub-add-actions">` +
+        btn('trae-worker-save', 'Save Config', 'Persist TRAE worker config') +
+        btn('trae-worker-launch', 'Launch TRAE (CDP)', 'Launch TRAE with --remote-debugging-port and loopback address') +
+        btn('trae-worker-copy-mcp', 'Copy .trae/mcp.json', 'Copy MCP config with local bearer token to clipboard') +
+        btn('trae-worker-self-check', 'Self Check', 'Probe CDP target, own MCP bridge and selectors') +
+        btn('trae-worker-clear-cooldown', 'Clear Cooldown', 'Clear TRAE worker cooldown and timeout streak') +
+        btn('trae-worker-rotate-token', 'Rotate Token', 'Rotate and persist the local MCP bearer token') +
+        `</div>` +
+        `<label class="agy-hub-ctrl-field agy-hub-ctrl-field--full"><span class="agy-hub-ctrl-label">Import trae-selectors.json content</span>` +
+        `<textarea class="agy-hub-input" rows="4" data-agy-hub-input="trae-selectors-json" ` +
+        `placeholder='{"targetTitleKeywords":["TRAE"],"actions":{"newChat":["..."],"chatInput":["..."],"sendButton":["..."],"stopButton":["..."],"lastReply":["..."]}}'></textarea></label>` +
+        `<div class="agy-hub-add-actions">` +
+        btn('trae-worker-save-selectors', 'Save Selectors', 'Validate, write and hot-reload trae-selectors.json') +
+        `</div>` +
+        `<div class="agy-hub-provider-status" data-agy-trae-worker-status="true">${(0, types_1.esc)(statusText)}</div>` +
+        `<div class="agy-hub-local-idle-hint">One TRAE task runs at a time. Dispatch wraps prompts with the callback protocol; forgotten callbacks are nudged after 15s and fall back to scraped partial replies. Launch uses --remote-debugging-port=${(0, types_1.esc)(String(worker.cdpPort ?? 9222))} --remote-debugging-address=127.0.0.1 --remote-allow-origins=*${worker.lightweightMode ? ' --disable-gpu --js-flags="--max-old-space-size=512"' : ''}.</div>` +
+        `</div>`);
+}
+/** REQ-059 — Swarm status & policy card placed right above the Task drawer. */
+function renderSwarmCard(deps) {
+    const cfg = resolveSessionSwarmSettings(deps.snapshot, deps.activeSessionId);
+    const swarm = deps.snapshot?.swarm;
+    const activeRuns = swarm?.activeRuns ?? [];
+    const recentRuns = swarm?.recentRuns ?? [];
+    const workingMembers = activeRuns.reduce((sum, r) => sum + r.members.filter((m) => m.status === 'working').length, 0);
+    const totalActiveMembers = activeRuns.reduce((sum, r) => sum + r.members.length, 0);
+    const metaText = activeRuns.length > 0
+        ? `${activeRuns.length} running · ${workingMembers}/${totalActiveMembers} working`
+        : recentRuns.length > 0
+            ? `Idle · ${recentRuns.length} recent`
+            : cfg.enabled
+                ? 'Ready (IDE subagents excluded)'
+                : 'Off for this session';
+    return (`<section class="agy-swarm-card" data-agy-hub-card="swarm">` +
+        `<div class="agy-swarm-card-head">` +
+        `<span class="agy-swarm-card-title">Swarm</span>` +
+        `<span class="agy-swarm-card-meta">${(0, types_1.esc)(metaText)}</span>` +
+        `<button type="button" class="agy-hub-btn" data-agy-hub-control="swarm-modal-open">Swarm List (${activeRuns.length + recentRuns.length})</button>` +
+        `</div>` +
+        `<div class="agy-swarm-switches">` +
+        `<button type="button" class="agy-swarm-switch${cfg.exclusiveWrite ? ' is-on' : ''}" ` +
+        `data-agy-hub-control="swarm-exclusive-write" aria-pressed="${cfg.exclusiveWrite ? 'true' : 'false'}" ` +
+        `title="Prevent concurrent Swarm writers from editing overlapping paths">` +
+        `互斥写域: ${cfg.exclusiveWrite ? 'ON' : 'OFF'}</button>` +
+        `<button type="button" class="agy-swarm-switch${cfg.allowWorkerSpawn ? ' is-on' : ''}" ` +
+        `data-agy-hub-control="swarm-allow-spawn" aria-pressed="${cfg.allowWorkerSpawn ? 'true' : 'false'}" ` +
+        `title="Allow primary Swarm workers to spawn bounded depth-1 helpers (max 2/worker, total <=6)">` +
+        `允许拉人: ${cfg.allowWorkerSpawn ? 'ON' : 'OFF'}</button>` +
+        `</div>` +
+        `</section>`);
+}
+/** REQ-059 — Scrollable Swarm List modal showing active/recent runs and what each subagent is doing. */
+function renderSwarmModal(deps) {
+    const swarm = deps.snapshot?.swarm;
+    const runs = [...(swarm?.activeRuns ?? []), ...(swarm?.recentRuns ?? [])];
+    const body = runs.length === 0
+        ? `<div class="agy-swarm-card-meta" style="padding:16px 4px;text-align:center;">No Swarm runs yet. Enable the Swarm toggle next to Workhorse when needed.</div>`
+        : runs
+            .map((run) => {
+            const stopBtn = run.status === 'running'
+                ? `<button type="button" class="agy-hub-btn" data-agy-hub-control="swarm-stop-run" data-agy-hub-value="${(0, types_1.esc)(run.runId)}">Stop</button>`
+                : '';
+            const membersHtml = run.members.length === 0
+                ? `<div class="agy-swarm-card-meta">No members yet.</div>`
+                : run.members
+                    .map((m) => {
+                    const stClass = `st-${(0, types_1.esc)(m.status)}`;
+                    const helperTag = m.depth === 1 ? ` · Helper${m.parentName ? ` of @${(0, types_1.esc)(m.parentName)}` : ''}` : '';
+                    const provTag = m.provider ? ` · ${(0, types_1.esc)(m.provider)}` : '';
+                    return (`<div class="agy-swarm-member">` +
+                        `<span class="agy-swarm-member-status ${stClass}">${(0, types_1.esc)(m.status)}</span>` +
+                        `<div class="agy-swarm-member-body">` +
+                        `<div><strong>@${(0, types_1.esc)(m.name)}</strong> (${(0, types_1.esc)(m.role)}${helperTag}${provTag})</div>` +
+                        `<div class="agy-swarm-member-act">${(0, types_1.esc)(m.currentActivity || m.error || 'Idle')}</div>` +
+                        `</div>` +
+                        `</div>`);
+                })
+                    .join('');
+            return (`<div class="agy-swarm-run" data-agy-swarm-run="${(0, types_1.esc)(run.runId)}">` +
+                `<div class="agy-swarm-run-head">` +
+                `<div><strong>${(0, types_1.esc)(run.title)}</strong> <span class="agy-swarm-card-meta">[${(0, types_1.esc)(run.status)} · ${run.messageCount}/${run.maxMessages} msgs]</span></div>` +
+                stopBtn +
+                `</div>` +
+                `<div class="agy-swarm-card-meta" title="${(0, types_1.esc)(run.goal)}">${(0, types_1.esc)(run.goal)}</div>` +
+                membersHtml +
+                `</div>`);
+        })
+            .join('');
+    return (`<div class="agy-swarm-modal-backdrop" data-agy-swarm-modal="open" role="dialog" aria-label="Swarm List">` +
+        `<div class="agy-swarm-modal">` +
+        `<div class="agy-swarm-modal-head">` +
+        `<strong>Swarm Activity (${runs.length})</strong>` +
+        `<button type="button" class="agy-hub-btn" data-agy-hub-control="swarm-modal-close" aria-label="Close">×</button>` +
+        `</div>` +
+        `<div class="agy-swarm-list" data-agy-swarm-list="true">${body}</div>` +
+        `</div>` +
+        `</div>`);
+}
 /** Full Overview panel body (header is rendered separately by the popover). */
 function renderOverviewPanel(deps) {
     const activities = deps.snapshot?.activeSubagents || [];
@@ -10920,14 +12496,137 @@ function renderOverviewPanel(deps) {
         renderOrchestratorCard(deps) +
         renderCapsuleDisplayCard(deps) +
         renderProviderRows(deps) +
+        renderTraeWorkerPanel(deps) +
         (0, providerCheckinCards_1.renderProviderCheckinSection)(deps.snapshot, deps.now, {
             ...(deps.providerAuthStatus ? { authStatus: deps.providerAuthStatus } : {}),
             ...(deps.providerAuthBusy ? { authBusy: deps.providerAuthBusy } : {}),
         }) +
         renderLocalModelIdleCard(deps.snapshot, deps.now) +
         renderOverrides(deps) +
+        renderSwarmCard(deps) +
         drawer +
+        (deps.swarmModalOpen === true ? renderSwarmModal(deps) : '') +
         (deps.priorityModalOpen === true ? renderPriorityModal(deps) : '') +
+        renderFreeAuthModal(deps) +
+        `</div>`);
+}
+const FREE_AUTH_PHASE_TEXT = {
+    awaiting_user: 'Waiting for you in the browser',
+    exchanging: 'Exchanging key...',
+    verifying: 'Verifying key...',
+    enrolled: 'Added to free-pool',
+    failed: 'Sign-in/verification failed',
+    cancelled: 'Cancelled',
+    timed_out: 'Timed out',
+};
+const FREE_AUTH_COUNTDOWN_PHASES = new Set([
+    'awaiting_user',
+    'exchanging',
+    'verifying',
+    'failed',
+]);
+/** REQ-052 — pure renderer for the guided free-provider one-click auth modal. */
+function renderFreeAuthModal(deps) {
+    const session = deps.freeAuthSession !== undefined ? deps.freeAuthSession : deps.snapshot?.freeAuthSession;
+    if (!session)
+        return '';
+    const phase = session.phase;
+    const kind = session.kind;
+    const isPkce = kind === 'oauth_pkce_loopback';
+    const isGuided = kind === 'guided_console' || kind === 'guided_template_console';
+    const isRetryPhase = phase === 'awaiting_user' || phase === 'failed';
+    const statusText = FREE_AUTH_PHASE_TEXT[phase] ?? '';
+    let countdownHtml = '';
+    if (FREE_AUTH_COUNTDOWN_PHASES.has(phase)) {
+        const now = deps.now ?? Date.now();
+        const remainingSec = Math.max(0, Math.ceil((session.expiresAt - now) / 1000));
+        countdownHtml = ` <span data-agy-free-auth-countdown="true">${remainingSec}s</span>`;
+    }
+    const steps = Array.isArray(session.steps) ? session.steps : [];
+    const stepsHtml = `<ol data-agy-free-auth-steps="true">` +
+        steps.map((step) => `<li>${(0, types_1.esc)(step)}</li>`).join('') +
+        `</ol>`;
+    const errorSource = session.errorMessage || session.errorCode;
+    const errorHtml = errorSource
+        ? `<div data-agy-free-auth-error="true">${(0, types_1.esc)(errorSource)}</div>`
+        : '';
+    const extraFieldsHtml = isGuided && isRetryPhase && Array.isArray(session.extraFields)
+        ? session.extraFields
+            .map((field) => `<label><span>${(0, types_1.esc)(field.label)}</span>` +
+            `<input class="agy-hub-input" type="text" data-agy-hub-input="free-auth-extra-${(0, types_1.esc)(field.key)}" value="" autocomplete="off" placeholder="${(0, types_1.esc)(field.label)}"></label>`)
+            .join('')
+        : '';
+    const keyInputHtml = isGuided && isRetryPhase
+        ? `<label><span>API Key</span>` +
+            `<input class="agy-hub-input" type="password" data-agy-hub-input="free-auth-key" value="" autocomplete="off" placeholder="Paste ${(0, types_1.esc)(session.label)} API key"></label>`
+        : '';
+    const pasteBtnHtml = isGuided && isRetryPhase
+        ? `<button type="button" class="agy-hub-btn agy-hub-btn--sm" data-agy-hub-control="paste-free-auth-key">Read clipboard</button>`
+        : '';
+    const cancelBtnHtml = `<button type="button" class="agy-hub-btn agy-hub-btn--sm" data-agy-hub-control="cancel-free-auth">Cancel</button>`;
+    const closeBtnHtml = `<button type="button" class="agy-hub-btn agy-hub-btn--sm" data-agy-hub-control="close-free-auth">Close</button>`;
+    let noteHtml = '';
+    let actionsHtml = '';
+    let messageHtml = '';
+    if (isRetryPhase) {
+        if (isPkce) {
+            noteHtml =
+                `<div class="agy-hub-free-auth-note">Keep the authorization page open in your browser. The key will be exchanged and verified automatically after approval.</div>`;
+            actionsHtml =
+                `<button type="button" class="agy-hub-btn agy-hub-btn--sm agy-hub-btn--primary" data-agy-hub-control="reopen-free-auth">Reopen authorization page</button>` +
+                    cancelBtnHtml;
+        }
+        else if (isGuided) {
+            actionsHtml =
+                `<button type="button" class="agy-hub-btn agy-hub-btn--sm" data-agy-hub-control="reopen-free-auth">Reopen console</button>` +
+                    pasteBtnHtml +
+                    `<button type="button" class="agy-hub-btn agy-hub-btn--sm agy-hub-btn--primary" data-agy-hub-control="submit-free-auth">Verify and add to free-pool</button>` +
+                    cancelBtnHtml;
+        }
+        else {
+            actionsHtml = cancelBtnHtml;
+        }
+    }
+    else if (phase === 'exchanging' || phase === 'verifying') {
+        actionsHtml = (isPkce
+            ? `<button type="button" class="agy-hub-btn agy-hub-btn--sm" data-agy-hub-control="reopen-free-auth">Reopen authorization page</button>`
+            : '') + cancelBtnHtml;
+    }
+    else if (phase === 'enrolled') {
+        if (session.modelCount !== undefined && session.modelCount !== null) {
+            messageHtml =
+                `<div data-agy-free-auth-success="true">Discovered ${(0, types_1.esc)(session.modelCount)} models and added them to free-pool</div>`;
+        }
+        actionsHtml = closeBtnHtml;
+    }
+    else if (phase === 'cancelled') {
+        messageHtml = `<div>Sign-in cancelled. You can start again from Free API Catalog.</div>`;
+        actionsHtml = closeBtnHtml;
+    }
+    else if (phase === 'timed_out') {
+        messageHtml = `<div>Sign-in timed out. You can start again from Free API Catalog.</div>`;
+        actionsHtml = closeBtnHtml;
+    }
+    else {
+        actionsHtml = closeBtnHtml;
+    }
+    return (`<div class="agy-hub-wb-modal-backdrop" role="dialog" aria-modal="true" aria-label="One-click sign-in" data-agy-free-auth-modal="open" data-agy-free-auth-phase="${(0, types_1.esc)(phase)}" data-agy-free-auth-provider="${(0, types_1.esc)(session.providerId)}">` +
+        `<div class="agy-hub-wb-modal">` +
+        `<div class="agy-hub-wb-modal-head">` +
+        `<span class="agy-hub-wb-modal-title">One-click sign-in · ${(0, types_1.esc)(session.label)}</span>` +
+        `<button type="button" class="agy-hub-icon-btn agy-hub-wb-modal-close" data-agy-hub-control="close-free-auth" aria-label="Close">&times;</button>` +
+        `</div>` +
+        `<div class="agy-hub-wb-modal-options">` +
+        `<div data-agy-free-auth-status="true"><span>${(0, types_1.esc)(statusText)}</span>${countdownHtml}</div>` +
+        stepsHtml +
+        errorHtml +
+        noteHtml +
+        extraFieldsHtml +
+        keyInputHtml +
+        messageHtml +
+        `</div>` +
+        `<div class="agy-hub-wb-modal-foot">${actionsHtml}</div>` +
+        `</div>` +
         `</div>`);
 }
 /** Right-click context menu for provider rows/headers (rendered outside the panel shell). */
@@ -11142,8 +12841,11 @@ const CATEGORY_LABELS = {
     cli: 'Agent CLI',
     relay: 'Relays',
     local: 'Local Models',
+    ide: 'IDE Worker',
 };
 function categoryOf(provider) {
+    if (provider.driver === 'ide' || provider.category === 'ide')
+        return 'ide';
     if (provider.category)
         return provider.category;
     if (provider.driver === 'cli_subagent')
@@ -11153,6 +12855,8 @@ function categoryOf(provider) {
     return 'official';
 }
 function providerKind(provider) {
+    if (provider.driver === 'ide' || categoryOf(provider) === 'ide')
+        return 'ide';
     const rawType = provider.type;
     if ((0, types_1.isWorkbuddyProviderId)(provider.id) ||
         categoryOf(provider) === 'cli' ||
@@ -11202,14 +12906,14 @@ function isProviderDisabled(deps, providerId) {
 }
 /** Contract UI v3.10 §1 & §3 — All 5 real CodeBuddy CLI login options. */
 exports.WORKBUDDY_LOGIN_OPTIONS = [
-    { edition: 'cn', title: '中国版 (CN)', subtitle: 'copilot.tencent.com · 国内区' },
-    { edition: 'intl', title: '国际版 (International)', subtitle: 'codebuddy.ai · 国际区' },
-    { edition: 'cloudhosted', title: '企业云托管 (Cloud-Hosted)', subtitle: '腾讯云企业托管版' },
-    { edition: 'selfhosted', title: '企业私有化 (Self-Hosted)', subtitle: '企业私有部署版' },
-    { edition: 'iOA', title: '腾讯 iOA (iOA)', subtitle: '内部办公网登录' },
+    { edition: 'cn', title: 'China (CN)', subtitle: 'copilot.tencent.com · China region' },
+    { edition: 'intl', title: 'International', subtitle: 'codebuddy.ai · International region' },
+    { edition: 'cloudhosted', title: 'Cloud-Hosted', subtitle: 'Tencent Cloud enterprise hosted' },
+    { edition: 'selfhosted', title: 'Self-Hosted', subtitle: 'Enterprise on-premise deployment' },
+    { edition: 'iOA', title: 'Tencent iOA (iOA)', subtitle: 'Internal office network login' },
 ];
 function getWorkbuddyEditionLabel(edition) {
-    return exports.WORKBUDDY_LOGIN_OPTIONS.find((opt) => opt.edition === edition)?.title ?? '中国版 (CN)';
+    return exports.WORKBUDDY_LOGIN_OPTIONS.find((opt) => opt.edition === edition)?.title ?? 'China (CN)';
 }
 function resolveWorkbuddyEdition(deps) {
     return (0, types_1.normalizeWorkbuddyEdition)(deps.snapshot?.state?.workbuddy?.edition);
@@ -11268,11 +12972,11 @@ function asModelsSnapshot(value, selectedModel) {
 }
 /** Contract P0 v1 §R5.2 — exact five-state auth labels. */
 const WORKBUDDY_AUTH_LABELS = {
-    connected_verified: '已验证',
-    unverified_local: '本地未验证',
-    auth_expired: '已失效',
-    account_restricted: '账号受限',
-    disconnected: '未登录',
+    connected_verified: 'Verified',
+    unverified_local: 'Unverified locally',
+    auth_expired: 'Expired',
+    account_restricted: 'Account restricted',
+    disconnected: 'Signed out',
 };
 function isWorkbuddyAuthState(value) {
     return (value === 'connected_verified' ||
@@ -11449,14 +13153,14 @@ function renderWorkbuddySourceSwitch(activeSourceId) {
         {
             edition: 'cn',
             sourceId: types_1.WORKBUDDY_SOURCE_CN,
-            label: '国内版',
-            title: 'WorkBuddy CN (国内版)',
+            label: 'CN',
+            title: 'WorkBuddy CN',
         },
         {
             edition: 'intl',
             sourceId: types_1.WORKBUDDY_SOURCE_INTL,
-            label: '国际版',
-            title: 'WorkBuddy INTL (国际版)',
+            label: 'International',
+            title: 'WorkBuddy INTL',
         },
     ];
     const buttons = options
@@ -11486,24 +13190,24 @@ function renderWorkbuddyLoginModal(deps, view) {
         ? `<button type="button" class="agy-hub-wb-region-btn agy-hub-active" data-agy-hub-control="wb-login-region" ` +
             `data-agy-hub-value="${wbView.sourceId}" data-agy-hub-source-id="${wbView.sourceId}" ` +
             `data-agy-hub-edition="${wbView.edition}" data-agy-hub-provider-id="${wbView.providerId}">` +
-            `<span class="agy-hub-wb-region-title">${(0, types_1.esc)(`WorkBuddy ${wbView.edition === 'intl' ? 'INTL (国际版)' : 'CN (国内版)'}`)}</span>` +
-            `<span class="agy-hub-wb-region-sub">${(0, types_1.esc)(wbView.edition === 'intl' ? 'codebuddy.ai · 国际区' : 'copilot.tencent.com · 国内区')}</span>` +
+            `<span class="agy-hub-wb-region-title">${(0, types_1.esc)(`WorkBuddy ${wbView.edition === 'intl' ? 'INTL' : 'CN'}`)}</span>` +
+            `<span class="agy-hub-wb-region-sub">${(0, types_1.esc)(wbView.edition === 'intl' ? 'codebuddy.ai · International region' : 'copilot.tencent.com · China region')}</span>` +
             `</button>`
         : exports.WORKBUDDY_LOGIN_OPTIONS.map((opt) => `<button type="button" class="agy-hub-wb-region-btn${currentEdition === opt.edition ? ' agy-hub-active' : ''}" data-agy-hub-control="wb-login-region" data-agy-hub-value="${opt.edition}">` +
             `<span class="agy-hub-wb-region-title">${(0, types_1.esc)(opt.title)}</span>` +
             `<span class="agy-hub-wb-region-sub">${(0, types_1.esc)(opt.subtitle)}</span>` +
             `</button>`).join('');
     return (`<div class="agy-hub-wb-modal-backdrop" data-agy-hub-control="wb-login-cancel" data-agy-wb-login-modal="open">` +
-        `<div class="agy-hub-wb-modal" role="dialog" aria-modal="true" aria-label="选择 WorkBuddy 登录方式">` +
+        `<div class="agy-hub-wb-modal" role="dialog" aria-modal="true" aria-label="Choose WorkBuddy sign-in method">` +
         `<div class="agy-hub-wb-modal-head">` +
-        `<div class="agy-hub-wb-modal-title">选择 WorkBuddy 登录方式</div>` +
-        `<button type="button" class="agy-hub-icon-btn agy-hub-wb-modal-close" data-agy-hub-control="wb-login-cancel" title="取消" aria-label="取消">\u00d7</button>` +
+        `<div class="agy-hub-wb-modal-title">Choose WorkBuddy sign-in method</div>` +
+        `<button type="button" class="agy-hub-icon-btn agy-hub-wb-modal-close" data-agy-hub-control="wb-login-cancel" title="Cancel" aria-label="Cancel">\u00d7</button>` +
         `</div>` +
         `<div class="agy-hub-wb-modal-options">` +
         optionsHtml +
         `</div>` +
         `<div class="agy-hub-wb-modal-foot">` +
-        `<button type="button" class="agy-hub-btn agy-hub-btn--sm" data-agy-hub-control="wb-login-cancel">取消</button>` +
+        `<button type="button" class="agy-hub-btn agy-hub-btn--sm" data-agy-hub-control="wb-login-cancel">Cancel</button>` +
         `</div>` +
         `</div>` +
         `</div>`);
@@ -11539,7 +13243,7 @@ function renderProviderHeader(deps, provider) {
     const providerSource = provider.source || ((0, types_1.isPresetDockProvider)(provider.id) || isWorkbuddy ? 'builtin' : 'custom_config');
     const providerDeletable = provider.deletable ?? providerSource === 'custom_config';
     const fetchStatus = deps.providerFetchStatus?.providerId === provider.id ? deps.providerFetchStatus : null;
-    const fetchBtn = kind === 'cli'
+    const fetchBtn = kind === 'cli' || kind === 'ide'
         ? ''
         : `<button type="button" class="agy-hub-btn agy-hub-btn--sm" data-agy-hub-control="provider-fetch-models" data-agy-hub-value="${(0, types_1.esc)(provider.id)}" title="Discover models from provider API">Fetch Models</button>` +
             (fetchStatus
@@ -11785,6 +13489,23 @@ function providerMetrics(deps, provider) {
 function renderConnectionCard(deps, provider) {
     const kind = providerKind(provider);
     const id = (0, types_1.esc)(provider.id);
+    if (kind === 'ide') {
+        const worker = deps.snapshot?.traeWorker;
+        const stateText = worker ? `${worker.state}${worker.listening ? ' · MCP listening' : ''}` : 'IDE worker';
+        const transport = provider.ideType ? `${provider.ideType.toUpperCase()} (CDP + MCP)` : 'IDE (CDP + MCP)';
+        return (`<div class="agy-hub-card agy-hub-connection-card" data-agy-provider-kind="ide" data-agy-ide-type="${(0, types_1.esc)(provider.ideType || '')}">` +
+            `<div class="agy-hub-card-title">Connection</div>` +
+            `<div class="agy-hub-ctrl-grid">` +
+            `<div class="agy-hub-ctrl-field"><span class="agy-hub-ctrl-label">Transport</span>` +
+            `<span class="agy-hub-connection-val">${(0, types_1.esc)(transport)}</span></div>` +
+            `<div class="agy-hub-ctrl-field"><span class="agy-hub-ctrl-label">Worker</span>` +
+            `<span class="agy-hub-connection-val">${(0, types_1.esc)(stateText)}</span></div>` +
+            `<div class="agy-hub-ctrl-field"><span class="agy-hub-ctrl-label">Callback Bridge</span>` +
+            `<span class="agy-hub-connection-val">${(0, types_1.esc)(worker?.bridgeUrl || 'not reported')}</span></div>` +
+            `</div>` +
+            `<div class="agy-hub-provider-status">IDE providers are driven by desktop CDP + local MCP callback. Manage config in the TRAE IDE Worker card on Overview.</div>` +
+            `</div>`);
+    }
     if (kind === 'cli') {
         if ((0, types_1.isProviderCheckinId)(provider.id)) {
             const rec = deps.snapshot?.providerCheckins?.[provider.id];
@@ -12049,8 +13770,8 @@ function renderWorkbuddyQuadBar(view) {
         }
     }
     const calibratedHtml = calibratedLabel
-        ? `<span class="agy-hub-wb-quad-sub agy-hub-wb-credits-calibrated" data-agy-wb-credits-calibrated="${(0, types_1.esc)(calibratedLabel)}">基于 ${(0, types_1.esc)(calibratedLabel)} 校准</span>`
-        : `<span class="agy-hub-wb-quad-sub agy-hub-wb-credits-calibrated" data-agy-wb-credits-calibrated="uncalibrated">未校准</span>`;
+        ? `<span class="agy-hub-wb-quad-sub agy-hub-wb-credits-calibrated" data-agy-wb-credits-calibrated="${(0, types_1.esc)(calibratedLabel)}">Calibrated from ${(0, types_1.esc)(calibratedLabel)}</span>`
+        : `<span class="agy-hub-wb-quad-sub agy-hub-wb-credits-calibrated" data-agy-wb-credits-calibrated="uncalibrated">Uncalibrated</span>`;
     const quadFreeQuotaEntries = quadExt?.freeQuotas
         ? Object.values(quadExt.freeQuotas).filter((entry) => Boolean(entry && typeof entry === 'object'))
         : [];
@@ -12092,8 +13813,8 @@ function renderWorkbuddyQuadBar(view) {
     const freeQuotaText = modelFreePct !== null ? `${modelFreePct}%` : formatFreeQuotaPercent(freeQuota);
     const freeQuotaSub = modelFreePct !== null
         ? modelFreeResetHm
-            ? `重置 ${modelFreeResetHm}`
-            : "重置 —"
+            ? `Reset ${modelFreeResetHm}`
+            : "Reset —"
         : freeQuota
             ? typeof freeQuota.used === 'number' && typeof freeQuota.limit === 'number'
                 ? `${freeQuota.used}/${freeQuota.limit}`
@@ -12119,7 +13840,7 @@ function renderWorkbuddyQuadBar(view) {
     const creditsNum = finiteCredits(quadTotalRemaining) ??
         finiteCredits(wbQuota?.balance) ??
         finiteCredits(wb?.officialCredits);
-    const creditsText = creditsNum !== null ? String(creditsNum) : '\u2014\uff08\u672a\u6821\u51c6\uff09';
+    const creditsText = creditsNum !== null ? String(creditsNum) : '\u2014 (uncalibrated)';
     const expSub = quad && quad.expiringSoonCredits !== null && quad.expiringSoonCredits > 0
         ? `<span class="agy-hub-wb-quad-sub agy-hub-wb-quad-sub--warn">\u26a0 exp &lt;48h (${(0, types_1.esc)(String(quad.expiringSoonCredits))})</span>`
         : `<span class="agy-hub-wb-quad-sub">\u2014</span>`;
@@ -12134,10 +13855,10 @@ function renderWorkbuddyQuadBar(view) {
     const checkinHtml = (() => {
         const checkinState = view.checkinState;
         if (!checkinState) {
-            return (`<span class="agy-hub-wb-quad-val">\u4eca\u65e5\u672a\u7b7e\u5230</span>` +
+            return (`<span class="agy-hub-wb-quad-val">Not checked in today</span>` +
                 `<span class="agy-hub-wb-quad-actions">` +
-                `<button type="button" class="agy-hub-btn agy-hub-btn--xs" data-agy-hub-control="wb-checkin-claim"${sourceAttrs}>\u6253\u5f00\u5ba2\u6237\u7aef\u7b7e\u5230</button>` +
-                `<button type="button" class="agy-hub-btn agy-hub-btn--xs" data-agy-hub-control="wb-checkin-dismiss"${sourceAttrs}${dismissedToday ? ' disabled aria-disabled="true"' : ''}>\u4eca\u65e5\u4e0d\u518d\u63d0\u9192</button>` +
+                `<button type="button" class="agy-hub-btn agy-hub-btn--xs" data-agy-hub-control="wb-checkin-claim"${sourceAttrs}>Open client to check in</button>` +
+                `<button type="button" class="agy-hub-btn agy-hub-btn--xs" data-agy-hub-control="wb-checkin-dismiss"${sourceAttrs}${dismissedToday ? ' disabled aria-disabled="true"' : ''}>Do not remind again today</button>` +
                 `</span>`);
         }
         let todayKey = '';
@@ -12153,37 +13874,37 @@ function renderWorkbuddyQuadBar(view) {
             todayKey = new Date().toISOString().slice(0, 10);
         }
         const fresh = checkinState.lastBizDate === todayKey;
-        let val = '\u4eca\u65e5\u672a\u7b7e\u5230';
-        let label = '\u7acb\u5373\u7b7e\u5230';
+        let val = 'Not checked in today';
+        let label = 'Check in now';
         let disabled = false;
         if (checkinState.running) {
-            val = '\u7b7e\u5230\u4e2d\u2026';
-            label = '\u7b7e\u5230\u4e2d';
+            val = 'Checking in...';
+            label = 'Checking in';
             disabled = true;
         }
         else if (fresh && (checkinState.status === 'signed' || checkinState.status === 'already_signed')) {
-            val = '\u4eca\u65e5\u5df2\u7b7e\u5230';
-            label = '\u5df2\u7b7e\u5230';
+            val = 'Checked in today';
+            label = 'Checked in';
             disabled = true;
         }
         else if (checkinState.status === 'auth_required') {
-            val = '\u9700\u91cd\u65b0\u767b\u5f55';
-            label = '\u6253\u5f00\u5ba2\u6237\u7aef\u7b7e\u5230';
+            val = 'Sign-in required again';
+            label = 'Open client to check in';
         }
         else if (checkinState.status === 'retry_waiting') {
-            val = '\u7b7e\u5230\u91cd\u8bd5\u4e2d';
+            val = 'Retrying check-in';
         }
         else if (checkinState.status === 'unsupported') {
-            val = '\u5f53\u524d\u7248\u672c\u4e0d\u652f\u6301';
+            val = 'Not supported in this version';
         }
         else if (checkinState.status === 'fatal') {
-            val = '\u7b7e\u5230\u5931\u8d25';
-            label = '\u91cd\u8bd5\u7b7e\u5230';
+            val = 'Check-in failed';
+            label = 'Retry check-in';
         }
         return (`<span class="agy-hub-wb-quad-val" data-agy-wb-checkin-status="${(0, types_1.esc)(checkinState.status)}">${val}</span>` +
             `<span class="agy-hub-wb-quad-actions">` +
             `<button type="button" class="agy-hub-btn agy-hub-btn--xs" data-agy-hub-control="wb-checkin-claim"${sourceAttrs}${disabled ? ' disabled aria-disabled="true"' : ''}>${label}</button>` +
-            `<button type="button" class="agy-hub-btn agy-hub-btn--xs" data-agy-hub-control="wb-checkin-dismiss"${sourceAttrs}${dismissedToday ? ' disabled aria-disabled="true"' : ''}>\u4eca\u65e5\u4e0d\u518d\u63d0\u9192</button>` +
+            `<button type="button" class="agy-hub-btn agy-hub-btn--xs" data-agy-hub-control="wb-checkin-dismiss"${sourceAttrs}${dismissedToday ? ' disabled aria-disabled="true"' : ''}>Do not remind again today</button>` +
             `</span>`);
     })();
     const credentialHealth = view.credentialHealth ?? quad?.credentialHealth;
@@ -12216,8 +13937,8 @@ function renderWorkbuddyQuadBar(view) {
         `<span class="agy-hub-wb-quad-lbl">Credits</span>` +
         `<span class="agy-hub-wb-quad-val agy-hub-tabular">${(0, types_1.esc)(creditsText)}</span>` +
         expSub +
-        `<span class="agy-hub-wb-quad-sub agy-hub-wb-credits-detail" data-agy-wb-today-actual="true">今日实扣 ${(0, types_1.esc)(todayActualText)} pts</span>` +
-        `<span class="agy-hub-wb-quad-sub agy-hub-wb-credits-detail" data-agy-wb-today-free-saved="true">免费抵扣省 ${(0, types_1.esc)(todayFreeSavedText)} pts</span>` +
+        `<span class="agy-hub-wb-quad-sub agy-hub-wb-credits-detail" data-agy-wb-today-actual="true">Today charged ${(0, types_1.esc)(todayActualText)} pts</span>` +
+        `<span class="agy-hub-wb-quad-sub agy-hub-wb-credits-detail" data-agy-wb-today-free-saved="true">Free covered ${(0, types_1.esc)(todayFreeSavedText)} pts</span>` +
         calibratedHtml +
         `</div>` +
         `<div class="agy-hub-wb-quad-item">` +
@@ -12239,9 +13960,9 @@ function renderWorkbuddyQuadBar(view) {
         `<span class="agy-hub-wb-quad-val"><span class="agy-hub-dot ${healthDotCls}" aria-hidden="true"></span> ${(0, types_1.esc)(healthStatus)}</span>` +
         `<span class="agy-hub-wb-quad-sub" data-agy-wb-quad-auth-label="true">${(0, types_1.esc)(authLabel)}</span>` +
         `<button type="button" class="agy-hub-btn agy-hub-btn--xs" data-agy-hub-control="wb-health-reset"${sourceAttrs}>Re-check</button>` +
-        `<button type="button" class="agy-hub-btn agy-hub-btn--xs" data-agy-hub-control="wb-verify"${sourceAttrs}>测试连接</button>` +
-        `<button type="button" class="agy-hub-btn agy-hub-btn--xs" data-agy-hub-control="wb-logout"${sourceAttrs}>断开登录</button>` +
-        `<button type="button" class="agy-hub-btn agy-hub-btn--xs" data-agy-hub-control="wb-switch-account"${sourceAttrs}>切换账号</button>` +
+        `<button type="button" class="agy-hub-btn agy-hub-btn--xs" data-agy-hub-control="wb-verify"${sourceAttrs}>Test connection</button>` +
+        `<button type="button" class="agy-hub-btn agy-hub-btn--xs" data-agy-hub-control="wb-logout"${sourceAttrs}>Sign out</button>` +
+        `<button type="button" class="agy-hub-btn agy-hub-btn--xs" data-agy-hub-control="wb-switch-account"${sourceAttrs}>Switch account</button>` +
         credentialWarningHtml +
         `</div>` +
         `</div>`);
@@ -12302,8 +14023,8 @@ function renderWorkbuddyFreeQuotaSubRow(model, quota, view) {
             model.resetTimezone;
         const resetTimezone = (0, types_1.normalizeHudResetTimezone)(quotaTz, view.resetTimezone || 'Asia/Shanghai');
         return (`<div class="agy-hub-wb-fq-sub agy-hub-wb-fq-sub--exhausted" data-agy-free-quota-mode="${(0, types_1.esc)(mode)}" data-agy-free-quota-state="exhausted" data-agy-wb-reset-at="${(0, types_1.esc)(resetAt || '')}" data-agy-wb-reset-tz="${(0, types_1.esc)(resetTimezone)}"${sourceAttrs}>` +
-            `<span class="agy-hub-wb-fq-status">今日免费已尽 · ${(0, types_1.esc)(formatResetHm(resetAt, resetTimezone))} 重置</span>` +
-            `<button type="button" class="agy-hub-btn agy-hub-btn--xs agy-hub-wb-fq-unlock" data-agy-hub-control="free-quota-reset-day" data-agy-hub-value="${(0, types_1.esc)(model.id)}"${sourceAttrs} title="解锁今日免费额度">↻ 解锁</button>` +
+            `<span class="agy-hub-wb-fq-status">Today's free quota used · resets at ${(0, types_1.esc)(formatResetHm(resetAt, resetTimezone))}</span>` +
+            `<button type="button" class="agy-hub-btn agy-hub-btn--xs agy-hub-wb-fq-unlock" data-agy-hub-control="free-quota-reset-day" data-agy-hub-value="${(0, types_1.esc)(model.id)}"${sourceAttrs} title="Unlock today's free quota">↻ Unlock</button>` +
             `</div>`);
     }
     if (mode === 'server_exact' && quota) {
@@ -12332,7 +14053,7 @@ function renderWorkbuddyFreeQuotaSubRow(model, quota, view) {
         }
         return (`<div class="agy-hub-wb-fq-sub" data-agy-free-quota-mode="server_exact"${pct === undefined ? '' : ` data-agy-free-quota-pct="${pct}"`} title="Server exact quota">` +
             `<span class="agy-hub-wb-fq-bar agy-hub-wb-fq-bar--solid" aria-hidden="true"><span class="agy-hub-wb-fq-fill" style="width:${pct ?? 0}%"></span></span>` +
-            `<span class="agy-hub-wb-fq-status">剩 ${(0, types_1.esc)(pctText)}${(0, types_1.esc)(detail)}</span>` +
+            `<span class="agy-hub-wb-fq-status">${(0, types_1.esc)(pctText)} left${(0, types_1.esc)(detail)}</span>` +
             `</div>`);
     }
     if (mode === 'learned_estimate' && quota) {
@@ -12354,7 +14075,7 @@ function renderWorkbuddyFreeQuotaSubRow(model, quota, view) {
             const amber = ratio + 1e-9 >= threshold || quota.nearLimitWarned === true || model.nearLimitWarned === true;
             const sampleCount = quota.learnedCap?.sampleCount ??
                 (Array.isArray(quota.recentSamples) ? quota.recentSamples.length : 0);
-            const status = `今日 ${(0, types_1.formatTokens)(used)} / 估~${(0, types_1.formatTokens)(cap.value)}`;
+            const status = `Today ${(0, types_1.formatTokens)(used)} / est. ~${(0, types_1.formatTokens)(cap.value)}`;
             const tooltip = `${cap.source === 'manual' ? 'Manual cap override' : 'Learned estimate'} · ` +
                 `~${(0, types_1.formatTokens)(cap.value)} ${unit.replace(/_/g, ' ')} from ${sampleCount} sample${sampleCount === 1 ? '' : 's'}`;
             return (`<div class="agy-hub-wb-fq-sub${amber ? ' agy-hub-wb-fq-sub--amber' : ''}" data-agy-free-quota-mode="learned_estimate" data-agy-free-quota-pct="${pct}"${amber ? ' data-agy-free-quota-warn="true"' : ''} title="${(0, types_1.esc)(tooltip)}">` +
@@ -12369,7 +14090,7 @@ function renderWorkbuddyFreeQuotaSubRow(model, quota, view) {
             ? quota.usedTotalTokens
             : 0;
     return (`<div class="agy-hub-wb-fq-sub agy-hub-wb-fq-sub--uncalibrated" data-agy-free-quota-mode="uncalibrated">` +
-        `<span class="agy-hub-wb-fq-status">今日已用 ${(0, types_1.esc)((0, types_1.formatTokens)(used))} · 上限待首轮触限校准</span>` +
+        `<span class="agy-hub-wb-fq-status">Today used ${(0, types_1.esc)((0, types_1.formatTokens)(used))} · limit pending first-hit calibration</span>` +
         `</div>`);
 }
 function renderWorkbuddyModelPicker(deps, view, fallbackSelected) {
@@ -12451,9 +14172,9 @@ function renderCliRegionSwitch(family, activeProviderId, cnId = `${family}-cn`, 
     return (`<div class="agy-hub-wb-switch" role="group" aria-label="${(0, types_1.esc)(title)}" data-agy-region-switch="${(0, types_1.esc)(family)}" data-agy-region-active="${isCn ? 'cn' : 'global'}" style="margin:2px 0 4px;padding:2px;min-height:28px;">` +
         `<span class="agy-hub-wb-switch-thumb" style="transform:translateX(${isCn ? '0' : '100%'});z-index:0;pointer-events:none;" aria-hidden="true"></span>` +
         `<button type="button" class="agy-hub-wb-switch-opt${isCn ? ' agy-hub-active' : ''}" style="position:relative;z-index:1;padding:4px 8px;line-height:1.2;" ` +
-        `data-agy-hub-control="select-provider" data-agy-hub-value="${(0, types_1.esc)(cnId)}" aria-pressed="${isCn ? 'true' : 'false'}">国内版 CN</button>` +
+        `data-agy-hub-control="select-provider" data-agy-hub-value="${(0, types_1.esc)(cnId)}" aria-pressed="${isCn ? 'true' : 'false'}">CN Edition</button>` +
         `<button type="button" class="agy-hub-wb-switch-opt${!isCn ? ' agy-hub-active' : ''}" style="position:relative;z-index:1;padding:4px 8px;line-height:1.2;" ` +
-        `data-agy-hub-control="select-provider" data-agy-hub-value="${(0, types_1.esc)(globalId)}" aria-pressed="${!isCn ? 'true' : 'false'}">国际版 Global</button>` +
+        `data-agy-hub-control="select-provider" data-agy-hub-value="${(0, types_1.esc)(globalId)}" aria-pressed="${!isCn ? 'true' : 'false'}">Global Edition</button>` +
         `</div>`);
 }
 /** Detect if a CLI provider belongs to a dual-region (CN + Global/INTL) pair. */
@@ -12603,18 +14324,18 @@ function renderCapabilityCard(deps, taskDrawerHtml) {
         const thinking = settings.thinkingLevel || 'off';
         const checkinStatus = checkinRec?.running === true ? 'running' : checkinRec?.status;
         const checkinStatusText = checkinStatus === 'running'
-            ? '签到中…'
+            ? 'Checking in…'
             : checkinStatus === 'signed' || checkinStatus === 'already_signed' || checkinStatus === 'checked_in'
-                ? '今日已签到'
+                ? 'Checked in today'
                 : checkinStatus === 'auth_required'
-                    ? '需登录'
+                    ? 'Sign-in required'
                     : checkinStatus === 'retry_waiting'
-                        ? '等待重试'
+                        ? 'Retry pending'
                         : checkinStatus === 'unsupported'
-                            ? '不支持签到'
+                            ? 'Not supported'
                             : checkinStatus === 'fatal' || checkinStatus === 'error'
-                                ? '签到异常'
-                                : '今日未签到';
+                                ? 'Check-in error'
+                                : 'Not checked in today';
         const cliReady = provider.configured === true;
         const healthDotCls = cliReady ? 'agy-hub-dot--ok' : 'agy-hub-dot--warn';
         const cliStats = deps.snapshot?.providerStats?.[provider.id];
@@ -12642,16 +14363,16 @@ function renderCapabilityCard(deps, taskDrawerHtml) {
             `<span class="agy-hub-wb-quad-lbl">Check-in</span>` +
             `<span class="agy-hub-wb-quad-val">${(0, types_1.esc)(checkinStatusText)}</span>` +
             `<span class="agy-hub-wb-quad-actions">` +
-            `<button type="button" class="agy-hub-btn agy-hub-btn--xs" data-agy-hub-control="provider-checkin" data-agy-hub-value="${(0, types_1.esc)(provider.id)}">立即签到</button>` +
-            `<button type="button" class="agy-hub-btn agy-hub-btn--xs" data-agy-hub-control="provider-checkin-refresh" data-agy-hub-value="${(0, types_1.esc)(provider.id)}">刷新额度</button>` +
+            `<button type="button" class="agy-hub-btn agy-hub-btn--xs" data-agy-hub-control="provider-checkin" data-agy-hub-value="${(0, types_1.esc)(provider.id)}">Check in now</button>` +
+            `<button type="button" class="agy-hub-btn agy-hub-btn--xs" data-agy-hub-control="provider-checkin-refresh" data-agy-hub-value="${(0, types_1.esc)(provider.id)}">Refresh quota</button>` +
             `</span>` +
             `</div>` +
             `<div class="agy-hub-wb-quad-item" data-agy-wb-quad="health">` +
             `<span class="agy-hub-wb-quad-lbl">Health</span>` +
             `<span class="agy-hub-wb-quad-val"><span class="agy-hub-dot ${healthDotCls}" aria-hidden="true"></span> ${cliReady ? 'ready' : 'missing'}</span>` +
             `<span class="agy-hub-wb-quad-sub">${(0, types_1.esc)(accountName)}</span>` +
-            `<button type="button" class="agy-hub-btn agy-hub-btn--xs" data-agy-hub-control="provider-import-local" data-agy-hub-value="${(0, types_1.esc)(provider.id)}">导入本地登录</button>` +
-            `<button type="button" class="agy-hub-btn agy-hub-btn--xs" data-agy-hub-control="provider-cli-probe" data-agy-hub-value="${(0, types_1.esc)(provider.id)}">探测 CLI</button>` +
+            `<button type="button" class="agy-hub-btn agy-hub-btn--xs" data-agy-hub-control="provider-import-local" data-agy-hub-value="${(0, types_1.esc)(provider.id)}">Import local login</button>` +
+            `<button type="button" class="agy-hub-btn agy-hub-btn--xs" data-agy-hub-control="provider-cli-probe" data-agy-hub-value="${(0, types_1.esc)(provider.id)}">Probe CLI</button>` +
             `</div>` +
             `</div>` +
             checkinDetailCard +
@@ -12925,9 +14646,9 @@ function renderHubPanel(deps, taskDrawerHtml) {
             `</div>`);
     }
     if (selected === 'deepseek') {
-        return renderDeepseekCard(deps);
+        return renderDeepseekCard(deps) + (0, overviewPanel_1.renderFreeAuthModal)(deps);
     }
-    return renderCapabilityCard(deps, taskDrawerHtml);
+    return renderCapabilityCard(deps, taskDrawerHtml) + (0, overviewPanel_1.renderFreeAuthModal)(deps);
 }
 //# sourceMappingURL=providerCards.js.map
   },
@@ -13535,11 +15256,9 @@ function renderSourceDock(deps) {
     const dockProviders = selectDockProviders(providerList, deps.pinnedSlots);
     const dockIds = new Set(dockProviders.map((p) => p.id));
     const activeInDock = dockIds.has(activeId) ||
-        dockProviders.some((p) => (0, types_1.hudWorkbuddyGroupMatch)(p.id, activeId) ||
-            ((p.id === 'qoder-cn' || p.id === 'qoder-global') &&
-                (activeId === 'qoder-cn' || activeId === 'qoder-global')) ||
-            ((p.id === 'trae-cn' || p.id === 'trae-global') &&
-                (activeId === 'trae-cn' || activeId === 'trae-global')));
+        dockProviders.some((p) => (0, types_1.hudProviderIdsMatch)(p.id, activeId) ||
+            (0, types_1.hudWorkbuddyGroupMatch)(p.id, activeId) ||
+            (0, types_1.hudDualRegionFamilyMatch)(p.id, activeId));
     const viewingNonPreset = activeId !== 'overview' && !activeInDock;
     const errorCount = Number(deps.errorAgentCount || 0);
     const disabledSet = new Set(deps.disabledProviders || []);
@@ -13634,6 +15353,36 @@ function renderSourceDock(deps) {
                 SUPERELLIPSE_RING_SVG +
                 statusDot(status) +
                 wbAlertDot +
+                `</button>`);
+        }
+        const dualFamily = (0, types_1.hudDualRegionFamilyOf)(provider.id);
+        if (dualFamily) {
+            const activeInFamily = (0, types_1.hudDualRegionFamilyMatch)(provider.id, activeId);
+            const displayProvider = activeInFamily
+                ? providerList.find((p) => p.id === activeId) ?? provider
+                : provider;
+            const buttonValue = activeInFamily && displayProvider.id === activeId ? activeId : displayProvider.id;
+            const isActive = (0, types_1.hudDualRegionFamilyMatch)(provider.id, activeId);
+            const isDisabled = isProviderDisabled(buttonValue) ||
+                isProviderDisabled(displayProvider.id) ||
+                [...disabledSet].some((id) => (0, types_1.hudDualRegionFamilyOf)(id) === dualFamily);
+            const classes = ['agy-hub-dock-btn'];
+            if (isActive)
+                classes.push('agy-hub-dock-btn--active');
+            if (isDisabled)
+                classes.push('agy-hub-dock-btn--disabled');
+            const status = deps.providerStatus
+                ? (0, types_1.hudLookupProviderEntry)(deps.providerStatus, displayProvider.id)
+                : undefined;
+            const label = dualFamily === 'qoder' ? 'Qoder' : 'Trae';
+            const title = isDisabled ? `${label} (Disabled)` : label;
+            return (`<button type="button" class="${classes.join(' ')}" ` +
+                `data-agy-hub-control="select-provider" data-agy-hub-value="${(0, types_1.esc)(buttonValue)}" ` +
+                `data-agy-hub-unified-family="${dualFamily}" ` +
+                `title="${(0, types_1.esc)(title)}" aria-label="${(0, types_1.esc)(title)}">` +
+                `<span class="agy-hub-dock-shape">${renderIconSlot(displayProvider.id, label, deps.iconUrls, displayProvider.endpoint)}</span>` +
+                SUPERELLIPSE_RING_SVG +
+                statusDot(status) +
                 `</button>`);
         }
         const isActive = provider.id === activeId || (0, types_1.hudProviderIdsMatch)(provider.id, activeId);
@@ -13739,6 +15488,33 @@ const HUD_COMPONENT_CSS = [
     '.agy-hub-tier-toggle[data-agy-active-tier="cheap_workhorse"] .agy-hub-tier-thumb{transform:translateX(100%);}',
     '.agy-hub-tier-toggle[data-agy-active-tier="none"] .agy-hub-tier-thumb{opacity:0;}',
     '.agy-hub-tier-locked-note{font:600 10px/1.4 system-ui,sans-serif;color:var(--agy-muted);white-space:nowrap;}',
+    /* REQ-059: Swarm toggle right of Workhorse + Swarm card & scrollable modal */
+    '.agy-hub-swarm-toggle{display:inline-flex;align-items:center;gap:5px;padding:3px 8px;border-radius:999px;border:1px solid var(--agy-hairline);background:var(--agy-surface);color:var(--agy-muted);font:600 10px/1.4 system-ui,sans-serif;cursor:pointer;white-space:nowrap;transition:background .18s,color .18s,border-color .18s;}',
+    '.agy-hub-swarm-toggle:hover{color:var(--agy-text);}',
+    '.agy-hub-swarm-toggle.agy-swarm-on{background:rgba(16,185,129,0.16);border-color:rgba(16,185,129,0.45);color:var(--agy-text);}',
+    '.agy-hub-swarm-dot{width:6px;height:6px;border-radius:999px;background:var(--agy-muted);transition:background .18s;}',
+    '.agy-hub-swarm-toggle.agy-swarm-on .agy-hub-swarm-dot{background:#10b981;box-shadow:0 0 6px rgba(16,185,129,0.65);}',
+    '.agy-swarm-card{margin:8px 0;padding:8px 10px;border-radius:10px;border:1px solid var(--agy-hairline);background:var(--agy-surface);display:flex;flex-direction:column;gap:6px;}',
+    '.agy-swarm-card-head{display:flex;align-items:center;gap:6px;flex-wrap:wrap;}',
+    '.agy-swarm-card-title{font:700 11px/1.3 system-ui,sans-serif;color:var(--agy-text);}',
+    '.agy-swarm-card-meta{font:500 10px/1.3 system-ui,sans-serif;color:var(--agy-muted);flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}',
+    '.agy-swarm-switches{display:flex;align-items:center;gap:10px;flex-wrap:wrap;}',
+    '.agy-swarm-switch{display:inline-flex;align-items:center;gap:5px;padding:2px 7px;border-radius:999px;border:1px solid var(--agy-hairline);background:transparent;color:var(--agy-muted);font:600 10px/1.3 system-ui,sans-serif;cursor:pointer;}',
+    '.agy-swarm-switch.is-on{background:rgba(59,130,246,0.14);border-color:rgba(59,130,246,0.4);color:var(--agy-text);}',
+    '.agy-swarm-modal-backdrop{position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,0.45);display:flex;align-items:center;justify-content:center;padding:12px;}',
+    '.agy-swarm-modal{width:min(460px,92vw);max-height:80vh;display:flex;flex-direction:column;border-radius:12px;border:1px solid var(--agy-hairline);background:var(--agy-pop-bg,var(--agy-bg,#15171c));color:var(--agy-text);box-shadow:0 16px 40px rgba(0,0,0,0.45);overflow:hidden;}',
+    '.agy-swarm-modal-head{display:flex;align-items:center;justify-content:space-between;padding:10px 12px;border-bottom:1px solid var(--agy-hairline);gap:8px;}',
+    '.agy-swarm-list{flex:1;min-height:120px;max-height:360px;overflow-y:auto;padding:10px 12px;display:flex;flex-direction:column;gap:8px;scrollbar-width:thin;}',
+    '.agy-swarm-run{padding:8px 10px;border-radius:8px;border:1px solid var(--agy-hairline);background:var(--agy-surface);display:flex;flex-direction:column;gap:6px;}',
+    '.agy-swarm-run-head{display:flex;align-items:center;gap:6px;justify-content:space-between;}',
+    '.agy-swarm-member{display:flex;align-items:flex-start;gap:6px;padding:4px 6px;border-radius:6px;background:rgba(255,255,255,0.03);font:500 10.5px/1.35 system-ui,sans-serif;}',
+    '.agy-swarm-member-status{padding:1px 5px;border-radius:999px;font:700 9.5px/1.3 system-ui,sans-serif;text-transform:uppercase;flex:none;}',
+    '.agy-swarm-member-status.st-working{background:rgba(16,185,129,0.2);color:#34d399;}',
+    '.agy-swarm-member-status.st-waiting{background:rgba(245,158,11,0.18);color:#fbbf24;}',
+    '.agy-swarm-member-status.st-done{background:rgba(59,130,246,0.18);color:#60a5fa;}',
+    '.agy-swarm-member-status.st-blocked,.agy-swarm-member-status.st-killed{background:rgba(239,68,68,0.18);color:#f87171;}',
+    '.agy-swarm-member-body{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px;}',
+    '.agy-swarm-member-act{color:var(--agy-muted);word-break:break-word;}',
     '.agy-hub-tier-option{position:relative;z-index:1;padding:3px 8px;border:none;background:transparent;color:var(--agy-muted);font:600 10px/1.4 system-ui,sans-serif;cursor:pointer;border-radius:999px;white-space:nowrap;transition:color .18s ease;}',
     '.agy-hub-tier-option:hover{color:var(--agy-text);}',
     '.agy-hub-tier-option.agy-hub-active{color:var(--agy-active-fg);}',
@@ -14044,14 +15820,16 @@ const HUD_COMPONENT_CSS = [
     '.agy-hub-wb-login-status--success{background:rgba(16,185,129,.14);color:#10b981;border-color:rgba(16,185,129,.42);}',
     '.agy-hub-wb-login-status--error{background:rgba(239,68,68,.14);color:#ef4444;border-color:rgba(239,68,68,.42);}',
     '.agy-hub-wb-modal-backdrop{position:absolute;inset:0;z-index:40;display:flex;align-items:center;justify-content:center;',
-    'padding:14px;background:rgba(15,23,42,.48);border-radius:inherit;}',
-    '.agy-hub-wb-modal{width:100%;max-width:296px;display:flex;flex-direction:column;gap:8px;padding:12px;',
+    'padding:14px;box-sizing:border-box;background:rgba(15,23,42,.48);border-radius:inherit;}',
+    '.agy-hub-wb-modal{width:100%;max-width:min(296px,100%);min-width:0;display:flex;flex-direction:column;gap:8px;padding:12px;',
+    'box-sizing:border-box;overflow-wrap:anywhere;',
     'border-radius:12px;background:var(--agy-panel-bg);color:var(--agy-text);border:1px solid var(--agy-border);',
     'box-shadow:0 12px 32px rgba(0,0,0,.28);}',
-    '.agy-hub-wb-modal-head{display:flex;align-items:center;justify-content:space-between;gap:8px;}',
-    '.agy-hub-wb-modal-title{font-size:12.5px;font-weight:700;color:var(--agy-text);}',
-    '.agy-hub-wb-modal-close{width:22px;height:22px;font-size:14px;line-height:1;}',
-    '.agy-hub-wb-modal-options{display:flex;flex-direction:column;gap:6px;max-height:290px;overflow-y:auto;}',
+    '.agy-hub-wb-modal-head{display:flex;align-items:center;justify-content:space-between;gap:8px;min-width:0;}',
+    '.agy-hub-wb-modal-title{font-size:12.5px;font-weight:700;color:var(--agy-text);min-width:0;overflow-wrap:anywhere;}',
+    '.agy-hub-wb-modal-close{width:22px;height:22px;font-size:14px;line-height:1;flex:none;}',
+    '.agy-hub-wb-modal-options{display:flex;flex-direction:column;gap:6px;max-height:290px;min-width:0;max-width:100%;',
+    'box-sizing:border-box;overflow-y:auto;overflow-wrap:anywhere;}',
     '.agy-hub-wb-region-btn{display:flex;flex-direction:column;align-items:flex-start;gap:2px;width:100%;',
     'padding:7px 10px;border-radius:9px;border:1px solid var(--agy-border);background:var(--agy-surface);',
     'color:var(--agy-text);text-align:left;cursor:pointer;transition:background .12s ease,border-color .12s ease;}',
@@ -14059,7 +15837,10 @@ const HUD_COMPONENT_CSS = [
     '.agy-hub-wb-region-btn.agy-hub-active{border-color:var(--agy-accent);background:var(--agy-surface-hover);}',
     '.agy-hub-wb-region-title{font-size:12px;font-weight:650;color:var(--agy-text);}',
     '.agy-hub-wb-region-sub{font-size:10px;color:var(--agy-muted);}',
-    '.agy-hub-wb-modal-foot{display:flex;justify-content:flex-end;}',
+    '.agy-hub-wb-modal-foot{display:flex;flex-wrap:wrap;gap:6px;align-items:center;justify-content:flex-end;',
+    'min-width:0;max-width:100%;box-sizing:border-box;}',
+    '.agy-hub-wb-modal-foot .agy-hub-btn{max-width:100%;min-width:0;box-sizing:border-box;white-space:normal;',
+    'overflow-wrap:anywhere;text-align:center;line-height:1.3;}',
     /* --- Subagents Priority Order Modal --- */
     '.agy-hub-prov-footer{display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;}',
     '.agy-hub-priority-btn{display:inline-flex;align-items:center;gap:5px;}',
@@ -14132,6 +15913,11 @@ const HUD_COMPONENT_CSS = [
     '.agy-hub-arch-dropdown-body{display:flex;flex-direction:column;gap:6px;padding-top:6px;}',
     '.agy-hub-arch-dropdown-row{display:flex;align-items:center;gap:6px;}',
     '.agy-hub-arch-mode-btn--custom{flex:1 1 auto;}',
+    '.agy-hub-privacy-row{display:flex;align-items:center;gap:6px;flex-wrap:wrap;}',
+    '.agy-hub-low-privacy-btn{flex:none;}',
+    '.agy-hub-low-privacy-btn.agy-hub-active{background:#b45309;border-color:transparent;color:#fff;}',
+    '.agy-hub-low-privacy-btn:disabled{opacity:.45;cursor:not-allowed;}',
+    '.agy-hub-low-privacy-status{font-size:10px;color:var(--agy-muted);}',
     '.agy-hub-arch-custom{font-size:10.5px;color:var(--agy-muted);}',
     '.agy-hub-arch-custom>summary{cursor:pointer;font-weight:600;color:var(--agy-muted);user-select:none;}',
     '.agy-hub-arch-custom-body{display:flex;flex-direction:column;gap:5px;padding-top:6px;}',
@@ -14178,6 +15964,8 @@ const HUD_COMPONENT_CSS = [
     '.agy-hub-group-tile:hover{background:var(--agy-surface-hover);}',
     '.agy-hub-group-tile-label{flex:1 1 auto;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--agy-text);}',
     '.agy-hub-group-tile-cat{flex:none;font-size:9px;color:var(--agy-muted);}',
+    '.agy-hub-group-hover-tip{position:fixed;z-index:2147483003;left:0;top:0;max-width:240px;padding:4px 7px;border-radius:6px;border:1px solid var(--agy-border);background:var(--agy-surface);color:var(--agy-text);font:600 10.5px/1.35 system-ui,sans-serif;white-space:normal;overflow-wrap:anywhere;word-break:break-word;box-sizing:border-box;box-shadow:0 4px 12px rgba(0,0,0,.28);pointer-events:none;opacity:0;visibility:hidden;transition:opacity .12s ease;}',
+    '.agy-hub-group-hover-tip--visible{opacity:1;visibility:visible;}',
     '.agy-hub-group-modal-footer{display:flex;flex-wrap:wrap;align-items:center;gap:4px;}',
     '.agy-hub-group-modal-status{font-size:10px;color:var(--agy-muted);min-height:0;}',
 ].join('');
@@ -14202,7 +15990,7 @@ function ensureHudStyle(doc) {
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.HUD_BASE_CSS = void 0;
 /**
- * Base CSS for the Subagent Hub floating HUD (Contract UI v2 §1, §2, §5).
+ * Base CSS for the Subject Harness floating HUD (Contract UI v2 §1, §2, §5).
  * Preserved capsule rules are copied verbatim from styles.ts; the popover is a
  * transparent flex shell hosting a background-less squircle dock plus a fixed
  * 420x500 frosted-glass panel with a fixed header and scrollable body. A
@@ -14558,10 +16346,10 @@ function providerMatchesFilter(value, filter) {
     return providerIdsAliasMatch(value, filter);
 }
 exports.RECENT_TASK_LIMIT = 5;
-exports.TASK_THINKING_UNAVAILABLE = '该供应商未返回思考过程';
+exports.TASK_THINKING_UNAVAILABLE = 'Thinking process not returned by this provider';
 function taskTitle(task) {
     if (!task)
-        return '未命名任务';
+        return 'Untitled task';
     const explicit = typeof task.title === 'string' ? task.title.trim() : '';
     if (explicit && explicit !== task.taskId)
         return explicit;
@@ -14576,24 +16364,24 @@ function taskTitle(task) {
             return line.length > 60 ? `${line.slice(0, 59)}…` : line;
     }
     const model = (0, types_1.shortName)(task.model, 24);
-    return model ? `${model} 任务` : '未命名任务';
+    return model ? `${model} task` : 'Untitled task';
 }
 function taskStatusLabel(status) {
     switch (status) {
         case 'running':
-            return '运行中 (running)';
+            return 'Running (running)';
         case 'queued':
-            return '排队中 (queued)';
+            return 'Queued (queued)';
         case 'completed':
-            return '已完成 (completed)';
+            return 'Completed (completed)';
         case 'failed':
-            return '失败 (failed)';
+            return 'Failed (failed)';
         case 'aborted':
-            return '已中止 (aborted)';
+            return 'Aborted (aborted)';
         case 'interrupted':
-            return '已中断 (interrupted)';
+            return 'Interrupted (interrupted)';
         default:
-            return String(status || '未知');
+            return String(status || 'Unknown');
     }
 }
 /** Format an ISO timestamp as local `MM-DD HH:mm:ss`; empty/invalid -> ''. */
@@ -14624,7 +16412,7 @@ function formatCompactedSavedTokens(savedTokensEst) {
     const text = k >= 10 ? String(Math.round(k)) : k.toFixed(1).replace(/\.0$/, '');
     return `~${text}k`;
 }
-/** Contract UI v3.6 §2 — subtle gray pill `Compressed ×N · 省 ~Xk` for compacted runs. */
+/** Contract UI v3.6 §2 — subtle gray pill `Compressed ×N · saves ~Xk` for compacted runs. */
 function renderCompactionBadge(run) {
     if (!run)
         return '';
@@ -14635,7 +16423,7 @@ function renderCompactionBadge(run) {
     const saved = formatCompactedSavedTokens(run.savedTokensEst);
     return (`<span class="agy-hub-compaction-badge" data-agy-compaction-count="${(0, types_1.esc)(String(count))}" ` +
         `title="Context compacted \u00d7${count} \u00b7 saved ${(0, types_1.esc)(saved)} tokens">` +
-        `Compressed \u00d7${(0, types_1.esc)(String(count))} \u00b7 \u7701 ${(0, types_1.esc)(saved)}</span>`);
+        `Compressed \u00d7${(0, types_1.esc)(String(count))} \u00b7 saves ${(0, types_1.esc)(saved)}</span>`);
 }
 /** Aggregate compaction metrics for a provider's task history rows. */
 function providerCompactionSummary(snapshot, providerId) {
@@ -14707,12 +16495,12 @@ function taskTimeText(task, now) {
     if (task.status === 'running' || task.status === 'queued') {
         const started = Date.parse(task.startedAt || '');
         if (!Number.isFinite(started))
-            return task.startedAt ? `开始 ${formatTaskTime(task.startedAt)}` : '';
+            return task.startedAt ? `Started ${formatTaskTime(task.startedAt)}` : '';
         const age = Math.max(0, Math.round((now - started) / 1000));
         return age ? `${age}s` : '';
     }
     const ended = formatTaskTime(task.endedAt || task.updatedAt || task.startedAt);
-    return ended ? `结束 ${ended}` : '结束时间未知';
+    return ended ? `Ended ${ended}` : 'End time unknown';
 }
 function contextCompactText(task) {
     const ctx = task.contextUsage;
@@ -14742,7 +16530,7 @@ function taskHtml(task, now) {
     const title = taskTitle(task);
     const providerLabel = (0, types_1.providerDisplayLabel)(task.provider);
     const providerGlyph = (0, types_1.providerIcon)(task.provider || '');
-    const model = task.model ? (0, types_1.shortName)(task.model, 24) : '模型未知';
+    const model = task.model ? (0, types_1.shortName)(task.model, 24) : 'Unknown model';
     const time = taskTimeText(task, now);
     const ctx = contextCompactText(task);
     const meta = [task.tier, spent, tokens, ctx, time].filter(Boolean).join(' \u00b7 ');
@@ -14750,7 +16538,7 @@ function taskHtml(task, now) {
     return (`<div class="agy-hub-task agy-hub-task--clickable" role="button" tabindex="0" ` +
         `data-agy-hub-task="${(0, types_1.esc)(task.taskId)}" data-agy-hub-status="${(0, types_1.esc)(task.status)}" ` +
         `data-agy-hub-control="task-open" data-agy-hub-value="${(0, types_1.esc)(task.taskId)}" ` +
-        `title="\u70B9\u51FB\u67E5\u770B\u4EFB\u52A1\u8BE6\u60C5 \u00b7 ID: ${(0, types_1.esc)(task.taskId)}">` +
+        `title="Click to view task details \u00b7 ID: ${(0, types_1.esc)(task.taskId)}">` +
         `<div class="agy-hub-task-head">` +
         `<span>${statusIcon(task.status)}</span>` +
         `<span class="agy-hub-task-title">${(0, types_1.esc)(title)}</span>` +
@@ -14806,7 +16594,7 @@ function activityHtml(activity, now, hasTask = false) {
         `>` +
         `<div class="agy-hub-task-head">` +
         `<span>${activityStatusIcon(activity.status)}</span>` +
-        `<span class="agy-hub-task-title">${(0, types_1.esc)(providerLabel)} \u00b7 ${(0, types_1.esc)((0, types_1.shortName)(activity.modelId, 22) || '模型未知')}</span>` +
+        `<span class="agy-hub-task-title">${(0, types_1.esc)(providerLabel)} \u00b7 ${(0, types_1.esc)((0, types_1.shortName)(activity.modelId, 22) || 'Unknown model')}</span>` +
         `<span class="agy-hub-task-status">${(0, types_1.esc)(activity.status)}</span>` +
         (active
             ? `<button type="button" class="agy-hub-abort" data-agy-hub-control="abort-activity" data-agy-hub-value="${(0, types_1.esc)(activity.id)}">Abort</button>`
@@ -14821,14 +16609,14 @@ function activityHtml(activity, now, hasTask = false) {
 }
 function renderMessages(messages) {
     if (!Array.isArray(messages) || messages.length === 0) {
-        return `<div class="agy-hub-task-detail-empty">暂无消息记录</div>`;
+        return `<div class="agy-hub-task-detail-empty">No messages yet</div>`;
     }
     return (`<div class="agy-hub-task-messages">` +
         messages
             .map((msg) => {
-            const role = msg?.role === 'assistant' ? '助手' : '用户';
+            const role = msg?.role === 'assistant' ? 'Assistant' : 'User';
             const at = formatTaskTime(msg?.at);
-            const truncated = msg?.truncated ? '（内容已截断）' : '';
+            const truncated = msg?.truncated ? ' (truncated)' : '';
             return (`<div class="agy-hub-task-message agy-hub-task-message--${msg?.role === 'assistant' ? 'assistant' : 'user'}">` +
                 `<div class="agy-hub-task-message-head">${(0, types_1.esc)(role)}${at ? ` \u00b7 ${(0, types_1.esc)(at)}` : ''}${(0, types_1.esc)(truncated)}</div>` +
                 `<div class="agy-hub-task-message-text">${(0, types_1.esc)(msg?.text ?? '')}</div>` +
@@ -14842,16 +16630,16 @@ function renderContextUsage(task) {
     const parts = [];
     const num = (v) => typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : undefined;
     if (!ctx)
-        return `<div class="agy-hub-task-detail-empty">上下文占用：未知（--）</div>`;
+        return `<div class="agy-hub-task-detail-empty">Context usage: unknown (--)</div>`;
     const used = num(ctx.usedTokens);
     const limit = num(ctx.limitTokens);
     const input = num(ctx.inputTokens) ?? num(task.tokens?.input);
     const output = num(ctx.outputTokens) ?? num(task.tokens?.output);
     const cached = num(ctx.cachedTokens) ?? num(task.tokens?.cached);
     if (used !== undefined)
-        parts.push(`已用 ${(0, types_1.formatTokens)(used)} tok`);
+        parts.push(`Used ${(0, types_1.formatTokens)(used)} tok`);
     if (limit !== undefined)
-        parts.push(`上限 ${(0, types_1.formatTokens)(limit)} tok`);
+        parts.push(`Limit ${(0, types_1.formatTokens)(limit)} tok`);
     if (used !== undefined && limit !== undefined && limit > 0) {
         parts.push(`${Math.round(Math.min(100, (used / limit) * 100))}%`);
     }
@@ -14865,7 +16653,7 @@ function renderContextUsage(task) {
     if (cached !== undefined)
         parts.push(`cached ${(0, types_1.formatTokens)(cached)}`);
     if (parts.length === 0)
-        return `<div class="agy-hub-task-detail-empty">上下文占用：未知（--）</div>`;
+        return `<div class="agy-hub-task-detail-empty">Context usage: unknown (--)</div>`;
     return `<div class="agy-hub-task-detail-text">${(0, types_1.esc)(parts.join(' \u00b7 '))}</div>`;
 }
 function renderTaskDetail(state, snapshot) {
@@ -14873,18 +16661,18 @@ function renderTaskDetail(state, snapshot) {
     const taskId = state.taskId;
     const task = detail?.task ?? snapshot;
     const closeBtn = `<button type="button" class="agy-hub-icon-btn agy-hub-wb-modal-close" data-agy-hub-control="task-close" ` +
-        `title="\u5173\u95ED (Esc)" aria-label="\u5173\u95ED">\u00d7</button>`;
+        `title="Close (Esc)" aria-label="Close">\u00d7</button>`;
     if (!task) {
         const message = state.loading
-            ? '正在加载任务详情…'
-            : state.error || '任务不存在或已被清理。';
+            ? 'Loading task details…'
+            : state.error || 'Task not found or already cleaned up.';
         return (`<div class="agy-hub-task-detail-layer">` +
             `<div class="agy-hub-task-detail-backdrop" data-agy-hub-control="task-close" data-agy-hub-task-detail-close="${(0, types_1.esc)(taskId)}"></div>` +
-            `<div class="agy-hub-task-detail" role="dialog" aria-modal="true" aria-label="任务详情" data-agy-hub-task-detail="${(0, types_1.esc)(taskId)}">` +
-            `<div class="agy-hub-task-detail-head"><div class="agy-hub-task-detail-title">任务详情</div>${closeBtn}</div>` +
+            `<div class="agy-hub-task-detail" role="dialog" aria-modal="true" aria-label="Task details" data-agy-hub-task-detail="${(0, types_1.esc)(taskId)}">` +
+            `<div class="agy-hub-task-detail-head"><div class="agy-hub-task-detail-title">Task details</div>${closeBtn}</div>` +
             `<div class="agy-hub-task-detail-empty">${(0, types_1.esc)(message)}</div>` +
             `<div class="agy-hub-task-detail-actions">` +
-            `<button type="button" class="agy-hub-btn agy-hub-btn--xs" data-agy-hub-control="task-refresh" data-agy-hub-value="${(0, types_1.esc)(taskId)}">\u5237\u65B0</button>` +
+            `<button type="button" class="agy-hub-btn agy-hub-btn--xs" data-agy-hub-control="task-refresh" data-agy-hub-value="${(0, types_1.esc)(taskId)}">Refresh</button>` +
             `</div>` +
             `</div>` +
             `</div>`);
@@ -14892,8 +16680,8 @@ function renderTaskDetail(state, snapshot) {
     const title = taskTitle(task);
     const active = task.status === 'running' || task.status === 'queued';
     const providerLabel = (0, types_1.providerDisplayLabel)(task.provider);
-    const model = task.model || '模型未知';
-    const started = formatTaskTime(task.startedAt) || '未知';
+    const model = task.model || 'Unknown model';
+    const started = formatTaskTime(task.startedAt) || 'Unknown';
     const ended = formatTaskTime(task.endedAt || (active ? '' : task.updatedAt || task.startedAt));
     const prompt = typeof task.prompt === 'string' && task.prompt.trim() ? task.prompt : '';
     const thinking = typeof task.thinking === 'string' && task.thinking.trim() ? task.thinking : '';
@@ -14902,13 +16690,13 @@ function renderTaskDetail(state, snapshot) {
     const canMessage = detail?.canMessage === true;
     const unsupportedReason = detail?.messageUnsupportedReason ||
         (active
-            ? '任务正在运行，当前供应商不支持实时干预；请先强制停止任务。'
-            : '该任务不支持发送后续消息。');
+            ? 'Task is running and this provider does not support live intervention. Stop the task first.'
+            : 'This task does not support follow-up messages.');
     const sendDisabled = !canMessage || state.sendBusy === true;
     const draft = state.draft ?? '';
     return (`<div class="agy-hub-task-detail-layer">` +
         `<div class="agy-hub-task-detail-backdrop" data-agy-hub-control="task-close" data-agy-hub-task-detail-close="${(0, types_1.esc)(taskId)}"></div>` +
-        `<div class="agy-hub-task-detail" role="dialog" aria-modal="true" aria-label="任务详情" data-agy-hub-task-detail="${(0, types_1.esc)(taskId)}" data-agy-hub-status="${(0, types_1.esc)(task.status)}">` +
+        `<div class="agy-hub-task-detail" role="dialog" aria-modal="true" aria-label="Task details" data-agy-hub-task-detail="${(0, types_1.esc)(taskId)}" data-agy-hub-status="${(0, types_1.esc)(task.status)}">` +
         `<div class="agy-hub-task-detail-head">` +
         `<div class="agy-hub-task-detail-title">${(0, types_1.esc)(title)}</div>` +
         closeBtn +
@@ -14920,37 +16708,37 @@ function renderTaskDetail(state, snapshot) {
         `</div>` +
         `<div class="agy-hub-task-detail-meta">` +
         `<span>ID: ${(0, types_1.esc)(task.taskId)}</span>` +
-        ` \u00b7 <span>开始 ${(0, types_1.esc)(started)}</span>` +
+        ` \u00b7 <span>Started ${(0, types_1.esc)(started)}</span>` +
         (active
             ? ''
-            : ` \u00b7 <span>结束 ${(0, types_1.esc)(ended || '未知')}</span>`) +
+            : ` \u00b7 <span>Ended ${(0, types_1.esc)(ended || 'Unknown')}</span>`) +
         `</div>` +
         `<div class="agy-hub-task-detail-body">` +
         `<details class="agy-hub-task-detail-section" open>` +
-        `<summary>任务内容</summary>` +
+        `<summary>Task content</summary>` +
         (prompt
             ? `<pre class="agy-hub-task-detail-pre">${(0, types_1.esc)(prompt)}</pre>`
-            : `<div class="agy-hub-task-detail-empty">未记录任务内容</div>`) +
+            : `<div class="agy-hub-task-detail-empty">No task content recorded</div>`) +
         `</details>` +
         `<div class="agy-hub-task-detail-section">` +
-        `<div class="agy-hub-task-detail-label">上下文占用</div>` +
+        `<div class="agy-hub-task-detail-label">Context usage</div>` +
         renderContextUsage(task) +
         `</div>` +
         `<details class="agy-hub-task-detail-section"${thinking ? ' open' : ''}>` +
-        `<summary>思考过程</summary>` +
+        `<summary>Thinking process</summary>` +
         (thinking
             ? `<pre class="agy-hub-task-detail-pre">${(0, types_1.esc)(thinking)}</pre>`
             : `<div class="agy-hub-task-detail-empty">${(0, types_1.esc)(thinkingReason)}</div>`) +
         `</details>` +
         `<div class="agy-hub-task-detail-section">` +
-        `<div class="agy-hub-task-detail-label">消息记录</div>` +
+        `<div class="agy-hub-task-detail-label">Messages</div>` +
         renderMessages(task.messages) +
         `</div>` +
         `<div class="agy-hub-task-detail-section">` +
-        `<div class="agy-hub-task-detail-label">日志</div>` +
+        `<div class="agy-hub-task-detail-label">Logs</div>` +
         (logs
             ? `<pre class="agy-hub-task-detail-pre agy-hub-task-detail-logs">${(0, types_1.esc)(logs)}</pre>`
-            : `<div class="agy-hub-task-detail-empty">暂无日志</div>`) +
+            : `<div class="agy-hub-task-detail-empty">No logs yet</div>`) +
         `</div>` +
         (task.error ? `<div class="agy-hub-task-detail-error">\u26A0 ${(0, types_1.esc)(task.error)}</div>` : '') +
         (state.error ? `<div class="agy-hub-task-detail-error" role="alert">${(0, types_1.esc)(state.error)}</div>` : '') +
@@ -14959,14 +16747,14 @@ function renderTaskDetail(state, snapshot) {
         `</div>` +
         `<div class="agy-hub-task-detail-foot">` +
         (active
-            ? `<button type="button" class="agy-hub-btn agy-hub-btn--danger agy-hub-btn--xs" data-agy-hub-control="abort" data-agy-hub-value="${(0, types_1.esc)(task.taskId)}">\u5F3A\u5236\u505C\u6B62</button>`
+            ? `<button type="button" class="agy-hub-btn agy-hub-btn--danger agy-hub-btn--xs" data-agy-hub-control="abort" data-agy-hub-value="${(0, types_1.esc)(task.taskId)}">Force stop</button>`
             : '') +
-        `<button type="button" class="agy-hub-btn agy-hub-btn--xs" data-agy-hub-control="task-refresh" data-agy-hub-value="${(0, types_1.esc)(task.taskId)}">\u5237\u65B0</button>` +
+        `<button type="button" class="agy-hub-btn agy-hub-btn--xs" data-agy-hub-control="task-refresh" data-agy-hub-value="${(0, types_1.esc)(task.taskId)}">Refresh</button>` +
         `</div>` +
         `<div class="agy-hub-task-send">` +
-        `<textarea class="agy-hub-task-send-input" data-agy-hub-input="task-message" rows="2" placeholder="${(0, types_1.esc)(canMessage ? '向该任务发送后续消息…' : '当前不可发送消息')}"${sendDisabled ? ' disabled' : ''}>${(0, types_1.esc)(draft)}</textarea>` +
+        `<textarea class="agy-hub-task-send-input" data-agy-hub-input="task-message" rows="2" placeholder="${(0, types_1.esc)(canMessage ? 'Send a follow-up message to this task…' : 'Messages unavailable')}"${sendDisabled ? ' disabled' : ''}>${(0, types_1.esc)(draft)}</textarea>` +
         `<div class="agy-hub-task-send-row">` +
-        `<button type="button" class="agy-hub-btn agy-hub-btn--xs" data-agy-hub-control="task-send" data-agy-hub-value="${(0, types_1.esc)(task.taskId)}"${sendDisabled ? ' disabled' : ''}>${state.sendBusy ? '发送中…' : '发送'}</button>` +
+        `<button type="button" class="agy-hub-btn agy-hub-btn--xs" data-agy-hub-control="task-send" data-agy-hub-value="${(0, types_1.esc)(task.taskId)}"${sendDisabled ? ' disabled' : ''}>${state.sendBusy ? 'Sending…' : 'Send'}</button>` +
         (!canMessage
             ? `<span class="agy-hub-task-send-reason">${(0, types_1.esc)(unsupportedReason)}</span>`
             : '') +
@@ -15228,6 +17016,8 @@ exports.labelForHudWorkbuddySource = labelForHudWorkbuddySource;
 exports.hudProviderIdsMatch = hudProviderIdsMatch;
 exports.hudWorkbuddyGroupMatch = hudWorkbuddyGroupMatch;
 exports.isHudWorkbuddyAlias = isHudWorkbuddyAlias;
+exports.hudDualRegionFamilyOf = hudDualRegionFamilyOf;
+exports.hudDualRegionFamilyMatch = hudDualRegionFamilyMatch;
 exports.resolveHudActiveWorkbuddySource = resolveHudActiveWorkbuddySource;
 exports.collapseHudWorkbuddyOverviewProviders = collapseHudWorkbuddyOverviewProviders;
 exports.hudProviderLookupKeys = hudProviderLookupKeys;
@@ -15366,6 +17156,27 @@ function isHudWorkbuddyAlias(value) {
         return true;
     const raw = value.trim().toLowerCase();
     return raw === 'workbuddy_cn' || raw === 'workbuddy_intl' || raw === 'wb-cn' || raw === 'wb-intl';
+}
+/**
+ * REQ-050 — resolve any Qoder/Trae alias to its unified UI family. Used ONLY for
+ * unified dock/overview grouping/active/pinned checks; never includes WorkBuddy.
+ */
+function hudDualRegionFamilyOf(value) {
+    if (typeof value !== 'string')
+        return null;
+    const raw = value.trim().toLowerCase();
+    if (raw === 'qoder' || raw === 'qoder-cn' || raw === 'qoder-global')
+        return 'qoder';
+    if (raw === 'trae' || raw === 'trae-cn' || raw === 'trae-global')
+        return 'trae';
+    return null;
+}
+/** REQ-050 — true when both ids resolve to the same non-null dual-region family. */
+function hudDualRegionFamilyMatch(a, b) {
+    const familyA = hudDualRegionFamilyOf(a);
+    if (familyA === null)
+        return false;
+    return familyA === hudDualRegionFamilyOf(b);
 }
 /**
  * Contract unified view v1 §A.2 — resolve the active canonical WorkBuddy page
@@ -16152,6 +17963,7 @@ exports.HUB_CHANNELS = {
     setActiveSubagent: 'hub:set-active-subagent',
     reconcileWorkbuddyCredits: 'hub:reconcile-workbuddy-credits',
     setProviderDisabled: 'hub:set-provider-disabled',
+    setLowPrivacy: 'hub:set-low-privacy',
     setProviderPriority: 'hub:set-provider-priority',
     openProviderLogin: 'hub:open-provider-login',
     installWorkbuddyCli: 'hub:install-workbuddy-cli',
@@ -16165,6 +17977,7 @@ exports.HUB_CHANNELS = {
     refreshProviderPricing: 'hub:refresh-provider-pricing',
     setLocalModelIdle: 'hub:set-local-model-idle',
     unloadLocalModel: 'hub:unload-local-model',
+    traeWorkerAction: 'hub:trae-worker-action',
 };
 function hubIpcChannel(name) {
     return `hub:${name}`;
@@ -16285,7 +18098,7 @@ function providerDisplayLabel(id, fallback) {
     const raw = String(id || '').trim();
     const lower = raw.toLowerCase();
     if (!raw)
-        return fallback || '\u672A\u77E5\u4F9B\u5E94\u5546';
+        return fallback || 'Unknown provider';
     if (isWorkbuddyProviderId(raw))
         return labelForHudWorkbuddySource(raw);
     switch (lower) {

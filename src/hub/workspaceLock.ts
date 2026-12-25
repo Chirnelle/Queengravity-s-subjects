@@ -143,6 +143,141 @@ export class WorkspaceLock {
 }
 
 /**
+ * Demiurge path-level write lock. Allows concurrent tasks with disjoint
+ * allowedPaths in the same repository and fails fast (409 PATH_LOCKED) when
+ * normalized absolute paths overlap (exact or parent/child prefix).
+ */
+export interface PathWriteLockMeta {
+  taskId: string;
+  sessionId?: string;
+}
+
+export interface PathWriteLockLease {
+  paths: string[];
+  release(): void;
+}
+
+export type PathWriteLockResult =
+  | { ok: true; lease: PathWriteLockLease }
+  | { ok: false; conflictPath: string; holderTaskId: string; elapsedMs: number };
+
+interface PathWriteLeaseRecord {
+  taskId: string;
+  sessionId?: string;
+  cwdKey: string;
+  paths: string[];
+  absPaths: string[];
+  acquiredAt: number;
+}
+
+function normalizeLockPath(raw: string): string {
+  const cleaned = String(raw ?? '').trim().replace(/\\/g, '/');
+  if (!cleaned || cleaned === '.' || cleaned === './') return '.';
+  const normalized = path.posix.normalize(cleaned).replace(/^\.\/+/, '').replace(/\/+$/, '');
+  return normalized === '' ? '.' : normalized;
+}
+
+function absoluteLockPath(cwd: string, rel: string): string {
+  const cwdAbs = normalizeWorkspaceKey(cwd).replace(/\\/g, '/');
+  if (rel === '.' || rel === '') return cwdAbs;
+  const resolved = path.resolve(cwd, rel);
+  return (process.platform === 'win32' ? resolved.toLowerCase() : resolved).replace(/\\/g, '/');
+}
+
+function lockPathsOverlap(a: string, b: string): boolean {
+  if (a === b) return true;
+  return a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
+}
+
+export class PathWriteLock {
+  private readonly holders = new Map<string, PathWriteLeaseRecord>();
+  private readonly now: () => number;
+
+  constructor(options: { now?: () => number } = {}) {
+    this.now = options.now ?? Date.now;
+  }
+
+  private normalized(cwd: string, paths: string[]): { rel: string[]; abs: string[] } {
+    const rel = Array.from(new Set((paths.length > 0 ? paths : ['.']).map(normalizeLockPath)));
+    const abs = rel.map((p) => absoluteLockPath(cwd, p));
+    return { rel, abs };
+  }
+
+  private findConflict(absPaths: string[]): { holderLeaseId: string; requestedIndex: number } | undefined {
+    for (const [leaseId, holder] of this.holders) {
+      for (let i = 0; i < absPaths.length; i += 1) {
+        for (const held of holder.absPaths) {
+          if (lockPathsOverlap(absPaths[i], held)) return { holderLeaseId: leaseId, requestedIndex: i };
+        }
+      }
+    }
+    return undefined;
+  }
+
+  tryAcquire(cwd: string, paths: string[], meta: PathWriteLockMeta): PathWriteLockResult {
+    const { rel, abs } = this.normalized(cwd, paths);
+    const conflict = this.findConflict(abs);
+    if (conflict) {
+      const holder = this.holders.get(conflict.holderLeaseId);
+      if (holder) {
+        return {
+          ok: false,
+          conflictPath: rel[conflict.requestedIndex] ?? rel[0] ?? '.',
+          holderTaskId: holder.taskId,
+          elapsedMs: Math.max(0, this.now() - holder.acquiredAt),
+        };
+      }
+    }
+    const cwdKey = normalizeWorkspaceKey(cwd);
+    const leaseId = `${meta.taskId}:${this.now()}:${Math.random().toString(36).slice(2, 8)}`;
+    const record: PathWriteLeaseRecord = {
+      taskId: meta.taskId,
+      ...(meta.sessionId ? { sessionId: meta.sessionId } : {}),
+      cwdKey,
+      paths: rel,
+      absPaths: abs,
+      acquiredAt: this.now(),
+    };
+    this.holders.set(leaseId, record);
+    let released = false;
+    return {
+      ok: true,
+      lease: {
+        paths: rel,
+        release: () => {
+          if (released) return;
+          released = true;
+          this.holders.delete(leaseId);
+        },
+      },
+    };
+  }
+
+  getActiveConflicts(cwd: string, paths: string[]): Array<{ path: string; holderTaskId: string }> {
+    const { rel, abs } = this.normalized(cwd, paths);
+    const conflicts: Array<{ path: string; holderTaskId: string }> = [];
+    for (const holder of this.holders.values()) {
+      for (let i = 0; i < abs.length; i += 1) {
+        if (holder.absPaths.some((held) => lockPathsOverlap(abs[i], held))) {
+          conflicts.push({ path: rel[i], holderTaskId: holder.taskId });
+        }
+      }
+    }
+    return conflicts;
+  }
+
+  activeCount(cwd?: string): number {
+    if (cwd === undefined) return this.holders.size;
+    const key = normalizeWorkspaceKey(cwd);
+    let count = 0;
+    for (const holder of this.holders.values()) {
+      if (holder.cwdKey === key) count += 1;
+    }
+    return count;
+  }
+}
+
+/**
  * REQ-002 — fail-fast, per-WorkBuddy-profile lock. Distinct WorkBuddy
  * editions/profiles/accounts may run concurrently; dispatch to the SAME
  * profile must fail fast rather than queue. Node stdlib only.

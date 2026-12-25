@@ -136,8 +136,13 @@ describe('contextCompactor — defaults & token estimate', () => {
     expect(estimateTokens('你好')).toBe(Math.ceil(6 / 3.2));
   });
 
-  it('registers hub/contextCompactor.js in REQUIRED_BUILD_FILES (100 entries)', () => {
+  it('registers hub/contextCompactor.js in REQUIRED_BUILD_FILES (127 entries)', () => {
     expect(REQUIRED_BUILD_FILES).toContain('hub/contextCompactor.js');
+    expect(REQUIRED_BUILD_FILES).toContain('hub/localModelLifecycle.js');
+    expect(REQUIRED_BUILD_FILES).toContain('hub/geminiTeamPolicy.js');
+    expect(REQUIRED_BUILD_FILES).toContain('hub/bridges/advisorDirectiveBridge.js');
+    expect(REQUIRED_BUILD_FILES).toContain('hub/providerGroups.js');
+    expect(REQUIRED_BUILD_FILES).toContain('hub/capsuleLiveFrame.js');
     expect(REQUIRED_BUILD_FILES).toContain('hub/contractV1.js');
     expect(REQUIRED_BUILD_FILES).toContain('hub/orchestrator/adapters.js');
     expect(REQUIRED_BUILD_FILES).toContain('hub/orchestrator/dispatcher.js');
@@ -153,7 +158,8 @@ describe('contextCompactor — defaults & token estimate', () => {
     expect(REQUIRED_BUILD_FILES).toContain('hub/providers/qoder.js');
     expect(REQUIRED_BUILD_FILES).toContain('hub/providers/providerCheckinScheduler.js');
     expect(REQUIRED_BUILD_FILES).toContain('hub/providers/accounts.js');
-    expect(REQUIRED_BUILD_FILES.length).toBe(100);
+    expect(REQUIRED_BUILD_FILES).toContain('hub/ide/traeSlimProfile.js');
+    expect(REQUIRED_BUILD_FILES.length).toBe(127);
   });
 });
 

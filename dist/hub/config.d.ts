@@ -38,8 +38,10 @@ export interface UpdateProviderConfigInput {
 export interface AddProviderInput {
     id?: string;
     label: string;
-    kind: 'api' | 'local';
-    baseUrl: string;
+    kind: 'api' | 'local' | 'ide';
+    baseUrl?: string;
+    /** REQ-056 — IDE worker adapter type (defaults to `trae` for `kind: 'ide'`). */
+    ideType?: string;
     apiKey?: string;
     defaultModel?: string;
     /** REQ-017 §3.4 — no longer hardcoded to `openai`. */

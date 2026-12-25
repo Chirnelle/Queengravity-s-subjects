@@ -14,6 +14,22 @@ export type FreeProviderProtocol =
   | 'google_gemini'
   | 'template_openai';
 
+export type FreeAuthFlowKind = 'oauth_pkce_loopback' | 'guided_console' | 'guided_template_console';
+
+export interface FreeProviderAuthExtraField {
+  key: 'accountId';
+  label: string;
+  pattern: string;
+}
+
+export interface FreeProviderAuthSpec {
+  kind: FreeAuthFlowKind;
+  consoleUrl: string;
+  steps: string[];
+  extraFields?: FreeProviderAuthExtraField[];
+  pkce?: { authUrl: string; tokenUrl: string; callbackPath: '/callback' };
+}
+
 export interface FreeProviderBlueprint {
   id: string;
   label: string;
@@ -25,7 +41,40 @@ export interface FreeProviderBlueprint {
   noCardRequired: boolean;
   defaultModels: Array<{ id: string; contextWindow: number; isFree?: boolean }>;
   notes?: string;
+  authSpec?: FreeProviderAuthSpec;
 }
+
+const OPENROUTER_AUTH_SPEC: FreeProviderAuthSpec = {
+  kind: 'oauth_pkce_loopback',
+  consoleUrl: 'https://openrouter.ai/settings/keys',
+  steps: [
+    'Open the OpenRouter OAuth authorization page',
+    'Approve access in the browser and allow creating an API key',
+    'After callback, the key is exchanged automatically, verified, and added to the pool',
+  ],
+  pkce: {
+    authUrl: 'https://openrouter.ai/auth',
+    tokenUrl: 'https://openrouter.ai/api/v1/auth/keys',
+    callbackPath: '/callback',
+  },
+};
+
+const CLOUDFLARE_AUTH_SPEC: FreeProviderAuthSpec = {
+  kind: 'guided_template_console',
+  consoleUrl: 'https://dash.cloudflare.com/?to=/:account/ai/workers-ai',
+  steps: [
+    'Open the Cloudflare dashboard and go to Workers AI',
+    'Copy the 32-character hex Account ID and create an API Token',
+    'Return here and paste the Account ID and API key to verify and add to the pool',
+  ],
+  extraFields: [
+    {
+      key: 'accountId',
+      label: 'Cloudflare Account ID (32-character hex)',
+      pattern: '^[a-fA-F0-9]{32}$',
+    },
+  ],
+};
 
 export const FREE_PROVIDER_BLUEPRINTS: readonly FreeProviderBlueprint[] = [
   {
@@ -41,6 +90,11 @@ export const FREE_PROVIDER_BLUEPRINTS: readonly FreeProviderBlueprint[] = [
       { id: 'llama-3.3-70b-versatile', contextWindow: 131072, isFree: true },
       { id: 'qwen-qwq-32b', contextWindow: 131072, isFree: true },
     ],
+    authSpec: {
+      kind: 'guided_console',
+      consoleUrl: 'https://console.groq.com/keys',
+      steps: ['Open Groq Console and sign in', 'Create or copy an API key', 'Return here and paste the key to verify and add to the pool'],
+    },
   },
   {
     id: 'cerebras_free',
@@ -52,6 +106,11 @@ export const FREE_PROVIDER_BLUEPRINTS: readonly FreeProviderBlueprint[] = [
     tierKind: 'permanent_free',
     noCardRequired: true,
     defaultModels: [{ id: 'llama-3.3-70b', contextWindow: 128000, isFree: true }],
+    authSpec: {
+      kind: 'guided_console',
+      consoleUrl: 'https://cloud.cerebras.ai/',
+      steps: ['Open Cerebras Cloud and sign in', 'Create or copy an API key on the API Keys page', 'Return here and paste the key to verify and add to the pool'],
+    },
   },
   {
     id: 'sambanova_free',
@@ -63,6 +122,11 @@ export const FREE_PROVIDER_BLUEPRINTS: readonly FreeProviderBlueprint[] = [
     tierKind: 'permanent_free',
     noCardRequired: true,
     defaultModels: [{ id: 'Meta-Llama-3.3-70B-Instruct', contextWindow: 131072, isFree: true }],
+    authSpec: {
+      kind: 'guided_console',
+      consoleUrl: 'https://cloud.sambanova.ai/apis',
+      steps: ['Open SambaNova Cloud and sign in', 'Copy an existing API key or create a new one', 'Return here and paste the key to verify and add to the pool'],
+    },
   },
   {
     id: 'openrouter_free',
@@ -77,6 +141,7 @@ export const FREE_PROVIDER_BLUEPRINTS: readonly FreeProviderBlueprint[] = [
       { id: 'deepseek/deepseek-r1:free', contextWindow: 163840, isFree: true },
       { id: 'meta-llama/llama-3.3-70b-instruct:free', contextWindow: 131072, isFree: true },
     ],
+    authSpec: OPENROUTER_AUTH_SPEC,
   },
   {
     id: 'google_gemini',
@@ -91,6 +156,11 @@ export const FREE_PROVIDER_BLUEPRINTS: readonly FreeProviderBlueprint[] = [
       { id: 'gemini-2.5-flash', contextWindow: 1048576, isFree: true },
       { id: 'gemini-2.5-pro', contextWindow: 1048576, isFree: true },
     ],
+    authSpec: {
+      kind: 'guided_console',
+      consoleUrl: 'https://aistudio.google.com/apikey',
+      steps: ['Open Google AI Studio and sign in', 'Click Create API key and copy the key', 'Return here and paste the key to verify and add to the pool'],
+    },
   },
   {
     id: 'nvidia_nim',
@@ -102,6 +172,11 @@ export const FREE_PROVIDER_BLUEPRINTS: readonly FreeProviderBlueprint[] = [
     tierKind: 'renewing_credits',
     noCardRequired: true,
     defaultModels: [{ id: 'deepseek-ai/deepseek-r1', contextWindow: 131072, isFree: true }],
+    authSpec: {
+      kind: 'guided_console',
+      consoleUrl: 'https://build.nvidia.com/explore/discover',
+      steps: ['Open NVIDIA Build and sign in', 'Select a model and generate an API key', 'Return here and paste the key to verify and add to the pool'],
+    },
   },
   {
     id: 'github_models',
@@ -113,6 +188,11 @@ export const FREE_PROVIDER_BLUEPRINTS: readonly FreeProviderBlueprint[] = [
     tierKind: 'permanent_free',
     noCardRequired: true,
     defaultModels: [{ id: 'gpt-4o-mini', contextWindow: 128000, isFree: true }],
+    authSpec: {
+      kind: 'guided_console',
+      consoleUrl: 'https://github.com/settings/tokens',
+      steps: ['Open the GitHub Tokens settings page and sign in', 'Generate an access token with Models permission', 'Return here and paste the token to verify and add to the pool'],
+    },
   },
   {
     id: 'cloudflare_workers_ai',
@@ -125,6 +205,7 @@ export const FREE_PROVIDER_BLUEPRINTS: readonly FreeProviderBlueprint[] = [
     noCardRequired: true,
     defaultModels: [{ id: '@cf/meta/llama-3.3-70b-instruct-fp8-fast', contextWindow: 128000, isFree: true }],
     notes: 'Replace {accountId} in baseUrl with your Cloudflare account ID.',
+    authSpec: CLOUDFLARE_AUTH_SPEC,
   },
   {
     id: 'huggingface_router',
@@ -136,6 +217,11 @@ export const FREE_PROVIDER_BLUEPRINTS: readonly FreeProviderBlueprint[] = [
     tierKind: 'renewing_credits',
     noCardRequired: true,
     defaultModels: [{ id: 'Qwen/Qwen2.5-Coder-32B-Instruct', contextWindow: 32768, isFree: true }],
+    authSpec: {
+      kind: 'guided_console',
+      consoleUrl: 'https://huggingface.co/settings/tokens',
+      steps: ['Open the HuggingFace Tokens settings page and sign in', 'Create an access token with inference permissions', 'Return here and paste the token to verify and add to the pool'],
+    },
   },
   {
     id: 'mistral_free',
@@ -147,6 +233,11 @@ export const FREE_PROVIDER_BLUEPRINTS: readonly FreeProviderBlueprint[] = [
     tierKind: 'permanent_free',
     noCardRequired: true,
     defaultModels: [{ id: 'codestral-latest', contextWindow: 256000, isFree: true }],
+    authSpec: {
+      kind: 'guided_console',
+      consoleUrl: 'https://console.mistral.ai/api-keys/',
+      steps: ['Open Mistral Console and sign in', 'Create a new API key and copy it', 'Return here and paste the key to verify and add to the pool'],
+    },
   },
   {
     id: 'siliconflow_free',
@@ -158,6 +249,11 @@ export const FREE_PROVIDER_BLUEPRINTS: readonly FreeProviderBlueprint[] = [
     tierKind: 'permanent_free',
     noCardRequired: true,
     defaultModels: [{ id: 'Qwen/Qwen2.5-7B-Instruct', contextWindow: 32768, isFree: true }],
+    authSpec: {
+      kind: 'guided_console',
+      consoleUrl: 'https://cloud.siliconflow.cn/account/ak',
+      steps: ['Open SiliconFlow console and sign in', 'Create and copy an API key', 'Return here and paste the key to verify and add to the pool'],
+    },
   },
   {
     id: 'zai_anthropic',
@@ -169,6 +265,11 @@ export const FREE_PROVIDER_BLUEPRINTS: readonly FreeProviderBlueprint[] = [
     tierKind: 'renewing_credits',
     noCardRequired: true,
     defaultModels: [{ id: 'glm-4.5-air', contextWindow: 128000, isFree: true }],
+    authSpec: {
+      kind: 'guided_console',
+      consoleUrl: 'https://z.ai/manage-apikey/apikey-list',
+      steps: ['Open Z.AI console and sign in', 'Copy an existing API key or create a new one', 'Return here and paste the key to verify and add to the pool'],
+    },
   },
   {
     id: 'opencode_go',
@@ -181,6 +282,11 @@ export const FREE_PROVIDER_BLUEPRINTS: readonly FreeProviderBlueprint[] = [
     noCardRequired: false,
     defaultModels: [{ id: 'opencode-go-default', contextWindow: 200000, isFree: false }],
     notes: 'OpenCode Console Go plan with 5-hour rolling quota window.',
+    authSpec: {
+      kind: 'guided_console',
+      consoleUrl: 'https://opencode.ai/',
+      steps: ['Open OpenCode console and sign in', 'Copy the API key for your Go plan', 'Return here and paste the key to verify and add to the pool'],
+    },
   },
   {
     id: 'modelscope_free',
@@ -196,6 +302,11 @@ export const FREE_PROVIDER_BLUEPRINTS: readonly FreeProviderBlueprint[] = [
       { id: 'deepseek-ai/DeepSeek-R1', contextWindow: 65536, isFree: true },
     ],
     notes: 'Low-friction free inference tier via ModelScope API.',
+    authSpec: {
+      kind: 'guided_console',
+      consoleUrl: 'https://modelscope.cn/my/myaccesstoken',
+      steps: ['Open ModelScope access tokens and sign in', 'Copy an existing token or create a new one', 'Return here and paste the token to verify and add to the pool'],
+    },
   },
   {
     id: 'kilo_gateway',
@@ -208,6 +319,11 @@ export const FREE_PROVIDER_BLUEPRINTS: readonly FreeProviderBlueprint[] = [
     noCardRequired: true,
     defaultModels: [{ id: 'kilo/auto', contextWindow: 128000, isFree: true }],
     notes: 'OpenAI-compatible gateway (supports Kilo AI Gateway / BlockRun endpoints).',
+    authSpec: {
+      kind: 'guided_console',
+      consoleUrl: 'https://app.kilo.ai/',
+      steps: ['Open Kilo console and sign in', 'Copy an existing Gateway API key or create a new one', 'Return here and paste the key to verify and add to the pool'],
+    },
   },
   {
     id: 'vercel_ai_gateway',
@@ -220,6 +336,11 @@ export const FREE_PROVIDER_BLUEPRINTS: readonly FreeProviderBlueprint[] = [
     noCardRequired: true,
     defaultModels: [{ id: 'openai/gpt-4o-mini', contextWindow: 128000, isFree: true }],
     notes: 'Unified OpenAI-compatible gateway with free developer credits.',
+    authSpec: {
+      kind: 'guided_console',
+      consoleUrl: 'https://vercel.com/ai-gateway',
+      steps: ['Open Vercel AI Gateway and sign in', 'Create or copy an API key', 'Return here and paste the key to verify and add to the pool'],
+    },
   },
   {
     id: 'meganova_free',
@@ -231,6 +352,11 @@ export const FREE_PROVIDER_BLUEPRINTS: readonly FreeProviderBlueprint[] = [
     tierKind: 'permanent_free',
     noCardRequired: true,
     defaultModels: [{ id: 'meganova-free-default', contextWindow: 128000, isFree: true }],
+    authSpec: {
+      kind: 'guided_console',
+      consoleUrl: 'https://studio.meganova.ai/',
+      steps: ['Open MegaNova Studio and sign in', 'Create or copy an API key', 'Return here and paste the key to verify and add to the pool'],
+    },
   },
   {
     id: 'ovh_ai_endpoints',
@@ -242,6 +368,28 @@ export const FREE_PROVIDER_BLUEPRINTS: readonly FreeProviderBlueprint[] = [
     tierKind: 'permanent_free',
     noCardRequired: true,
     defaultModels: [{ id: 'Meta-Llama-3_3-70B-Instruct', contextWindow: 131072, isFree: true }],
+    authSpec: {
+      kind: 'guided_console',
+      consoleUrl: 'https://endpoints.ai.cloud.ovh.net/',
+      steps: ['Open OVH AI Endpoints and sign in', 'Create or copy an API key', 'Return here and paste the key to verify and add to the pool'],
+    },
+  },
+  {
+    id: 'freeai_free',
+    label: 'FreeAI.com (Free)',
+    protocol: 'openai_compatible',
+    apiFormat: 'openai',
+    baseUrl: 'https://www.freeai.com/api/v1',
+    defaultGroup: 'free-pool',
+    tierKind: 'permanent_free',
+    noCardRequired: true,
+    defaultModels: [{ id: 'auto/coding:free', contextWindow: 128000, isFree: true }],
+    notes: 'OpenAI-compatible free coding router; generate a dashboard API token (sk-...) at freeai.com.',
+    authSpec: {
+      kind: 'guided_console',
+      consoleUrl: 'https://www.freeai.com/',
+      steps: ['Open FreeAI.com and sign in', 'Generate or copy a dashboard API token (sk-...)', 'Return here and paste the token to verify and add to the pool'],
+    },
   },
 ];
 
@@ -251,6 +399,10 @@ export function findFreeProviderBlueprint(id: string): FreeProviderBlueprint | u
     google_ai_studio: 'google_gemini',
     'google-ai-studio': 'google_gemini',
     aistudio: 'google_gemini',
+    freeai: 'freeai_free',
+    'freeai.com': 'freeai_free',
+    'www.freeai.com': 'freeai_free',
+    freeai_com: 'freeai_free',
   };
   const norm = aliases[raw] ?? raw;
   return FREE_PROVIDER_BLUEPRINTS.find((b) => b.id === norm);

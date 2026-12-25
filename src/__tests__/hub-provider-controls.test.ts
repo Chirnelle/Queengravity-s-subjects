@@ -8,6 +8,7 @@ import { selectCandidates } from '../hub/fallbackRouter';
 import { evaluateNativeSubagentPolicy, evaluatePolicy } from '../hub/policyGuard';
 import { resolveNativeSubagentToCustomModel, resolveTargetToCustomModel } from '../hub/nativeSubagentRouter';
 import { getProviderLoginUrl, PROVIDER_LOGIN_URLS } from '../hub/iconResolver';
+import { findFreeProviderBlueprint } from '../hub/freeProviderCatalog';
 import type { ProvidersConfigFile, TiersConfigFile } from '../hub/types';
 import type { CustomModel } from '../proxy';
 
@@ -252,5 +253,13 @@ describe('getProviderLoginUrl & PROVIDER_LOGIN_URLS', () => {
     expect(getProviderLoginUrl('DEEPSEEK')).toBe('https://platform.deepseek.com/');
     expect(getProviderLoginUrl('unknown_provider')).toBeUndefined();
     expect(getProviderLoginUrl('')).toBeUndefined();
+  });
+
+  it('covers Google AI Studio and OpenCode aliases', () => {
+    expect(getProviderLoginUrl('google_ai_studio')).toBe('https://aistudio.google.com/apikey');
+    expect(getProviderLoginUrl('aistudio')).toBe('https://aistudio.google.com/apikey');
+    expect(getProviderLoginUrl('opencode')).toBe('https://opencode.ai/');
+    expect(findFreeProviderBlueprint('google_ai_studio')?.id).toBe('google_gemini');
+    expect(findFreeProviderBlueprint('aistudio')?.id).toBe('google_gemini');
   });
 });

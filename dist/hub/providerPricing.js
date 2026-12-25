@@ -48,8 +48,11 @@ async function refreshProviderPricingForHub(params, deps = {}) {
     const provider = params.store.getConfigs().providers.providers.find(p => p.id === id || p.id === rawId);
     if (!provider)
         throw new config_1.HubConfigError('provider_not_found', 'Provider not found: ' + id, 404);
-    if (provider.driver === 'cli_subagent')
-        throw new config_1.HubConfigError('unsupported_provider', 'CLI providers do not have a pricing catalog', 400);
+    if (provider.driver === 'cli_subagent' || provider.driver === 'ide') {
+        throw new config_1.HubConfigError('unsupported_provider', provider.driver === 'ide'
+            ? 'IDE providers do not have a pricing catalog'
+            : 'CLI providers do not have a pricing catalog', 400);
+    }
     const catalog = await ensureCatalog(params.hubDir, deps);
     const catalogResult = await catalog.refresh({ force: params.force !== false });
     const existing = Array.isArray(provider.models) ? provider.models : [];
@@ -136,7 +139,7 @@ async function autoRefreshProviderPricingForHub(params, deps = {}) {
         : allProviders;
     const staleCatalog = catalog.getState().stale === true;
     const eligible = candidates.filter((provider) => {
-        if (provider.driver === 'cli_subagent')
+        if (provider.driver === 'cli_subagent' || provider.driver === 'ide')
             return false;
         const key = (0, config_1.resolveProviderApiKey)(provider, deps.env ? { env: deps.env } : {});
         if (!key && provider.category !== 'local')

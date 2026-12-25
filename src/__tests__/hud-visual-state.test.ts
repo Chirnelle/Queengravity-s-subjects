@@ -1183,7 +1183,7 @@ describe('Hub runtime/HTTP/SSE visualState wiring', () => {
     }
   });
 
-  it('includes hub/contextCompactor.js and hub/hudVisualState.js in REQUIRED_BUILD_FILES (100 entries)', () => {
+  it('includes hub/contextCompactor.js and hub/hudVisualState.js in REQUIRED_BUILD_FILES (127 entries)', () => {
     expect(REQUIRED_BUILD_FILES).toContain('hub/contextCompactor.js');
     expect(REQUIRED_BUILD_FILES).toContain('hub/contractV1.js');
     expect(REQUIRED_BUILD_FILES).toContain('hub/orchestrator/adapters.js');
@@ -1199,6 +1199,8 @@ describe('Hub runtime/HTTP/SSE visualState wiring', () => {
     expect(REQUIRED_BUILD_FILES).toContain('hub/providers/qoder.js');
     expect(REQUIRED_BUILD_FILES).toContain('hub/providers/providerCheckinScheduler.js');
     expect(REQUIRED_BUILD_FILES).toContain('hub/providers/accounts.js');
-    expect(REQUIRED_BUILD_FILES.length).toBe(100);
+    expect(REQUIRED_BUILD_FILES).toContain('hub/providerGroupScheduler.js');
+    expect(REQUIRED_BUILD_FILES).toContain('hub/ide/traeSlimProfile.js');
+    expect(REQUIRED_BUILD_FILES.length).toBe(127);
   });
 });

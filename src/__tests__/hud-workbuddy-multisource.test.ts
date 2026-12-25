@@ -1937,3 +1937,108 @@ describe('Contract v1 §F — floatingHub multiprofile switching, actions and IS
     });
   });
 });
+
+describe('REQ-050 — floatingHub live-patch Qoder/Trae unified dock', () => {
+  it('keeps one mounted active dock button per family across region switches and snapshot morphs', async () => {
+    const base = makeDualSnapshot();
+    const cliProvider = (id: string, label: string): VisibleProviderSummary => ({
+      ...makeDeepseekProvider(),
+      id,
+      label,
+      driver: 'cli_subagent',
+      quota_driver: 'oauth_credits',
+      category: 'cli',
+      hasApiKey: false,
+      thinkingKinds: 'none',
+      models: [],
+    });
+    const snap = {
+      ...base,
+      providers: [
+        ...base.providers,
+        cliProvider('qoder-cn', 'Qoder CN'),
+        cliProvider('qoder-global', 'Qoder Global'),
+        cliProvider('trae-cn', 'Trae CN'),
+        cliProvider('trae-global', 'Trae Global'),
+      ],
+      state: {
+        ...base.state,
+        ui: { pinnedSlots: ['qoder-cn', 'qoder-global', 'trae-global'] },
+      },
+    } as HubPublicSnapshot;
+
+    const h = await setupHub(snap);
+    h.hub.badge!.click();
+    await flush();
+    const popover = h.hub.popover!;
+
+    const qoderSelector =
+      '[data-agy-hub-control="select-provider"][data-agy-hub-unified-family="qoder"]';
+    expect(popover.querySelectorAll(qoderSelector)).toHaveLength(1);
+    clickDom(h.dom, popover.querySelector(qoderSelector)!);
+    await flush();
+    expect(popover.querySelectorAll(qoderSelector)).toHaveLength(1);
+    let qoderBtn = popover.querySelector<HTMLElement>(qoderSelector)!;
+    expect(qoderBtn.classList.contains('agy-hub-dock-btn--active')).toBe(true);
+    expect(qoderBtn.getAttribute('data-agy-hub-value')).toBe('qoder-cn');
+    expect(popover.querySelector('.agy-hub-dock-parent')).toBeNull();
+
+    clickDom(
+      h.dom,
+      popover.querySelector(
+        '[data-agy-region-switch="qoder"] [data-agy-hub-control="select-provider"][data-agy-hub-value="qoder-global"]',
+      ),
+    );
+    await flush();
+    expect(popover.querySelectorAll(qoderSelector)).toHaveLength(1);
+    const qoderGlobalBtn = popover.querySelector<HTMLElement>(qoderSelector)!;
+    expect(qoderGlobalBtn.classList.contains('agy-hub-dock-btn--active')).toBe(true);
+    expect(qoderGlobalBtn.getAttribute('data-agy-hub-value')).toBe('qoder-global');
+    expect(qoderGlobalBtn.getAttribute('title')).toBe('Qoder');
+    expect(qoderGlobalBtn.getAttribute('aria-label')).toBe('Qoder');
+    expect(popover.querySelector('.agy-hub-dock-parent')).toBeNull();
+
+    clickDom(
+      h.dom,
+      popover.querySelector(
+        '[data-agy-region-switch="qoder"] [data-agy-hub-control="select-provider"][data-agy-hub-value="qoder-cn"]',
+      ),
+    );
+    await flush();
+    expect(popover.querySelectorAll(qoderSelector)).toHaveLength(1);
+    qoderBtn = popover.querySelector<HTMLElement>(qoderSelector)!;
+    expect(qoderBtn.classList.contains('agy-hub-dock-btn--active')).toBe(true);
+    expect(qoderBtn.getAttribute('data-agy-hub-value')).toBe('qoder-cn');
+
+    const traeSelector =
+      '[data-agy-hub-control="select-provider"][data-agy-hub-unified-family="trae"]';
+    expect(popover.querySelectorAll(traeSelector)).toHaveLength(1);
+    clickDom(h.dom, popover.querySelector(traeSelector)!);
+    await flush();
+    expect(popover.querySelectorAll(traeSelector)).toHaveLength(1);
+    const traeBtn = popover.querySelector<HTMLElement>(traeSelector)!;
+    expect(traeBtn.classList.contains('agy-hub-dock-btn--active')).toBe(true);
+    expect(traeBtn.getAttribute('data-agy-hub-value')).toBe('trae-global');
+
+    clickDom(
+      h.dom,
+      popover.querySelector(
+        '[data-agy-region-switch="trae"] [data-agy-hub-control="select-provider"][data-agy-hub-value="trae-cn"]',
+      ),
+    );
+    await flush();
+    expect(popover.querySelectorAll(traeSelector)).toHaveLength(1);
+    const traeCnBtn = popover.querySelector<HTMLElement>(traeSelector)!;
+    expect(traeCnBtn.classList.contains('agy-hub-dock-btn--active')).toBe(true);
+    expect(traeCnBtn.getAttribute('data-agy-hub-value')).toBe('trae-cn');
+    expect(popover.querySelector('.agy-hub-dock-parent')).toBeNull();
+
+    h.hub.setSnapshot({ ...snap, revision: 2 } as HubPublicSnapshot);
+    await flush();
+    expect(popover.querySelectorAll(traeSelector)).toHaveLength(1);
+    expect(popover.querySelector(traeSelector)).toBe(traeCnBtn);
+    expect(traeCnBtn.isConnected).toBe(true);
+    expect(traeCnBtn.classList.contains('agy-hub-dock-btn--active')).toBe(true);
+    expect(traeCnBtn.getAttribute('data-agy-hub-value')).toBe('trae-cn');
+  });
+});

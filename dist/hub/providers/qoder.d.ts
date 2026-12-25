@@ -38,6 +38,8 @@ export interface QoderRegionProfile {
     apiUserAgent: string;
     cliHomeDir: string;
     desktopAppDir: string;
+    /** Candidate `%APPDATA%` dirs, first existing wins. Defaults to `[desktopAppDir]`. */
+    desktopAppDirs?: readonly string[];
     launcherNames: readonly string[];
     timezone: string;
 }
@@ -66,6 +68,8 @@ export interface QoderCredentialAdapterOptions {
     /** Injectable DPAPI unprotect for tests (encrypted key bytes after `DPAPI` prefix -> 32B AES key). */
     dpapiUnprotect?: (encrypted: Buffer) => Promise<Buffer | null> | Buffer | null;
     pathOverrides?: Partial<Record<ProviderRegion, QoderPathOverrides>>;
+    /** Optional hook fired after an async desktop credential read resolves with an account. */
+    onDesktopCredentialResolved?: () => void;
 }
 export interface QoderAccountRecord {
     uid: string;

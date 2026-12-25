@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Contract v1 §4 & §6 — self-describing stdio MCP gateway for the unified subagent hub.
+ * Contract v1 §4 & §6 — self-describing stdio MCP gateway for the unified Subject Harness.
  *
  * - Reads `<dataDir>/hub/runtime.json` (no symlinks, <= 8192 bytes, validated).
  * - Connects SSE `GET /_hub/events` with backoff 1s..15s and debounces (300 ms)
@@ -34,6 +34,7 @@ const MAX_RUNTIME_BYTES = 8192;
 const MAX_STATE_BYTES = 4 * 1024 * 1024;
 const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
 const REQUEST_TIMEOUT_MS = 600000;
+const DELEGATE_TIMEOUT_MS = 150000;
 const BACKOFF_MIN_MS = 1000;
 const BACKOFF_MAX_MS = 15000;
 const SCHEMA_DEBOUNCE_MS = 300;
@@ -41,7 +42,11 @@ const MAX_PROMPT_BYTES = 65536;
 const TOKEN = /^[a-f0-9]{64}$/;
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const WORKBUDDY_PERMISSION_MODES = ['acceptEdits', 'bypassPermissions', 'default', 'plan', 'dontAsk', 'auto'];
+const FILE_ANALYSIS_FOCUS_DIMENSIONS = ['bugs', 'security', 'architecture', 'performance', 'log_root_cause', 'contracts', 'custom'];
+const FILE_ANALYSIS_DEPTHS = ['quick_scan', 'standard', 'deep_chunked'];
 const TOOL_PROFILES = ['legacy', 'orchestrator', 'all'];
+const HUB_CLIENT_HEADER = 'X-AGY-Hub-Client';
+const HUB_CLIENT_ID = 'hub-mcp-server/1';
 const ORCHESTRATOR_POLL_MS = 25000;
 const ORCHESTRATOR_HEARTBEAT_MS = 10000;
 const MAX_ORCHESTRATOR_TEXT = 10000;
@@ -143,8 +148,8 @@ export function resolveConfiguredSessionId(options, env = options?.env ?? proces
   return null;
 }
 
-/** Fallback for host processes without session injection: infer only when one active lead session exists. */
-async function resolveFallbackSessionId(runtime, signal) {
+/** Fallback for host processes without session injection: infer only when one active lead session or unique Swarm session exists. */
+async function resolveFallbackSessionId(runtime, signal, { includeSwarm = true } = {}) {
   try {
     const status = await requestJson(runtime, '/_hub/advisor/status', { signal, limit: 32768 });
     const advisor = status?.advisor && typeof status.advisor === 'object' ? status.advisor : status;
@@ -162,7 +167,28 @@ async function resolveFallbackSessionId(runtime, signal) {
     const unique = [...new Set([...ids].map((sid) => normalizeMcpSessionId(sid)).filter(Boolean))];
     if (unique.length === 1) return unique[0];
   } catch {
-    // No fallback available; caller emits actionable SESSION_REQUIRED.
+    // Advisor status unavailable; try Swarm fallback if allowed.
+  }
+  if (includeSwarm) {
+    for (const route of ['/_hub/swarm/status', '/_hub/orchestrator/capabilities']) {
+      try {
+        const res = await requestJson(runtime, route, { signal, limit: 32768 });
+        const swarm = route === '/_hub/swarm/status' ? res?.capabilities : res?.swarm;
+        if (!swarm || typeof swarm !== 'object') continue;
+        const resolved = normalizeMcpSessionId(swarm.resolvedSessionId);
+        const enabledSessions = Array.isArray(swarm.swarmEnabledSessions)
+          ? [...new Set(swarm.swarmEnabledSessions.map((sid) => normalizeMcpSessionId(sid)).filter(Boolean))]
+          : [];
+        if (resolved && resolved !== 'default') {
+          if (enabledSessions.length <= 1 || enabledSessions.includes(resolved)) {
+            return resolved;
+          }
+        }
+        if (enabledSessions.length === 1) return enabledSessions[0];
+      } catch {
+        // Try next route or fall through.
+      }
+    }
   }
   return null;
 }
@@ -230,14 +256,14 @@ export function readRuntime(dataDirectory) {
     return value;
   } catch (error) {
     if (error instanceof HubError) throw error;
-    if (error?.code === 'ENOENT') throw fail('The subagent hub is not running. Start Antigravity with the hub enabled.');
+    if (error?.code === 'ENOENT') throw fail('The Subject Harness is not running. Start Antigravity with the hub enabled.');
     throw fail('Cannot read valid hub runtime state.');
   } finally {
     if (fd !== undefined) fs.closeSync(fd);
   }
 }
 
-function requestJson(runtime, route, { signal, body, limit = MAX_RESPONSE_BYTES, sessionId } = {}) {
+function requestJsonOnce(runtime, route, { signal, body, limit = MAX_RESPONSE_BYTES, sessionId } = {}) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) return reject(fail('Hub request cancelled or timed out.'));
     let settled = false;
@@ -254,6 +280,7 @@ function requestJson(runtime, route, { signal, body, limit = MAX_RESPONSE_BYTES,
       headers: {
         Authorization: `Bearer ${runtime.token}`,
         Accept: 'application/json',
+        [HUB_CLIENT_HEADER]: HUB_CLIENT_ID,
         ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
         ...(sessionId ? { 'X-AGY-Session-Id': sessionId } : {}),
       },
@@ -305,15 +332,88 @@ function requestJson(runtime, route, { signal, body, limit = MAX_RESPONSE_BYTES,
     });
     const abort = () => { finish(fail('Hub request cancelled or timed out.')); response?.destroy(); req.destroy(); };
     signal?.addEventListener('abort', abort, { once: true });
-    req.on('error', () => finish(fail('Cannot reach the subagent hub. Start Antigravity with the hub enabled.')));
+    req.on('error', () => finish(fail('Cannot reach the Subject Harness. Start Antigravity with the hub enabled.')));
     if (signal?.aborted) abort(); else req.end(body === undefined ? undefined : JSON.stringify(body));
   });
+}
+
+function withRuntimeDirectory(runtime, dataDirectory) {
+  if (runtime && typeof runtime === 'object' && typeof dataDirectory === 'string' && dataDirectory) {
+    try {
+      Object.defineProperty(runtime, '__dataDirectory', {
+        value: dataDirectory,
+        enumerable: false,
+        configurable: true,
+        writable: true,
+      });
+    } catch {}
+  }
+  return runtime;
+}
+
+function hubOfflineError() {
+  return fail(
+    'Cannot reach the Subject Harness (HUB_MCP_OFFLINE). Start Antigravity with the hub enabled, or continue solo without subagent delegation.',
+    {
+      code: 'HUB_MCP_OFFLINE',
+      payload: {
+        ok: false,
+        code: 'HUB_MCP_OFFLINE',
+        suggestedAction: 'solo_fallback',
+        retryable: true,
+        hint: 'Reconnect failed after re-reading hub/runtime.json; fall back to solo mode or retry after the hub restarts.',
+      },
+    },
+  );
+}
+
+async function requestJson(runtime, route, options = {}) {
+  try {
+    return await requestJsonOnce(runtime, route, options);
+  } catch (firstError) {
+    if (options?.signal?.aborted) throw firstError;
+    const status = typeof firstError?.status === 'number' ? firstError.status : 0;
+    const isNetwork = !status;
+    const isAuth = status === 401;
+    if (!isNetwork && !isAuth) throw firstError;
+    const dataDirectory = runtime?.__dataDirectory || options?.dataDirectory;
+    let freshRuntime = null;
+    if (dataDirectory) {
+      try {
+        freshRuntime = withRuntimeDirectory(readRuntime(dataDirectory), dataDirectory);
+      } catch {}
+    }
+    const changed = Boolean(
+      freshRuntime &&
+        (freshRuntime.port !== runtime.port ||
+          freshRuntime.token !== runtime.token ||
+          freshRuntime.instance !== runtime.instance),
+    );
+    if (freshRuntime && (isNetwork || (isAuth && changed))) {
+      try {
+        const result = await requestJsonOnce(freshRuntime, route, options);
+        if (changed) {
+          runtime.port = freshRuntime.port;
+          runtime.token = freshRuntime.token;
+          runtime.instance = freshRuntime.instance;
+          if (typeof freshRuntime.pid === 'number') runtime.pid = freshRuntime.pid;
+        }
+        return result;
+      } catch (retryError) {
+        const retryStatus = typeof retryError?.status === 'number' ? retryError.status : 0;
+        if (!retryStatus) throw hubOfflineError();
+        throw retryError;
+      }
+    }
+    if (isNetwork) throw hubOfflineError();
+    throw firstError;
+  }
 }
 
 function isHubUnavailableError(error) {
   if (!(error instanceof HubError)) return false;
   if (typeof error.status === 'number' && error.status > 0) return false;
-  return /not running|Cannot reach the subagent hub/i.test(error.message);
+  return /not running|Cannot reach the Subject Harness/i.test(error.message);
 }
 
 export function shouldAutoStartHub(options) {
@@ -355,7 +455,7 @@ function sleepWithSignal(ms, signal) {
 }
 
 async function fetchSnapshotOnce(options, signal) {
-  const runtime = readRuntime(options.dataDirectory);
+  const runtime = withRuntimeDirectory(readRuntime(options.dataDirectory), options.dataDirectory);
   const sessionId = resolveConfiguredSessionId(options);
   const snapshot = await requestJson(runtime, '/_hub/state', {
     signal,
@@ -399,13 +499,128 @@ async function fetchSnapshot(options, signal, { allowAutoStart = true } = {}) {
   return ensureHubRuntime(options, signal, { allowAutoStart });
 }
 
+function readAdvisorRuntime() {
+  const envPath = String(process.env.AG_ADVISOR_RUNTIME_JSON || '').trim();
+  const filename = envPath || path.join(os.homedir(), '.ag-advisor', 'runtime.json');
+  let raw;
+  try {
+    const stat = fs.lstatSync(filename);
+    if (!stat.isFile() || stat.size > 16384) throw new Error('invalid');
+    raw = fs.readFileSync(filename, 'utf8');
+  } catch {
+    throw fail('Ask-Neon daemon runtime is unavailable. Ensure Ask-Neon is running.', { status: 503, code: 'ADVISOR_UNAVAILABLE' });
+  }
+  let value;
+  try { value = JSON.parse(raw); } catch { value = null; }
+  if (
+    !value || typeof value !== 'object' ||
+    !Number.isInteger(value.local_port) || value.local_port < 1 || value.local_port > 65535 ||
+    typeof value.local_token !== 'string' || !value.local_token.trim()
+  ) throw fail('Ask-Neon daemon runtime is invalid.', { status: 503, code: 'ADVISOR_UNAVAILABLE' });
+  return { port: value.local_port, token: value.local_token };
+}
+
+function requestAdvisorJson(runtime, route, { signal, body, limit = 2 * 1024 * 1024 } = {}) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(fail('Ask-Neon request cancelled or timed out.', { status: 504, code: 'ADVISOR_TIMEOUT' }));
+    let settled = false;
+    let response;
+    const finish = (error, value) => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener('abort', abort);
+      if (error) reject(error); else resolve(value);
+    };
+    const req = http.request({
+      hostname: '127.0.0.1', port: runtime.port, path: route, method: 'POST',
+      headers: { Authorization: `Bearer ${runtime.token}`, 'Content-Type': 'application/json', Accept: 'application/json' },
+    }, (res) => {
+      response = res;
+      const chunks = [];
+      let size = 0;
+      res.on('data', (chunk) => {
+        size += chunk.length;
+        if (size > limit) {
+          finish(fail('Ask-Neon response exceeds the allowed size.', { status: 502, code: 'ADVISOR_RESPONSE_TOO_LARGE' }));
+          res.destroy(); req.destroy(); return;
+        }
+        chunks.push(chunk);
+      });
+      res.on('error', () => finish(fail('Ask-Neon response was interrupted.', { status: 502, code: 'ADVISOR_UNAVAILABLE' })));
+      res.on('aborted', () => finish(fail('Ask-Neon response was interrupted.', { status: 502, code: 'ADVISOR_UNAVAILABLE' })));
+      res.on('end', () => {
+        let parsed;
+        try { parsed = rawText(chunks) ? JSON.parse(rawText(chunks)) : undefined; } catch { parsed = undefined; }
+        const status = res.statusCode || 0;
+        if (status !== 200) {
+          const isObject = isPlainObject(parsed);
+          const payload = isObject ? normalizeHubErrorPayload(parsed, runtime.token) : undefined;
+          const rawCode = isObject ? parsed.error_code || parsed.code || parsed.error : undefined;
+          const code = typeof rawCode === 'string' && rawCode ? rawCode : 'ADVISOR_REQUEST_FAILED';
+          const rawMessage = isObject ? parsed.message || parsed.error : undefined;
+          const message = typeof rawMessage === 'string' && rawMessage ? redactSecret(rawMessage, runtime.token) : `Ask-Neon request failed (HTTP ${status}).`;
+          finish(fail(message, { status: status >= 400 ? status : 502, code, ...(payload !== undefined ? { payload } : {}) }));
+          return;
+        }
+        if (!isPlainObject(parsed)) return finish(fail('Ask-Neon returned invalid JSON.', { status: 502, code: 'ADVISOR_INVALID_RESPONSE' }));
+        finish(null, parsed);
+      });
+    });
+    const abort = () => {
+      finish(fail('Ask-Neon request cancelled or timed out.', { status: 504, code: 'ADVISOR_TIMEOUT' }));
+      response?.destroy(); req.destroy();
+    };
+    signal?.addEventListener('abort', abort, { once: true });
+    req.on('error', () => finish(fail('Cannot reach the Ask-Neon daemon. Ensure it is running and runtime.json is valid.', { status: 503, code: 'ADVISOR_UNAVAILABLE' })));
+    if (signal?.aborted) abort(); else req.end(JSON.stringify(body ?? {}));
+  });
+}
+
+function rawText(chunks) { return Buffer.concat(chunks).toString('utf8'); }
+
+function validateFileAnalysisArguments(args) {
+  const allowed = ['targets', 'questions', 'workspace_id', 'binding_code', 'workspace_path', 'focus_dimensions', 'depth', 'output_mode', 'advisor_session_id', 'lead_command_id', 'ag_session_id', 'session_id'];
+  if (Object.keys(args).some((key) => !allowed.includes(key))) throw fail('Unsupported tool argument. Model/provider overrides are not accepted.');
+  if (!Array.isArray(args.targets) || args.targets.length < 1 || args.targets.length > 64) throw fail('targets must be an array of 1..64 relative path strings.');
+  if (args.targets.some((item) => typeof item !== 'string' || !item.trim() || item.length > 512)) throw fail('targets entries must be non-empty strings (<=512 chars).');
+  if (!Array.isArray(args.questions) || args.questions.length < 1 || args.questions.length > 8) throw fail('questions must be an array of 1..8 items.');
+  for (const item of args.questions) {
+    if (typeof item === 'string') {
+      if (!item.trim() || item.length > 240) throw fail('question strings must be non-empty and <=240 chars.');
+      continue;
+    }
+    if (!isPlainObject(item)) throw fail('each question must be a string or object.');
+    if (typeof item.question !== 'string' || !item.question.trim() || item.question.length > 240) throw fail('question.question must be a non-empty string (<=240 chars).');
+    if (item.id !== undefined && (typeof item.id !== 'string' || !item.id.trim() || item.id.length > 32)) throw fail('question.id must be a non-empty string (<=32 chars).');
+    if (item.focus_dim !== undefined && !FILE_ANALYSIS_FOCUS_DIMENSIONS.includes(item.focus_dim)) throw fail(`question.focus_dim must be one of ${FILE_ANALYSIS_FOCUS_DIMENSIONS.join(', ')}.`);
+  }
+  const hasWorkspace = ['workspace_id', 'binding_code', 'workspace_path'].some((key) => typeof args[key] === 'string' && args[key].trim().length > 0);
+  if (!hasWorkspace) throw fail('Provide workspace_id, binding_code, or workspace_path.');
+  for (const key of ['workspace_id', 'binding_code', 'workspace_path', 'advisor_session_id', 'lead_command_id', 'ag_session_id', 'session_id']) {
+    if (args[key] !== undefined && typeof args[key] !== 'string') throw fail(`${key} must be a string.`);
+  }
+  if (args.focus_dimensions !== undefined) {
+    if (!Array.isArray(args.focus_dimensions) || args.focus_dimensions.some((item) => typeof item !== 'string' || !FILE_ANALYSIS_FOCUS_DIMENSIONS.includes(item))) throw fail(`focus_dimensions must be an array of ${FILE_ANALYSIS_FOCUS_DIMENSIONS.join(', ')}.`);
+  }
+  if (args.depth !== undefined && !FILE_ANALYSIS_DEPTHS.includes(args.depth)) throw fail(`depth must be one of ${FILE_ANALYSIS_DEPTHS.join(', ')}.`);
+  if (args.output_mode !== undefined && args.output_mode !== 'summary_plus_doc_ref') throw fail('output_mode must be summary_plus_doc_ref.');
+}
+
 function validateArguments(name, args) {
   if (!args || typeof args !== 'object' || Array.isArray(args)) throw fail('Tool arguments must be an object.');
+  if (name === 'offload_file_analysis') { validateFileAnalysisArguments(args); return; }
   if (name === 'abort_subagent') {
     const allowed = ['task_id'];
     if (Object.keys(args).some((key) => !allowed.includes(key))) throw fail('Unsupported tool argument.');
     if (typeof args.task_id !== 'string' || !args.task_id.trim() || args.task_id.length > 256)
       throw fail('Provide the exact task_id returned by a previous hub call.');
+    return;
+  }
+  if (name === 'get_task_status') {
+    const allowed = ['task_id'];
+    if (Object.keys(args).some((key) => !allowed.includes(key))) throw fail('Unsupported tool argument.');
+    if (args.task_id !== undefined && (typeof args.task_id !== 'string' || !args.task_id.trim() || args.task_id.length > 256))
+      throw fail('task_id must be a non-empty string of at most 256 characters.');
     return;
   }
   const allowed = ['prompt', 'packet', 'context', 'files', 'tier', 'engine', 'thinking_level', 'cwd', 'workbuddy_model', 'session_id', 'permission_mode'];
@@ -568,6 +783,21 @@ function validateOrchestratorArguments(name, args) {
       throw fail('session_id must be a non-empty string up to 128 chars.');
     return;
   }
+  if (name === 'swarm_control') {
+    const allowed = [
+      'action', 'session_id', 'run_id', 'title', 'goal', 'cwd', 'max_parallel',
+      'members', 'member', 'to', 'kind', 'text', 'since_seq', 'timeout_ms', 'reason',
+    ];
+    if (Object.keys(args).some((key) => !allowed.includes(key))) throw fail('Unsupported tool argument.');
+    const validActions = ['status', 'create', 'add', 'post', 'messages', 'wait', 'stop'];
+    if (!validActions.includes(args.action)) throw fail('Invalid swarm_control action.');
+    if (args.session_id !== undefined && !normalizeMcpSessionId(args.session_id))
+      throw fail('session_id must be a non-empty string up to 128 chars.');
+    if (['add', 'post', 'messages', 'wait', 'stop'].includes(args.action)) {
+      validateOrchestratorId(args.run_id, 'run_id');
+    }
+    return;
+  }
   if (name === 'read_manifest') {
     const allowed = ['run_id', 'task_id', 'include_checkpoint'];
     if (Object.keys(args).some((key) => !allowed.includes(key))) throw fail('Unsupported tool argument.');
@@ -687,6 +917,78 @@ async function handleOrchestratorTool(name, args, extra, options, timeoutMs) {
     const capsSessionOpt = resolvedSessionId ? { sessionId: resolvedSessionId } : {};
     const result = await requestJson(runtime, '/_hub/orchestrator/capabilities', { signal, limit: 65536, ...capsSessionOpt });
     return textResult(capOrchestratorText(JSON.stringify(sanitizeHubValue(result, runtime.token))));
+  }
+  if (name === 'swarm_control') {
+    const signal = orchestratorSignal(Math.min(timeoutMs, REQUEST_TIMEOUT_MS), extra?.signal);
+    const resolvedSessionId = configuredSessionId ?? argSid ?? (await resolveFallbackSessionId(runtime, signal));
+    const swarmSessionOpt = resolvedSessionId ? { sessionId: resolvedSessionId } : {};
+    const act = args.action;
+    if (act === 'status') {
+      const result = await requestJson(runtime, '/_hub/swarm/status', { signal, limit: 65536, ...swarmSessionOpt });
+      return textResult(capOrchestratorText(JSON.stringify(sanitizeHubValue(result, runtime.token))));
+    }
+    if (act === 'create') {
+      const result = await requestJson(runtime, '/_hub/swarm/runs', {
+        signal,
+        body: {
+          ...(resolvedSessionId ? { session_id: resolvedSessionId } : {}),
+          ...(args.title !== undefined ? { title: args.title } : {}),
+          ...(args.goal !== undefined ? { goal: args.goal } : {}),
+          ...(args.cwd !== undefined ? { cwd: args.cwd } : {}),
+          ...(args.max_parallel !== undefined ? { max_parallel: args.max_parallel } : {}),
+          ...(args.members !== undefined ? { members: args.members } : {}),
+        },
+        limit: 65536,
+        ...swarmSessionOpt,
+      });
+      return textResult(capOrchestratorText(JSON.stringify(sanitizeHubValue(result, runtime.token))));
+    }
+    const base = `/_hub/swarm/runs/${encodeURIComponent(args.run_id)}`;
+    if (act === 'messages') {
+      const q = new URLSearchParams();
+      if (args.since_seq !== undefined) q.set('sinceSeq', String(args.since_seq));
+      const result = await requestJson(runtime, `${base}/messages${q.toString() ? `?${q}` : ''}`, { signal, limit: 65536, ...swarmSessionOpt });
+      return textResult(capOrchestratorText(JSON.stringify(sanitizeHubValue(result, runtime.token))));
+    }
+    if (act === 'wait') {
+      const q = new URLSearchParams();
+      if (args.since_seq !== undefined) q.set('sinceSeq', String(args.since_seq));
+      if (args.timeout_ms !== undefined) q.set('timeoutMs', String(args.timeout_ms));
+      const result = await requestJson(runtime, `${base}/wait${q.toString() ? `?${q}` : ''}`, { signal, limit: 65536, ...swarmSessionOpt });
+      return textResult(capOrchestratorText(JSON.stringify(sanitizeHubValue(result, runtime.token))));
+    }
+    if (act === 'add') {
+      const result = await requestJson(runtime, `${base}/members`, {
+        signal,
+        body: isPlainObject(args.member) ? args.member : {},
+        limit: 65536,
+        ...swarmSessionOpt,
+      });
+      return textResult(capOrchestratorText(JSON.stringify(sanitizeHubValue(result, runtime.token))));
+    }
+    if (act === 'post') {
+      const result = await requestJson(runtime, `${base}/post`, {
+        signal,
+        body: {
+          from: 'coordinator',
+          ...(args.to !== undefined ? { to: args.to } : {}),
+          ...(args.kind !== undefined ? { kind: args.kind } : {}),
+          ...(args.text !== undefined ? { text: args.text } : {}),
+        },
+        limit: 65536,
+        ...swarmSessionOpt,
+      });
+      return textResult(capOrchestratorText(JSON.stringify(sanitizeHubValue(result, runtime.token))));
+    }
+    if (act === 'stop') {
+      const result = await requestJson(runtime, `${base}/stop`, {
+        signal,
+        body: { ...(args.reason !== undefined ? { reason: args.reason } : {}) },
+        limit: 65536,
+        ...swarmSessionOpt,
+      });
+      return textResult(capOrchestratorText(JSON.stringify(sanitizeHubValue(result, runtime.token))));
+    }
   }
   if (name === 'read_manifest') {
     const signal = orchestratorSignal(Math.min(timeoutMs, REQUEST_TIMEOUT_MS), extra?.signal);
@@ -893,7 +1195,7 @@ async function handleAdvisorTool(name, args, extra, options, timeoutMs) {
   let sessionId = configured ?? argSid;
   if (!sessionId) {
     const { runtime: bootstrapRuntime } = await ensureHubRuntime(options, signal, { allowAutoStart: true });
-    sessionId = await resolveFallbackSessionId(bootstrapRuntime, signal);
+    sessionId = await resolveFallbackSessionId(bootstrapRuntime, signal, { includeSwarm: false });
     if (!sessionId) {
       throw fail(
         'session_id is required for Gemini-Advisor tools. Pass session_id explicitly, or start the Hub MCP server with --session-id/AGY_SESSION_ID; no unique active Gemini-lead scope could be inferred.',
@@ -1004,7 +1306,11 @@ export function startEventWatcher(server, options, { onDirty } = {}) {
     let buffer = '';
     request = http.request({
       hostname: '127.0.0.1', port: runtime.port, path: '/_hub/events', method: 'GET',
-      headers: { Authorization: `Bearer ${runtime.token}`, Accept: 'text/event-stream' },
+      headers: {
+        Authorization: `Bearer ${runtime.token}`,
+        Accept: 'text/event-stream',
+        [HUB_CLIENT_HEADER]: HUB_CLIENT_ID,
+      },
     }, (res) => {
       if (res.statusCode !== 200) { res.destroy(); schedule(); return; }
       res.setEncoding('utf8');
@@ -1045,6 +1351,58 @@ function normalizeCwdKey(cwd) {
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
 }
 
+function resolveDelegateTimeoutMs(env = process.env) {
+  const raw = env?.HUB_MCP_DELEGATE_TIMEOUT_MS;
+  if (raw === undefined || raw === '') return DELEGATE_TIMEOUT_MS;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || !Number.isInteger(parsed)) return DELEGATE_TIMEOUT_MS;
+  return Math.min(REQUEST_TIMEOUT_MS, Math.max(1000, parsed));
+}
+
+function capHubText(value, max) {
+  if (typeof value !== 'string') return '';
+  return value.length > max ? value.slice(0, max) : value;
+}
+
+function summarizeHubTask(task, detailed = false) {
+  const t = task && typeof task === 'object' ? task : {};
+  const summary = {
+    taskId: t.taskId,
+    title: t.title,
+    tool: t.tool,
+    status: t.status,
+    provider: t.provider,
+    model: t.model,
+    cwd: t.cwd,
+    startedAt: t.startedAt,
+    updatedAt: t.updatedAt,
+    endedAt: t.endedAt,
+    ...(t.spent !== undefined ? { spent: t.spent } : {}),
+    ...(t.error ? { error: capHubText(String(t.error), detailed ? 400 : 300) } : {}),
+  };
+  if (!detailed) return summary;
+  const messages = Array.isArray(t.messages) ? t.messages : [];
+  let lastMessage = '';
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i];
+    if (message && message.role === 'assistant') {
+      lastMessage = capHubText(String(message.text ?? ''), 1200);
+      break;
+    }
+  }
+  const logs = (Array.isArray(t.logs) ? t.logs : []).slice(-5).map((log) =>
+    capHubText(typeof log === 'string' ? log : JSON.stringify(log ?? ''), 300));
+  return {
+    ...summary,
+    ...(lastMessage ? { lastMessage } : {}),
+    ...(logs.length ? { logs } : {}),
+  };
+}
+
+function hubTaskTimestamp(task) {
+  return Date.parse(task?.updatedAt || task?.startedAt || '') || 0;
+}
+
 function assertNotSoloEnv(env = process.env) {
   const solo = String(env?.AGY_SOLO ?? '').trim();
   const depth = Number(env?.AGY_DELEGATION_DEPTH ?? 0);
@@ -1056,7 +1414,10 @@ function assertNotSoloEnv(env = process.env) {
   }
 }
 
-export function createHubServer(options, { timeoutMs = REQUEST_TIMEOUT_MS } = {}) {
+export function createHubServer(
+  options,
+  { timeoutMs = REQUEST_TIMEOUT_MS, delegateTimeoutMs = resolveDelegateTimeoutMs() } = {},
+) {
   const profile = normalizeToolProfile(options?.profile);
   const activeWriteCwds = new Set();
   const allowedTools =
@@ -1080,9 +1441,17 @@ export function createHubServer(options, { timeoutMs = REQUEST_TIMEOUT_MS } = {}
 
   server.setRequestHandler(CallToolRequestSchema, async ({ params }, extra) => {
     let snapshot = null;
+    let runtime = null;
+    let args = null;
+    let argSessionId = null;
+    let snapshotOptions = options;
+    let softController = null;
+    let softTimedOut = false;
+    let softTimer = null;
+    let softTimeoutMs = 0;
     try {
       if (!allowedTools.includes(params.name)) throw fail('Unknown hub tool.');
-      const args = params.arguments || {};
+      args = params.arguments || {};
       if (HUB_ADVISOR_TOOL_NAMES.includes(params.name)) {
         validateAdvisorArguments(params.name, args);
         return await handleAdvisorTool(params.name, args, extra, options, timeoutMs);
@@ -1092,29 +1461,126 @@ export function createHubServer(options, { timeoutMs = REQUEST_TIMEOUT_MS } = {}
         return await handleOrchestratorTool(params.name, args, extra, options, timeoutMs);
       }
       validateArguments(params.name, args);
+      if (params.name === 'offload_file_analysis') {
+        assertNotSoloEnv(options?.env ?? process.env);
+        let advisorRuntime = null;
+        try {
+          advisorRuntime = readAdvisorRuntime();
+          const timeout = Math.max(1000, Math.min(typeof timeoutMs === 'number' ? timeoutMs : 180000, 180000));
+          const signals = [AbortSignal.timeout(timeout)];
+          if (extra?.signal) signals.push(extra.signal);
+          const signal = AbortSignal.any(signals);
+          const body = { ...args };
+          const mirroredSession =
+            typeof body.session_id === 'string' && body.session_id.trim() ? body.session_id.trim() : '';
+          delete body.session_id;
+          if (!body.advisor_session_id) {
+            const fallback =
+              mirroredSession || (typeof options?.sessionId === 'string' ? options.sessionId.trim() : '');
+            if (fallback) body.advisor_session_id = fallback;
+          }
+          const result = await requestAdvisorJson(advisorRuntime, '/api/mcp/offload_file_analysis', {
+            signal,
+            body,
+          });
+          const sanitized = sanitizeHubValue(result, advisorRuntime.token) ?? result;
+          const text = JSON.stringify(sanitized);
+          return textResult(text.length > 12000 ? text.slice(0, 12000) : text);
+        } catch (error) {
+          const token = advisorRuntime?.token;
+          const payload = isPlainObject(error?.payload) ? sanitizeHubValue(error.payload, token) : null;
+          const code = typeof error?.code === 'string' && error.code ? error.code : 'ADVISOR_UNAVAILABLE';
+          const out = isPlainObject(payload)
+            ? { ok: false, error: code, error_code: code, ...payload }
+            : {
+                ok: false,
+                error: code,
+                error_code: code,
+                message: redactSecret(error instanceof Error ? error.message : 'Ask-Neon file analysis failed.', token),
+                ...(typeof error?.status === 'number' ? { status_code: error.status } : {}),
+              };
+          return textResult(JSON.stringify(out), true);
+        }
+      }
       const configuredSessionId = resolveConfiguredSessionId(options);
-      const argSessionId =
+      argSessionId =
         typeof args.session_id === 'string' && args.session_id.trim()
           ? normalizeMcpSessionId(args.session_id) ?? configuredSessionId
           : configuredSessionId;
       const signals = [AbortSignal.timeout(Math.min(timeoutMs, REQUEST_TIMEOUT_MS))];
       if (extra?.signal) signals.push(extra.signal);
+      if (params.name === 'delegate_heavy_subagent' || params.name === 'offload_fast_task') {
+        softTimeoutMs = Math.min(delegateTimeoutMs, timeoutMs, REQUEST_TIMEOUT_MS);
+        softController = new AbortController();
+        softTimer = setTimeout(() => {
+          if (!extra?.signal?.aborted) {
+            softTimedOut = true;
+            softController.abort();
+          }
+        }, softTimeoutMs);
+        signals.push(softController.signal);
+      }
       const signal = AbortSignal.any(signals);
-      const fetched = await fetchSnapshot(
-        argSessionId ? { ...options, sessionId: argSessionId } : options,
-        signal,
-      );
-      const runtime = fetched.runtime;
+      snapshotOptions = argSessionId ? { ...options, sessionId: argSessionId } : options;
+      const fetched = await fetchSnapshot(snapshotOptions, signal);
+      runtime = fetched.runtime;
       snapshot = fetched.snapshot;
       if (params.name === 'abort_subagent') {
         const result = await requestJson(runtime, '/_hub/abort', { signal, body: { task_id: args.task_id }, limit: 65536 });
         const text = JSON.stringify({ ok: Boolean(result?.ok), taskId: result?.taskId ?? args.task_id, status: result?.status ?? 'unknown' });
         return textResult(`${text}\n${formatHubRoutingStatus(snapshot)}`);
       }
+      if (params.name === 'get_task_status') {
+        const snap = snapshot;
+        const tasks = snap?.state?.tasks ?? snap?.tasks ?? [];
+        if (args.task_id) {
+          const id = args.task_id;
+          let task = tasks.find((item) => item && item.taskId === id);
+          if (!task && runtime) {
+            try {
+              const detail = await requestJson(runtime, `/_hub/tasks/${encodeURIComponent(id)}`, { signal, limit: 65536 });
+              const candidate = detail?.task ?? detail;
+              if (candidate && typeof candidate === 'object' && (candidate.taskId || candidate.status || candidate.title))
+                task = candidate;
+            } catch { /* Fall through to TASK_NOT_FOUND. */ }
+          }
+          if (!task) {
+            return textResult(JSON.stringify({
+              ok: false,
+              code: 'TASK_NOT_FOUND',
+              task_id: id,
+              hint: 'Use a task_id from [subagent_meta: ...] or omit task_id to list recent tasks.',
+            }), true);
+          }
+          const routing = capHubText(formatHubRoutingStatus(snap), 1000);
+          let detail = summarizeHubTask(task, true);
+          let text = JSON.stringify({ ok: true, found: true, task: detail, routing_status: routing });
+          if (text.length > 6000) {
+            delete detail.logs;
+            text = JSON.stringify({ ok: true, found: true, task: detail, routing_status: routing });
+          }
+          if (text.length > 6000) {
+            delete detail.lastMessage;
+            text = JSON.stringify({ ok: true, found: true, task: detail, routing_status: routing });
+          }
+          if (text.length > 6000) {
+            detail.error = capHubText(detail.error || '', 200);
+            text = JSON.stringify({ ok: true, found: true, task: detail, routing_status: routing });
+          }
+          return textResult(text.length > 6000 ? text.slice(0, 6000) : text);
+        }
+        const recent = [...tasks]
+          .filter((item) => item && typeof item === 'object')
+          .sort((a, b) => hubTaskTimestamp(b) - hubTaskTimestamp(a))
+          .slice(0, 10)
+          .map((item) => summarizeHubTask(item, false));
+        return textResult(JSON.stringify({ ok: true, tasks: recent, routing_status: formatHubRoutingStatus(snap) }));
+      }
       assertNotSoloEnv(options?.env ?? process.env);
+      const cwd = args.cwd || args.packet?.cwd || args.packet?.writeDomain;
       const writeCwdKey =
         params.name === 'delegate_heavy_subagent'
-          ? normalizeCwdKey(args.cwd || args.packet?.cwd || args.packet?.writeDomain)
+          ? normalizeCwdKey(cwd)
           : null;
       if (writeCwdKey && activeWriteCwds.has(writeCwdKey)) {
         throw fail(
@@ -1136,8 +1602,47 @@ export function createHubServer(options, { timeoutMs = REQUEST_TIMEOUT_MS } = {}
         );
       } finally {
         if (writeCwdKey) activeWriteCwds.delete(writeCwdKey);
+        if (softTimer) clearTimeout(softTimer);
       }
     } catch (error) {
+      if (softTimer) clearTimeout(softTimer);
+      if (softTimedOut && !extra?.signal?.aborted) {
+        let snap = null;
+        try {
+          if (runtime) {
+            snap = await requestJson(runtime, '/_hub/state', {
+              signal: AbortSignal.timeout(2000),
+              limit: MAX_STATE_BYTES,
+              ...(argSessionId ? { sessionId: argSessionId } : {}),
+            });
+          } else {
+            snap = (await fetchSnapshot(snapshotOptions, AbortSignal.timeout(2000), { allowAutoStart: false })).snapshot;
+          }
+        } catch { snap = null; }
+        const cwd = args?.cwd || args?.packet?.cwd || args?.packet?.writeDomain;
+        const cwdKey = normalizeCwdKey(cwd);
+        const tasks = snap?.state?.tasks ?? snap?.tasks ?? [];
+        const matches = tasks.filter((item) =>
+          item && item.tool === params.name && (!cwdKey || normalizeCwdKey(item.cwd) === cwdKey));
+        const running = matches.find((item) => item.status === 'running' || item.status === 'queued');
+        const match = running || [...matches].sort((a, b) => hubTaskTimestamp(b) - hubTaskTimestamp(a))[0] || null;
+        const payload = {
+          ok: false,
+          code: 'DELEGATE_SOFT_TIMEOUT',
+          error: `Subagent soft timeout after ${softTimeoutMs}ms (host MCP hard limit ~180s); task may still be running in Hub.`,
+          timeout_ms: softTimeoutMs,
+          tool: params.name,
+          ...(cwd ? { cwd } : {}),
+          ...(match ? {
+            task_id: match.taskId,
+            task_status: match.status,
+            ...(match.title ? { task_title: match.title } : {}),
+          } : {}),
+          hint: 'Do not blind-retry or start a second writer on the same files. Call get_task_status with task_id, abort_subagent if returning to edit, wait/backoff on provider cooldown (404/429/500), then continue.',
+          routing_status: formatHubRoutingStatus(snap, null),
+        };
+        return textResult(JSON.stringify(payload), true);
+      }
       const text = structuredErrorText(error, snapshot);
       return textResult(
         HUB_ORCHESTRATOR_TOOL_NAMES.includes(params?.name) ? capOrchestratorText(text) : text,
@@ -1161,7 +1666,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
     process.once('SIGTERM', close);
     await server.connect(new StdioServerTransport(process.stdin, process.stdout, { maxBufferSize: MAX_RESPONSE_BYTES }));
   } catch (error) {
-    process.stderr.write(`${error instanceof HubError ? error.message : 'Unable to start the subagent hub MCP server.'}\n`);
+    process.stderr.write(`${error instanceof HubError ? error.message : 'Unable to start the Subject Harness MCP server.'}\n`);
     process.exitCode = 1;
   }
 }

@@ -58,6 +58,7 @@ const node_child_process_1 = require("node:child_process");
 const fs = __importStar(require("node:fs"));
 const path = __importStar(require("node:path"));
 const MAX_READ_BYTES = 32 * 1024;
+const MAX_READ_FILE_BYTES = 2 * 1024 * 1024;
 const MAX_READ_LINES = 400;
 const MAX_LIST_ENTRIES = 120;
 const MAX_CMD_OUTPUT_CHARS = 8000;
@@ -227,6 +228,58 @@ function getToolSpecs(allowShell, opts = {}) {
             },
         });
     }
+    if (opts.swarmEnabled) {
+        specs.push({
+            name: 'swarm_post',
+            description: 'Post a message to the Swarm shared board to coordinate with peers (@name or all) or report done/blocker.',
+            parameters: {
+                type: 'object',
+                properties: {
+                    to: {
+                        type: 'array',
+                        items: { type: 'string' },
+                        description: 'Target member names (e.g. ["reviewer"] or ["coordinator"] or ["all"]).',
+                    },
+                    kind: {
+                        type: 'string',
+                        enum: ['update', 'question', 'handoff', 'review', 'blocker', 'done'],
+                        description: 'Message kind.',
+                    },
+                    text: { type: 'string', description: 'Concise message body.' },
+                    artifacts: { type: 'array', items: { type: 'string' }, description: 'Optional relative file paths.' },
+                },
+                required: ['kind', 'text'],
+            },
+        }, {
+            name: 'swarm_read',
+            description: 'Read recent or incremental messages from the Swarm shared board.',
+            parameters: {
+                type: 'object',
+                properties: {
+                    sinceSeq: { type: 'number', description: 'Only return messages with seq > sinceSeq.' },
+                    limit: { type: 'number', description: 'Max messages to return (default 15).' },
+                },
+            },
+        });
+        if (opts.swarmAllowSpawn) {
+            specs.push({
+                name: 'swarm_spawn_helper',
+                description: 'Spawn a bounded depth-1 helper subagent (defaults to readOnly, tier_fast).',
+                parameters: {
+                    type: 'object',
+                    properties: {
+                        name: { type: 'string', description: 'Unique lowercase helper name.' },
+                        role: { type: 'string', description: 'Short role title.' },
+                        brief: { type: 'string', description: 'Helper task assignment.' },
+                        readOnly: { type: 'boolean', description: 'Defaults to true.' },
+                        writeDomain: { type: 'string', description: 'Optional subset write domain.' },
+                        allowedPaths: { type: 'array', items: { type: 'string' }, description: 'Optional subset paths.' },
+                    },
+                    required: ['name', 'role', 'brief'],
+                },
+            });
+        }
+    }
     return specs;
 }
 function getOpenAiToolSchemas(allowShell, opts = {}) {
@@ -327,8 +380,18 @@ async function executeLocalToolCall(call, ctx) {
                     return { ok: false, output: 'Error: path is required.' };
                 const { abs, rel } = resolveSafeWorkspacePath(ctx.cwd, filePath);
                 assertPathPolicyAllowed(ctx, rel, abs, 'read');
-                if (!fs.existsSync(abs) || fs.statSync(abs).isDirectory()) {
+                if (!fs.existsSync(abs)) {
                     return { ok: false, output: `Error: file not found or is a directory: ${rel}` };
+                }
+                const st = fs.statSync(abs);
+                if (st.isDirectory()) {
+                    return { ok: false, output: `Error: file not found or is a directory: ${rel}` };
+                }
+                if (st.size > MAX_READ_FILE_BYTES) {
+                    return {
+                        ok: false,
+                        output: `Error: file too large (${st.size} bytes, max ${MAX_READ_FILE_BYTES} bytes): ${rel}`,
+                    };
                 }
                 const raw = fs.readFileSync(abs, 'utf8');
                 const allLines = raw.split(/\r?\n/);
@@ -358,6 +421,13 @@ async function executeLocalToolCall(call, ctx) {
                 assertPathPolicyAllowed(ctx, rel, abs, 'write');
                 if (!fs.existsSync(abs))
                     return { ok: false, output: `Error: file does not exist: ${rel}` };
+                const editStat = fs.statSync(abs);
+                if (editStat.size > MAX_READ_FILE_BYTES) {
+                    return {
+                        ok: false,
+                        output: `Error: file too large to edit (${editStat.size} bytes, max ${MAX_READ_FILE_BYTES} bytes): ${rel}`,
+                    };
+                }
                 const before = fs.readFileSync(abs, 'utf8');
                 const firstIdx = before.indexOf(target);
                 if (firstIdx < 0) {
@@ -408,6 +478,56 @@ async function executeLocalToolCall(call, ctx) {
                     return { ok: false, output: 'Error: command is required.' };
                 const timeoutSec = typeof args.timeoutSec === 'number' ? args.timeoutSec : 30;
                 return await runShellInCwd(command, ctx.cwd, timeoutSec);
+            }
+            case 'swarm_post': {
+                if (!ctx.swarm) {
+                    return { ok: false, output: 'Error: Swarm board is not active for this task.' };
+                }
+                const to = Array.isArray(args.to)
+                    ? args.to.filter((x) => typeof x === 'string' && x.trim().length > 0)
+                    : ['coordinator'];
+                const kind = (typeof args.kind === 'string' ? args.kind : 'update');
+                const text = typeof args.text === 'string' ? args.text : '';
+                const artifacts = Array.isArray(args.artifacts)
+                    ? args.artifacts.filter((x) => typeof x === 'string')
+                    : undefined;
+                const posted = ctx.swarm.postMessage({ to, kind, text, artifacts });
+                return { ok: true, output: `Posted #${posted.seq} [${posted.kind}] to ${posted.to.join(', ') || 'board'}.` };
+            }
+            case 'swarm_read': {
+                if (!ctx.swarm) {
+                    return { ok: false, output: 'Error: Swarm board is not active for this task.' };
+                }
+                const sinceSeq = typeof args.sinceSeq === 'number' ? args.sinceSeq : 0;
+                const limit = typeof args.limit === 'number' ? args.limit : 15;
+                const msgs = ctx.swarm.readMessages(sinceSeq, limit);
+                if (!msgs.length)
+                    return { ok: true, output: '(no new Swarm board messages)' };
+                return {
+                    ok: true,
+                    output: msgs
+                        .map((m) => `[#${m.seq} ${m.kind}] ${m.from} -> ${m.to.join(',') || 'all'}: ${m.text}`)
+                        .join('\n'),
+                };
+            }
+            case 'swarm_spawn_helper': {
+                if (!ctx.swarm?.spawnHelper) {
+                    return { ok: false, output: 'Error: Helper spawning is disabled for this Swarm member.' };
+                }
+                const name = typeof args.name === 'string' ? args.name : '';
+                const role = typeof args.role === 'string' ? args.role : 'Helper';
+                const brief = typeof args.brief === 'string' ? args.brief : '';
+                const helper = ctx.swarm.spawnHelper({
+                    name,
+                    role,
+                    brief,
+                    ...(typeof args.readOnly === 'boolean' ? { readOnly: args.readOnly } : {}),
+                    ...(typeof args.writeDomain === 'string' ? { writeDomain: args.writeDomain } : {}),
+                    ...(Array.isArray(args.allowedPaths)
+                        ? { allowedPaths: args.allowedPaths.filter((x) => typeof x === 'string') }
+                        : {}),
+                });
+                return { ok: true, output: `Spawned helper @${helper.name} (${helper.role}) [${helper.status}].` };
             }
             default:
                 return { ok: false, output: `Error: unknown tool "${call.name}".` };

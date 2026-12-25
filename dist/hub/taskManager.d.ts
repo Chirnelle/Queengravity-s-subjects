@@ -1,5 +1,6 @@
 import { runQoderTraeCliTask } from './drivers/qoderTraeCli';
 import { runCliSubagentTask, type ResolvedCliBinary } from './drivers/cliSubagent';
+import type { TraeWorkerManager } from './ide/traeWorkerManager';
 import { type ResolveDeps } from './config';
 import { type WorkbuddySourceId } from './types';
 import type { QuotaManager } from './quota';
@@ -8,7 +9,7 @@ import type { HubStateStore } from './stateStore';
 import { type HubAnalyticsStore } from './analytics';
 import type { SubagentTelemetry } from './telemetry';
 import type { TaskDetailView, TaskSnapshot, ThinkingLevel } from './types';
-import { WorkspaceLock, WorkbuddyProfileLock, type BusyChannelInfo } from './workspaceLock';
+import { WorkspaceLock, WorkbuddyProfileLock, PathWriteLock, type BusyChannelInfo } from './workspaceLock';
 import type { ProviderAccountStore } from './providers/accounts';
 import { type ContextCompactionConfig, type ContextMessage, type SemanticSummarizer } from './contextCompactor';
 export interface DeepseekUsageEvent {
@@ -40,6 +41,8 @@ export interface TaskManagerOptions {
     cliBinary?: ResolvedCliBinary;
     runCliTask?: typeof runCliSubagentTask;
     runQoderTraeTask?: typeof runQoderTraeCliTask;
+    /** REQ-056 — TRAE desktop IDE worker (CDP dispatch + local MCP callback). */
+    traeWorker?: TraeWorkerManager;
     fetch?: typeof fetch;
     now?: () => number;
     telemetry?: SubagentTelemetry;
@@ -50,6 +53,10 @@ export interface TaskManagerOptions {
     /** Contract UI v3.6 §1 — context compaction config overrides. */
     compaction?: Partial<ContextCompactionConfig>;
     summarize?: SemanticSummarizer;
+    pathLock?: PathWriteLock;
+    demiurgeScheduler?: DemiurgeAdmissionTracker;
+    maxConcurrentTasks?: number;
+    maxConcurrentPerSession?: number;
 }
 export interface OffloadRequest {
     prompt: string;
@@ -69,6 +76,15 @@ export interface OffloadRequest {
     maxTurns?: number;
     /** Internal: prompt already includes the Custom architecture prompt suffix. */
     architecturePromptApplied?: boolean;
+    allowedPaths?: string[];
+    deadlineMs?: number;
+    stallTimeoutMs?: number;
+    routing_session_id?: string;
+    acknowledgeDirty?: boolean;
+    /** REQ-054 — internal: pin this dispatch to a single provider/source. */
+    pinnedProviderId?: string;
+    /** REQ-054 — internal: prevent cross-provider failover inside TaskManager. */
+    disableInternalFailover?: boolean;
 }
 export interface DelegateRequest {
     prompt: string;
@@ -88,6 +104,15 @@ export interface DelegateRequest {
     maxTurns?: number;
     /** Internal: prompt already includes the Custom architecture prompt suffix. */
     architecturePromptApplied?: boolean;
+    allowedPaths?: string[];
+    deadlineMs?: number;
+    stallTimeoutMs?: number;
+    routing_session_id?: string;
+    acknowledgeDirty?: boolean;
+    /** REQ-054 — internal: pin this dispatch to a single provider/source. */
+    pinnedProviderId?: string;
+    /** REQ-054 — internal: prevent cross-provider failover inside TaskManager. */
+    disableInternalFailover?: boolean;
 }
 export interface TaskResult {
     taskId: string;
@@ -130,6 +155,63 @@ export declare class TaskManagerError extends Error {
         details?: Record<string, unknown>;
     });
 }
+export interface DemiurgeMetrics {
+    rejectedTooBroad: number;
+    rejectedPathLocked: number;
+    rejectedSaturated: number;
+    stallAborts: number;
+    circuitOpens: number;
+    soloFallbacks: number;
+}
+export interface DemiurgeCircuitSnapshot {
+    open: boolean;
+    openUntil?: number;
+    openUntilIso?: string;
+    consecutiveFailures: number;
+    failuresInWindow: number;
+    totalInWindow: number;
+    failureRate: number;
+}
+export interface DemiurgeAdmissionTrackerOptions {
+    maxConcurrent?: number;
+    maxPerSession?: number;
+    circuitOpenMs?: number;
+    failureWindowMs?: number;
+    now?: () => number;
+}
+export type DemiurgeAdmissionDecision = {
+    ok: true;
+} | {
+    ok: false;
+    code: 'HUB_SATURATED' | 'SESSION_CIRCUIT_OPEN';
+    status: 503;
+    details: Record<string, unknown>;
+};
+/**
+ * Demiurge fairness admission + per-session circuit breaker. Pure in-memory
+ * bookkeeping with injectable clock for deterministic tests.
+ */
+export declare class DemiurgeAdmissionTracker {
+    private readonly maxConcurrent;
+    private readonly maxPerSession;
+    private readonly circuitOpenMs;
+    private readonly failureWindowMs;
+    private readonly now;
+    private readonly active;
+    private readonly outcomes;
+    constructor(options?: DemiurgeAdmissionTrackerOptions);
+    private prune;
+    private evictStaleOutcomes;
+    getCircuit(sessionId: string, nowMs?: number): DemiurgeCircuitSnapshot;
+    check(sessionId: string, architectureMode: string | null | undefined, nowMs?: number, busyChannels?: BusyChannelInfo[]): DemiurgeAdmissionDecision;
+    start(sessionId: string, taskId: string): void;
+    finish(sessionId: string, taskId: string): void;
+    recordOutcome(sessionId: string, ok: boolean, nowMs?: number): {
+        circuitOpened: boolean;
+    };
+    reset(sessionId: string): void;
+    activeCount(sessionId?: string): number;
+}
 export declare class TaskManager {
     private readonly store;
     private readonly quota;
@@ -138,12 +220,18 @@ export declare class TaskManager {
     private readonly hubDir?;
     private readonly lock;
     private readonly profileLock;
+    private readonly pathLock;
+    private readonly demiurgeScheduler;
+    private readonly inflightTargets;
+    private readonly dirtyTargets;
+    private readonly demiurgeMetrics;
     private readonly providerAccounts?;
     private readonly resolveDeps;
     private cliReady;
     private cliBinary?;
     private readonly runCliTask;
     private readonly runQoderTraeTask;
+    private readonly traeWorker?;
     private readonly fetchImpl?;
     private readonly now;
     private readonly telemetry?;
@@ -160,6 +248,15 @@ export declare class TaskManager {
     setCliBinary(binary: ResolvedCliBinary | undefined): void;
     /** REQ-028: Read-only snapshot of busy non-concurrent CLI channels (zero secrets). */
     getBusyChannels(nowMs?: number): BusyChannelInfo[];
+    getDemiurgeMetrics(): DemiurgeMetrics;
+    recordDemiurgeMetric(metric: keyof DemiurgeMetrics, delta?: number): void;
+    checkDemiurgeAdmission(options?: {
+        sessionId?: string;
+        architectureMode?: string | null;
+        nowMs?: number;
+    }): DemiurgeAdmissionDecision;
+    getSessionCircuit(sessionId: string, nowMs?: number): DemiurgeCircuitSnapshot;
+    resetSessionCircuit(sessionId: string): void;
     /**
      * REQ-028: Pick the first idle isolated CLI account slot for a Qoder/Trae provider.
      * Distinct accounts with isolated `--config-dir` / `TRAE_HOME` can safely run in parallel;

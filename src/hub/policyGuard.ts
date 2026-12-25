@@ -172,3 +172,17 @@ export function evaluateNativeSubagentPolicy(
   }
   return { allowed: true, resolvedTarget: selector };
 }
+
+export {
+  classifyToolAction,
+  computeReceiptSha256,
+  evaluateBossConstraint,
+  isBossStrictActive,
+  normalizeActorRole,
+  verifyWorkerReceipt,
+  type ActorRole,
+  type BossActionClass,
+  type BossConstraintDecision,
+  type BossConstraintRequest,
+  type WorkerReceiptInput,
+} from './bossPolicy';

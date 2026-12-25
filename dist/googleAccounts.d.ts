@@ -2,7 +2,7 @@ import type { GoogleCooldownReason } from './googlePoolPolicy';
 import { type GoogleAccessErrorCategory } from './googleAccessErrors';
 import { fetchGoogleUserInfo } from './googleOAuth';
 /** A consistent identifier for this application across Cloud Code account and generation requests. */
-export declare const GOOGLE_CLOUD_CODE_USER_AGENT = "antigravity-add-model";
+export declare const GOOGLE_CLOUD_CODE_USER_AGENT = "subjects-of-queengravity";
 export interface GoogleAccount {
     id: string;
     label?: string;

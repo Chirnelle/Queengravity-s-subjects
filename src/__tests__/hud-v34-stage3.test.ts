@@ -5,7 +5,7 @@
  *  - Hub keystone reticle removal
  *  - Connection card at the bottom of single-provider panels
  *  - WorkBuddy `0.00x [Free now]` honest free-quota sub-rows + local UI link
- *  - Stage 3 dock cap regression (MAX_DOCK_PRESETS = 6)
+ *  - Stage 3 dock cap regression (MAX_DOCK_PRESETS = 8)
  */
 import { describe, expect, it, vi } from 'vitest';
 import { JSDOM } from 'jsdom';
@@ -870,19 +870,19 @@ describe('§3.5 WorkBuddy free-quota honest sub-rows & local UI link', () => {
 });
 
 /* ------------------------------------------------------------------ */
-/* §3.6 Dock cap regression (MAX_DOCK_PRESETS = 6)                     */
+/* §3.6 Dock cap regression (MAX_DOCK_PRESETS = 8)                     */
 /* ------------------------------------------------------------------ */
 
 describe('§3.6 Dock favorites cap', () => {
-  it('caps dock favorites at 6 providers excluding the Hub keystone', () => {
-    expect(MAX_DOCK_PRESETS).toBe(6);
-    const providers = Array.from({ length: 8 }, (_, i) =>
+  it('caps dock favorites at 8 providers excluding the Hub keystone', () => {
+    expect(MAX_DOCK_PRESETS).toBe(8);
+    const providers = Array.from({ length: 10 }, (_, i) =>
       makeProvider({ id: `p${i}`, label: `P${i}` }),
     );
     const selected = selectDockProviders(
       providers,
       providers.map((p) => p.id),
     );
-    expect(selected.map((p) => p.id)).toEqual(['p0', 'p1', 'p2', 'p3', 'p4', 'p5']);
+    expect(selected.map((p) => p.id)).toEqual(['p0', 'p1', 'p2', 'p3', 'p4', 'p5', 'p6', 'p7']);
   });
 });

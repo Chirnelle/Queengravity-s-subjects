@@ -355,9 +355,46 @@ function joinPath(base: URL, suffix: string): string {
   return out.toString();
 }
 
+/**
+ * Resolve the Cloudflare Workers AI account path (`/client/v4/accounts/<id>/ai`).
+ * Mirrors `src/providers.ts:workersAiAccountPath` without an Electron dependency,
+ * additionally recognizing Hub provider hints (`cloudflare_workers_ai`, `workers-ai`).
+ */
+export function workersAiAccountPath(baseUrl: string, providerHint?: string): string | undefined {
+  let url: URL;
+  try {
+    url = checkedUrl(baseUrl);
+  } catch {
+    return undefined;
+  }
+  const hint = String(providerHint ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_');
+  const hintMatch = hint === 'cloudflare_workers_ai' || hint === 'workers_ai';
+  if (
+    !hintMatch &&
+    !(url.origin === 'https://api.cloudflare.com' && /^\/client\/v4\/accounts\//i.test(url.pathname))
+  ) {
+    return undefined;
+  }
+  const match = url.pathname.match(/^(\/client\/v4\/accounts\/([^/]+)\/ai)\/v1(?:\/chat\/completions)?\/?$/i);
+  if (!match || !/^[a-f0-9]{32}$/i.test(match[2])) return undefined;
+  return match[1];
+}
+
+const CLOUDFLARE_MODELS_ERROR =
+  'Cloudflare model catalog request failed — check the Account ID and Workers AI token permissions';
+
 /** Bounded, deduplicated candidate list (max 3) per protocol format. */
 export function buildCandidateUrls(baseUrl: string, format: ResolvedApiFormat, providerHint?: string): string[] {
   const base = checkedUrl(baseUrl);
+  const workersPath = workersAiAccountPath(base.toString(), providerHint);
+  if (workersPath) {
+    return [
+      `${base.origin}${workersPath}/models/search?format=openrouter&task=Text%20Generation&per_page=100&page=1`,
+    ];
+  }
   const stripped = new URL(base.toString());
   stripped.search = '';
   stripped.hash = '';
@@ -533,6 +570,22 @@ export function parseModelList(data: unknown, format: ResolvedApiFormat): Discov
     });
   }
   return result;
+}
+
+/** Native Cloudflare Workers AI `/models/search` payload: `result[].name`, Text Generation only. */
+function parseCloudflareModelList(data: Record<string, any>): DiscoveredModelSpec[] {
+  const items = Array.isArray(data.result) ? data.result : [];
+  const chatItems = items
+    .filter(
+      (item: any) =>
+        item?.name &&
+        (!item?.task?.name || item.task.name === 'Text Generation'),
+    )
+    .map((item: any) => ({
+      ...item,
+      id: String(item.name).replace(/^models\//, ''),
+    }));
+  return parseModelList({ result: chatItems }, 'openai');
 }
 
 interface Cursor {
@@ -714,6 +767,7 @@ export async function discoverModels(input: DiscoverModelsInput): Promise<Discov
   try {
     const base = checkedUrl(input.baseUrl);
     resolvedFormat = resolveFormat(input.apiFormat, base.toString(), input.providerHint);
+    const isWorkersAi = !!workersAiAccountPath(base.toString(), input.providerHint);
     const kind = input.kind ?? 'api';
     const guard: TargetGuardOptions = {
       kind,
@@ -744,6 +798,9 @@ export async function discoverModels(input: DiscoverModelsInput): Promise<Discov
         warnings.push(redactSecrets(fetched.message || 'Endpoint unavailable', secrets));
         continue;
       }
+      if (isWorkersAi && fetched.data.success === false) {
+        return fail('cloudflare_error', CLOUDFLARE_MODELS_ERROR, fetched.status);
+      }
       resolvedUrl = fetched.url;
       pageData = fetched.data;
       break;
@@ -760,7 +817,10 @@ export async function discoverModels(input: DiscoverModelsInput): Promise<Discov
         warnings.push('Model discovery exceeded its 30-second time budget');
         break;
       }
-      for (const model of parseModelList(pageData, resolvedFormat)) models.set(model.id, model);
+      const pageModels = isWorkersAi
+        ? parseCloudflareModelList(pageData)
+        : parseModelList(pageData, resolvedFormat);
+      for (const model of pageModels) models.set(model.id, model);
       if (models.size > 10_000) {
         warnings.push('Model catalog exceeds 10000 entries');
         break;

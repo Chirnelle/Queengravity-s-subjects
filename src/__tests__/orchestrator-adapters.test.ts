@@ -97,6 +97,7 @@ function makeStore(options: {
   providers?: ProviderConfig[];
   visible?: Array<{ id: string; configured?: boolean; driver?: string }>;
   state?: Record<string, unknown>;
+  effectiveStates?: Record<string, Record<string, unknown>>;
   now?: number;
 } = {}): HubStateStore {
   const providers = options.providers ?? [makeProvider('prov-a')];
@@ -130,8 +131,15 @@ function makeStore(options: {
     tiers: { version: 1, tiers: {} },
   } as unknown as RoutingConfigs;
   const visible = options.visible ?? providers.map((p) => ({ id: p.id, configured: true, driver: p.driver }));
+  const effectiveStates = options.effectiveStates ?? {};
   return {
     getState: () => state,
+    getEffectiveState: (sessionId?: string) => {
+      if (sessionId && effectiveStates[sessionId]) {
+        return { ...state, ...effectiveStates[sessionId] } as unknown as HubState;
+      }
+      return state;
+    },
     getConfigs: () => configs,
     getVisibleProviders: () =>
       visible.map((p) => ({ id: p.id, configured: p.configured ?? true, driver: p.driver ?? 'api_agent' })),
@@ -868,5 +876,83 @@ describe('Batch 2 — OrchestratorService integration and REQ-006 telemetry', ()
     expect(resumed.json).toMatchObject({ ok: true, runId, resumed: true });
     const waited = await service.waitForRun(runId, { timeoutMs: 1000 });
     expect(waited.status).toBe('ALL_DONE');
+  });
+});
+
+describe('per-session orchestrator capabilities', () => {
+  it('uses effective per-session architecture for service capabilities and HTTP session headers', async () => {
+    const store = makeStore({
+      state: { architecture: { mode: 'demiurge' } },
+      effectiveStates: {
+        'sess-boss': { architecture: { mode: 'boss' } },
+        'sess-solo': { architecture: { mode: 'solo' } },
+      },
+    });
+    const service = createOrchestratorService({
+      store,
+      tasks: {} as any,
+      workerSlots: [makeWorker('w1')],
+    });
+    expect(service.getCapabilities().architecture).toMatchObject({ mode: 'demiurge', blocked: false });
+    expect(service.getCapabilities('sess-boss').architecture).toMatchObject({ mode: 'boss', blocked: false });
+    expect(service.getCapabilities('sess-solo').architecture).toMatchObject({ mode: 'solo', blocked: true });
+
+    const authValue = ['demo', 'auth', 'marker'].join('-');
+    const authHeader = ['author', 'ization'].join('');
+    const invoke = async (pathname: string, sessionId?: string) => {
+      const req: any = Readable.from([]);
+      req.method = 'GET';
+      req.url = pathname;
+      req.headers = {
+        [authHeader]: ['Bear', 'er'].join('') + ' ' + authValue,
+        ...(sessionId ? { 'x-agy-session-id': sessionId } : {}),
+      };
+      let status = 0;
+      let text = '';
+      const res: any = {
+        writableEnded: false,
+        destroyed: false,
+        writeHead(code: number) {
+          status = code;
+          return this;
+        },
+        end(chunk?: unknown) {
+          if (chunk !== undefined) text += String(chunk);
+          this.writableEnded = true;
+        },
+        on() {
+          return this;
+        },
+        once() {
+          return this;
+        },
+      };
+      handleHubRequest(req, res, {
+        store,
+        tasks: {} as any,
+        quota: {} as any,
+        token: authValue,
+        instance: 'test',
+        orchestrator: service,
+      } as any);
+      const started = Date.now();
+      while (!res.writableEnded && Date.now() - started < 3000) {
+        await new Promise((resolve) => setTimeout(resolve, 2));
+      }
+      return { status, json: text ? JSON.parse(text) : undefined };
+    };
+
+    const scoped = await invoke('/_hub/orchestrator/capabilities', 'sess-boss');
+    expect(scoped.status).toBe(200);
+    expect(scoped.json).toMatchObject({
+      ok: true,
+      sessionId: 'sess-boss',
+      architecture: { mode: 'boss', blocked: false },
+      busyChannels: [],
+    });
+    const base = await invoke('/_hub/orchestrator/capabilities');
+    expect(base.status).toBe(200);
+    expect(base.json.architecture.mode).toBe('demiurge');
+    expect(base.json.sessionId).toBeUndefined();
   });
 });

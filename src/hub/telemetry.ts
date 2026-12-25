@@ -60,6 +60,15 @@ export interface EndActivityOutcome {
   errorMessage?: string;
 }
 
+export interface DemiurgeTelemetryMetrics {
+  rejectedTooBroad: number;
+  rejectedPathLocked: number;
+  rejectedSaturated: number;
+  stallAborts: number;
+  circuitOpens: number;
+  soloFallbacks: number;
+}
+
 export interface TelemetrySnapshot {
   activeSubagents: SubagentActivity[];
   errorAgentCount: number;
@@ -68,6 +77,8 @@ export interface TelemetrySnapshot {
   lastSessionTopBurn?: { providerId: string; modelId: string; totalTokens: number; endedAt: number };
   /** REQ-006 — aggregated orchestrator interaction cost metrics. */
   orchestrator?: OrchestratorTelemetryStats;
+  /** Demiurge admission/path-lock/stall/circuit counters (monotonic, sanitized). */
+  demiurgeMetrics?: DemiurgeTelemetryMetrics;
   /** Plan A Step 5 — bounded read-only orchestrator summary for HUD snapshots. */
   orchestratorSummary?: OrchestratorSummary;
 }
@@ -571,6 +582,15 @@ export class SubagentTelemetry {
     savedTokensEst: 0,
   };
   private hasOrchestratorStats = false;
+  private readonly demiurgeStats: DemiurgeTelemetryMetrics = {
+    rejectedTooBroad: 0,
+    rejectedPathLocked: 0,
+    rejectedSaturated: 0,
+    stallAborts: 0,
+    circuitOpens: 0,
+    soloFallbacks: 0,
+  };
+  private hasDemiurgeStats = false;
 
   constructor(options: SubagentTelemetryOptions = {}) {
     this.now = options.now ?? (() => Date.now());
@@ -1203,6 +1223,7 @@ export class SubagentTelemetry {
       providerStats,
       ...(this.lastSessionTopBurn ? { lastSessionTopBurn: { ...this.lastSessionTopBurn } } : {}),
       ...(this.hasOrchestratorStats ? { orchestrator: { ...this.orchestratorStats } } : {}),
+      ...(this.hasDemiurgeStats ? { demiurgeMetrics: { ...this.demiurgeStats } } : {}),
       ...(orchestratorSummary ? { orchestratorSummary } : {}),
     };
   }
@@ -1219,5 +1240,12 @@ export class SubagentTelemetry {
         this.orchestratorStats[key] += value;
       }
     }
+  }
+
+  /** Demiurge — record admission/path-lock/stall/circuit counters without timers. */
+  recordDemiurgeMetric(metric: keyof DemiurgeTelemetryMetrics, delta = 1): void {
+    if (!Number.isFinite(delta) || delta === 0) return;
+    this.hasDemiurgeStats = true;
+    this.demiurgeStats[metric] = Math.max(0, this.demiurgeStats[metric] + delta);
   }
 }
