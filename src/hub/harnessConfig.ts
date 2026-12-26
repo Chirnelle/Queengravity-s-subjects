@@ -2,6 +2,7 @@
  * R46 — Subject Harness compatibility config and route normalization.
  * Supports `SUBJECT_HARNESS_*` with `SUBAGENT_HUB_*` fallback.
  */
+import { resolveReceiptSecret, type ReceiptSecretSource } from './receiptKey';
 
 export type NativeRoutingMode =
   | 'external_cheap_first'
@@ -33,7 +34,9 @@ export interface HarnessRuntimeConfig {
   turboRequireLocalConfirm: boolean;
   harnessBaseUrl: string;
   agyBinPath: string;
+  /** Worker-receipt HMAC secret; see receiptKey.ts for the lookup order. */
   receiptSecret: string;
+  receiptSecretSource: ReceiptSecretSource;
 }
 
 function pickEnv(env: NodeJS.ProcessEnv, suffix: string): string | undefined {
@@ -83,6 +86,7 @@ function normalizeRoutingMode(raw: string | undefined): NativeRoutingMode {
 }
 
 export function readHarnessConfig(env: NodeJS.ProcessEnv = process.env): HarnessRuntimeConfig {
+  const receipt = resolveReceiptSecret(env);
   return {
     nativeSubagentEnabled: envBool(env, 'NATIVE_SUBAGENT_ENABLED', false),
     nativeRoutingMode: normalizeRoutingMode(pickEnv(env, 'NATIVE_ROUTING_MODE')),
@@ -107,7 +111,8 @@ export function readHarnessConfig(env: NodeJS.ProcessEnv = process.env): Harness
     turboRequireLocalConfirm: envBool(env, 'TURBO_REQUIRE_LOCAL_CONFIRM', true),
     harnessBaseUrl: pickEnv(env, 'HARNESS_BASE_URL') ?? 'http://127.0.0.1:50999',
     agyBinPath: pickEnv(env, 'AGY_BIN_PATH') ?? pickEnv(env, 'AGY_BIN') ?? '',
-    receiptSecret: pickEnv(env, 'RECEIPT_SECRET') ?? env.AG_ADVISOR_DAEMON_SECRET ?? '',
+    receiptSecret: receipt.secret,
+    receiptSecretSource: receipt.source,
   };
 }
 

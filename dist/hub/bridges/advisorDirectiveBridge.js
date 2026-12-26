@@ -248,6 +248,10 @@ class AdvisorDirectiveBridge {
     markConnected(connected) {
         this.connected = Boolean(connected);
     }
+    setAllowWriteEdits(enabled) {
+        this.allowWriteEdits = Boolean(enabled);
+        return this.allowWriteEdits;
+    }
     disable() {
         this.enabled = false;
         this.emergencyStop('Bridge disabled');

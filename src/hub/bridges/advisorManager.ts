@@ -7,7 +7,7 @@
  */
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { computeWorkspaceId } from './advisorSnapshot';
+import { computeLegacyWorkspaceId, computeWorkspaceId } from './advisorSnapshot';
 import { redactAdvisorText } from './advisorFacts';
 import type { AdvisorDirectiveV1 } from './advisorDirectiveBridge';
 
@@ -112,7 +112,15 @@ export class AdvisorManagerQueue {
         workspaceId?: unknown;
         items?: unknown;
       };
-      if (!parsed || typeof parsed !== 'object' || parsed.workspaceId !== this.workspaceId) return;
+      if (!parsed || typeof parsed !== 'object') return;
+      // Stores written before workspace ids were canonicalized carry the legacy id;
+      // accept it once. Loaded items are re-stamped with the current id below.
+      if (
+        parsed.workspaceId !== this.workspaceId &&
+        parsed.workspaceId !== computeLegacyWorkspaceId(this.workspacePath)
+      ) {
+        return;
+      }
       if (!Array.isArray(parsed.items)) return;
       for (const raw of parsed.items) {
         if (!raw || typeof raw !== 'object') continue;

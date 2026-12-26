@@ -1,5 +1,5 @@
 import { type PeerReviewPolicy } from '../types';
-import { type DagSpec, type HandoffFields, type HandoffSource, type OrchestratorStore, type ResumeStrategy, type RunEvent, type RunWaitResult, type WorkerExecutor, type WorkerSlot, type BlindControlProbeReport, type DispatcherBlindControlConfig, type DispatcherLeakGuardItem, type DispatcherStage, type DispatcherThinkingLevel } from './types';
+import { type DagSpec, type HandoffFields, type HandoffSource, type OrchestratorStore, type ResumeStrategy, type RunEvent, type RunVerifier, type RunWaitResult, type WorkerExecutor, type WorkerSlot, type BlindControlProbeReport, type DispatcherBlindControlConfig, type DispatcherLeakGuardItem, type DispatcherStage, type DispatcherThinkingLevel } from './types';
 import { type WorkerPoolOptions } from './workerPool';
 import { FileBlackboardStore } from './store';
 export interface OrchestratorDispatcherOptions {
@@ -14,6 +14,8 @@ export interface OrchestratorDispatcherOptions {
     architectureMode?: string | null;
     peerReview?: Partial<PeerReviewPolicy> | null;
     sharedFixBudget?: number;
+    /** Checks the finished work; without it a run completes on worker reports alone. */
+    verify?: RunVerifier;
     onEvent?: (ev: RunEvent) => void;
 }
 export interface DispatcherRunOptions {
@@ -40,16 +42,23 @@ export declare class OrchestratorDispatcher {
     private readonly nowFn;
     private readonly sleepFn;
     private lastRunId;
+    /** Full replies of this process's finished attempts, keyed `<runId>/<taskId>`. */
+    private readonly outputs;
     constructor(options: OrchestratorDispatcherOptions);
     /**
      * Execute a fresh DAG run. Validates the full DAG before mutating the store.
      */
     run(dag: DagSpec, options?: DispatcherRunOptions): Promise<RunWaitResult>;
     /**
-     * Resume an interrupted/crashed run from the persistent blackboard.
-     * Persisted RUNNING tasks are reset to READY and BUSY workers to IDLE.
+     * Resume a crashed, failed or aborted run from the persistent blackboard.
+     * DONE tasks are kept. Persisted RUNNING tasks go back to READY; escalated,
+     * skipped and canceled tasks are re-queued with a fresh failure budget.
      */
     resume(runId?: string, options?: DispatcherRunOptions): Promise<RunWaitResult>;
+    private requeueTask;
+    private saveTaskOutput;
+    /** Results of direct dependencies, plus any finished task whose output is listed in `inputUris`. */
+    private collectUpstream;
     private emit;
     private persist;
     private recomputeTerminalStats;
@@ -62,6 +71,9 @@ export declare class OrchestratorDispatcher {
     private markTaskDone;
     private recordGateExhausted;
     private execute;
+    /** Every task is DONE: let the project's own checks decide whether the run is. */
+    private verifyRun;
+    private sendBackForRepair;
     private finalizeAbort;
     private handleLogicFailure;
     private handleWorkerFault;

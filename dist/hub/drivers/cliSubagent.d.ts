@@ -115,6 +115,8 @@ export interface CliFrameAccumulator {
     /** True when stream-json reports hitting `--max-turns`. */
     getMaxTurnsReached(): boolean;
     getStopReason(): string | undefined;
+    /** Last raw stdout line seen by the accumulator (truncated, for error diagnostics). */
+    getLastRawLine?(): string | undefined;
 }
 /**
  * Normalize CLI exit code, stderr, and structured frame error into a

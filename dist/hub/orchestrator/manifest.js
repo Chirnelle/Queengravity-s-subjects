@@ -331,6 +331,8 @@ function packManifestDigest(manifests, maxTokens = exports.MAX_DIGEST_TOKENS) {
     }
     return text;
 }
+/** The end of a failed verification's output, where test runners summarise. */
+const MAX_WAIT_VERIFY_OUTPUT_CHARS = 1500;
 function compactManifestForBudget(m, summaryLimit, pathsLimit) {
     const compact = {
         taskId: m.taskId,
@@ -367,12 +369,20 @@ function buildRunWaitResult(run, manifests, options = {}) {
     const stats = { ...(0, types_1.createEmptyRunStats)(run.stats?.total ?? 0), ...(run.stats ?? {}) };
     const escalations = Array.isArray(run.escalations) ? [...run.escalations] : [];
     const outcome = run.status === 'RUNNING' ? 'ALL_DONE' : run.status;
+    let outputChars = MAX_WAIT_VERIFY_OUTPUT_CHARS;
+    const verification = () => {
+        if (!run.verification || !('output' in run.verification))
+            return run.verification;
+        const { output = '', ...rest } = run.verification;
+        return outputChars > 0 ? { ...rest, output: output.slice(-outputChars) } : rest;
+    };
     const make = (items, overflowUri) => ({
         runId: run.runId,
         outcome,
         stats,
         manifests: items,
         escalations,
+        ...(run.verification ? { verification: verification() } : {}),
         ...(overflowUri ? { overflowUri } : {}),
     });
     const fits = (candidate) => {
@@ -414,6 +424,11 @@ function buildRunWaitResult(run, manifests, options = {}) {
     if (!fits(result) && result.escalations.length > 8) {
         result = make(items);
         result.escalations = result.escalations.slice(0, Math.max(8, Math.floor(result.escalations.length / 2)));
+    }
+    if (!fits(result)) {
+        outputChars = 0;
+        const { escalations: kept } = result;
+        result = { ...make(items), escalations: kept };
     }
     // Phase 3: drop tail entries and write full data to overflow if possible.
     if (!fits(result)) {

@@ -8,26 +8,50 @@
  * hook. No credentials are ever sent to unload endpoints.
  */
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.LocalModelLifecycleManager = exports.LOCAL_MODEL_UNLOAD_TIMEOUT_MS = exports.DEFAULT_LOCAL_MODEL_CHECK_INTERVAL_MS = exports.DEFAULT_LOCAL_MODEL_IDLE_CONFIG = exports.DEFAULT_LOCAL_MODEL_IDLE_TIMEOUT_MS = exports.LOCAL_MODEL_IDLE_TIMEOUT_MAX_MS = exports.LOCAL_MODEL_IDLE_TIMEOUT_MIN_MS = void 0;
+exports.LocalModelLifecycleManager = exports.LOCAL_MODEL_UNLOAD_TIMEOUT_MS = exports.DEFAULT_LOCAL_MODEL_CHECK_INTERVAL_MS = exports.DEFAULT_LOCAL_MODEL_IDLE_CONFIG = exports.DEFAULT_IDE_IDLE_TIMEOUT_MS = exports.DEFAULT_CLI_IDLE_TIMEOUT_MS = exports.DEFAULT_LOCAL_MODEL_IDLE_TIMEOUT_MS = exports.LOCAL_MODEL_IDLE_TIMEOUT_MAX_MS = exports.LOCAL_MODEL_IDLE_TIMEOUT_MIN_MS = void 0;
 exports.normalizeLocalModelIdleConfig = normalizeLocalModelIdleConfig;
 exports.isLoopbackOrPrivateLocalEndpoint = isLoopbackOrPrivateLocalEndpoint;
 exports.LOCAL_MODEL_IDLE_TIMEOUT_MIN_MS = 60000;
 exports.LOCAL_MODEL_IDLE_TIMEOUT_MAX_MS = 24 * 60 * 60000;
 exports.DEFAULT_LOCAL_MODEL_IDLE_TIMEOUT_MS = 10 * 60000;
+exports.DEFAULT_CLI_IDLE_TIMEOUT_MS = 30 * 60000;
+exports.DEFAULT_IDE_IDLE_TIMEOUT_MS = 10 * 60000;
 exports.DEFAULT_LOCAL_MODEL_IDLE_CONFIG = {
     enabled: true,
     idleTimeoutMs: exports.DEFAULT_LOCAL_MODEL_IDLE_TIMEOUT_MS,
+    cliEnabled: true,
+    cliIdleTimeoutMs: exports.DEFAULT_CLI_IDLE_TIMEOUT_MS,
+    ideEnabled: true,
+    ideIdleTimeoutMs: exports.DEFAULT_IDE_IDLE_TIMEOUT_MS,
 };
 exports.DEFAULT_LOCAL_MODEL_CHECK_INTERVAL_MS = 30000;
 exports.LOCAL_MODEL_UNLOAD_TIMEOUT_MS = 5000;
+function clampIdleTimeout(value) {
+    return Math.min(exports.LOCAL_MODEL_IDLE_TIMEOUT_MAX_MS, Math.max(exports.LOCAL_MODEL_IDLE_TIMEOUT_MIN_MS, value));
+}
+function resolveTimeout(value, fallback) {
+    const raw = typeof value === 'number' ? value : Number(value);
+    const timeout = Number.isFinite(raw) && raw > 0 ? Math.round(raw) : fallback;
+    return clampIdleTimeout(timeout);
+}
 function normalizeLocalModelIdleConfig(input, base = exports.DEFAULT_LOCAL_MODEL_IDLE_CONFIG) {
     const source = input && typeof input === 'object' ? input : {};
     const enabled = typeof source.enabled === 'boolean' ? source.enabled : base.enabled;
-    const rawTimeout = typeof source.idleTimeoutMs === 'number' ? source.idleTimeoutMs : Number(source.idleTimeoutMs);
-    const timeout = Number.isFinite(rawTimeout) && rawTimeout > 0 ? Math.round(rawTimeout) : base.idleTimeoutMs;
+    const cliEnabled = typeof source.cliEnabled === 'boolean' ? source.cliEnabled : (base.cliEnabled ?? true);
+    const ideEnabled = typeof source.ideEnabled === 'boolean' ? source.ideEnabled : (base.ideEnabled ?? true);
+    const cliFallback = typeof base.cliIdleTimeoutMs === 'number' && Number.isFinite(base.cliIdleTimeoutMs) && base.cliIdleTimeoutMs > 0
+        ? Math.round(base.cliIdleTimeoutMs)
+        : exports.DEFAULT_CLI_IDLE_TIMEOUT_MS;
+    const ideFallback = typeof base.ideIdleTimeoutMs === 'number' && Number.isFinite(base.ideIdleTimeoutMs) && base.ideIdleTimeoutMs > 0
+        ? Math.round(base.ideIdleTimeoutMs)
+        : exports.DEFAULT_IDE_IDLE_TIMEOUT_MS;
     return {
         enabled,
-        idleTimeoutMs: Math.min(exports.LOCAL_MODEL_IDLE_TIMEOUT_MAX_MS, Math.max(exports.LOCAL_MODEL_IDLE_TIMEOUT_MIN_MS, timeout)),
+        idleTimeoutMs: resolveTimeout(source.idleTimeoutMs, base.idleTimeoutMs),
+        cliEnabled,
+        cliIdleTimeoutMs: resolveTimeout(source.cliIdleTimeoutMs, cliFallback),
+        ideEnabled,
+        ideIdleTimeoutMs: resolveTimeout(source.ideIdleTimeoutMs, ideFallback),
     };
 }
 /** Only loopback / RFC1918 private endpoints may receive unload requests. */
@@ -86,6 +110,7 @@ class LocalModelLifecycleManager {
         this.providers = new Map();
         this.activeKeys = new Map();
         this.managedStoppers = new Map();
+        this.stopperCategories = new Map();
         this.timer = null;
         this.config = normalizeLocalModelIdleConfig(options.config);
         this.checkIntervalMs = Math.max(50, Math.floor(options.checkIntervalMs ?? exports.DEFAULT_LOCAL_MODEL_CHECK_INTERVAL_MS));
@@ -101,13 +126,42 @@ class LocalModelLifecycleManager {
     }
     setConfig(patch) {
         const next = normalizeLocalModelIdleConfig(patch, this.config);
-        const changed = next.enabled !== this.config.enabled || next.idleTimeoutMs !== this.config.idleTimeoutMs;
+        const changed = next.enabled !== this.config.enabled ||
+            next.idleTimeoutMs !== this.config.idleTimeoutMs ||
+            next.cliEnabled !== this.config.cliEnabled ||
+            next.cliIdleTimeoutMs !== this.config.cliIdleTimeoutMs ||
+            next.ideEnabled !== this.config.ideEnabled ||
+            next.ideIdleTimeoutMs !== this.config.ideIdleTimeoutMs;
         this.config = next;
         if (changed) {
             this.updatedAt = this.now();
             this.notify();
         }
         return { ...this.config };
+    }
+    timeoutForCategory(category = 'local') {
+        if (category === 'cli') {
+            const value = this.config.cliIdleTimeoutMs;
+            return typeof value === 'number' && Number.isFinite(value) && value > 0
+                ? clampIdleTimeout(Math.round(value))
+                : exports.DEFAULT_CLI_IDLE_TIMEOUT_MS;
+        }
+        if (category === 'ide') {
+            const value = this.config.ideIdleTimeoutMs;
+            return typeof value === 'number' && Number.isFinite(value) && value > 0
+                ? clampIdleTimeout(Math.round(value))
+                : exports.DEFAULT_IDE_IDLE_TIMEOUT_MS;
+        }
+        return this.config.idleTimeoutMs;
+    }
+    isCategoryEnabled(category = 'local') {
+        if (!this.config.enabled)
+            return false;
+        if (category === 'cli')
+            return this.config.cliEnabled !== false;
+        if (category === 'ide')
+            return this.config.ideEnabled !== false;
+        return true;
     }
     start() {
         if (this.timer)
@@ -131,13 +185,13 @@ class LocalModelLifecycleManager {
         }
         record.lastActivityAt = this.now();
     }
-    markStart(key, providerId, modelId, endpoint) {
+    markStart(key, providerId, modelId, endpoint, category) {
         const normalizedKey = String(key || '').trim();
         if (!normalizedKey || !providerId.trim())
             return;
         if (this.activeKeys.has(normalizedKey))
             this.markEnd(normalizedKey);
-        const record = this.recordFor(providerId, endpoint);
+        const record = this.recordFor(providerId, endpoint, category);
         if (typeof modelId === 'string' && modelId.trim() && modelId !== providerId) {
             record.models.add(modelId.trim());
         }
@@ -157,7 +211,7 @@ class LocalModelLifecycleManager {
         record.inFlight = Math.max(0, record.inFlight - 1);
         record.lastActivityAt = this.now();
     }
-    registerManagedStopper(providerId, stopper) {
+    registerManagedStopper(providerId, stopper, category) {
         const id = providerId.trim();
         if (!id || typeof stopper !== 'function')
             return () => undefined;
@@ -167,25 +221,31 @@ class LocalModelLifecycleManager {
             this.managedStoppers.set(id, set);
         }
         set.add(stopper);
-        if (!this.providers.has(id))
-            this.recordFor(id);
+        if (category)
+            this.stopperCategories.set(id, category);
+        const existing = this.providers.get(id);
+        if (existing && category)
+            existing.category = category;
         return () => {
             const current = this.managedStoppers.get(id);
             if (!current)
                 return;
             current.delete(stopper);
-            if (current.size === 0)
+            if (current.size === 0) {
                 this.managedStoppers.delete(id);
+                this.stopperCategories.delete(id);
+            }
         };
     }
     getRemainingMs(providerId, nowMs = this.now()) {
         const record = this.providers.get(providerId.trim());
-        if (!record || !this.config.enabled || record.inFlight > 0 || record.lastActivityAt === null)
+        if (!record || !this.isCategoryEnabled(record.category) || record.inFlight > 0 || record.lastActivityAt === null) {
             return null;
+        }
         const hasPendingAttempt = record.lastUnloadAttemptAt !== null && record.lastUnloadAttemptAt >= record.lastActivityAt;
         if (hasPendingAttempt)
             return null;
-        return Math.max(0, record.lastActivityAt + this.config.idleTimeoutMs - nowMs);
+        return Math.max(0, record.lastActivityAt + this.timeoutForCategory(record.category) - nowMs);
     }
     getStatus() {
         const providers = Array.from(this.providers.values())
@@ -193,12 +253,16 @@ class LocalModelLifecycleManager {
             const hasPendingAttempt = record.lastUnloadAttemptAt !== null &&
                 record.lastActivityAt !== null &&
                 record.lastUnloadAttemptAt >= record.lastActivityAt;
-            const nextUnloadAt = this.config.enabled && record.inFlight === 0 && record.lastActivityAt !== null && !hasPendingAttempt
-                ? record.lastActivityAt + this.config.idleTimeoutMs
+            const nextUnloadAt = this.isCategoryEnabled(record.category) &&
+                record.inFlight === 0 &&
+                record.lastActivityAt !== null &&
+                !hasPendingAttempt
+                ? record.lastActivityAt + this.timeoutForCategory(record.category)
                 : null;
             return {
                 providerId: record.providerId,
                 ...(record.endpoint ? { endpoint: record.endpoint } : {}),
+                category: record.category,
                 models: Array.from(record.models).sort(),
                 inFlight: record.inFlight,
                 lastActivityAt: record.lastActivityAt,
@@ -222,12 +286,14 @@ class LocalModelLifecycleManager {
             return [];
         const targets = [];
         for (const record of this.providers.values()) {
+            if (!this.isCategoryEnabled(record.category))
+                continue;
             if (record.inFlight > 0 || record.lastActivityAt === null || record.unloadInFlight)
                 continue;
             const attemptedForCurrentActivity = record.lastUnloadAttemptAt !== null && record.lastUnloadAttemptAt >= record.lastActivityAt;
             if (attemptedForCurrentActivity)
                 continue;
-            if (nowMs - record.lastActivityAt < this.config.idleTimeoutMs)
+            if (nowMs - record.lastActivityAt < this.timeoutForCategory(record.category))
                 continue;
             targets.push(record);
         }
@@ -266,13 +332,14 @@ class LocalModelLifecycleManager {
         }
         return this.unloadRecord(record, modelId, 'manual');
     }
-    recordFor(providerId, endpoint) {
+    recordFor(providerId, endpoint, category) {
         const id = providerId.trim();
         let record = this.providers.get(id);
         if (!record) {
             record = {
                 providerId: id,
                 ...(endpoint ? { endpoint } : {}),
+                category: category ?? this.stopperCategories.get(id) ?? 'local',
                 models: new Set(),
                 inFlight: 0,
                 lastActivityAt: null,
@@ -282,8 +349,11 @@ class LocalModelLifecycleManager {
             };
             this.providers.set(id, record);
         }
-        else if (endpoint && !record.endpoint) {
-            record.endpoint = endpoint;
+        else {
+            if (endpoint && !record.endpoint)
+                record.endpoint = endpoint;
+            if (category)
+                record.category = category;
         }
         if (!record.endpoint) {
             const resolved = this.resolveEndpoint?.(id);

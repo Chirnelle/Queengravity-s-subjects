@@ -19,6 +19,7 @@ exports.parseTaskPacket = parseTaskPacket;
 exports.validateTaskPacket = validateTaskPacket;
 exports.buildSubagentReportDirective = buildSubagentReportDirective;
 exports.buildDispatchEnvelope = buildDispatchEnvelope;
+exports.redactContractSecrets = redactContractSecrets;
 exports.sanitizeContractText = sanitizeContractText;
 exports.shouldOffloadContractText = shouldOffloadContractText;
 exports.summarizeContractText = summarizeContractText;
@@ -211,7 +212,7 @@ function isSoloModeActive(input = {}) {
     return false;
 }
 const ARCHITECTURE_MODES_FOR_POLICY = [
-    'solo', 'demiurge', 'orchestrator', 'boss', 'custom',
+    'solo', 'auto', 'demiurge', 'orchestrator', 'boss', 'custom',
 ];
 function isArchitecturePolicyInput(value) {
     return Boolean(value &&
@@ -277,12 +278,27 @@ function resolveArchitecturePolicy(architecture) {
             ...(customPromptSnippet ? { customPromptSnippet } : {}),
         };
     }
+    const autoLevel = mode === 'auto' ? (safeArchitecture?.autoLevel === 'project' ? 'project' : 'light') : undefined;
+    if (autoLevel === 'light') {
+        return {
+            mode,
+            autoLevel,
+            allowSubagents: true,
+            allowDagOrchestrator: true,
+            blindMainAgent: false,
+            dispatchOnly: false,
+            canImplement: true,
+            requiresPacket: false,
+            verificationRequired: false,
+        };
+    }
     // Demiurge is a controlled "subagents as a tool" mode with deterministic write gates.
     // Orchestrator and legacy states remain permissive for DAG/backward compatibility.
     const resolvedMode = mode === 'orchestrator' ? 'orchestrator' : 'demiurge';
     if (resolvedMode === 'demiurge') {
         return {
             mode: resolvedMode,
+            ...(autoLevel ? { autoLevel } : {}),
             allowSubagents: true,
             allowDagOrchestrator: true,
             blindMainAgent: false,
@@ -640,6 +656,14 @@ function buildDispatchEnvelope(packet, options = {}) {
         ...(policy ? { architecturePolicy: policy } : {}),
     };
 }
+/** Redact credentials only; keeps indentation and long lines intact, unlike sanitizeContractText. */
+function redactContractSecrets(text) {
+    return text
+        .replace(/\b(?:sk|pk|rk)-[A-Za-z0-9]{16,}\b/gi, '[REDACTED]')
+        .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, '[REDACTED]')
+        .replace(/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g, '[REDACTED]')
+        .replace(/\b(api_key|access_token|refresh_token|local_token|password|secret|authorization)(\s*[:=]\s*)(["']?)([^\s"',;}\[\]]+)\3/gi, '$1$2$3[REDACTED]$3');
+}
 function sanitizeContractText(text) {
     if (typeof text !== 'string')
         return '';
@@ -648,12 +672,7 @@ function sanitizeContractText(text) {
         const clean = (0, contextCompactor_1.sanitizeHistoryLogLine)(line);
         if (clean === null || clean === undefined)
             continue;
-        const redacted = clean
-            .replace(/\b(?:sk|pk|rk)-[A-Za-z0-9]{16,}\b/gi, '[REDACTED]')
-            .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, '[REDACTED]')
-            .replace(/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g, '[REDACTED]')
-            .replace(/\b(api_key|access_token|refresh_token|local_token|password|secret|authorization)(\s*[:=]\s*)(["']?)([^\s"',;}\[\]]+)\3/gi, '$1$2$3[REDACTED]$3');
-        out.push(redacted);
+        out.push(redactContractSecrets(clean));
     }
     return out.join('\n');
 }

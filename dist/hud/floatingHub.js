@@ -1464,11 +1464,14 @@ function createFloatingHub(deps) {
         const routing = snap.state?.routing;
         sig += `|rt:${routing?.allowAgentPickEngine ? 1 : 0},${routing?.lockedTarget ?? ''}`;
         const architecture = snap.state?.architecture;
-        sig += `|arch:${architecture?.mode ?? ''},${architecture?.previousNonSoloMode ?? ''},${hashUnknown(architecture?.customRule)}`;
+        sig += `|arch:${architecture?.mode ?? ''},${architecture?.previousNonSoloMode ?? ''},${hashUnknown(architecture?.customRule)},${architecture?.strictRestrictions ? '1' : '0'}`;
         const sessionArchitecture = hudScopeMode !== 'global' && activeSessionId
             ? snap.state?.sessionSettings?.[activeSessionId]?.architecture
             : undefined;
         sig += `|archsess:${sessionArchitecture?.mode ?? architecture?.mode ?? ''},${hashUnknown(sessionArchitecture)}`;
+        if (hudScopeMode !== 'global' && activeSessionId) {
+            sig += `|auto:${hashUnknown(snap.state?.sessionSettings?.[activeSessionId]?.auto)}`;
+        }
         sig += `|pr:${hashUnknown(snap.state?.peerReview)}`;
         if (snap.state?.providerSettings)
             sig += `|ps:${hashUnknown(snap.state.providerSettings)}`;
@@ -4934,9 +4937,42 @@ function createFloatingHub(deps) {
                 }
                 case 'architecture-mode': {
                     const mode = String(value ?? '').trim().toLowerCase();
-                    if (!['solo', 'demiurge', 'orchestrator', 'boss', 'custom'].includes(mode))
+                    if (!['solo', 'auto', 'demiurge', 'orchestrator', 'boss', 'custom'].includes(mode))
                         break;
                     await ipc.invoke((0, types_1.hubIpcChannel)('set-architecture'), withSessionScope({ mode }));
+                    break;
+                }
+                case 'advisor-write-edits': {
+                    if (value !== 'true' && value !== 'false')
+                        break;
+                    await ipc.invoke((0, types_1.hubIpcChannel)('advisor-control'), {
+                        action: 'write-edits',
+                        allowWriteEdits: value === 'true',
+                    });
+                    break;
+                }
+                case 'advisor-poll-once': {
+                    await ipc.invoke((0, types_1.hubIpcChannel)('advisor-control'), withSessionScope({ action: 'poll-once' }));
+                    break;
+                }
+                case 'advisor-emergency-stop': {
+                    await ipc.invoke((0, types_1.hubIpcChannel)('advisor-control'), { action: 'emergency-stop', reason: 'HUD emergency stop' });
+                    break;
+                }
+                case 'advisor-enable': {
+                    await ipc.invoke((0, types_1.hubIpcChannel)('advisor-control'), { action: 'enable' });
+                    break;
+                }
+                case 'toggle-strict-restrictions': {
+                    if (value !== 'true' && value !== 'false')
+                        break;
+                    await ipc.invoke((0, types_1.hubIpcChannel)('set-architecture'), withSessionScope({ strictRestrictions: value === 'true' }));
+                    break;
+                }
+                case 'auto-level': {
+                    if (!effectiveScopeSessionId() || (value !== 'light' && value !== 'project'))
+                        break;
+                    await ipc.invoke((0, types_1.hubIpcChannel)('set-architecture'), withSessionScope({ autoLevel: value }));
                     break;
                 }
                 case 'arch-custom-save': {
@@ -5049,6 +5085,32 @@ function createFloatingHub(deps) {
                 }
                 case 'local-model-unload': {
                     await ipc.invoke((0, types_1.hubIpcChannel)('unload-local-model'), {});
+                    break;
+                }
+                case 'cli-idle-toggle': {
+                    const currentEnabled = snapshot?.state?.localModelLifecycle?.cliEnabled !== false;
+                    const nextEnabled = value === '1' ? true : value === '0' ? false : !currentEnabled;
+                    await ipc.invoke((0, types_1.hubIpcChannel)('set-local-model-idle'), { cliEnabled: nextEnabled });
+                    break;
+                }
+                case 'cli-idle-timeout': {
+                    const minutes = Number(value);
+                    if (!Number.isFinite(minutes) || minutes <= 0)
+                        break;
+                    await ipc.invoke((0, types_1.hubIpcChannel)('set-local-model-idle'), { cliIdleTimeoutMinutes: minutes });
+                    break;
+                }
+                case 'ide-idle-toggle': {
+                    const currentEnabled = snapshot?.state?.localModelLifecycle?.ideEnabled !== false;
+                    const nextEnabled = value === '1' ? true : value === '0' ? false : !currentEnabled;
+                    await ipc.invoke((0, types_1.hubIpcChannel)('set-local-model-idle'), { ideEnabled: nextEnabled });
+                    break;
+                }
+                case 'ide-idle-timeout': {
+                    const minutes = Number(value);
+                    if (!Number.isFinite(minutes) || minutes <= 0)
+                        break;
+                    await ipc.invoke((0, types_1.hubIpcChannel)('set-local-model-idle'), { ideIdleTimeoutMinutes: minutes });
                     break;
                 }
                 case 'toggle-add-provider': {

@@ -2871,11 +2871,14 @@ function createFloatingHub(deps) {
         const routing = snap.state?.routing;
         sig += `|rt:${routing?.allowAgentPickEngine ? 1 : 0},${routing?.lockedTarget ?? ''}`;
         const architecture = snap.state?.architecture;
-        sig += `|arch:${architecture?.mode ?? ''},${architecture?.previousNonSoloMode ?? ''},${hashUnknown(architecture?.customRule)}`;
+        sig += `|arch:${architecture?.mode ?? ''},${architecture?.previousNonSoloMode ?? ''},${hashUnknown(architecture?.customRule)},${architecture?.strictRestrictions ? '1' : '0'}`;
         const sessionArchitecture = hudScopeMode !== 'global' && activeSessionId
             ? snap.state?.sessionSettings?.[activeSessionId]?.architecture
             : undefined;
         sig += `|archsess:${sessionArchitecture?.mode ?? architecture?.mode ?? ''},${hashUnknown(sessionArchitecture)}`;
+        if (hudScopeMode !== 'global' && activeSessionId) {
+            sig += `|auto:${hashUnknown(snap.state?.sessionSettings?.[activeSessionId]?.auto)}`;
+        }
         sig += `|pr:${hashUnknown(snap.state?.peerReview)}`;
         if (snap.state?.providerSettings)
             sig += `|ps:${hashUnknown(snap.state.providerSettings)}`;
@@ -6341,9 +6344,42 @@ function createFloatingHub(deps) {
                 }
                 case 'architecture-mode': {
                     const mode = String(value ?? '').trim().toLowerCase();
-                    if (!['solo', 'demiurge', 'orchestrator', 'boss', 'custom'].includes(mode))
+                    if (!['solo', 'auto', 'demiurge', 'orchestrator', 'boss', 'custom'].includes(mode))
                         break;
                     await ipc.invoke((0, types_1.hubIpcChannel)('set-architecture'), withSessionScope({ mode }));
+                    break;
+                }
+                case 'advisor-write-edits': {
+                    if (value !== 'true' && value !== 'false')
+                        break;
+                    await ipc.invoke((0, types_1.hubIpcChannel)('advisor-control'), {
+                        action: 'write-edits',
+                        allowWriteEdits: value === 'true',
+                    });
+                    break;
+                }
+                case 'advisor-poll-once': {
+                    await ipc.invoke((0, types_1.hubIpcChannel)('advisor-control'), withSessionScope({ action: 'poll-once' }));
+                    break;
+                }
+                case 'advisor-emergency-stop': {
+                    await ipc.invoke((0, types_1.hubIpcChannel)('advisor-control'), { action: 'emergency-stop', reason: 'HUD emergency stop' });
+                    break;
+                }
+                case 'advisor-enable': {
+                    await ipc.invoke((0, types_1.hubIpcChannel)('advisor-control'), { action: 'enable' });
+                    break;
+                }
+                case 'toggle-strict-restrictions': {
+                    if (value !== 'true' && value !== 'false')
+                        break;
+                    await ipc.invoke((0, types_1.hubIpcChannel)('set-architecture'), withSessionScope({ strictRestrictions: value === 'true' }));
+                    break;
+                }
+                case 'auto-level': {
+                    if (!effectiveScopeSessionId() || (value !== 'light' && value !== 'project'))
+                        break;
+                    await ipc.invoke((0, types_1.hubIpcChannel)('set-architecture'), withSessionScope({ autoLevel: value }));
                     break;
                 }
                 case 'arch-custom-save': {
@@ -6456,6 +6492,32 @@ function createFloatingHub(deps) {
                 }
                 case 'local-model-unload': {
                     await ipc.invoke((0, types_1.hubIpcChannel)('unload-local-model'), {});
+                    break;
+                }
+                case 'cli-idle-toggle': {
+                    const currentEnabled = snapshot?.state?.localModelLifecycle?.cliEnabled !== false;
+                    const nextEnabled = value === '1' ? true : value === '0' ? false : !currentEnabled;
+                    await ipc.invoke((0, types_1.hubIpcChannel)('set-local-model-idle'), { cliEnabled: nextEnabled });
+                    break;
+                }
+                case 'cli-idle-timeout': {
+                    const minutes = Number(value);
+                    if (!Number.isFinite(minutes) || minutes <= 0)
+                        break;
+                    await ipc.invoke((0, types_1.hubIpcChannel)('set-local-model-idle'), { cliIdleTimeoutMinutes: minutes });
+                    break;
+                }
+                case 'ide-idle-toggle': {
+                    const currentEnabled = snapshot?.state?.localModelLifecycle?.ideEnabled !== false;
+                    const nextEnabled = value === '1' ? true : value === '0' ? false : !currentEnabled;
+                    await ipc.invoke((0, types_1.hubIpcChannel)('set-local-model-idle'), { ideEnabled: nextEnabled });
+                    break;
+                }
+                case 'ide-idle-timeout': {
+                    const minutes = Number(value);
+                    if (!Number.isFinite(minutes) || minutes <= 0)
+                        break;
+                    await ipc.invoke((0, types_1.hubIpcChannel)('set-local-model-idle'), { ideIdleTimeoutMinutes: minutes });
                     break;
                 }
                 case 'toggle-add-provider': {
@@ -10502,6 +10564,7 @@ exports.activeArchitectureState = activeArchitectureState;
 exports.renderSoloShortcut = renderSoloShortcut;
 exports.renderCustomArchitectureEditor = renderCustomArchitectureEditor;
 exports.renderPeerReviewRow = renderPeerReviewRow;
+exports.renderAutoLevelRow = renderAutoLevelRow;
 exports.renderArchitectureBar = renderArchitectureBar;
 exports.renderBossAdvisorBadge = renderBossAdvisorBadge;
 exports.renderBossManagerCard = renderBossManagerCard;
@@ -10783,6 +10846,7 @@ function renderMetricsCard(opts) {
 }
 exports.ARCHITECTURE_MODE_OPTIONS = [
     { id: 'solo', label: 'Solo', hint: 'Main agent only \u2014 no subagent dispatch' },
+    { id: 'auto', label: 'Auto', hint: 'Works directly on small jobs; dispatches once a conversation turns into a big one' },
     { id: 'demiurge', label: 'Demiurge', hint: 'Forced tool use: Hub MCP only; no direct work' },
     { id: 'orchestrator', label: 'Orchestrator', hint: 'Planned DAG with parallel workers' },
     { id: 'boss', label: 'BOSS', hint: 'Dispatch and verify only' },
@@ -10796,7 +10860,7 @@ function activeArchitectureState(snapshot, opts) {
     const arch = sessionArchitecture ?? snapshot?.state?.architecture;
     const mode = (0, types_1.normalizeHudArchitectureMode)(arch?.mode);
     const prevRaw = arch?.previousNonSoloMode;
-    const previousNonSoloMode = prevRaw === 'demiurge' || prevRaw === 'orchestrator' || prevRaw === 'boss' || prevRaw === 'custom'
+    const previousNonSoloMode = prevRaw === 'auto' || prevRaw === 'demiurge' || prevRaw === 'orchestrator' || prevRaw === 'boss' || prevRaw === 'custom'
         ? prevRaw
         : mode === 'solo'
             ? 'demiurge'
@@ -10805,8 +10869,17 @@ function activeArchitectureState(snapshot, opts) {
         mode,
         ...(previousNonSoloMode ? { previousNonSoloMode } : {}),
         customRule: (0, types_1.normalizeHudCustomRule)(arch?.customRule, (0, types_1.createDefaultHudCustomRule)()),
+        strictRestrictions: mode !== 'solo' && mode !== 'custom' && arch?.strictRestrictions === true,
     };
 }
+const STRICT_RESTRICTIONS_TITLES = {
+    solo: 'Strict restrictions cannot be enabled in Solo or Custom mode',
+    custom: 'Strict restrictions cannot be enabled in Solo or Custom mode',
+    demiurge: 'Strict: block repetitive loops & direct code/config/test edits (.md docs, small reads, local verify allowed)',
+    orchestrator: 'Strict: block direct large reads, shell commands & agy-fast; all recon/read/edit/test via Hub subagents',
+    boss: "Strict: full direct I/O block + mandatory Contract v1 TaskPacket + project verification 'passed' gate before completion",
+    auto: 'Strict: enforce Demiurge strict rules once upgraded to project level',
+};
 function architectureLabel(mode) {
     return exports.ARCHITECTURE_MODE_OPTIONS.find((option) => option.id === mode)?.label ?? 'Demiurge';
 }
@@ -10866,8 +10939,37 @@ function renderPeerReviewRow(snapshot, opts) {
             : '') +
         `</div>`);
 }
-/** Primary 3 non-solo architecture buttons shown alongside Solo above the stats card. */
+const AUTO_LEVEL_REASON_LABELS = {
+    files: 'more than 5 files changed',
+    verify: 'tests or build failed twice',
+    dag: 'multi-task plan submitted',
+    request: 'you asked for it',
+    panel: 'you chose it',
+};
+/** Auto mode only: this conversation's level and a switch to pin the other one. */
+function renderAutoLevelRow(snapshot, opts) {
+    if (activeArchitectureState(snapshot, opts).mode !== 'auto')
+        return '';
+    const sessionId = opts?.hudScopeMode !== 'global' ? String(opts?.activeSessionId ?? '').trim() : '';
+    if (!sessionId) {
+        return (`<div class="agy-hub-auto-level" data-agy-auto-level="none">` +
+            `<span class="agy-hub-auto-level-text">Each conversation starts light and moves up when the work grows.</span></div>`);
+    }
+    const auto = snapshot?.state
+        ?.sessionSettings?.[sessionId]?.auto;
+    const level = auto?.level === 'project' ? 'project' : 'light';
+    const reason = auto ? AUTO_LEVEL_REASON_LABELS[auto.reason] : undefined;
+    const label = level === 'project' ? 'Project' : 'Light';
+    return (`<div class="agy-hub-auto-level" data-agy-auto-level="${level}">` +
+        `<span class="agy-hub-auto-level-text">Level: <b>${label}</b>${reason ? ` (${(0, types_1.esc)(reason)})` : ''}</span>` +
+        `<button type="button" class="agy-hub-arch-mode-btn" data-agy-hub-control="auto-level" ` +
+        `data-agy-hub-value="${level === 'project' ? 'light' : 'project'}" ` +
+        `title="Keeps this conversation at the level you choose">` +
+        `${level === 'project' ? 'Switch to Light' : 'Switch to Project'}</button></div>`);
+}
+/** Primary non-solo architecture buttons shown alongside Solo above the stats card. */
 const PRIMARY_ARCHITECTURE_MODES = [
+    'auto',
     'demiurge',
     'orchestrator',
     'boss',
@@ -10942,13 +11044,23 @@ function renderArchitectureBar(snapshotOrDeps) {
     const customModeButton = `<button type="button" class="agy-hub-arch-mode-btn agy-hub-arch-mode-btn--custom${customActive ? ' agy-hub-active' : ''}" ` +
         `data-agy-hub-control="architecture-mode" data-agy-hub-value="custom" ` +
         `aria-pressed="${customActive ? 'true' : 'false'}" title="${(0, types_1.esc)(customOption.hint)}">${(0, types_1.esc)(customOption.label)}</button>`;
+    const strictActive = arch.strictRestrictions;
+    const strictDisabled = arch.mode === 'solo' || arch.mode === 'custom';
+    const strictButton = `<div class="agy-hub-privacy-row" data-agy-strict-row="true">` +
+        `<button type="button" class="agy-hub-arch-mode-btn agy-hub-strict-btn${strictActive ? ' agy-hub-active' : ''}" ` +
+        `data-agy-hub-control="toggle-strict-restrictions" data-agy-hub-value="${strictActive ? 'false' : 'true'}" ` +
+        `aria-pressed="${strictActive ? 'true' : 'false'}"${strictDisabled ? ' disabled aria-disabled="true"' : ''} ` +
+        `title="${(0, types_1.esc)(STRICT_RESTRICTIONS_TITLES[arch.mode])}">${strictActive ? 'Strict ON' : 'Strict'}</button>` +
+        `</div>`;
     return (`<section class="agy-hub-card agy-hub-arch-bar" data-agy-arch-bar="true" data-agy-arch-mode="${(0, types_1.esc)(arch.mode)}">` +
         `<div class="agy-hub-arch-primary agy-hub-arch-modes" role="group" aria-label="Main Agent Architecture">` +
         renderSoloShortcut(snapshot, archOpts) +
         primaryModeButtons +
         `</div>` +
+        renderAutoLevelRow(snapshot, archOpts) +
         sessionScopeHtml +
         lowPrivacyRow +
+        strictButton +
         `<details class="agy-hub-arch-dropdown" data-agy-arch-dropdown="true"${customActive ? ' open' : ''}>` +
         `<summary class="agy-hub-arch-dropdown-summary">` +
         `<span>Architecture &amp; Rules</span>` +
@@ -11069,6 +11181,15 @@ function renderBossManagerCard(snapshotOrDeps, opts) {
             `</div>`);
     })
         .join('');
+    const paused = advisor.state === 'paused_kill_switch' || advisor.state === 'paused_circuit_breaker' || !advisor.enabled;
+    const controls = `<div class="agy-hub-boss-card-actions" data-agy-boss-actions="true" style="display:flex;gap:6px;flex-wrap:wrap;margin:6px 0">` +
+        `<button type="button" class="agy-hub-chip-btn" data-agy-hub-action="advisor-write-edits" data-agy-hub-value="${advisor.allowWriteEdits ? 'false' : 'true'}" data-agy-boss-write-toggle="true">` +
+        `Writes: ${advisor.allowWriteEdits ? 'ON' : 'OFF'}</button>` +
+        `<button type="button" class="agy-hub-chip-btn" data-agy-hub-action="advisor-poll-once" data-agy-boss-poll-btn="true">Poll Once</button>` +
+        (paused
+            ? `<button type="button" class="agy-hub-chip-btn" data-agy-hub-action="advisor-enable" data-agy-boss-resume-btn="true">Resume Bridge</button>`
+            : `<button type="button" class="agy-hub-chip-btn agy-hub-chip-btn--danger" data-agy-hub-action="advisor-emergency-stop" data-agy-boss-stop-btn="true">Emergency Stop</button>`) +
+        `</div>`;
     return (`<section class="agy-hub-card agy-hub-boss-card" data-agy-boss-manager-card="true" ` +
         `data-agy-boss-card-lead="${advisor.leadActive ? 'true' : 'false'}">` +
         `<div class="agy-hub-boss-card-head">` +
@@ -11076,6 +11197,7 @@ function renderBossManagerCard(snapshotOrDeps, opts) {
         `<span class="agy-hub-boss-card-counts" data-agy-boss-manager-counts="true">Pending ${pending} · Claimed ${claimed}</span>` +
         `</div>` +
         `<div class="agy-hub-boss-card-meta">${metaParts.map((part) => `<span>${(0, types_1.esc)(part)}</span>`).join('')}</div>` +
+        controls +
         (rows || `<div class="agy-hub-boss-card-empty">No pending directives. New directives arrive via Hub push.</div>`) +
         `</section>`);
 }
@@ -12179,38 +12301,95 @@ function formatLocalIdleRemaining(remainingMs) {
     }
     return m > 0 ? `${m}m${String(s).padStart(2, '0')}s` : `${s}s`;
 }
-/** REQ-011 — compact local-model idle auto-shutdown controls (only shown for local providers). */
+const CLI_IDLE_PROVIDER_IDS = new Set([
+    'cli_subagent',
+    'workbuddy-cn',
+    'workbuddy-intl',
+    'qoder-cn',
+    'qoder-global',
+    'trae-cn',
+    'trae-global',
+    'opencode',
+]);
+const IDE_IDLE_PROVIDER_IDS = new Set(['ide_cdp', 'trae_local']);
+function idleCategoryOfProvider(provider) {
+    if (provider.category === 'local')
+        return 'local';
+    if (provider.category === 'cli' || CLI_IDLE_PROVIDER_IDS.has(provider.id) || provider.driver === 'cli_subagent') {
+        return 'cli';
+    }
+    if (provider.category === 'ide' || IDE_IDLE_PROVIDER_IDS.has(provider.id) || provider.driver === 'ide') {
+        return 'ide';
+    }
+    const cat = categoryOf(provider);
+    if (cat === 'local' || cat === 'cli' || cat === 'ide')
+        return cat;
+    return null;
+}
+function positiveDurationMs(value, fallback) {
+    return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : fallback;
+}
+function buildTimeoutOptions(timeoutMinutes) {
+    const presetMinutes = Array.from(new Set([5, 10, 15, 30, 60, timeoutMinutes])).sort((a, b) => a - b);
+    return presetMinutes
+        .map((m) => `<option value="${m}"${m === timeoutMinutes ? ' selected' : ''}>${m} min</option>`)
+        .join('');
+}
+/** REQ-011 — compact provider idle auto-shutdown controls (local models, CLI and IDE workers). */
 function renderLocalModelIdleCard(snapshot, now = Date.now()) {
     const providers = snapshot?.providers || [];
-    const localProviders = providers.filter((p) => categoryOf(p) === 'local');
     const status = snapshot?.localModelsStatus;
     const statusProviders = status?.providers || [];
-    if (localProviders.length === 0 && statusProviders.length === 0)
+    const providerById = new Map(providers.map((p) => [p.id, p]));
+    const statusById = new Map(statusProviders.map((entry) => [entry.providerId, entry]));
+    const statusCategoryOf = (id, entry) => {
+        if (entry?.category)
+            return entry.category;
+        const provider = providerById.get(id);
+        if (provider) {
+            const cat = idleCategoryOfProvider(provider);
+            if (cat)
+                return cat;
+        }
+        if (CLI_IDLE_PROVIDER_IDS.has(id))
+            return 'cli';
+        if (IDE_IDLE_PROVIDER_IDS.has(id))
+            return 'ide';
+        return 'local';
+    };
+    const orderedProviders = [];
+    const seenIds = new Set();
+    const addEntry = (id, category) => {
+        if (seenIds.has(id))
+            return;
+        seenIds.add(id);
+        orderedProviders.push({ id, category });
+    };
+    for (const category of ['local', 'cli', 'ide']) {
+        for (const p of providers) {
+            if (idleCategoryOfProvider(p) === category)
+                addEntry(p.id, category);
+        }
+        for (const entry of statusProviders) {
+            if (statusCategoryOf(entry.providerId, entry) === category)
+                addEntry(entry.providerId, category);
+        }
+    }
+    if (orderedProviders.length === 0)
         return '';
     const config = status?.config ??
         snapshot?.state?.localModelLifecycle ?? { enabled: true, idleTimeoutMs: 600000 };
     const enabled = config.enabled !== false;
-    const rawTimeoutMs = typeof config.idleTimeoutMs === 'number' && Number.isFinite(config.idleTimeoutMs) && config.idleTimeoutMs > 0
-        ? config.idleTimeoutMs
-        : 600000;
-    const timeoutMinutes = Math.max(1, Math.round(rawTimeoutMs / 60000));
-    const presetMinutes = Array.from(new Set([5, 10, 15, 30, 60, timeoutMinutes])).sort((a, b) => a - b);
-    const timeoutOptions = presetMinutes
-        .map((m) => `<option value="${m}"${m === timeoutMinutes ? ' selected' : ''}>${m} min</option>`)
-        .join('');
-    const providerById = new Map(localProviders.map((p) => [p.id, p]));
-    const statusById = new Map(statusProviders.map((entry) => [entry.providerId, entry]));
-    const orderedIds = [];
-    for (const p of localProviders) {
-        if (!orderedIds.includes(p.id))
-            orderedIds.push(p.id);
-    }
-    for (const entry of statusProviders) {
-        if (!orderedIds.includes(entry.providerId))
-            orderedIds.push(entry.providerId);
-    }
-    const rows = orderedIds
-        .map((id) => {
+    const timeoutMinutes = Math.max(1, Math.round(positiveDurationMs(config.idleTimeoutMs, 600000) / 60000));
+    const cliEnabled = config.cliEnabled !== false;
+    const cliTimeoutMinutes = Math.max(1, Math.round(positiveDurationMs(config.cliIdleTimeoutMs, 1800000) / 60000));
+    const ideEnabled = config.ideEnabled !== false;
+    const ideTimeoutMinutes = Math.max(1, Math.round(positiveDurationMs(config.ideIdleTimeoutMs, 600000) / 60000));
+    const timeoutOptions = buildTimeoutOptions(timeoutMinutes);
+    const cliTimeoutOptions = buildTimeoutOptions(cliTimeoutMinutes);
+    const ideTimeoutOptions = buildTimeoutOptions(ideTimeoutMinutes);
+    const rows = orderedProviders
+        .map(({ id, category }) => {
         const provider = providerById.get(id);
         const entry = statusById.get(id);
         const label = provider?.label || id;
@@ -12218,11 +12397,13 @@ function renderLocalModelIdleCard(snapshot, now = Date.now()) {
             ? entry.models
             : (provider?.models || []).map((m) => m.id).filter(Boolean);
         const modelText = models.slice(0, 3).join(', ') + (models.length > 3 ? ` +${models.length - 3}` : '');
+        const categoryEnabled = enabled &&
+            (category === 'cli' ? cliEnabled : category === 'ide' ? ideEnabled : true);
         let stateText;
         if (entry && entry.inFlight > 0) {
             stateText = `busy · ${entry.inFlight} in flight`;
         }
-        else if (!enabled) {
+        else if (!categoryEnabled) {
             stateText = 'auto-unload off';
         }
         else if (entry && entry.nextUnloadAt !== null && entry.nextUnloadAt > now) {
@@ -12240,13 +12421,14 @@ function renderLocalModelIdleCard(snapshot, now = Date.now()) {
         else {
             stateText = 'idle';
         }
-        const dotClass = !enabled
+        const dotClass = !categoryEnabled
             ? 'agy-hub-dot agy-hub-dot--idle'
             : entry && entry.inFlight > 0
                 ? 'agy-hub-dot agy-hub-dot--ok'
                 : 'agy-hub-dot agy-hub-dot--idle';
-        return (`<div class="agy-hub-prov-row agy-hub-local-idle-row" data-agy-local-model-provider="${(0, types_1.esc)(id)}">` +
+        return (`<div class="agy-hub-prov-row agy-hub-local-idle-row" data-agy-local-model-provider="${(0, types_1.esc)(id)}" data-agy-idle-category="${category}">` +
             `<span class="${dotClass}" aria-hidden="true"></span>` +
+            `<span class="agy-hub-local-idle-badge agy-hub-local-idle-badge--${category}" data-agy-idle-badge="${category}">${category.toUpperCase()}</span>` +
             `<span class="agy-hub-prov-name">${(0, types_1.esc)(label)}</span>` +
             (modelText ? `<span class="agy-hub-prov-cat">${(0, types_1.esc)(modelText)}</span>` : '') +
             `<span class="agy-hub-prov-status">${(0, types_1.esc)(stateText)}</span>` +
@@ -12255,7 +12437,7 @@ function renderLocalModelIdleCard(snapshot, now = Date.now()) {
         .join('');
     return (`<div class="agy-hub-card agy-hub-local-idle-card" data-agy-local-idle-card="true">` +
         `<div class="agy-hub-local-idle-head">` +
-        `<div class="agy-hub-local-idle-title">Local Model Idle Shutdown ` +
+        `<div class="agy-hub-local-idle-title">Provider Idle Shutdown ` +
         `<span class="agy-hub-local-idle-state">${enabled ? 'ON' : 'OFF'}</span></div>` +
         `<div class="agy-hub-local-idle-actions">` +
         `<button type="button" class="agy-hub-btn agy-hub-btn--sm${enabled ? ' agy-hub-active' : ''}" ` +
@@ -12267,7 +12449,23 @@ function renderLocalModelIdleCard(snapshot, now = Date.now()) {
         `<button type="button" class="agy-hub-btn agy-hub-btn--sm" data-agy-hub-control="local-model-unload">Unload Now</button>` +
         `</div>` +
         `</div>` +
-        `<div class="agy-hub-local-idle-hint">Auto-unload idle local models after ${timeoutMinutes} min.</div>` +
+        `<div class="agy-hub-local-idle-actions agy-hub-local-idle-category-controls">` +
+        `<span class="agy-hub-local-idle-cat-label">CLI</span>` +
+        `<button type="button" class="agy-hub-btn agy-hub-btn--sm${cliEnabled ? ' agy-hub-active' : ''}" ` +
+        `data-agy-hub-control="cli-idle-toggle" data-agy-hub-value="${cliEnabled ? '0' : '1'}" ` +
+        `aria-pressed="${cliEnabled ? 'true' : 'false'}">${cliEnabled ? 'ON' : 'OFF'}</button>` +
+        `<select class="agy-hub-select" data-agy-hub-control="cli-idle-timeout" aria-label="CLI provider idle timeout">` +
+        cliTimeoutOptions +
+        `</select>` +
+        `<span class="agy-hub-local-idle-cat-label">IDE</span>` +
+        `<button type="button" class="agy-hub-btn agy-hub-btn--sm${ideEnabled ? ' agy-hub-active' : ''}" ` +
+        `data-agy-hub-control="ide-idle-toggle" data-agy-hub-value="${ideEnabled ? '0' : '1'}" ` +
+        `aria-pressed="${ideEnabled ? 'true' : 'false'}">${ideEnabled ? 'ON' : 'OFF'}</button>` +
+        `<select class="agy-hub-select" data-agy-hub-control="ide-idle-timeout" aria-label="IDE provider idle timeout">` +
+        ideTimeoutOptions +
+        `</select>` +
+        `</div>` +
+        `<div class="agy-hub-local-idle-hint">Auto-unload idle providers — Local ${timeoutMinutes} min · CLI ${cliTimeoutMinutes} min · IDE ${ideTimeoutMinutes} min.</div>` +
         `<div class="agy-hub-local-idle-list">${rows}</div>` +
         `</div>`);
 }
@@ -15896,7 +16094,7 @@ const HUD_COMPONENT_CSS = [
     '.agy-hub-price-edit{margin-top:6px;display:flex;flex-direction:column;gap:4px;}',
     /* --- REQ-005 / REQ-022 / REQ-023 compact architecture bar above metrics --- */
     '.agy-hub-arch-bar{flex:none;display:flex;flex-direction:column;gap:6px;padding:8px 10px;border-radius:10px;border:1px solid var(--agy-hairline);background:var(--agy-surface);}',
-    '.agy-hub-arch-primary{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:4px;align-items:center;}',
+    '.agy-hub-arch-primary{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:4px;align-items:center;}',
     '.agy-hub-solo-btn{display:inline-flex;align-items:center;justify-content:center;gap:4px;min-width:0;padding:4px 6px;border-radius:7px;border:1px solid var(--agy-border);background:var(--agy-surface-hover);color:var(--agy-text);font:700 10.5px/1.2 system-ui,sans-serif;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;transition:background .12s ease,border-color .12s ease,color .12s ease;}',
     '.agy-hub-solo-btn:hover{border-color:var(--agy-accent);}',
     '.agy-hub-solo-btn--active,.agy-hub-solo-btn[aria-pressed="true"]{background:#dc2626;border-color:#dc2626;color:#fff;box-shadow:0 0 0 2px rgba(220,38,38,.22);}',
@@ -15913,10 +16111,16 @@ const HUD_COMPONENT_CSS = [
     '.agy-hub-arch-dropdown-body{display:flex;flex-direction:column;gap:6px;padding-top:6px;}',
     '.agy-hub-arch-dropdown-row{display:flex;align-items:center;gap:6px;}',
     '.agy-hub-arch-mode-btn--custom{flex:1 1 auto;}',
+    '.agy-hub-auto-level{display:flex;align-items:center;justify-content:space-between;gap:8px;font:500 10.5px/1.3 system-ui,sans-serif;color:var(--agy-muted);}',
+    '.agy-hub-auto-level-text{min-width:0;}',
+    '.agy-hub-auto-level-text b{color:var(--agy-text);}',
+    '.agy-hub-auto-level .agy-hub-arch-mode-btn{flex:none;}',
     '.agy-hub-privacy-row{display:flex;align-items:center;gap:6px;flex-wrap:wrap;}',
     '.agy-hub-low-privacy-btn{flex:none;}',
     '.agy-hub-low-privacy-btn.agy-hub-active{background:#b45309;border-color:transparent;color:#fff;}',
     '.agy-hub-low-privacy-btn:disabled{opacity:.45;cursor:not-allowed;}',
+    '.agy-hub-strict-btn{flex:none;}',
+    '.agy-hub-strict-btn:disabled{opacity:.45;cursor:not-allowed;}',
     '.agy-hub-low-privacy-status{font-size:10px;color:var(--agy-muted);}',
     '.agy-hub-arch-custom{font-size:10.5px;color:var(--agy-muted);}',
     '.agy-hub-arch-custom>summary{cursor:pointer;font-weight:600;color:var(--agy-muted);user-select:none;}',
@@ -17329,6 +17533,7 @@ function formatHudWorkbuddyResetTime(resetAt, resetTimezone, fallbackTimezone = 
 }
 exports.AGENT_ARCHITECTURE_MODES = [
     'solo',
+    'auto',
     'demiurge',
     'orchestrator',
     'boss',
@@ -17978,6 +18183,7 @@ exports.HUB_CHANNELS = {
     setLocalModelIdle: 'hub:set-local-model-idle',
     unloadLocalModel: 'hub:unload-local-model',
     traeWorkerAction: 'hub:trae-worker-action',
+    advisorControl: 'hub:advisor-control',
 };
 function hubIpcChannel(name) {
     return `hub:${name}`;

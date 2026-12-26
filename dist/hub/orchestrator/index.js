@@ -27,4 +27,5 @@ __exportStar(require("./store"), exports);
 __exportStar(require("./peerReviewGate"), exports);
 __exportStar(require("./dispatcher"), exports);
 __exportStar(require("./checkpoint"), exports);
+__exportStar(require("./evidence"), exports);
 //# sourceMappingURL=index.js.map

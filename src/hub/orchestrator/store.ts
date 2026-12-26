@@ -21,6 +21,7 @@ import {
   type OrchestratorStore,
   type RunEvent,
   type RunRecord,
+  type TaskBlobName,
   type TaskManifest,
 } from './types';
 import { assertManifestValid } from './manifest';
@@ -261,6 +262,23 @@ export class FileBlackboardStore implements OrchestratorStore, OrchestratorCheck
     assertSafeStoreId(runId, 'run');
     assertSafeStoreId(taskId, 'task');
     return readTaskHandoff(this.tasksRoot(runId), taskId);
+  }
+
+  saveTaskBlob(runId: string, taskId: string, name: TaskBlobName, content: string): void {
+    const dir = this.taskDir(runId, taskId);
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const file = path.join(dir, name);
+    const temporary = `${file}.${process.pid}.tmp`;
+    fs.writeFileSync(temporary, content, { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(temporary, file);
+  }
+
+  loadTaskBlob(runId: string, taskId: string, name: TaskBlobName): string | null {
+    try {
+      return fs.readFileSync(path.join(this.taskDir(runId, taskId), name), 'utf8');
+    } catch {
+      return null;
+    }
   }
 
   runDir(runId: string): string {

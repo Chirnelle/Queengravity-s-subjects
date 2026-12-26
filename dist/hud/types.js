@@ -331,6 +331,7 @@ function formatHudWorkbuddyResetTime(resetAt, resetTimezone, fallbackTimezone = 
 }
 exports.AGENT_ARCHITECTURE_MODES = [
     'solo',
+    'auto',
     'demiurge',
     'orchestrator',
     'boss',
@@ -980,6 +981,7 @@ exports.HUB_CHANNELS = {
     setLocalModelIdle: 'hub:set-local-model-idle',
     unloadLocalModel: 'hub:unload-local-model',
     traeWorkerAction: 'hub:trae-worker-action',
+    advisorControl: 'hub:advisor-control',
 };
 function hubIpcChannel(name) {
     return `hub:${name}`;

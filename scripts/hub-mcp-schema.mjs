@@ -31,12 +31,21 @@ export const HUB_ORCHESTRATOR_TOOL_NAMES = [
 const THINKING_LEVELS = ['off', 'low', 'medium', 'high'];
 const WORKBUDDY_PERMISSION_MODES = ['acceptEdits', 'bypassPermissions', 'default', 'plan', 'dontAsk', 'auto'];
 
+/** Tools listed while Auto mode is at light level. The others stay callable, just unlisted. */
+export const HUB_LIGHT_TOOL_NAMES = [...HUB_TOOL_NAMES, 'submit_and_wait'];
+/** A conversation raised to project level keeps the full list visible for this long. */
+const PROJECT_LEVEL_LIST_MS = 24 * 60 * 60 * 1000;
+const DEMIURGE_TOOL_NOTE =
+  'In demiurge mode tool use is mandatory: call a Hub MCP tool first instead of self-solving; never use built-in file/shell tools for task work.';
+const LIGHT_TOOL_NOTE =
+  'Auto mode is at light level: do small jobs directly and use this only when it saves main context.';
+
 const OFFLOAD_DESCRIPTION =
   'Run one short, cheap, read-mostly task on the hub fast path (tier free_first / cheap_workhorse). ' +
   'Use it for summarising, extracting, translating, formatting or drafting text. ' +
   'It cannot edit files in your workspace and cannot use your tools. ' +
   'Pass the returned session_id to a later call to refine the same subagent session. ' +
-  'In demiurge mode tool use is mandatory: call a Hub MCP tool first instead of self-solving; never use built-in file/shell tools for task work.';
+  DEMIURGE_TOOL_NOTE;
 
 const DELEGATE_DESCRIPTION =
   'Delegate one large, multi-step task to a heavy subagent (tier workbuddy_cli or WorkBuddy sources workbuddy-cn / workbuddy-intl when configured). ' +
@@ -44,13 +53,13 @@ const DELEGATE_DESCRIPTION =
   'Split heavy work into single-file/single-responsibility tasks with precise anchors, expected <=10 turns and within the soft timeout, and pass permission_mode explicitly (bypassPermissions only if the main agent already has shell/file permission, otherwise acceptEdits). ' +
   'Never run two delegations that write the same cwd in parallel. ' +
   'Pass the returned session_id to refine the same session instead of restating the whole task. ' +
-  'In demiurge mode tool use is mandatory: call a Hub MCP tool first instead of self-solving; never use built-in file/shell tools for task work.';
+  DEMIURGE_TOOL_NOTE;
 
 const ABORT_DESCRIPTION =
   'Abort one running subagent task by its task_id. Use the task_id from the [subagent_meta: ...] footer of a previous call.';
 
 const GET_TASK_STATUS_DESCRIPTION =
-  'Read bounded status/result summary for a running or recent Hub subagent task by task_id; omit task_id to list recent tasks. Does not start tasks.';
+  'Read bounded status/result summary for a running or recent Hub subagent task by task_id; omit task_id to list recent tasks. `verification` is the Hub running the project\'s own checks on the change: wait while it is running, and treat anything but passed as not done. Does not start tasks.';
 
 const FILE_ANALYSIS_DESCRIPTION =
   'R47 read-only file analysis offload: send redacted/fenced workspace files to allowlisted free/cheap external workers to answer 1-8 explicit questions. ' +
@@ -289,7 +298,8 @@ function submitAndWaitTool() {
     name: 'submit_and_wait',
     description:
       'Submit a DAG of isolated worker tasks to the orchestrator hub and long-poll (25s chunks with MCP progress heartbeats) until completion, escalation, abort, or timeout. ' +
-      'Returns a bounded <=10,000-char JSON wait result with manifests, escalations and REQ-006 stats (mainWakeups, rpcRounds, bytesReturnedToMain, savedTokensEst).',
+      'If the user registered a verification command for the project, the Hub runs it after the last write task and ALL_DONE requires it to pass. ' +
+      'Returns a bounded <=10,000-char JSON wait result with manifests, escalations, verification and REQ-006 stats (mainWakeups, rpcRounds, bytesReturnedToMain, savedTokensEst).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -300,7 +310,9 @@ function submitAndWaitTool() {
         goal: stringProperty('Short goal when building the DAG from tasks instead of passing dag.', { maxLength: 4000 }),
         tasks: {
           type: 'array',
-          description: 'DAG task nodes (taskId, title, objective, dependsOn, tier, mode, writeDomain, allowedPaths, inputUris, outputUri, acceptanceCriteria).',
+          description:
+            'DAG task nodes (taskId, title, objective, dependsOn, tier, mode, writeDomain, allowedPaths, inputUris, outputUri, acceptanceCriteria, allowNoChanges?). ' +
+            'Each task receives the full replies of its dependsOn tasks. A task with allowedPaths fails unless files in them change on disk; set allowNoChanges: true when "nothing to change" is a valid result.',
           items: { type: 'object' },
         },
         maxParallel: { type: 'integer', description: 'Maximum concurrently running tasks.', minimum: 1, maximum: 64 },
@@ -499,16 +511,60 @@ export function normalizeToolProfile(profile) {
   return 'legacy';
 }
 
-export function buildHubToolsForProfile(profile, snapshot) {
+/**
+ * True when the short tool list is enough. Pass `sessionId` only when the snapshot
+ * was read for that session; without one, any conversation that needs the full
+ * list keeps it, because the host shares one MCP process between conversations.
+ */
+export function usesLightTools(snapshot, sessionId = null, now = Date.now()) {
+  const state = snapshot?.state;
+  if (state?.architecture?.mode !== 'auto') return false;
+  const sessions = state.sessionSettings ?? {};
+  if (sessionId) return state.architecture.autoLevel !== 'project' && sessions[sessionId]?.swarmEnabled !== true;
+  return Object.values(sessions).every((entry) => {
+    const mode = entry?.architecture?.mode ?? 'auto';
+    const raised = mode === 'auto' && entry?.auto?.level === 'project' && now - entry.auto.at < PROJECT_LEVEL_LIST_MS;
+    return (mode === 'auto' || mode === 'solo') && !raised && entry?.swarmEnabled !== true;
+  });
+}
+
+export function buildHubToolsForProfile(profile, snapshot, sessionId = null) {
   const resolved = normalizeToolProfile(profile);
+  if (resolved === 'all' && usesLightTools(snapshot, sessionId)) {
+    return [...buildHubTools(snapshot), submitAndWaitTool()].map((tool) => ({
+      ...tool,
+      description: tool.description.replace(DEMIURGE_TOOL_NOTE, LIGHT_TOOL_NOTE),
+    }));
+  }
   if (resolved === 'orchestrator') return buildOrchestratorTools(snapshot);
   if (resolved === 'all') return [...buildHubTools(snapshot), ...buildOrchestratorTools(snapshot)];
   return buildHubTools(snapshot);
 }
 
+/** Replaces the full guide when the server starts in Auto mode; the plugin rules hold the per-mode details. */
+const AUTO_MODE_INSTRUCTIONS = [
+  'Subject Harness - architecture mode: auto.',
+  'Light level (every conversation starts here): do the work directly with built-in tools. No dispatch and no packet are required.',
+  '- offload_fast_task: only for bulky reading, summaries or drafts that would fill the main context.',
+  '- delegate_heavy_subagent: only for a large self-contained piece of work.',
+  '- offload_file_analysis: 1-8 questions about many workspace files; off unless enabled in Ask-Neon.',
+  'Project level: the Hub switches a conversation to it when the user asks (for example "按大工程做" or "use project mode"), when more than 5 files were changed directly, when tests or build failed twice in a row, or when submit_and_wait gets 2+ write tasks.',
+  '- If the user asks for it, or the job clearly needs more than 5 files, plan first and call submit_and_wait with tasks that have disjoint allowedPaths and acceptanceCriteria.',
+  '- At project level, write tasks go through submit_and_wait or delegate_heavy_subagent with a packet (1-3 allowedPaths plus verify or acceptanceCriteria). Files you already changed stay directly editable.',
+  '- Only the user lowers the level or changes the mode.',
+  'Always:',
+  '- When a result carries `verification`, only status passed means the project\'s checks passed. not_configured: nobody ran them, so run them yourself. Never weaken a check or change the user\'s verification command to get a pass.',
+  '- Review subagent results yourself; never run two writers in the same cwd; reuse the session_id from [subagent_meta: ...] for follow-ups.',
+  '- On 404/429/500/timeout check get_task_status (abort_subagent if needed) before retrying; never start a second writer on the same files.',
+  '- 409 SOLO_MODE_ACTIVE, 503 SESSION_CIRCUIT_OPEN or an offline Hub: work directly.',
+  '- Never call Hub HTTP endpoints from scripts, never use native invoke_subagent except for the browser, never dispatch to DeepSeek models.',
+  '- If the user switches to Demiurge, Orchestrator or BOSS, follow that section of the Subject Harness rules.',
+].join('\n');
+
 /** Concise static routing guide injected as MCP server instructions. */
-export function buildHubInstructions(_snapshot, profile = 'legacy') {
+export function buildHubInstructions(_snapshot, profile = 'legacy', mode = '') {
   const resolved = normalizeToolProfile(profile);
+  if (mode === 'auto' && resolved === 'all') return AUTO_MODE_INSTRUCTIONS;
   const legacy = [
     'Unified Subject Harness - dispatch entry points:',
     '- offload_fast_task: short, cheap, read-mostly work (summarise, extract, translate, draft). It cannot edit workspace files or use main-agent tools.',
@@ -518,7 +574,7 @@ export function buildHubInstructions(_snapshot, profile = 'legacy') {
     '- offload_file_analysis: R47 read-only analysis of workspace files by allowlisted free/cheap external workers answering 1-8 explicit questions; returns a compact summary plus a full report doc pointer. No native/high-cost providers, no model/provider override; disabled unless Ask-Neon enables file offload + external egress.',
     'Dispatch rules:',
     '- Main agent owns decomposition, routing, review, and final acceptance; subagents are bounded execution arms only.',
-    '- DEMIURGE MANDATORY TOOL USE: when architecture mode is demiurge (default), NEVER self-solve or reply from own reasoning and NEVER call built-in read_file/edit_file/write_file/run_command/shell for task work. Every actionable turn MUST start with a Hub MCP tool call (mcp_subagent-hub): offload_fast_task for read-only/recon/tests, delegate_heavy_subagent with Contract v1 packet for writes, submit_and_wait for 2+ parallel. No tool result yet -> dispatch first; only route and review tool-returned results.',
+    '- DEMIURGE MANDATORY TOOL USE: when architecture mode is demiurge, NEVER self-solve or reply from own reasoning and NEVER call built-in read_file/edit_file/write_file/run_command/shell for task work. Every actionable turn MUST start with a Hub MCP tool call (mcp_subagent-hub): offload_fast_task for read-only/recon/tests, delegate_heavy_subagent with Contract v1 packet for writes, submit_and_wait for 2+ parallel. No tool result yet -> dispatch first; only route and review tool-returned results.',
     '- Never bypass the hub via native invoke_subagent (except browser UI) or external worker scripts (ds_job.py, deepseek_worker.py, wb_wait.py), and never target DeepSeek models as subagents.',
     '- Always pass the subagent session_id returned in the [subagent_meta: ...] footer to refine the same subagent session instead of restating the task; this is NOT the host session_id used by boss_* tools.',
     '- Never run parallel delegations that write the same cwd (enforced at runtime by the hub gateway).',
@@ -539,7 +595,8 @@ export function buildHubInstructions(_snapshot, profile = 'legacy') {
   if (resolved === 'legacy') return legacy;
   const orchestrator = [
     'Orchestrator and Gemini-lead / BOSS tools:',
-    '- submit_and_wait: submit a DAG of isolated worker tasks and long-poll (25s chunks with MCP progress heartbeats) until completion, escalation, abort, or timeout; returns a bounded <=10,000-char JSON wait result with manifests, escalations and stats.',
+    '- submit_and_wait: submit a DAG of isolated worker tasks and long-poll (25s chunks with MCP progress heartbeats) until completion, escalation, abort, or timeout; returns a bounded <=10,000-char JSON wait result with manifests, escalations, verification and stats.',
+    '- verification: the Hub runs the command the user registered for the project after writes. VERIFY_* escalations mean the run is NOT done: read verification.output, fix the cause, then resume the run. not_configured: nobody ran the checks, so run them yourself. Never weaken a check or change the user\'s command to get a pass.',
     '- get_worker_capabilities: inspect worker slots, tier counts/cooldowns, architecture mode, peer-review policy, Swarm status and live routing priority.',
     '- read_manifest: read one bounded task manifest (<=1024 bytes) from a run blackboard by run_id and task_id.',
     '- swarm_control: create and coordinate a bounded multi-worker Swarm run (status|create|add|post|messages|wait|stop).',
@@ -549,11 +606,11 @@ export function buildHubInstructions(_snapshot, profile = 'legacy') {
     '- IDE-type subagents (ide_cdp) are excluded from Swarm workers; only API and CLI providers participate.',
     'Orchestrator rules:',
     '- Prefer submit_and_wait for multi-task work; worker contexts are isolated and only compact manifests return to the main agent.',
-    '- DEMIURGE MANDATORY TOOL USE: when architecture mode is demiurge (default), NEVER self-solve or reply from own reasoning and NEVER call built-in read_file/edit_file/write_file/run_command/shell for task work. Every actionable turn MUST start with a Hub MCP tool call: offload_fast_task for read-only/recon/tests, delegate_heavy_subagent with Contract v1 packet for writes, submit_and_wait for 2+ parallel. No tool result yet -> dispatch first; only route and review tool-returned results.',
+    '- DEMIURGE MANDATORY TOOL USE: when architecture mode is demiurge, NEVER self-solve or reply from own reasoning and NEVER call built-in read_file/edit_file/write_file/run_command/shell for task work. Every actionable turn MUST start with a Hub MCP tool call: offload_fast_task for read-only/recon/tests, delegate_heavy_subagent with Contract v1 packet for writes, submit_and_wait for 2+ parallel. No tool result yet -> dispatch first; only route and review tool-returned results.',
     '- Do not poll in a loop; submit_and_wait performs 25s long-polls with progress heartbeats internally.',
     '- Respect writeDomain/allowedPaths on every task and review escalations before retrying.',
     '- Demiurge hard gates: write tasks require a TaskPacket with 1..3 explicit allowedPaths (no wildcards), acceptanceCriteria/verify, <=10 turns and deadlineMs <=180000; read-only offload is exempt; overlapping paths return 409 PATH_LOCKED, duplicate in-flight targets 409 DUPLICATE_INFLIGHT; 503 HUB_SATURATED/SESSION_CIRCUIT_OPEN requires stopping dispatch, waiting retryAfterMs or falling back to Solo. Prefer submit_and_wait for 2+ parallel tasks and never create ad-hoc Hub shell/HTTP wrappers.',
-    '- Architecture mode (solo | demiurge | orchestrator | boss | custom) is user-locked in the Subject Harness UI; never switch modes or bypass guards. Solo blocks all subagent/DAG dispatch (409 SOLO_MODE_ACTIVE). BOSS is dispatch-and-verify only (packet_only, blind main): direct implementation is forbidden (409 BOSS_IMPLEMENTATION_FORBIDDEN), prompt-only dispatch is rejected (BOSS_PACKET_REQUIRED) and every dispatch must use a Contract v1 TaskPacket with verification. Custom rules enforce allowedTiers, maxSubagentTurns, allowSubagents, allowDagOrchestrator and customPromptSnippet.',
+    '- Architecture mode (solo | auto | demiurge | orchestrator | boss | custom) is user-locked in the Subject Harness UI; never switch modes or bypass guards. Solo blocks all subagent/DAG dispatch (409 SOLO_MODE_ACTIVE). BOSS is dispatch-and-verify only (packet_only, blind main): direct implementation is forbidden (409 BOSS_IMPLEMENTATION_FORBIDDEN), prompt-only dispatch is rejected (BOSS_PACKET_REQUIRED) and every dispatch must use a Contract v1 TaskPacket with verification. Custom rules enforce allowedTiers, maxSubagentTurns, allowSubagents, allowDagOrchestrator and customPromptSnippet.',
     'Gemini lead / BOSS middle-manager workflow (requires Hub BOSS mode; scoped strictly to the current session and its registered forks only):',
     '- In Gemini lead mode, Gemini-Advisor is lead/architect and the Antigravity main agent is a middle manager, not an implementer: do NOT edit workspace files directly in BOSS mode.',
     '- On-demand Advisor bridge tools (no background polling): boss_advisor_status (sanitized bridge/lead-scope/manager status); boss_advisor_facts (compact redacted BossFactsV1: compact target <=8KB, hard cap 16KB; use before dispatch/verify when global context is needed); boss_advisor_poll_once (one on-demand poll cycle; default main_agent_required mode validates and upstream-claims at most one locally confirmed RELEASED directive and queues it for boss_manager_inbox instead of executing it internally—do not loop it; unattended-executor mode executes internally, never mix modes on one directive); boss_advisor_emergency_stop (optional reason <=200 and optional session_id; global kill switch that works even without a session and aborts the bridge active executor and pauses the bridge when enabled, but does not auto-abort claimed manager items).',

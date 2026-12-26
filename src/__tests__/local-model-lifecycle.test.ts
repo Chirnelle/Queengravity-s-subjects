@@ -127,7 +127,14 @@ afterEach(() => {
 describe('REQ-011 — LocalModelLifecycleManager idle unload', () => {
   it('normalizes defaults, preserves booleans, and clamps timeout to 1m..24h', () => {
     expect(normalizeLocalModelIdleConfig()).toEqual(DEFAULT_LOCAL_MODEL_IDLE_CONFIG);
-    expect(DEFAULT_LOCAL_MODEL_IDLE_CONFIG).toEqual({ enabled: true, idleTimeoutMs: 600_000 });
+    expect(DEFAULT_LOCAL_MODEL_IDLE_CONFIG).toEqual({
+      enabled: true,
+      idleTimeoutMs: 600_000,
+      cliEnabled: true,
+      cliIdleTimeoutMs: 1_800_000,
+      ideEnabled: true,
+      ideIdleTimeoutMs: 600_000,
+    });
     expect(normalizeLocalModelIdleConfig({ idleTimeoutMs: 1 }).idleTimeoutMs).toBe(
       LOCAL_MODEL_IDLE_TIMEOUT_MIN_MS,
     );
@@ -137,10 +144,21 @@ describe('REQ-011 — LocalModelLifecycleManager idle unload', () => {
     expect(normalizeLocalModelIdleConfig({ enabled: false, idleTimeoutMs: 'bad' })).toEqual({
       enabled: false,
       idleTimeoutMs: 600_000,
+      cliEnabled: true,
+      cliIdleTimeoutMs: 1_800_000,
+      ideEnabled: true,
+      ideIdleTimeoutMs: 600_000,
     });
     expect(
       normalizeLocalModelIdleConfig({ idleTimeoutMs: 120_000 }, { enabled: false, idleTimeoutMs: 300_000 }),
-    ).toEqual({ enabled: false, idleTimeoutMs: 120_000 });
+    ).toEqual({
+      enabled: false,
+      idleTimeoutMs: 120_000,
+      cliEnabled: true,
+      cliIdleTimeoutMs: 1_800_000,
+      ideEnabled: true,
+      ideIdleTimeoutMs: 600_000,
+    });
   });
 
   it('accepts only loopback and RFC1918 private endpoints', () => {
@@ -387,9 +405,23 @@ describe('REQ-011 — persisted config and Hub/TaskManager wiring', () => {
       env: {} as NodeJS.ProcessEnv,
       loadCustomModels: () => [],
     });
-    expect(store.getState().localModelLifecycle).toEqual({ enabled: true, idleTimeoutMs: 600_000 });
+    expect(store.getState().localModelLifecycle).toEqual({
+      enabled: true,
+      idleTimeoutMs: 600_000,
+      cliEnabled: true,
+      cliIdleTimeoutMs: 1_800_000,
+      ideEnabled: true,
+      ideIdleTimeoutMs: 600_000,
+    });
     store.setLocalModelLifecycleConfig({ enabled: false, idleTimeoutMs: 1 });
-    expect(store.getState().localModelLifecycle).toEqual({ enabled: false, idleTimeoutMs: 60_000 });
+    expect(store.getState().localModelLifecycle).toEqual({
+      enabled: false,
+      idleTimeoutMs: 60_000,
+      cliEnabled: true,
+      cliIdleTimeoutMs: 1_800_000,
+      ideEnabled: true,
+      ideIdleTimeoutMs: 600_000,
+    });
     store.dispose();
 
     const reloaded = new HubStateStore({
@@ -399,7 +431,14 @@ describe('REQ-011 — persisted config and Hub/TaskManager wiring', () => {
       env: {} as NodeJS.ProcessEnv,
       loadCustomModels: () => [],
     });
-    expect(reloaded.getLocalModelLifecycleConfig()).toEqual({ enabled: false, idleTimeoutMs: 60_000 });
+    expect(reloaded.getLocalModelLifecycleConfig()).toEqual({
+      enabled: false,
+      idleTimeoutMs: 60_000,
+      cliEnabled: true,
+      cliIdleTimeoutMs: 1_800_000,
+      ideEnabled: true,
+      ideIdleTimeoutMs: 600_000,
+    });
     reloaded.dispose();
   });
 
@@ -539,16 +578,44 @@ describe('REQ-011 — persisted config and Hub/TaskManager wiring', () => {
       });
       expect(updated.status).toBe(200);
       expect(updated.json.ok).toBe(true);
-      expect(updated.json.config).toEqual({ enabled: true, idleTimeoutMs: 900_000 });
-      expect(runtime.localModelLifecycle?.getConfig()).toEqual({ enabled: true, idleTimeoutMs: 900_000 });
-      expect(runtime.store.getLocalModelLifecycleConfig()).toEqual({ enabled: true, idleTimeoutMs: 900_000 });
+      expect(updated.json.config).toEqual({
+        enabled: true,
+        idleTimeoutMs: 900_000,
+        cliEnabled: true,
+        cliIdleTimeoutMs: 1_800_000,
+        ideEnabled: true,
+        ideIdleTimeoutMs: 600_000,
+      });
+      expect(runtime.localModelLifecycle?.getConfig()).toEqual({
+        enabled: true,
+        idleTimeoutMs: 900_000,
+        cliEnabled: true,
+        cliIdleTimeoutMs: 1_800_000,
+        ideEnabled: true,
+        ideIdleTimeoutMs: 600_000,
+      });
+      expect(runtime.store.getLocalModelLifecycleConfig()).toEqual({
+        enabled: true,
+        idleTimeoutMs: 900_000,
+        cliEnabled: true,
+        cliIdleTimeoutMs: 1_800_000,
+        ideEnabled: true,
+        ideIdleTimeoutMs: 600_000,
+      });
 
       runtime.handleProxyActivity({ phase: 'start', id: 'http-1', providerId: 'ollama', modelId: 'qwen4' });
       runtime.handleProxyActivity({ phase: 'end', id: 'http-1', providerId: 'ollama', modelId: 'qwen4' });
 
       const stateRes = await hubFetch(runtime.port, runtime.token, 'GET', '/_hub/state');
       expect(stateRes.status).toBe(200);
-      expect(stateRes.json.state.localModelLifecycle).toEqual({ enabled: true, idleTimeoutMs: 900_000 });
+      expect(stateRes.json.state.localModelLifecycle).toEqual({
+        enabled: true,
+        idleTimeoutMs: 900_000,
+        cliEnabled: true,
+        cliIdleTimeoutMs: 1_800_000,
+        ideEnabled: true,
+        ideIdleTimeoutMs: 600_000,
+      });
       expect(stateRes.json.localModelsStatus.providers[0]).toMatchObject({
         providerId: 'ollama',
         models: ['qwen4'],

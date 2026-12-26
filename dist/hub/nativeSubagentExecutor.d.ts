@@ -35,6 +35,16 @@ export interface NativeRunOutcome {
     ledgerRecord?: Record<string, unknown>;
     result?: AgyNativeRunResult;
     receipt_sha256?: string;
+    /** Receipt contract version; see bossPolicy.computeReceiptSha256. */
+    receipt_version?: string;
+    /** False when no receipt secret is configured: receipt_sha256 is then empty. */
+    receipt_signed?: boolean;
+    receipt_error?: string;
+    /** The signed execution facts, so Ask-Neon can recompute the receipt. */
+    task_id?: string;
+    worker_id?: string;
+    post_snapshot_hash?: string;
+    verify_exit_code?: number;
     billing_domain: LedgerBillingDomain;
     error?: string;
 }

@@ -15,15 +15,21 @@ const STATIC_FILES = [
   'rules/AGENTS.md',
   'scripts/hub-daemon.mjs',
   'scripts/hub-daemon-guardian.mjs',
+  'scripts/auto-mode-hook.mjs',
+  'scripts/demiurge-guard-hook.mjs',
 ];
 const REQUIRED_LEGACY_FILES = ['plugin.json', 'rules/AGENTS.md'];
 const HOOKS_TEMPLATE_FILE = 'hooks.template.json';
 const HOOKS_FILE = 'hooks.json';
 const GUARDIAN_REL = 'scripts/hub-daemon-guardian.mjs';
+const AUTO_MODE_HOOK_REL = 'scripts/auto-mode-hook.mjs';
+const DEMIURGE_GUARD_HOOK_REL = 'scripts/demiurge-guard-hook.mjs';
 const FIXED_KNOWN_FILES = new Set([...STATIC_FILES, HOOKS_FILE]);
 const RUNTIME_PREFIX = 'runtime/';
 const DEFAULT_DATA_DIR = path.join(os.homedir(), '.gemini', 'antigravity');
 const DEFAULT_GUARDIAN_SCRIPT = path.join(SOURCE_DIR, ...GUARDIAN_REL.split('/'));
+const DEFAULT_AUTO_MODE_SCRIPT = path.join(SOURCE_DIR, ...AUTO_MODE_HOOK_REL.split('/'));
+const DEFAULT_DEMIURGE_GUARD_SCRIPT = path.join(SOURCE_DIR, ...DEMIURGE_GUARD_HOOK_REL.split('/'));
 const MANIFEST_FILE = '.antigravity-managed.json';
 const MAX_BYTES = 4 * 1024 * 1024;
 const HASH = /^[a-f0-9]{64}$/;
@@ -94,23 +100,34 @@ export function resolveNodeBinary(options = {}) {
   }
   return 'node';
 }
-export function guardianHookCommand(options = {}) {
-  const nodePath = resolveNodeBinary(options);
-  const guardianScript = path.resolve(options.guardianScript || DEFAULT_GUARDIAN_SCRIPT);
+function nodeHookCommand(options, script, ...flags) {
   const dataDir = path.resolve(options.dataDir || DEFAULT_DATA_DIR);
   const platform = options.platform || process.platform;
-  return [nodePath, guardianScript, '--hook', '--data-dir', dataDir]
+  return [resolveNodeBinary(options), path.resolve(script), ...flags, '--data-dir', dataDir]
     .map((arg) => quoteCommandArg(arg, platform))
     .join(' ');
+}
+export function guardianHookCommand(options = {}) {
+  return nodeHookCommand(options, options.guardianScript || DEFAULT_GUARDIAN_SCRIPT, '--hook');
+}
+export function autoModeHookCommand(options = {}) {
+  return nodeHookCommand(options, options.autoModeScript || DEFAULT_AUTO_MODE_SCRIPT);
+}
+export function demiurgeGuardHookCommand(options = {}) {
+  return nodeHookCommand(options, options.demiurgeGuardScript || DEFAULT_DEMIURGE_GUARD_SCRIPT);
 }
 export function renderHooks(template, options) {
   let parsed;
   try { parsed = JSON.parse(template.toString('utf8')); } catch { fail('INVALID_SOURCE', 'Bundled hooks template is not valid JSON.'); }
   const command = guardianHookCommand(options);
+  const autoModeCommand = autoModeHookCommand(options);
+  const demiurgeGuardCommand = demiurgeGuardHookCommand(options);
   let replaced = false;
   const substitute = (value) => {
     if (typeof value === 'string') {
       if (value === '__HUB_GUARDIAN_COMMAND__') { replaced = true; return command; }
+      if (value === '__HUB_AUTO_MODE_COMMAND__') return autoModeCommand;
+      if (value === '__HUB_DEMIURGE_GUARD_COMMAND__') return demiurgeGuardCommand;
       return value;
     }
     if (Array.isArray(value)) return value.map(substitute);
@@ -214,7 +231,9 @@ function sourceFiles(sourceDir, options = {}, targetDir) {
   const guardianScript = options.guardianScript
     ? path.resolve(options.guardianScript)
     : path.join(path.resolve(targetDir), ...GUARDIAN_REL.split('/'));
-  files[HOOKS_FILE] = renderHooks(template, { ...options, guardianScript });
+  const autoModeScript = path.join(path.resolve(targetDir), ...AUTO_MODE_HOOK_REL.split('/'));
+  const demiurgeGuardScript = path.join(path.resolve(targetDir), ...DEMIURGE_GUARD_HOOK_REL.split('/'));
+  files[HOOKS_FILE] = renderHooks(template, { ...options, guardianScript, autoModeScript, demiurgeGuardScript });
   const runtimeRoot = path.resolve(options.runtimeDir || options.runtimeRoot || RUNTIME_SOURCE_DIR);
   for (const [rel, bytes] of runtimeFiles(runtimeRoot)) files[rel] = bytes;
   return files;

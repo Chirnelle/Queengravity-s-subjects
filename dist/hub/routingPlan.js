@@ -141,6 +141,7 @@ function cmpString(a, b) {
  */
 function rankCandidates(nodes, strategy, state, options = {}) {
     const preferExpiring = options.preferExpiring !== false;
+    const preferCliForLocalFiles = options.requiresLocalFiles === true;
     const rankMap = buildPriorityRankMap(state);
     const enriched = (nodes || []).map((node) => ({
         ...node,
@@ -157,6 +158,11 @@ function rankCandidates(nodes, strategy, state, options = {}) {
             if (chainCmp !== 0)
                 return chainCmp;
             return cmpString(a.nodeKey, b.nodeKey);
+        }
+        if (preferCliForLocalFiles) {
+            const cliCmp = cmpNumber(a.provider.driver === 'cli_subagent' ? 0 : 1, b.provider.driver === 'cli_subagent' ? 0 : 1);
+            if (cliCmp !== 0)
+                return cliCmp;
         }
         if (strategy === 'free_first') {
             let cmp = cmpNumber(a.bucket, b.bucket);
@@ -917,6 +923,9 @@ function resolveActiveSelection(state, sourceId, provider, requested) {
     const sourceState = (0, costRouter_1.resolveWorkbuddySourceState)(state, sourceId);
     const selected = pickActiveModelId(state, provider, sourceId);
     if (requested) {
+        if (requested === selected) {
+            return { modelId: selected };
+        }
         if (sourceState?.allowAutoModelSwitch === false) {
             return { modelId: selected, reason: 'WorkBuddy model locked by user' };
         }
@@ -2056,7 +2065,15 @@ function resolveRoutingPlan(request, state, configs) {
             candidates: [],
         };
     }
-    const ranked = rankCandidates(eligibleNodes, scope.strategy, effectiveState);
+    const preferCliForLocalFiles = request.requiresLocalFiles === true &&
+        !pinnedRequestedId &&
+        !scope.isExplicitLock &&
+        !scope.isExplicitSingleTarget &&
+        !scope.isCliSingleLock &&
+        scope.strategy !== 'single_target';
+    const ranked = rankCandidates(eligibleNodes, scope.strategy, effectiveState, {
+        ...(preferCliForLocalFiles ? { requiresLocalFiles: true } : {}),
+    });
     const first = ranked[0];
     const reason = buildAllowedReason(reasonHint, scope, first);
     const displayBadge = buildDisplayBadge(scope, first, reasonHint);

@@ -408,6 +408,33 @@ function extractText(format, json) {
     }
     const choices = json.choices;
     const message = choices?.[0]?.message;
+    if (typeof message?.content === 'string' && message.content.length > 0) {
+        return message.content;
+    }
+    if (Array.isArray(message?.content)) {
+        const joined = message.content
+            .map((part) => {
+            if (typeof part === 'string')
+                return part;
+            if (part && typeof part === 'object') {
+                const rec = part;
+                if (typeof rec.text === 'string')
+                    return rec.text;
+                if (typeof rec.content === 'string')
+                    return rec.content;
+            }
+            return '';
+        })
+            .join('');
+        if (joined.length > 0)
+            return joined;
+    }
+    if (typeof message?.reasoning_content === 'string' && message.reasoning_content.trim().length > 0) {
+        return message.reasoning_content;
+    }
+    if (typeof message?.reasoning === 'string' && message.reasoning.trim().length > 0) {
+        return message.reasoning;
+    }
     return typeof message?.content === 'string' ? message.content : '';
 }
 function collectRateLimit(headers) {
@@ -565,6 +592,8 @@ async function runApiAgentTask(options) {
         if (typeof u.reasoning === 'number')
             totalUsage.reasoning = (totalUsage.reasoning ?? 0) + u.reasoning;
     };
+    let lastNonEmptyText = '';
+    const executedToolCalls = [];
     for (let turn = 0; turn < maxToolTurns; turn += 1) {
         const controller = new AbortController();
         const onAbort = () => controller.abort();
@@ -646,7 +675,11 @@ async function runApiAgentTask(options) {
             throw new ApiAgentError('http', 'Invalid JSON response from provider.', { status: response.status });
         }
         mergeUsage(parseUsage(format, json));
-        finalText = extractText(format, json);
+        const turnText = extractText(format, json);
+        finalText = turnText;
+        if (turnText.trim().length > 0) {
+            lastNonEmptyText = turnText;
+        }
         if (!localToolsActive || !toolCtx || turn >= maxToolTurns - 1)
             break;
         if (format === 'anthropic') {
@@ -659,6 +692,7 @@ async function runApiAgentTask(options) {
             const toolResults = [];
             for (const tu of toolUses) {
                 const res = await (0, apiAgentTools_1.executeLocalToolCall)({ name: String(tu.name), args: (tu.input && typeof tu.input === 'object' ? tu.input : {}) }, toolCtx);
+                executedToolCalls.push({ name: String(tu.name), ok: res.ok });
                 toolResults.push({
                     type: 'tool_result',
                     tool_use_id: String(tu.id || ''),
@@ -684,6 +718,7 @@ async function runApiAgentTask(options) {
                 const fc = part.functionCall;
                 const name = String(fc.name || '');
                 const res = await (0, apiAgentTools_1.executeLocalToolCall)({ name, args: (fc.args && typeof fc.args === 'object' ? fc.args : {}) }, toolCtx);
+                executedToolCalls.push({ name, ok: res.ok });
                 respParts.push({ functionResponse: { name, response: { output: res.output, ok: res.ok } } });
             }
             contents.push({ role: 'user', parts: respParts });
@@ -718,6 +753,7 @@ async function runApiAgentTask(options) {
                 parsedArgs = fn.arguments;
             }
             const res = await (0, apiAgentTools_1.executeLocalToolCall)({ name, args: parsedArgs }, toolCtx);
+            executedToolCalls.push({ name, ok: res.ok });
             msgs.push({
                 role: 'tool',
                 tool_call_id: String(tc.id || ''),
@@ -727,6 +763,22 @@ async function runApiAgentTask(options) {
         body.messages = msgs;
     }
     const modifiedFiles = toolCtx ? Array.from(toolCtx.modifiedFiles) : [];
+    if (!finalText.trim()) {
+        if (lastNonEmptyText.trim()) {
+            finalText = lastNonEmptyText;
+        }
+        else if (modifiedFiles.length > 0 || executedToolCalls.length > 0) {
+            const uniqueTools = Array.from(new Set(executedToolCalls.map((c) => c.name).filter(Boolean)));
+            const parts = [];
+            if (executedToolCalls.length > 0) {
+                parts.push(`Completed ${executedToolCalls.length} tool call(s)${uniqueTools.length > 0 ? ` (${uniqueTools.join(', ')})` : ''}.`);
+            }
+            if (modifiedFiles.length > 0) {
+                parts.push(`Modified files: ${modifiedFiles.join(', ')}.`);
+            }
+            finalText = parts.join(' ');
+        }
+    }
     if (unsupportedToolsNotice) {
         finalText = `${finalText}\n\n[Notice: This API model does not support tool-calling; no local files were modified.]`.trim();
     }

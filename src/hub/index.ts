@@ -12,7 +12,11 @@ import { autoRefreshProviderPricingForHub } from './providerPricing';
 import { projectPublicWorkbuddyQuad } from './quota/oauthCredits';
 import { TaskManager } from './taskManager';
 import { WorkbuddyProfileLock } from './workspaceLock';
-import { LocalModelLifecycleManager, normalizeLocalModelIdleConfig } from './localModelLifecycle';
+import {
+  LocalModelLifecycleManager,
+  normalizeLocalModelIdleConfig,
+  type IdleShutdownCategory,
+} from './localModelLifecycle';
 import { handleHubRequest } from './httpRoutes';
 import { FreeProviderAuthManager } from './freeProviderAuth';
 import { findFreeProviderBlueprint } from './freeProviderCatalog';
@@ -31,6 +35,41 @@ import {
   SETTLED_DURATION_MS,
   type HudVisualSignals,
 } from './hudVisualState';
+
+const IDLE_CLI_PROVIDER_IDS: ReadonlySet<string> = new Set([
+  'workbuddy-cn',
+  'workbuddy-intl',
+  'qoder-cn',
+  'qoder-global',
+  'trae-cn',
+  'trae-global',
+  'opencode',
+]);
+
+function classifyIdleShutdownCategory(
+  providerId: string,
+  driver?: string | null,
+  providerCategory?: string | null,
+): IdleShutdownCategory {
+  const id = String(providerId || '').trim().toLowerCase();
+  const drv = typeof driver === 'string' ? driver.trim().toLowerCase() : '';
+  const cat = typeof providerCategory === 'string' ? providerCategory.trim().toLowerCase() : '';
+  if (id === 'trae_local' || drv === 'ide' || drv === 'ide_cdp' || cat === 'ide') return 'ide';
+  if (drv === 'cli_subagent' || cat === 'cli' || IDLE_CLI_PROVIDER_IDS.has(id)) return 'cli';
+  return 'local';
+}
+
+function isTrackableIdleProvider(
+  providerId: string,
+  driver?: string | null,
+  providerCategory?: string | null,
+): boolean {
+  const id = String(providerId || '').trim().toLowerCase();
+  const drv = typeof driver === 'string' ? driver.trim().toLowerCase() : '';
+  if (id === 'trae_local' || IDLE_CLI_PROVIDER_IDS.has(id)) return true;
+  if (drv === 'ide' || drv === 'ide_cdp' || drv === 'cli_subagent') return true;
+  return providerCategory === 'local' || providerCategory === 'cli' || providerCategory === 'ide';
+}
 
 export {
   createHudVisualStateTracker,
@@ -524,6 +563,19 @@ export async function createHubRuntime(options: HubRuntimeOptions): Promise<HubR
     ...(options.watch !== undefined ? { watch: options.watch } : {}),
     ...(options.compaction ? { compaction: options.compaction } : {}),
   });
+  const envAllowWriteRaw = String(
+    (options.env ?? process.env).SUBJECT_HARNESS_ADVISOR_ALLOW_WRITE_EDITS ?? '',
+  )
+    .trim()
+    .toLowerCase();
+  const envAllowWrite =
+    envAllowWriteRaw === '1' || envAllowWriteRaw === 'true'
+      ? true
+      : envAllowWriteRaw === '0' || envAllowWriteRaw === 'false'
+        ? false
+        : undefined;
+  const resolvedAllowWriteEdits =
+    typeof options.advisor?.allowWriteEdits === 'boolean' ? options.advisor.allowWriteEdits : envAllowWrite;
   const advisorCoordinator = new AdvisorCoordinator({
     store,
     hubDir,
@@ -532,7 +584,7 @@ export async function createHubRuntime(options: HubRuntimeOptions): Promise<HubR
     ...(options.env ? { env: options.env } : {}),
     ...(options.advisor?.fetch ? { fetch: options.advisor.fetch } : {}),
     ...(options.advisor?.now ? { now: options.advisor.now } : {}),
-    allowWriteEdits: options.advisor?.allowWriteEdits === true,
+    ...(resolvedAllowWriteEdits !== undefined ? { allowWriteEdits: resolvedAllowWriteEdits } : {}),
     allowUnattendedExecutor: options.advisor?.allowUnattendedExecutor === true,
     ...(options.advisor?.runtimeFilePath ? { runtimeFilePath: options.advisor.runtimeFilePath } : {}),
     ...(options.advisor?.managerStoreFilePath
@@ -1490,6 +1542,7 @@ export async function createHubRuntime(options: HubRuntimeOptions): Promise<HubR
       }
     },
   });
+  localModelLifecycle.registerManagedStopper('trae_local', () => traeWorker.stop(), 'ide');
   const tasks = new TaskManager({
     store,
     quota,
@@ -1505,10 +1558,21 @@ export async function createHubRuntime(options: HubRuntimeOptions): Promise<HubR
     onLocalModelActivity: (activity) => {
       try {
         const provider = store.getVisibleProviders().find((entry) => entry.id === activity.providerId);
-        if (!provider || provider.category !== 'local') return;
-        const endpoint = activity.endpoint || provider.baseUrl || provider.endpoint;
+        if (!isTrackableIdleProvider(activity.providerId, provider?.driver, provider?.category)) return;
+        const category = classifyIdleShutdownCategory(
+          activity.providerId,
+          provider?.driver,
+          provider?.category,
+        );
+        const endpoint = activity.endpoint || provider?.baseUrl || provider?.endpoint;
         if (activity.phase === 'start') {
-          localModelLifecycle.markStart(activity.key, activity.providerId, activity.modelId, endpoint);
+          localModelLifecycle.markStart(
+            activity.key,
+            activity.providerId,
+            activity.modelId,
+            endpoint,
+            category,
+          );
         } else {
           localModelLifecycle.markEnd(activity.key);
         }
@@ -2187,10 +2251,11 @@ export async function createHubRuntime(options: HubRuntimeOptions): Promise<HubR
         typeof event.modelId === 'string' && event.modelId ? event.modelId : providerId;
       try {
         const provider = store.getVisibleProviders().find((entry) => entry.id === providerId);
-        if (provider?.category === 'local') {
-          const endpoint = provider.baseUrl || provider.endpoint;
+        if (isTrackableIdleProvider(providerId, provider?.driver, provider?.category)) {
+          const category = classifyIdleShutdownCategory(providerId, provider?.driver, provider?.category);
+          const endpoint = provider?.baseUrl || provider?.endpoint;
           if (phase === 'start') {
-            localModelLifecycle.markStart(`proxy:${event.id}`, providerId, modelId, endpoint);
+            localModelLifecycle.markStart(`proxy:${event.id}`, providerId, modelId, endpoint, category);
           } else if (phase === 'end' || phase === 'error') {
             localModelLifecycle.markEnd(`proxy:${event.id}`);
           }

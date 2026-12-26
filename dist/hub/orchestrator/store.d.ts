@@ -1,4 +1,4 @@
-import { type HandoffFields, type HandoffParseResult, type OrchestratorCheckpointMessage, type OrchestratorStore, type RunEvent, type RunRecord, type TaskManifest } from './types';
+import { type HandoffFields, type HandoffParseResult, type OrchestratorCheckpointMessage, type OrchestratorStore, type RunEvent, type RunRecord, type TaskBlobName, type TaskManifest } from './types';
 export declare function assertSafeStoreId(id: string, kind: 'run' | 'task'): string;
 export interface OrchestratorCheckpointStore {
     taskDir(runId: string, taskId: string): string;
@@ -35,6 +35,8 @@ export declare class FileBlackboardStore implements OrchestratorStore, Orchestra
     loadCheckpoint(runId: string, taskId: string): OrchestratorCheckpointMessage[];
     saveHandoff(runId: string, taskId: string, fields: Partial<HandoffFields>): string;
     loadHandoff(runId: string, taskId: string): HandoffParseResult | null;
+    saveTaskBlob(runId: string, taskId: string, name: TaskBlobName, content: string): void;
+    loadTaskBlob(runId: string, taskId: string, name: TaskBlobName): string | null;
     runDir(runId: string): string;
 }
 export declare function createFileBlackboardStore(baseDirOrOptions: string | FileBlackboardStoreOptions): FileBlackboardStore;

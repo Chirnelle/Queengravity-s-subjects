@@ -6,19 +6,27 @@
  * Ollama `keep_alive: 0` request; managed child processes can register a stopper
  * hook. No credentials are ever sent to unload endpoints.
  */
+export type IdleShutdownCategory = 'local' | 'cli' | 'ide';
 export interface LocalModelIdleConfig {
     enabled: boolean;
     idleTimeoutMs: number;
+    cliEnabled?: boolean;
+    cliIdleTimeoutMs?: number;
+    ideEnabled?: boolean;
+    ideIdleTimeoutMs?: number;
 }
 export declare const LOCAL_MODEL_IDLE_TIMEOUT_MIN_MS = 60000;
 export declare const LOCAL_MODEL_IDLE_TIMEOUT_MAX_MS: number;
 export declare const DEFAULT_LOCAL_MODEL_IDLE_TIMEOUT_MS: number;
+export declare const DEFAULT_CLI_IDLE_TIMEOUT_MS: number;
+export declare const DEFAULT_IDE_IDLE_TIMEOUT_MS: number;
 export declare const DEFAULT_LOCAL_MODEL_IDLE_CONFIG: LocalModelIdleConfig;
 export declare const DEFAULT_LOCAL_MODEL_CHECK_INTERVAL_MS = 30000;
 export declare const LOCAL_MODEL_UNLOAD_TIMEOUT_MS = 5000;
 export interface LocalModelProviderStatus {
     providerId: string;
     endpoint?: string;
+    category?: IdleShutdownCategory;
     models: string[];
     inFlight: number;
     lastActivityAt: number | null;
@@ -64,18 +72,21 @@ export declare class LocalModelLifecycleManager {
     private readonly providers;
     private readonly activeKeys;
     private readonly managedStoppers;
+    private readonly stopperCategories;
     private timer;
     private updatedAt;
     constructor(options?: LocalModelLifecycleOptions);
     getConfig(): LocalModelIdleConfig;
     setConfig(patch: Partial<LocalModelIdleConfig> | Record<string, unknown>): LocalModelIdleConfig;
+    timeoutForCategory(category?: IdleShutdownCategory): number;
+    isCategoryEnabled(category?: IdleShutdownCategory): boolean;
     start(): void;
     stop(): void;
     /** Record a request/activity without an in-flight counter (e.g. chat chunks). */
     touch(providerId: string, modelId?: string, endpoint?: string): void;
-    markStart(key: string, providerId: string, modelId?: string, endpoint?: string): void;
+    markStart(key: string, providerId: string, modelId?: string, endpoint?: string, category?: IdleShutdownCategory): void;
     markEnd(key: string): void;
-    registerManagedStopper(providerId: string, stopper: () => void | Promise<void>): () => void;
+    registerManagedStopper(providerId: string, stopper: () => void | Promise<void>, category?: IdleShutdownCategory): () => void;
     getRemainingMs(providerId: string, nowMs?: number): number | null;
     getStatus(): LocalModelLifecyclePublicSnapshot;
     /** Periodic check: unload providers idle beyond the configured timeout. */

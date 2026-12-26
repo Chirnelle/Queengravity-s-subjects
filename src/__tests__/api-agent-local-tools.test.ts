@@ -49,6 +49,30 @@ describe('REQ-030: Bounded local tool-calling engine for all api_agent & custom 
     expect(blockedShell.output).toMatch(/disabled under current permissionMode/i);
   });
 
+  it('applies absolute, relative and glob write scopes to the real target path', async () => {
+    const cwd = makeTempDir();
+    const attempt = async (target: string, writeDomain: string, allowedWritePaths: string[]) =>
+      (
+        await executeLocalToolCall(
+          { name: 'write_file', args: { path: target, content: 'x' } },
+          { cwd, allowShell: false, modifiedFiles: new Set<string>(), writeDomain, allowedWritePaths },
+        )
+      ).ok;
+    for (const [domain, allowed] of [
+      [cwd, ['src']],
+      [cwd, [path.join(cwd, 'src')]],
+      ['.', ['src']],
+      [cwd, ['src/*.ts']],
+      [cwd, [path.join(cwd, 'src', '*.ts')]],
+    ] as Array<[string, string[]]>) {
+      expect(await attempt('src/a.ts', domain, allowed)).toBe(true);
+      expect(await attempt('src2/a.ts', domain, allowed)).toBe(false);
+      expect(await attempt('other.ts', domain, allowed)).toBe(false);
+    }
+    expect(await attempt('b/a.ts', path.join(cwd, 'src'), [])).toBe(false);
+    expect(await attempt('src/a.md', cwd, ['src/*.ts'])).toBe(false);
+  });
+
   it('executes OpenAI-compatible tool-calling loop on OpenCode and modifies server.py on disk', async () => {
     const cwd = makeTempDir();
     const serverPy = path.join(cwd, 'server.py');

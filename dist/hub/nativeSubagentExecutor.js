@@ -142,16 +142,24 @@ async function executeNativeSubagent(req, deps = {}) {
     finally {
         ledger.endRun(req.taskId);
     }
-    const postSnapshotHash = req.postSnapshotHash ?? '';
-    const verifyExitCode = req.verifyExitCode ?? (runResult.ok ? 0 : 1);
-    const receipt = (0, bossPolicy_1.computeReceiptSha256)({
-        taskId: req.taskId,
-        workerId: `native_subagent:${runResult.modelSlug ?? req.modelSlug ?? 'pro'}`,
-        billingDomain: 'antigravity_native',
-        postSnapshotHash,
-        verifyExitCode,
-        daemonSecret: cfg.receiptSecret,
-    });
+    const postSnapshotHash = typeof req.postSnapshotHash === 'string' ? req.postSnapshotHash : '';
+    const verifyExitCode = typeof req.verifyExitCode === 'number' && Number.isSafeInteger(req.verifyExitCode)
+        ? req.verifyExitCode
+        : runResult.ok
+            ? 0
+            : 1;
+    const workerId = `native_subagent:${runResult.modelSlug ?? req.modelSlug ?? 'pro'}`;
+    // Without the shared secret nothing is signed: an unkeyed hash would prove nothing.
+    const receipt = cfg.receiptSecret
+        ? (0, bossPolicy_1.computeReceiptSha256)({
+            taskId: req.taskId,
+            workerId,
+            billingDomain: 'antigravity_native',
+            postSnapshotHash,
+            verifyExitCode,
+            daemonSecret: cfg.receiptSecret,
+        })
+        : '';
     const record = ledger.recordExecution({
         taskId: req.taskId,
         ...(req.commandId ? { leadCommandId: req.commandId } : {}),
@@ -159,7 +167,7 @@ async function executeNativeSubagent(req, deps = {}) {
         actorRole: req.actorRole ?? 'ag_boss_manager',
         billingDomain: 'antigravity_native',
         providerId: 'antigravity_native',
-        workerId: `native_subagent:${runResult.modelSlug ?? req.modelSlug ?? 'pro'}`,
+        workerId,
         modelSlug: runResult.modelSlug ?? req.modelSlug ?? 'pro',
         tier: 'pro',
         exitCode: runResult.exitCode,
@@ -177,6 +185,13 @@ async function executeNativeSubagent(req, deps = {}) {
         ledgerRecord: record,
         result: runResult,
         receipt_sha256: receipt,
+        receipt_version: bossPolicy_1.RECEIPT_VERSION,
+        receipt_signed: Boolean(receipt),
+        ...(receipt ? {} : { receipt_error: 'RECEIPT_KEY_MISSING' }),
+        task_id: req.taskId,
+        worker_id: workerId,
+        post_snapshot_hash: postSnapshotHash,
+        verify_exit_code: verifyExitCode,
         billing_domain: 'antigravity_native',
         ...(runResult.ok ? {} : { error: runResult.failureKind ?? 'native execution failed' }),
     };

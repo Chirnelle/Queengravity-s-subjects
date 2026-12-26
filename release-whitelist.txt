@@ -42,6 +42,9 @@ dist/hub/quota/localLedger.js
 dist/hub/quota/oauthCredits.js
 dist/hub/quota/rateLimit.js
 dist/hub/quota/workbuddyJsonlLedger.js
+dist/hub/receiptKey.js
+dist/hub/autoMode.js
+dist/hub/verify.js
 dist/hub/routingPlan.js
 dist/hub/stateStore.js
 dist/hub/taskManager.js
@@ -234,6 +237,15 @@ dist/hub/quota/rateLimit.js.map
 dist/hub/quota/workbuddyJsonlLedger.d.ts
 dist/hub/quota/workbuddyJsonlLedger.d.ts.map
 dist/hub/quota/workbuddyJsonlLedger.js.map
+dist/hub/receiptKey.d.ts
+dist/hub/receiptKey.d.ts.map
+dist/hub/receiptKey.js.map
+dist/hub/autoMode.d.ts
+dist/hub/verify.d.ts
+dist/hub/autoMode.d.ts.map
+dist/hub/verify.d.ts.map
+dist/hub/autoMode.js.map
+dist/hub/verify.js.map
 dist/hub/routingPlan.d.ts
 dist/hub/routingPlan.d.ts.map
 dist/hub/routingPlan.js.map
@@ -494,6 +506,7 @@ src/hub/quota/localLedger.ts
 src/hub/quota/oauthCredits.ts
 src/hub/quota/rateLimit.ts
 src/hub/quota/workbuddyJsonlLedger.ts
+src/hub/receiptKey.ts
 src/hub/routingPlan.ts
 src/hub/stateStore.ts
 src/hub/taskManager.ts
@@ -575,6 +588,10 @@ dist/hub/orchestrator/dispatcher.js
 dist/hub/orchestrator/dispatcher.d.ts
 dist/hub/orchestrator/dispatcher.d.ts.map
 dist/hub/orchestrator/dispatcher.js.map
+dist/hub/orchestrator/evidence.js
+dist/hub/orchestrator/evidence.d.ts
+dist/hub/orchestrator/evidence.d.ts.map
+dist/hub/orchestrator/evidence.js.map
 dist/hub/orchestrator/faultClassifier.js
 dist/hub/orchestrator/faultClassifier.d.ts
 dist/hub/orchestrator/faultClassifier.d.ts.map
@@ -607,6 +624,7 @@ src/hub/orchestrator/adapters.ts
 src/hub/orchestrator/checkpoint.ts
 src/hub/orchestrator/dag.ts
 src/hub/orchestrator/dispatcher.ts
+src/hub/orchestrator/evidence.ts
 src/hub/orchestrator/faultClassifier.ts
 src/hub/orchestrator/index.ts
 src/hub/orchestrator/manifest.ts
@@ -640,6 +658,7 @@ scripts/adapt-live.mjs
 scripts/auto-adapt.mjs
 scripts/host-capabilities.mjs
 scripts/hub-daemon.mjs
+scripts/hub-verify.mjs
 
 # added by trace_runtime.py
 dist/hub/bridges/advisorCoordinator.js
@@ -705,6 +724,8 @@ dist/hud/sessionBinding.d.ts.map
 dist/hud/sessionBinding.js
 dist/hud/sessionBinding.js.map
 plugin/antigravity-subagent-hub/hooks.template.json
+plugin/antigravity-subagent-hub/scripts/auto-mode-hook.mjs
+plugin/antigravity-subagent-hub/scripts/demiurge-guard-hook.mjs
 plugin/antigravity-subagent-hub/scripts/hub-daemon-guardian.mjs
 plugin/antigravity-subagent-hub/scripts/hub-daemon.mjs
 src/hub/bridges/advisorCoordinator.ts
@@ -743,3 +764,30 @@ dist/hub/swarm/board.js
 dist/hub/swarm/coordinator.js
 dist/hub/swarm/index.js
 dist/hub/swarm/types.js
+
+# added by release whitelist maintenance (shared mod registry: imported by deploy.mjs and auto-adapt.mjs)
+scripts/app-process.mjs
+scripts/mod-registry.mjs
+
+# added by release whitelist maintenance (source files imported by whitelisted sources)
+src/hub/autoMode.ts
+src/hub/verify.ts
+src/hub/bossPolicy.ts
+src/hub/fileAnalysisRouter.ts
+src/hub/freeProviderAuth.ts
+src/hub/harnessConfig.ts
+src/hub/ide/traeWorkerManager.ts
+src/hub/ide/types.ts
+src/hub/nativeQuotaLedger.ts
+src/hub/nativeSubagentExecutor.ts
+src/hub/providerGroupScheduler.ts
+src/hub/swarm/coordinator.ts
+src/hub/swarm/index.ts
+src/hub/swarm/types.ts
+src/hub/drivers/agyNativeDriver.ts
+src/hub/ide/config.ts
+src/hub/ide/traeBridgeServer.ts
+src/hub/ide/traeCdpDriver.ts
+src/hub/ide/traeSlimProfile.ts
+src/hub/nativeEscalationPolicy.ts
+src/hub/swarm/board.ts

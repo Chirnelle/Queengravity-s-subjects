@@ -146,6 +146,8 @@ export interface TaskResult {
     compactionCount?: number;
     savedTokensEst?: number;
     thinking?: string;
+    /** Workspace files written through the Hub's own file tools (API providers only). */
+    modifiedFiles?: string[];
 }
 export interface TaskSendMessageResult {
     ok: boolean;
@@ -167,6 +169,7 @@ export declare class TaskManagerError extends Error {
         details?: Record<string, unknown>;
     });
 }
+export declare function computeExponentialCooldownSec(kind: string, consecutiveFailures: number): number;
 export interface DemiurgeMetrics {
     rejectedTooBroad: number;
     rejectedPathLocked: number;
@@ -253,6 +256,7 @@ export declare class TaskManager {
     private readonly compaction?;
     private readonly summarize?;
     private readonly controllers;
+    private readonly failureStreaks;
     constructor(options: TaskManagerOptions);
     /** Contract UI v3.6 §2 — update CLI readiness after a fresh login/re-probe. */
     setCliReady(ready: boolean): void;
@@ -270,6 +274,14 @@ export declare class TaskManager {
     getSessionCircuit(sessionId: string, nowMs?: number): DemiurgeCircuitSnapshot;
     resetSessionCircuit(sessionId: string): void;
     /**
+     * An open circuit tells the main agent to work solo, but `.agents/hooks.json`
+     * blocks its direct I/O in Demiurge mode. Publish the open window next to
+     * runtime.json so that hook lets the session through until the circuit closes.
+     */
+    private publishSoloFallback;
+    /** Record a failed Demiurge dispatch and open the Solo window when it trips the circuit. */
+    private recordDemiurgeFailure;
+    /**
      * REQ-028: Pick the first idle isolated CLI account slot for a Qoder/Trae provider.
      * Distinct accounts with isolated `--config-dir` / `TRAE_HOME` can safely run in parallel;
      * two sessions targeting the same account profile are serialized/avoided.
@@ -278,6 +290,8 @@ export declare class TaskManager {
     private getEffectiveCompaction;
     private createTask;
     private patchTask;
+    /** Record how the project's verification of a finished task is going. */
+    setTaskVerification(taskId: string, verification: NonNullable<TaskSnapshot['verification']>): void;
     private log;
     /**
      * Contract P0 v1 §R2.3 — persist the failing source's auth state. The store

@@ -1103,7 +1103,7 @@ function createDefaultState(now) {
         subagentOverrides: {},
         disabledProviders: [],
         providerPriority: { enabled: false, order: [] },
-        architecture: (0, types_1.createDefaultArchitectureState)(),
+        architecture: { mode: types_1.FRESH_INSTALL_ARCHITECTURE_MODE },
         peerReview: (0, types_1.createDefaultPeerReviewPolicy)(),
         localModelLifecycle: { ...localModelLifecycle_1.DEFAULT_LOCAL_MODEL_IDLE_CONFIG },
     };
@@ -1505,6 +1505,9 @@ function sanitizeSessionSettings(raw, now, targetCtx, baseRouting) {
                 entry.architecture = (0, types_1.normalizeArchitectureState)(rawEntry.architecture);
             }
         }
+        const auto = (0, types_1.normalizeAutoLevelState)(rawEntry.auto);
+        if (auto)
+            entry.auto = auto;
         if (rawEntry.routing !== undefined && rawEntry.routing !== null) {
             const routing = sanitizeSessionRouting(rawEntry.routing, fallbackRouting, targetCtx);
             if (routing)
@@ -1531,6 +1534,7 @@ function sanitizeSessionSettings(raw, now, targetCtx, baseRouting) {
             entry.swarmAllowWorkerSpawn = rawEntry.swarmAllowWorkerSpawn;
         }
         if (!entry.architecture &&
+            !entry.auto &&
             !entry.routing &&
             !entry.disabledProviders &&
             !entry.providerPriority &&
@@ -1822,6 +1826,10 @@ function schemaFingerprint(state, providers) {
         subagentDefaults: normalizedSubagentDefaults(state.subagentDefaults),
         disabledProviders: [...(state.disabledProviders ?? [])].sort(),
         architecture: state.architecture,
+        autoProjectSessions: Object.entries(state.sessionSettings ?? {})
+            .filter(([, entry]) => entry?.auto?.level === 'project')
+            .map(([sessionId]) => sessionId)
+            .sort(),
         peerReview: state.peerReview,
     });
 }
@@ -2080,6 +2088,7 @@ class HubStateStore {
         }
         const targetCtx = { providers: this.configs.providers.providers, tiers: this.configs.tiers.tiers };
         let nextArchitecture;
+        let nextAutoLevel;
         if (hasArchitecture) {
             if (!isObject(patch.architecture)) {
                 throwStateError('invalid_architecture', 'architecture must be an object');
@@ -2090,17 +2099,28 @@ class HubStateStore {
                 String(archPatch.mode).trim() !== '';
             const parsedMode = hasMode ? (0, types_1.normalizeAgentArchitectureMode)(archPatch.mode) : null;
             if (hasMode && !parsedMode) {
-                throwStateError('invalid_architecture_mode', `Unknown architecture mode: ${String(archPatch.mode)}`, 'Use one of: solo, demiurge, orchestrator, boss, custom.');
+                throwStateError('invalid_architecture_mode', `Unknown architecture mode: ${String(archPatch.mode)}`, 'Use one of: solo, auto, demiurge, orchestrator, boss, custom.');
             }
             if (archPatch.restorePrevious !== undefined && typeof archPatch.restorePrevious !== 'boolean') {
                 throwStateError('invalid_restore_previous', 'restorePrevious must be a boolean');
             }
             const restorePrevious = archPatch.restorePrevious === true;
+            const hasStrict = archPatch.strictRestrictions !== undefined;
+            if (hasStrict && typeof archPatch.strictRestrictions !== 'boolean') {
+                throwStateError('invalid_strict_restrictions', 'strictRestrictions must be a boolean');
+            }
             const rulePatch = archPatch.customRule !== undefined
                 ? validateCustomArchitectureRulePatch(archPatch.customRule)
                 : undefined;
-            if (!parsedMode && !restorePrevious && rulePatch === undefined) {
-                throwStateError('architecture_mode_required', 'Architecture mode is required', 'Provide mode (solo|demiurge|orchestrator|boss|custom), restorePrevious: true, or customRule.');
+            if (archPatch.autoLevel !== undefined) {
+                if (archPatch.autoLevel !== 'light' && archPatch.autoLevel !== 'project') {
+                    throwStateError('invalid_auto_level', 'autoLevel must be light or project');
+                }
+                nextAutoLevel = archPatch.autoLevel;
+            }
+            const changesArchitecture = Boolean(parsedMode) || restorePrevious || rulePatch !== undefined || hasStrict;
+            if (!changesArchitecture && nextAutoLevel === undefined) {
+                throwStateError('architecture_mode_required', 'Architecture mode is required', 'Provide mode (solo|auto|demiurge|orchestrator|boss|custom), restorePrevious: true, customRule, strictRestrictions, or autoLevel.');
             }
             const existing = this.getSessionSettings(sessionId);
             const current = (0, types_1.normalizeArchitectureState)(existing?.architecture ?? this.state.architecture);
@@ -2124,6 +2144,20 @@ class HubStateStore {
                 delete current.previousNonSoloMode;
             }
             current.mode = nextMode;
+            if (hasStrict && archPatch.strictRestrictions === true && !(0, types_1.isStrictRestrictionsAllowedMode)(nextMode)) {
+                throwStateError('strict_restrictions_not_allowed', 'Strict restrictions cannot be enabled in Solo or Custom architecture mode.');
+            }
+            if (hasStrict) {
+                if (archPatch.strictRestrictions === true && (0, types_1.isStrictRestrictionsAllowedMode)(nextMode)) {
+                    current.strictRestrictions = true;
+                }
+                else {
+                    delete current.strictRestrictions;
+                }
+            }
+            else if (!(0, types_1.isStrictRestrictionsAllowedMode)(nextMode)) {
+                delete current.strictRestrictions;
+            }
             if (rulePatch !== undefined) {
                 const baseRule = (0, types_1.normalizeCustomArchitectureRule)(current.customRule, (0, types_1.createDefaultCustomArchitectureRule)());
                 current.customRule = (0, types_1.normalizeCustomArchitectureRule)(rulePatch, baseRule);
@@ -2131,7 +2165,11 @@ class HubStateStore {
             else if (nextMode === 'custom' && !current.customRule) {
                 current.customRule = (0, types_1.createDefaultCustomArchitectureRule)();
             }
-            nextArchitecture = current;
+            if (nextAutoLevel !== undefined && nextMode !== 'auto') {
+                throwStateError('auto_level_requires_auto_mode', 'autoLevel can only be set while the conversation is in Auto mode', 'Switch the conversation to Auto first.');
+            }
+            if (changesArchitecture)
+                nextArchitecture = (0, types_1.normalizeArchitectureState)(current);
         }
         let routingPatch;
         let parsedLock;
@@ -2180,8 +2218,20 @@ class HubStateStore {
                 ...(isObject(existing) ? existing : {}),
                 updatedAt: nowMs,
             };
-            if (nextArchitecture)
+            if (nextArchitecture) {
                 entry.architecture = nextArchitecture;
+                // Choosing a mode starts the conversation over at the light level.
+                delete entry.auto;
+            }
+            if (nextAutoLevel) {
+                entry.auto = {
+                    level: nextAutoLevel,
+                    pinned: true,
+                    reason: 'panel',
+                    at: nowMs,
+                    ...(existing?.auto?.files ? { files: existing.auto.files } : {}),
+                };
+            }
             if (routingPatch) {
                 const baseRouting = isObject(existing) && isObject(existing.routing) ? existing.routing : state.routing;
                 const nextRouting = {
@@ -2213,6 +2263,26 @@ class HubStateStore {
             if (!isObject(state.sessionSettings))
                 state.sessionSettings = {};
             state.sessionSettings[sessionId] = entry;
+        });
+    }
+    /** Record the Auto level of one conversation without touching its other overrides. */
+    setSessionAutoLevel(sessionIdInput, next) {
+        const sessionId = (0, types_1.normalizeSessionId)(sessionIdInput);
+        if (!sessionId)
+            throwStateError('invalid_session_id', 'Invalid session id');
+        const nowMs = this.now();
+        const auto = (0, types_1.normalizeAutoLevelState)({ ...next, at: nowMs });
+        if (!auto)
+            throwStateError('invalid_auto_level', 'autoLevel must be light or project');
+        return this.commit((state) => {
+            if (!isObject(state.sessionSettings))
+                state.sessionSettings = {};
+            const existing = state.sessionSettings[sessionId];
+            state.sessionSettings[sessionId] = {
+                ...(isObject(existing) ? existing : {}),
+                auto,
+                updatedAt: nowMs,
+            };
         });
     }
     /** REQ-029 — drop one session's overrides so it falls back to global defaults. */
@@ -2263,7 +2333,7 @@ class HubStateStore {
                 const hasRouting = entry.routing !== undefined && entry.routing !== null;
                 const hasDisabled = Array.isArray(entry.disabledProviders);
                 const hasPriority = entry.providerPriority !== undefined && entry.providerPriority !== null;
-                if (!hasRouting && !hasDisabled && !hasPriority) {
+                if (!hasRouting && !hasDisabled && !hasPriority && !entry.auto) {
                     delete entries[sessionId];
                     if (Object.keys(entries).length === 0)
                         delete state.sessionSettings;
@@ -2551,10 +2621,14 @@ class HubStateStore {
         const hasMode = modeInput !== undefined && modeInput !== null && String(modeInput).trim() !== '';
         const parsedMode = hasMode ? (0, types_1.normalizeAgentArchitectureMode)(modeInput) : null;
         if (hasMode && !parsedMode) {
-            throwStateError('invalid_architecture_mode', `Unknown architecture mode: ${String(modeInput)}`, 'Use one of: solo, demiurge, orchestrator, boss, custom.');
+            throwStateError('invalid_architecture_mode', `Unknown architecture mode: ${String(modeInput)}`, 'Use one of: solo, auto, demiurge, orchestrator, boss, custom.');
         }
-        if (!parsedMode && opts.restorePrevious !== true && opts.customRule === undefined) {
-            throwStateError('architecture_mode_required', 'Architecture mode is required', 'Provide mode (solo|demiurge|orchestrator|boss|custom) or restorePrevious: true.');
+        const hasStrict = opts.strictRestrictions !== undefined;
+        if (hasStrict && typeof opts.strictRestrictions !== 'boolean') {
+            throwStateError('invalid_strict_restrictions', 'strictRestrictions must be a boolean');
+        }
+        if (!parsedMode && opts.restorePrevious !== true && opts.customRule === undefined && !hasStrict) {
+            throwStateError('architecture_mode_required', 'Architecture mode is required', 'Provide mode (solo|auto|demiurge|orchestrator|boss|custom), restorePrevious: true, customRule, or strictRestrictions.');
         }
         const rulePatch = opts.customRule !== undefined ? validateCustomArchitectureRulePatch(opts.customRule) : undefined;
         return this.commit((state) => {
@@ -2565,6 +2639,9 @@ class HubStateStore {
             }
             else if (parsedMode) {
                 nextMode = parsedMode;
+            }
+            if (opts.strictRestrictions === true && !(0, types_1.isStrictRestrictionsAllowedMode)(nextMode)) {
+                throwStateError('strict_restrictions_not_allowed', 'Strict restrictions cannot be enabled in Solo or Custom architecture mode.');
             }
             if (nextMode === 'solo') {
                 if (current.mode !== 'solo') {
@@ -2578,6 +2655,17 @@ class HubStateStore {
                 delete current.previousNonSoloMode;
             }
             current.mode = nextMode;
+            if (hasStrict) {
+                if (opts.strictRestrictions === true && (0, types_1.isStrictRestrictionsAllowedMode)(nextMode)) {
+                    current.strictRestrictions = true;
+                }
+                else {
+                    delete current.strictRestrictions;
+                }
+            }
+            else if (!(0, types_1.isStrictRestrictionsAllowedMode)(nextMode)) {
+                delete current.strictRestrictions;
+            }
             if (rulePatch !== undefined) {
                 const baseRule = (0, types_1.normalizeCustomArchitectureRule)(current.customRule, (0, types_1.createDefaultCustomArchitectureRule)());
                 current.customRule = (0, types_1.normalizeCustomArchitectureRule)(rulePatch, baseRule);
@@ -2585,7 +2673,7 @@ class HubStateStore {
             else if (nextMode === 'custom' && !current.customRule) {
                 current.customRule = (0, types_1.createDefaultCustomArchitectureRule)();
             }
-            state.architecture = current;
+            state.architecture = (0, types_1.normalizeArchitectureState)(current);
             if (nextMode === 'boss') {
                 const fallbackMain = deriveDefaultMainAgentState(state);
                 const currentMain = normalizeMainAgentState(state.mainAgent, fallbackMain) ?? fallbackMain;
@@ -2785,7 +2873,7 @@ class HubStateStore {
             const hasSwarm = entry.swarmEnabled === true ||
                 typeof entry.swarmExclusiveWrite === 'boolean' ||
                 typeof entry.swarmAllowWorkerSpawn === 'boolean';
-            if (!hasArch && !hasRouting && !hasDisabled && !hasPriority && !hasSwarm) {
+            if (!hasArch && !entry.auto && !hasRouting && !hasDisabled && !hasPriority && !hasSwarm) {
                 delete entries[sessionId];
                 if (Object.keys(entries).length === 0)
                     delete state.sessionSettings;
@@ -2842,6 +2930,7 @@ class HubStateStore {
                     delete entry.swarmAllowWorkerSpawn;
             }
             const hasAny = (entry.architecture !== undefined && entry.architecture !== null) ||
+                entry.auto !== undefined ||
                 (entry.routing !== undefined && entry.routing !== null) ||
                 Array.isArray(entry.disabledProviders) ||
                 (entry.providerPriority !== undefined && entry.providerPriority !== null) ||

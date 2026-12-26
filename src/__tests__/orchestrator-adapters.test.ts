@@ -161,13 +161,21 @@ describe('Batch 2 — TaskManager worker executor adapter', () => {
     };
   }
 
-  it('routes fast tasks to offload and others to delegate, sanitizes output and validates changed paths', async () => {
+  it('routes read-only fast tasks to offload and everything else to delegate, reporting real disk changes', async () => {
+    const root = tmp();
     const rawOutputs: Array<{ runId: string; taskId: string; rawText: string; summary: string }> = [];
-    const runOffload = vi.fn(async () => ({
-      ...baseResult('{"changedPaths":["src/a.ts","other/b.ts","../escape","/abs.ts"]}'),
-      tokens: { input: 11, output: 4 },
-    }));
-    const runDelegate = vi.fn(async () => baseResult('delegate output'));
+    const runOffload = vi.fn(async () => baseResult('offload output'));
+    const runDelegate = vi.fn(async () => {
+      fs.mkdirSync(path.join(root, 'src'), { recursive: true });
+      fs.writeFileSync(path.join(root, 'src', 'a.ts'), 'export {};\n', 'utf8');
+      return {
+        ...baseResult(
+          '{"changedPaths":["src/claimed.ts","other/b.ts","../escape","/abs.ts"]}\n' +
+            '<subagent_report>{"status":"completed","summary":"edited a.ts"}</subagent_report>',
+        ),
+        tokens: { input: 11, output: 4 },
+      };
+    });
     const executor = createTaskManagerWorkerExecutor({
       tasks: { runOffload, runDelegate } as any,
       onRawOutput: (runId, taskId, rawText, summary) => {
@@ -177,6 +185,7 @@ describe('Batch 2 — TaskManager worker executor adapter', () => {
     const controller = new AbortController();
     const task = makeTask('t1', {
       tier: 'tier_fast',
+      writeDomain: root,
       allowedPaths: ['src'],
       inputUris: ['input://a'],
       acceptanceCriteria: ['tests pass'],
@@ -189,9 +198,10 @@ describe('Batch 2 — TaskManager worker executor adapter', () => {
       reviewFeedback: { blockers: ['fix test'], summary: 'repair it' },
     });
 
-    expect(runOffload).toHaveBeenCalledTimes(1);
-    expect(runDelegate).not.toHaveBeenCalled();
-    const request = runOffload.mock.calls[0][0] as Record<string, unknown>;
+    // Offload has no file tools, so even a fast write task is delegated.
+    expect(runDelegate).toHaveBeenCalledTimes(1);
+    expect(runOffload).not.toHaveBeenCalled();
+    const request = (runDelegate.mock.calls as unknown[][])[0][0] as Record<string, unknown>;
     expect(request.engine).toBe('prov-a');
     expect(request.signal).toBe(controller.signal);
     expect(String(request.prompt)).toContain('Complete objective t1');
@@ -215,7 +225,13 @@ describe('Batch 2 — TaskManager worker executor adapter', () => {
       attempt: 1,
       signal: controller.signal,
     });
-    expect(runDelegate).toHaveBeenCalledTimes(1);
+    expect(runDelegate).toHaveBeenCalledTimes(2);
+    await executor.run(makeTask('t3', { tier: 'tier_fast' }), worker, {
+      runId: 'run-1',
+      attempt: 1,
+      signal: controller.signal,
+    });
+    expect(runOffload).toHaveBeenCalledTimes(1);
   });
 
   it('aborts execution when the signal is already canceled', async () => {

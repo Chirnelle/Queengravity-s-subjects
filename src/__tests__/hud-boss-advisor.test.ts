@@ -153,7 +153,7 @@ describe('REQ-010 HUD BOSS Gemini lead badge and manager inbox card', () => {
     ).toBe('');
   });
 
-  it('renders a read-only manager inbox card with escaped objective and no absolute paths or controls', () => {
+  it('renders the manager inbox card with escaped objective, interactive BOSS controls, and no absolute paths or secrets', () => {
     const snapshot = makeSnapshot('boss', makeAdvisor());
     const card = renderBossManagerCard(snapshot);
     expect(card).toContain('data-agy-boss-manager-card="true"');
@@ -170,7 +170,10 @@ describe('REQ-010 HUD BOSS Gemini lead badge and manager inbox card', () => {
     expect(card).not.toContain('WebSocket');
     expect(card).not.toContain('Secret');
     expect(card).not.toContain('data-agy-hub-control');
-    expect(card).not.toContain('<button');
+    expect(card).toContain('data-agy-boss-actions="true"');
+    expect(card).toContain('data-agy-hub-action="advisor-write-edits"');
+    expect(card).toContain('data-agy-hub-action="advisor-poll-once"');
+    expect(card).toContain('data-agy-hub-action="advisor-emergency-stop"');
 
     const overview = renderOverviewPanel(makeDeps(snapshot) as never);
     expect(overview).toContain('data-agy-boss-manager-card="true"');

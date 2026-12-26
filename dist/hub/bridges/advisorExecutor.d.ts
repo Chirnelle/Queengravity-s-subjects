@@ -17,7 +17,7 @@ import { type DirectiveExecutionInput, type DirectiveExecutionOutput } from './a
 export interface AdvisorExecutorDeps {
     store: HubStateStore;
     workspacePath: string;
-    allowWriteEdits?: boolean;
+    allowWriteEdits?: boolean | (() => boolean);
     env?: NodeJS.ProcessEnv;
     fetch?: typeof fetch;
     lock?: WorkspaceLock;

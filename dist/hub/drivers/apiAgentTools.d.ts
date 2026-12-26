@@ -39,9 +39,9 @@ export interface LocalToolContext {
     modifiedFiles: Set<string>;
     /** When true, write tools are hidden and rejected; only read-only tools are available. */
     readOnly?: boolean;
-    /** Optional write domain (relative to cwd). Writes must stay inside this directory. */
+    /** Optional write domain (absolute, or relative to cwd). Writes must stay inside this directory. */
     writeDomain?: string;
-    /** Optional explicit write allowlist (relative to cwd). Writes must match one of these paths. */
+    /** Optional explicit write allowlist (absolute, relative to cwd, or globs). Writes must match one entry. */
     allowedWritePaths?: string[];
     /** Optional caller-supplied denylist hook; return true to block read or write. */
     denyPath?: (rel: string, abs: string, op: 'read' | 'write') => boolean;

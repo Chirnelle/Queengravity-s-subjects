@@ -564,7 +564,7 @@ export interface WorkbuddySourceState {
 }
 export type CapsuleMetricId = 'auto' | 'rate' | 'quota' | 'today_tokens' | 'today_cost' | 'checkin';
 /** REQ-022 — main-agent architecture control plane (HUD mirror). */
-export type AgentArchitectureMode = 'solo' | 'demiurge' | 'orchestrator' | 'boss' | 'custom';
+export type AgentArchitectureMode = 'solo' | 'auto' | 'demiurge' | 'orchestrator' | 'boss' | 'custom';
 export type NonSoloArchitectureMode = Exclude<AgentArchitectureMode, 'solo'>;
 export declare const AGENT_ARCHITECTURE_MODES: readonly AgentArchitectureMode[];
 export declare const DEFAULT_ARCHITECTURE_MODE: AgentArchitectureMode;
@@ -577,10 +577,19 @@ export interface CustomArchitectureRule {
     allowedTiers?: string[];
     customPromptSnippet?: string;
 }
+export type AutoArchitectureLevel = 'light' | 'project';
+export type AutoLevelReason = 'files' | 'verify' | 'dag' | 'request' | 'panel';
+/** Auto level of one conversation (HUD mirror of the Hub's `sessionSettings[id].auto`). */
+export interface AutoLevelState {
+    level: AutoArchitectureLevel;
+    pinned: boolean;
+    reason: AutoLevelReason;
+}
 export interface ArchitectureState {
     mode: AgentArchitectureMode;
     previousNonSoloMode?: NonSoloArchitectureMode;
     customRule?: CustomArchitectureRule;
+    strictRestrictions?: boolean;
 }
 export type PeerReviewerStrategy = 'different_provider' | 'higher_tier' | 'any_other_worker';
 export type PeerReviewOnExhausted = 'escalate' | 'accept_with_warn' | 'fail';
@@ -747,10 +756,15 @@ export interface ProviderAccountPublic {
 export interface LocalModelIdleConfig {
     enabled: boolean;
     idleTimeoutMs: number;
+    cliEnabled?: boolean;
+    cliIdleTimeoutMs?: number;
+    ideEnabled?: boolean;
+    ideIdleTimeoutMs?: number;
 }
 export interface LocalModelProviderStatus {
     providerId: string;
     endpoint?: string;
+    category?: 'local' | 'cli' | 'ide';
     models: string[];
     inFlight: number;
     lastActivityAt: number | null;
@@ -1262,9 +1276,10 @@ export declare const HUB_CHANNELS: {
     readonly setLocalModelIdle: "hub:set-local-model-idle";
     readonly unloadLocalModel: "hub:unload-local-model";
     readonly traeWorkerAction: "hub:trae-worker-action";
+    readonly advisorControl: "hub:advisor-control";
 };
 /** Every `hub:*` invoke action understood by the HUD. */
-export type HubIpcAction = 'get-state' | 'set-routing' | 'set-architecture' | 'set-peer-review' | 'set-workbuddy' | 'set-provider-setting' | 'set-pinned-slots' | 'set-capsule-metric' | 'refresh-quota' | 'reload-config' | 'abort-task' | 'get-task' | 'send-task-message' | 'get-analytics' | 'abort-activity' | 'recover-activity' | 'set-active-subagent' | 'set-subagent-override' | 'set-provider-priority' | 'get-icon' | 'reconcile-workbuddy-credits' | 'set-provider-disabled' | 'set-low-privacy' | 'open-provider-login' | 'install-workbuddy-cli' | 'workbuddy-snapshot' | 'workbuddy-action' | 'provider-checkin-action' | 'update-provider-config' | 'add-provider' | 'delete-provider' | 'discover-provider-models' | 'refresh-provider-pricing' | 'set-local-model-idle' | 'unload-local-model' | 'trae-worker-action' | 'swarm-action';
+export type HubIpcAction = 'get-state' | 'set-routing' | 'set-architecture' | 'advisor-control' | 'set-peer-review' | 'set-workbuddy' | 'set-provider-setting' | 'set-pinned-slots' | 'set-capsule-metric' | 'refresh-quota' | 'reload-config' | 'abort-task' | 'get-task' | 'send-task-message' | 'get-analytics' | 'abort-activity' | 'recover-activity' | 'set-active-subagent' | 'set-subagent-override' | 'set-provider-priority' | 'get-icon' | 'reconcile-workbuddy-credits' | 'set-provider-disabled' | 'set-low-privacy' | 'open-provider-login' | 'install-workbuddy-cli' | 'workbuddy-snapshot' | 'workbuddy-action' | 'provider-checkin-action' | 'update-provider-config' | 'add-provider' | 'delete-provider' | 'discover-provider-models' | 'refresh-provider-pricing' | 'set-local-model-idle' | 'unload-local-model' | 'trae-worker-action' | 'swarm-action';
 export declare function hubIpcChannel(name: HubIpcAction): string;
 export declare function esc(value: unknown): string;
 export declare function formatTokens(value: number): string;

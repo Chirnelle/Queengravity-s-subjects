@@ -222,6 +222,7 @@ function validateDagSpec(spec) {
             outputUri,
             acceptanceCriteria: acceptanceRaw,
             ...(maxLogicFailures !== undefined ? { maxLogicFailures } : {}),
+            ...(raw.allowNoChanges === true ? { allowNoChanges: true } : {}),
         });
     }
     // Dependency existence.

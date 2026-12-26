@@ -7,6 +7,8 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { detectRunningProcesses } from './app-process.mjs';
+import { readModRegistry, EMPTY_REGISTRY_DIGEST } from './mod-registry.mjs';
 import {
   resolveResources,
   stateDirectory,
@@ -371,59 +373,32 @@ function callRunnerSafe(runner, command, args, options) {
   }
 }
 
-function tasklistHasImage(image, options = {}) {
-  const result = callRunnerSafe(options.runner, 'tasklist', ['/FI', `IMAGENAME eq ${image}`, '/NH'], {
-    encoding: 'utf8',
-    windowsHide: true,
-    timeout: 10000,
-    env: envOf(options),
-  });
-  const text = `${result.stdout}\n${result.stderr}`;
-  if (!text.trim()) return false;
-  const escaped = image.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const matcher = new RegExp(`^${escaped}(?:\\s|$)`, 'i');
-  return text.split(/\r?\n/).some((line) => {
-    const trimmed = line.trim();
-    if (!trimmed || /^INFO:/i.test(trimmed)) return false;
-    return matcher.test(trimmed);
-  });
-}
-
-export function detectRunningProcesses(options = {}) {
-  const platform = platformOf(options);
-  const result = { antigravity: false, languageServer: false, checked: false, method: 'none' };
-  try {
-    if (platform === 'win32') {
-      result.antigravity = tasklistHasImage('Antigravity.exe', options);
-      result.languageServer = tasklistHasImage('language_server.exe', options);
-      result.checked = true;
-      result.method = 'tasklist';
-    } else {
-      const psResult = callRunnerSafe(options.runner, 'ps', ['-A', '-o', 'comm='], {
-        encoding: 'utf8',
-        timeout: 10000,
-        env: envOf(options),
-      });
-      if (psResult.status === 0 && !psResult.error) {
-        const names = psResult.stdout
-          .split(/\r?\n/)
-          .map((line) => line.trim())
-          .filter(Boolean);
-        result.antigravity = names.some((name) => /(?:^|[\\/])antigravity(?:\.app)?$/i.test(name) || /(?:^|[\\/])antigravity(?:\s|$)/i.test(name));
-        result.languageServer = names.some((name) => /(?:^|[\\/])language_server(?:\.exe)?$/i.test(name));
-        result.checked = true;
-        result.method = 'ps';
-      }
-    }
-  } catch {
-    // Assume nothing is running if process inspection is unavailable.
-  }
-  return result;
-}
+export { detectRunningProcesses };
 
 // ---------------------------------------------------------------------------
 // Status model
 // ---------------------------------------------------------------------------
+
+/**
+ * Whether the registered preload fragments (mod-registry.mjs) differ from the ones the
+ * last deployment composed. Deployments made before the registry composed none.
+ */
+function modsDrift(state, options = {}) {
+  let registry;
+  try {
+    registry = readModRegistry({ env: envOf(options), directory: options.modsDir });
+  } catch (error) {
+    return { changed: false, error: errorMessage(error), current: null, deployed: null, ids: [], skipped: [] };
+  }
+  const deployed = (state && state.mods && state.mods.digest) || EMPTY_REGISTRY_DIGEST;
+  return {
+    changed: Boolean(state) && registry.digest !== deployed,
+    current: registry.digest,
+    deployed,
+    ids: registry.mods.map(({ id }) => id),
+    skipped: registry.skipped,
+  };
+}
 
 function statusError(error, extra = {}) {
   const code = (error && error.code) || 'ERROR';
@@ -506,11 +481,19 @@ export function getAutoAdaptStatus(options = {}) {
     return statusError(error, { ...flags, state: null });
   }
   flags.state = state;
+  const drift = modsDrift(state, { ...options, env });
+  flags.mods = drift;
 
   const quickSignature = safeComputeQuickSignature(resources);
 
   // Fast path: stat/quick-signature match + patched state -> avoid the full 230MB hash.
-  if (state && config.patchedVersion === state.version && quickSignature && sameJson(quickSignature, config.quickSignature)) {
+  if (
+    !drift.changed &&
+    state &&
+    config.patchedVersion === state.version &&
+    quickSignature &&
+    sameJson(quickSignature, config.quickSignature)
+  ) {
     return {
       ...flags,
       status: 'patched',
@@ -538,7 +521,7 @@ export function getAutoAdaptStatus(options = {}) {
   const currentQuick = quickSignature || safeComputeQuickSignature(resources);
   const patchedMatch = Boolean(state && sameJson(currentFingerprint, state.patched));
 
-  if (patchedMatch) {
+  if (patchedMatch && !drift.changed) {
     let nextConfig = config;
     if (currentQuick) {
       nextConfig = { ...config, patchedVersion: state.version, quickSignature: currentQuick };
@@ -560,6 +543,7 @@ export function getAutoAdaptStatus(options = {}) {
     };
   }
 
+  let overlayRecognized = false;
   if (state && state.version === installedVersion) {
     // A cooperating patch tool may append its own block to dist/preload.js
     // after ours (Gemini-Advisor does this on Antigravity exit). That is still
@@ -570,7 +554,8 @@ export function getAutoAdaptStatus(options = {}) {
       dist: options.dist,
       userDataDir: options.userDataDir,
     });
-    if (overlayed && overlayed.validSuffix) {
+    if (overlayed && overlayed.validSuffix) overlayRecognized = true;
+    if (overlayed && overlayed.validSuffix && !drift.changed) {
       let nextConfig = config;
       if (currentQuick) {
         nextConfig = { ...config, patchedVersion: state.version, quickSignature: currentQuick };
@@ -597,7 +582,10 @@ export function getAutoAdaptStatus(options = {}) {
 
   let condition;
   let reason;
-  if (!state) {
+  if (drift.changed && (patchedMatch || overlayRecognized)) {
+    condition = 'mods-changed';
+    reason = `Registered preload fragments changed since the last deployment (now: ${drift.ids.join(', ') || 'none'}).`;
+  } else if (!state) {
     condition = 'update-detected';
     reason = `No previous deployment state for installed ${installedVersion}; patch has not been applied.`;
   } else if (installedVersion !== state.version) {

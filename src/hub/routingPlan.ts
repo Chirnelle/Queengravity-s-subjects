@@ -115,6 +115,8 @@ export interface RoutingPlanRequest {
   pinnedProviderId?: string;
   /** REQ-054 — internal: disables cross-provider failover inside TaskManager. */
   disableInternalFailover?: boolean;
+  /** Prefer file-capable CLI subagent workers when the request supplies local files. */
+  requiresLocalFiles?: boolean;
 }
 
 export interface ScopeDecision {
@@ -193,6 +195,7 @@ export interface ProviderPriorityEffectiveStatus {
 
 export interface RankCandidatesOptions {
   preferExpiring?: boolean;
+  requiresLocalFiles?: boolean;
 }
 
 export interface BuildPlanCandidatesResult {
@@ -408,6 +411,7 @@ export function rankCandidates(
   options: RankCandidatesOptions = {},
 ): RankedCandidate[] {
   const preferExpiring = options.preferExpiring !== false;
+  const preferCliForLocalFiles = options.requiresLocalFiles === true;
   const rankMap = buildPriorityRankMap(state);
   const enriched: RankedCandidate[] = (nodes || []).map((node) => ({
     ...node,
@@ -424,6 +428,14 @@ export function rankCandidates(
       const chainCmp = cmpNumber(a.chainIndex, b.chainIndex);
       if (chainCmp !== 0) return chainCmp;
       return cmpString(a.nodeKey, b.nodeKey);
+    }
+
+    if (preferCliForLocalFiles) {
+      const cliCmp = cmpNumber(
+        a.provider.driver === 'cli_subagent' ? 0 : 1,
+        b.provider.driver === 'cli_subagent' ? 0 : 1,
+      );
+      if (cliCmp !== 0) return cliCmp;
     }
 
     if (strategy === 'free_first') {
@@ -1261,6 +1273,9 @@ function resolveActiveSelection(
   const sourceState = resolveWorkbuddySourceState(state, sourceId);
   const selected = pickActiveModelId(state, provider, sourceId);
   if (requested) {
+    if (requested === selected) {
+      return { modelId: selected };
+    }
     if (sourceState?.allowAutoModelSwitch === false) {
       return { modelId: selected, reason: 'WorkBuddy model locked by user' };
     }
@@ -2675,7 +2690,16 @@ export function resolveRoutingPlan(
     };
   }
 
-  const ranked = rankCandidates(eligibleNodes, scope.strategy, effectiveState);
+  const preferCliForLocalFiles =
+    request.requiresLocalFiles === true &&
+    !pinnedRequestedId &&
+    !scope.isExplicitLock &&
+    !scope.isExplicitSingleTarget &&
+    !scope.isCliSingleLock &&
+    scope.strategy !== 'single_target';
+  const ranked = rankCandidates(eligibleNodes, scope.strategy, effectiveState, {
+    ...(preferCliForLocalFiles ? { requiresLocalFiles: true } : {}),
+  });
   const first = ranked[0];
   const reason = buildAllowedReason(reasonHint, scope, first);
   const displayBadge = buildDisplayBadge(scope, first, reasonHint);

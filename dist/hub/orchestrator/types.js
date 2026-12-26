@@ -1,10 +1,4 @@
 "use strict";
-/**
- * Plan A Step 1 — Pure-code orchestrator contracts (frozen).
- *
- * Zero Electron / network / filesystem dependencies beyond pure types.
- * All modules under `src/hub/orchestrator/` are deterministic and injectable.
- */
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.OrchestratorKernelCrashError = exports.OrchestratorValidationError = exports.OrchestratorError = exports.TIER_POOL_EXHAUSTED = exports.ORCH_RESUME_INVALID = exports.ORCH_RUN_NOT_FOUND = exports.ORCH_MANIFEST_INVALID = exports.ORCH_TIER_POOL_EXHAUSTED = exports.ORCH_TASK_SPEC_INVALID = exports.ORCH_INVALID_TASK_ID = exports.ORCH_WRITE_DOMAIN_INVALID = exports.ORCH_DUPLICATE_TASK = exports.ORCH_UNKNOWN_DEP = exports.ORCH_DAG_CYCLE = exports.WORKER_TIERS = void 0;
 exports.workerTierRank = workerTierRank;

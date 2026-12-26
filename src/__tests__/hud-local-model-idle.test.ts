@@ -185,16 +185,21 @@ describe('REQ-011 — HUD local model idle shutdown controls', () => {
     const snapshot = makeSnapshot();
     const html = renderLocalModelIdleCard(snapshot, 1_000_000);
     expect(html).toContain('data-agy-local-idle-card="true"');
-    expect(html).toContain('Local Model Idle Shutdown');
+    expect(html).toContain('Provider Idle Shutdown');
     expect(html).toContain('data-agy-hub-control="local-model-idle-toggle"');
     expect(html).toContain('data-agy-hub-value="0"');
     expect(html).toContain('aria-pressed="true"');
     expect(html).toContain('data-agy-hub-control="local-model-idle-timeout"');
     expect(html).toContain('<option value="10" selected>10 min</option>');
     expect(html).toContain('data-agy-hub-control="local-model-unload"');
+    expect(html).toContain('data-agy-hub-control="cli-idle-toggle"');
+    expect(html).toContain('data-agy-hub-control="cli-idle-timeout"');
+    expect(html).toContain('data-agy-hub-control="ide-idle-toggle"');
+    expect(html).toContain('data-agy-hub-control="ide-idle-timeout"');
     expect(html).toContain('unloads in 8m00s');
     expect(html).toContain('qwen4');
-    expect(html).toContain('Auto-unload idle local models after 10 min.');
+    expect(html).toContain('Auto-unload idle providers — Local 10 min · CLI 30 min · IDE 10 min.');
+    expect(html).toContain('data-agy-idle-badge="local">LOCAL</span>');
 
     // Included in the Overview panel body.
     expect(renderHubPanel(makeDeps(snapshot, 'overview', 1_000_000))).toContain(

@@ -86,8 +86,14 @@ class AdvisorManagerQueue {
             if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_STORE_BYTES)
                 return;
             const parsed = JSON.parse(fs.readFileSync(this.storeFilePath, 'utf8'));
-            if (!parsed || typeof parsed !== 'object' || parsed.workspaceId !== this.workspaceId)
+            if (!parsed || typeof parsed !== 'object')
                 return;
+            // Stores written before workspace ids were canonicalized carry the legacy id;
+            // accept it once. Loaded items are re-stamped with the current id below.
+            if (parsed.workspaceId !== this.workspaceId &&
+                parsed.workspaceId !== (0, advisorSnapshot_1.computeLegacyWorkspaceId)(this.workspacePath)) {
+                return;
+            }
             if (!Array.isArray(parsed.items))
                 return;
             for (const raw of parsed.items) {

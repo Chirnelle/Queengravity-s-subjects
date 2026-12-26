@@ -28,6 +28,8 @@ import {
   sharedLsDefaults,
   sharedLsServer,
 } from './fixtures/shared-ls-runtime';
+import { readModRegistry } from '../../scripts/mod-registry.mjs';
+import { getAutoAdaptStatus } from '../../scripts/auto-adapt.mjs';
 
 // Real ASAR packing can exceed the default 5 seconds on a busy Windows disk.
 // Allow it to finish before cleanup removes files still being packed.
@@ -252,7 +254,9 @@ describe('standalone deployment with real ASAR fixtures', () => {
       const contents = fs.readFileSync(filename, 'utf8');
       for (const match of contents.matchAll(/require\(["'](\.[^"']+)["']\)/g)) {
         let dependency = path.posix.normalize(path.posix.join(path.posix.dirname(file), match[1]));
-        if (!dependency.endsWith('.js')) dependency += '.js';
+        // require('./swarm') may name a directory, which Node resolves to swarm/index.js.
+        if (!dependency.endsWith('.js'))
+          dependency = packaged.has(`${dependency}.js`) ? `${dependency}.js` : `${dependency}/index.js`;
         expect(packaged.has(dependency), `${file} requires missing addon module ${dependency}`).toBe(true);
       }
     }
@@ -879,5 +883,203 @@ describe('optional fixed-port Windows language-server patch', () => {
     expect(() => parseArgs(['--check', '--restore'])).toThrow('USAGE');
     expect(() => parseArgs(['--restore', '--patch-language-server'])).toThrow('USAGE');
     expect(() => parseArgs(['--unknown'])).toThrow('USAGE');
+  });
+});
+
+describe('single app.asar writer: registered preload fragments', () => {
+  const START = '/* AG-ADVISOR-OVERLAY-START v1 */';
+  const END = '/* AG-ADVISOR-OVERLAY-END v1 */';
+  const OWNER_MARKER = '/* antigravity-model-patch: vendor-runtime-v1 */';
+
+  function freshMods(f: { root: string }) {
+    const mods = path.join(f.root, 'antigravity-mods');
+    fs.mkdirSync(mods, { recursive: true });
+    return mods;
+  }
+
+  function register(mods: string, id: string, body: string, start = START, end = END) {
+    const fragment = `${start}\n${body}\n${end}`;
+    put(path.join(mods, id, 'preload.js'), fragment);
+    put(
+      path.join(mods, id, 'manifest.json'),
+      JSON.stringify({
+        schema: 1,
+        id,
+        name: id,
+        preload: {
+          file: 'preload.js',
+          sha256: createHash('sha256').update(fragment).digest('hex'),
+          startMarker: start,
+          endMarker: end,
+        },
+      }),
+    );
+  }
+
+  function count(text: string, needle: string) {
+    return text.split(needle).length - 1;
+  }
+
+  async function rewritePreload(f: { root: string; resources: string }, edit: (text: string) => string) {
+    const source = fs.mkdtempSync(path.join(f.root, 'rewrite-'));
+    asar.extractAll(path.join(f.resources, 'app.asar'), source);
+    const file = path.join(source, 'dist/preload.js');
+    fs.writeFileSync(file, edit(fs.readFileSync(file, 'utf8')));
+    await asar.createPackageWithOptions(source, path.join(f.resources, 'app.asar'), { unpackDir: 'native' });
+    asar.uncacheAll();
+  }
+
+  it('composes each registered fragment once, records it, declares itself owner and restores cleanly', async () => {
+    const f = await fixture();
+    const mods = freshMods(f);
+    register(mods, 'ask-neon', 'window.__askNeon = 1;');
+    const original = fingerprint(f.resources);
+    const result = await deploy({ ...f, modsDir: mods });
+    expect(result.mods.ids).toEqual(['ask-neon']);
+    expect(result.owner.file).toBe(path.join(mods, 'owner.json'));
+
+    const preload = readArchive(f.resources, 'dist/preload.js');
+    expect(count(preload, START)).toBe(1);
+    expect(preload).toContain('window.__askNeon = 1;');
+    expect(preload.indexOf(OWNER_MARKER)).toBeLessThan(preload.indexOf(START));
+    expect(fingerprint(f.resources)).toEqual(state(f.resources).patched);
+    expect(state(f.resources).mods).toEqual({
+      digest: readModRegistry({ directory: mods }).digest,
+      ids: ['ask-neon'],
+      spans: [{ start: START, end: END }],
+    });
+    expect(JSON.parse(fs.readFileSync(path.join(mods, 'owner.json'), 'utf8'))).toMatchObject({
+      owner: 'queengravity',
+      registrySchema: 1,
+      archiveMarker: OWNER_MARKER,
+      markerEntry: 'dist/preload.js',
+    });
+
+    await deploy({ ...f, modsDir: mods });
+    expect(readArchive(f.resources, 'dist/preload.js')).toBe(preload);
+    await deploy({ resources: f.resources, dist: f.dist, restore: true });
+    expect(fingerprint(f.resources)).toEqual(original);
+  });
+
+  it("drops a registered tool's own earlier patch from the baseline instead of including it twice", async () => {
+    const f = await fixture();
+    // The tool patched the freshly updated app before this installer ran.
+    await appendExternalPreloadOverlay(f);
+    const mods = freshMods(f);
+    register(mods, 'ask-neon', 'window.__registered = 1;');
+    await deploy({ ...f, modsDir: mods });
+    const preload = readArchive(f.resources, 'dist/preload.js');
+    expect(count(preload, START)).toBe(1);
+    expect(preload).toContain('window.__registered = 1;');
+    expect(preload).not.toContain('__externalOverlay');
+  });
+
+  it("removes a tool's self-patch from the baseline after it unregisters", async () => {
+    const f = await fixture();
+    await appendExternalPreloadOverlay(f); // patched by the tool before this installer ran
+    const mods = freshMods(f);
+    register(mods, 'ask-neon', 'window.__registered = 1;');
+    await deploy({ ...f, modsDir: mods });
+    fs.rmSync(path.join(mods, 'ask-neon'), { recursive: true });
+    await deploy({ ...f, modsDir: mods });
+    const preload = readArchive(f.resources, 'dist/preload.js');
+    expect(preload).not.toContain(START);
+    expect(state(f.resources).mods.ids).toEqual([]);
+    expect(state(f.resources).mods.spans).toEqual([{ start: START, end: END }]);
+  });
+
+  it('replaces a legacy appended block with the registered fragment', async () => {
+    const f = await fixture();
+    const mods = freshMods(f);
+    await deploy({ ...f, modsDir: mods });
+    await appendExternalPreloadOverlay(f);
+    register(mods, 'ask-neon', 'window.__registered = 2;');
+    const checked = preflight({ ...f, modsDir: mods });
+    expect(checked.overlaid).toBe(true);
+    expect(checked.externalOverlaySuffix).toBeNull();
+    await deploy({ ...f, modsDir: mods });
+    const preload = readArchive(f.resources, 'dist/preload.js');
+    expect(count(preload, START)).toBe(1);
+    expect(preload).toContain('window.__registered = 2;');
+    expect(preload).not.toContain('__externalOverlay');
+  });
+
+  it('still keeps an unregistered external suffix byte-for-byte', async () => {
+    const f = await fixture();
+    const mods = freshMods(f);
+    register(mods, 'other-tool', 'window.__other = 1;', '/* OTHER-TOOL-START */', '/* OTHER-TOOL-END */');
+    await deploy({ ...f, modsDir: mods });
+    // Ask-Neon markers, but Ask-Neon itself is not registered: an older release.
+    await appendExternalPreloadOverlay(f);
+    await deploy({ ...f, modsDir: mods });
+    const preload = readArchive(f.resources, 'dist/preload.js');
+    expect(preload).toContain('window.__other = 1;');
+    expect(preload).toContain('__externalOverlay');
+  });
+
+  it('recognizes its deployment after a registered tool rewrote its own block in place', async () => {
+    const f = await fixture();
+    const mods = freshMods(f);
+    register(mods, 'ask-neon', 'window.__version = 1;');
+    await deploy({ ...f, modsDir: mods });
+    await rewritePreload(f, (text) => text.replace('window.__version = 1;', 'window.__version = 2;'));
+
+    const detected = detectExternalPreloadOverlay(f.resources, { dist: f.dist, modsDir: mods });
+    expect(detected).not.toBeNull();
+    expect(detected.validSuffix).toBe(true);
+    expect(detected.suffix.length).toBe(0);
+    // Without the registration the same change is an unknown edit, as before.
+    expect(
+      detectExternalPreloadOverlay(f.resources, {
+        dist: f.dist,
+        modsDir: freshMods({ root: path.join(f.root, 'empty') }),
+      }),
+    ).toBeNull();
+
+    register(mods, 'ask-neon', 'window.__version = 3;');
+    await deploy({ ...f, modsDir: mods });
+    const preload = readArchive(f.resources, 'dist/preload.js');
+    expect(count(preload, START)).toBe(1);
+    expect(preload).toContain('window.__version = 3;');
+  });
+
+  it('skips an unsafe registration and still deploys', async () => {
+    const f = await fixture();
+    const mods = freshMods(f);
+    register(mods, 'needs-node', "require('fs');");
+    const result = await deploy({ ...f, modsDir: mods });
+    expect(result.mods.ids).toEqual([]);
+    expect(result.mods.skipped.map(({ id }: { id: string }) => id)).toEqual(['needs-node']);
+    expect(readArchive(f.resources, 'dist/preload.js')).not.toContain(START);
+  });
+
+  it('auto-adapt asks for a redeploy when the registered fragments change', async () => {
+    const f = await fixture();
+    const mods = freshMods(f);
+    await deploy({ ...f, modsDir: mods });
+    const runner = (command: string) =>
+      String(command).toLowerCase().startsWith('tasklist')
+        ? { status: 0, stdout: 'INFO: No tasks are running which match the specified criteria.\n', stderr: '' }
+        : { status: 0, stdout: '', stderr: '' };
+    const options = {
+      resources: f.resources,
+      runner,
+      platform: 'win32',
+      env: { ...process.env, ANTIGRAVITY_MODS_DIR: mods },
+    };
+    expect(getAutoAdaptStatus(options).status).toBe('patched');
+
+    register(mods, 'ask-neon', 'window.__askNeon = 1;');
+    const drifted = getAutoAdaptStatus(options);
+    expect(drifted.status).toBe('needs-adapt');
+    expect(drifted.condition).toBe('mods-changed');
+    expect(drifted.mods.ids).toEqual(['ask-neon']);
+
+    await deploy({ ...f, modsDir: mods });
+    expect(getAutoAdaptStatus(options).status).toBe('patched');
+  });
+
+  it('parses --force for the running-app check', () => {
+    expect(parseArgs(['--force']).force).toBe(true);
   });
 });

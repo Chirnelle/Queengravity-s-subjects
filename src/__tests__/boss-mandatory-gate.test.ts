@@ -1,6 +1,7 @@
 /**
  * C1/C2 — Mandatory BOSS hard gate (claimed manager directive required) and lead-state persistence.
  */
+import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as http from 'node:http';
 import * as os from 'node:os';
@@ -23,6 +24,22 @@ const runtimes: HubRuntime[] = [];
 function makeTmp(prefix = 'agy-boss-gate-'): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   tempDirs.push(dir);
+  return dir;
+}
+
+/** A git repository with one commit: the snapshot hash (like Ask-Neon's) only covers repo roots. */
+function makeGitWs(prefix: string): string {
+  const dir = makeTmp(prefix);
+  const run = (...args: string[]): void => {
+    execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args], {
+      cwd: dir,
+      stdio: 'ignore',
+    });
+  };
+  run('init', '-q');
+  fs.writeFileSync(path.join(dir, 'README.md'), '# workspace\n', 'utf8');
+  run('add', '-A');
+  run('commit', '-qm', 'init');
   return dir;
 }
 
@@ -223,7 +240,7 @@ function makeTask(id: string): DagTaskNode {
 
 async function createBossFixture() {
   const dataDir = makeTmp('agy-boss-data-');
-  const ws = makeTmp('agy-boss-ws-');
+  const ws = makeGitWs('agy-boss-ws-');
   fs.mkdirSync(path.join(ws, 'src', 'allowed'), { recursive: true });
   fs.writeFileSync(path.join(ws, 'src', 'allowed', 'file.ts'), 'export const ok = true;\n', 'utf8');
   const daemonState: { nextDirective: any } = { nextDirective: null };
@@ -525,7 +542,7 @@ describe('C2: persisted Gemini-lead state', () => {
     expect(raw).not.toMatch(/token|secret|bearer/i);
     const persisted = JSON.parse(raw);
     expect(persisted).toMatchObject({ version: 1 });
-    expect(persisted.previousGlobalArchitectureMode).toBe('demiurge');
+    expect(persisted.previousGlobalArchitectureMode).toBe('auto');
     expect(persisted.scopes).toHaveLength(1);
     expect(persisted.scopes[0].primarySessionId).toBe('sess-p1');
     expect(persisted.scopes[0].sessionIds.sort()).toEqual(['sess-p1', 'sess-p2']);

@@ -36,7 +36,7 @@ function createAdvisorDirectiveExecutor(deps) {
     const resolveDeps = { env, ...(deps.resolveDeps ?? {}) };
     return async (input) => {
         const directive = input.directive;
-        const allowWriteEdits = deps.allowWriteEdits === true;
+        const allowWriteEdits = typeof deps.allowWriteEdits === 'function' ? deps.allowWriteEdits() === true : deps.allowWriteEdits === true;
         const effectiveState = deps.store.getEffectiveState(directive.sessionId);
         const archMode = effectiveState.architecture?.mode ?? 'demiurge';
         const policy = (0, contractV1_1.resolveArchitecturePolicy)(effectiveState.architecture);

@@ -144,7 +144,7 @@ describe('REQ-029 — session id normalization and storage lifecycle', () => {
       env: { TEST_LOCAL_KEY: 'local-dummy' } as NodeJS.ProcessEnv,
       now: () => clock,
     });
-    expect(store.getState().architecture?.mode).toBe('demiurge');
+    expect(store.getState().architecture?.mode).toBe('auto');
     expect(store.getState().routing.lockedTarget).toBe('auto');
 
     store.setSessionSettings('conv-a', {
@@ -164,7 +164,7 @@ describe('REQ-029 — session id normalization and storage lifecycle', () => {
     });
 
     const effA = store.getEffectiveState('conv-a');
-    expect(effA.architecture).toMatchObject({ mode: 'solo', previousNonSoloMode: 'demiurge' });
+    expect(effA.architecture).toMatchObject({ mode: 'solo', previousNonSoloMode: 'auto' });
     expect(effA.routing).toMatchObject({ allowAgentPickEngine: false, lockedTarget: 'ollama:qwen4' });
     const effB = store.getEffectiveState('conv-b');
     expect(effB.architecture?.mode).toBe('custom');
@@ -175,7 +175,7 @@ describe('REQ-029 — session id normalization and storage lifecycle', () => {
       maxSubagentTurns: 3,
     });
     expect(effB.routing).toEqual(store.getState().routing);
-    expect(store.getState().architecture?.mode).toBe('demiurge');
+    expect(store.getState().architecture?.mode).toBe('auto');
     expect(store.getState().routing.lockedTarget).toBe('auto');
     expect(store.getEffectiveState('conv-unknown')).toBe(store.getState());
 
@@ -201,12 +201,12 @@ describe('REQ-029 — session id normalization and storage lifecycle', () => {
     // restorePrevious works within the session without touching global state.
     reloaded.setSessionSettings('conv-c', { architecture: { mode: 'solo' } });
     reloaded.setSessionSettings('conv-c', { architecture: { restorePrevious: true } });
-    expect(reloaded.getEffectiveState('conv-c').architecture?.mode).toBe('demiurge');
-    expect(reloaded.getState().architecture?.mode).toBe('demiurge');
+    expect(reloaded.getEffectiveState('conv-c').architecture?.mode).toBe('auto');
+    expect(reloaded.getState().architecture?.mode).toBe('auto');
 
     reloaded.clearSessionSettings('conv-a');
     expect(reloaded.getSessionSettings('conv-a')).toBeUndefined();
-    expect(reloaded.getEffectiveState('conv-a').architecture?.mode).toBe('demiurge');
+    expect(reloaded.getEffectiveState('conv-a').architecture?.mode).toBe('auto');
     expect(reloaded.getEffectiveState('conv-a').routing.lockedTarget).toBe('auto');
 
     expect(() => reloaded.setSessionSettings('__proto__', { architecture: { mode: 'solo' } })).toThrow();
@@ -356,7 +356,7 @@ describe('REQ-029 — HTTP routes with session scope', () => {
       expect(list.json).toMatchObject({
         ok: true,
         sessions: [],
-        defaults: { architecture: { mode: 'demiurge' } },
+        defaults: { architecture: { mode: 'auto' } },
       });
 
       const created = await hubFetch(runtime.port, runtime.token, 'POST', '/_hub/session-settings', {
@@ -378,7 +378,7 @@ describe('REQ-029 — HTTP routes with session scope', () => {
       expect(created.json.settings.updatedAt).toBeTypeOf('number');
 
       const globalArch = await hubFetch(runtime.port, runtime.token, 'GET', '/_hub/architecture');
-      expect(globalArch.json.architecture.mode).toBe('demiurge');
+      expect(globalArch.json.architecture.mode).toBe('auto');
       expect(globalArch.json.sessionId).toBeUndefined();
       const scopedArch = await hubFetch(
         runtime.port,
@@ -417,7 +417,7 @@ describe('REQ-029 — HTTP routes with session scope', () => {
         ok: true,
         inherited: true,
         settings: null,
-        effective: { architecture: { mode: 'demiurge' }, routing: { lockedTarget: 'auto' } },
+        effective: { architecture: { mode: 'auto' }, routing: { lockedTarget: 'auto' } },
       });
 
       const scopedState = await hubFetch(
@@ -432,7 +432,7 @@ describe('REQ-029 — HTTP routes with session scope', () => {
       expect(scopedState.json.state.architecture.mode).toBe('solo');
       expect(scopedState.json.state.routing.lockedTarget).toBe('ollama:qwen4');
       const globalState = await hubFetch(runtime.port, runtime.token, 'GET', '/_hub/state');
-      expect(globalState.json.state.architecture.mode).toBe('demiurge');
+      expect(globalState.json.state.architecture.mode).toBe('auto');
       expect(globalState.json.state.routing.lockedTarget).toBe('auto');
 
       const routed = await hubFetch(runtime.port, runtime.token, 'POST', '/_hub/routing', {
@@ -459,7 +459,7 @@ describe('REQ-029 — HTTP routes with session scope', () => {
         sessionId: 'http-s1',
         architecture: { mode: 'custom', customRule: { allowSubagents: false, blindMainAgent: true } },
       });
-      expect(runtime.store.getState().architecture?.mode).toBe('demiurge');
+      expect(runtime.store.getState().architecture?.mode).toBe('auto');
 
       // Solo session guard triggers before candidate routing on offload/delegate.
       await hubFetch(runtime.port, runtime.token, 'POST', '/_hub/session-settings', {
@@ -509,7 +509,7 @@ describe('REQ-029 — HTTP routes with session scope', () => {
         'GET',
         '/_hub/architecture?session_id=http-s1',
       );
-      expect(fallbackAfterClear.json.architecture.mode).toBe('demiurge');
+      expect(fallbackAfterClear.json.architecture.mode).toBe('auto');
     } finally {
       await runtime.stop();
     }

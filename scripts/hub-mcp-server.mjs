@@ -5,7 +5,8 @@
  * - Reads `<dataDir>/hub/runtime.json` (no symlinks, <= 8192 bytes, validated).
  * - Connects SSE `GET /_hub/events` with backoff 1s..15s and debounces (300 ms)
  *   `schema_dirty` events into `server.sendToolListChanged()`.
- * - Advertises a static tool schema (cached host schemas never reject routing args).
+ * - Advertises a static tool schema (cached host schemas never reject routing args);
+ *   Auto mode at light level lists fewer tools, but every tool stays callable.
  * - Proxies tool calls to `/_hub/offload`, `/_hub/delegate` and `/_hub/abort`
  *   with an AbortSignal that combines the client signal and a timeout.
  * - Preserves structured Hub HTTP error payloads and appends a live
@@ -697,8 +698,8 @@ function buildCheckpointHttpBody(checkpoint) {
   return body;
 }
 
-function buildServerHubTools(profile, snapshot) {
-  const tools = buildHubToolsForProfile(profile, snapshot);
+function buildServerHubTools(profile, snapshot, sessionId) {
+  const tools = buildHubToolsForProfile(profile, snapshot, sessionId);
   if (!Array.isArray(tools)) return tools;
   return tools.map((tool) => {
     if (!tool || typeof tool !== 'object') return tool;
@@ -732,7 +733,7 @@ function buildServerHubTools(profile, snapshot) {
             resume_run_id: {
               type: 'string',
               description:
-                'Resume an existing persisted orchestrator run id from its checkpoint instead of creating a new run.',
+                'Continue an existing run id that crashed, failed or was aborted, instead of creating a new run. Finished tasks are kept; failed, skipped and canceled tasks run again.',
             },
             checkpoint: {
               type: 'object',
@@ -1379,6 +1380,7 @@ function summarizeHubTask(task, detailed = false) {
     endedAt: t.endedAt,
     ...(t.spent !== undefined ? { spent: t.spent } : {}),
     ...(t.error ? { error: capHubText(String(t.error), detailed ? 400 : 300) } : {}),
+    ...(t.verification ? { verification: t.verification } : {}),
   };
   if (!detailed) return summary;
   const messages = Array.isArray(t.messages) ? t.messages : [];
@@ -1414,6 +1416,17 @@ function assertNotSoloEnv(env = process.env) {
   }
 }
 
+/** Global architecture mode when the server starts; '' (full instructions) when it cannot be read. */
+function readStartupMode(dataDirectory) {
+  try {
+    const file = path.join(dataDirectory, 'hub', 'hub-state.json');
+    if (fs.statSync(file).size > MAX_STATE_BYTES) return '';
+    return String(JSON.parse(fs.readFileSync(file, 'utf8'))?.architecture?.mode ?? '');
+  } catch {
+    return '';
+  }
+}
+
 export function createHubServer(
   options,
   { timeoutMs = REQUEST_TIMEOUT_MS, delegateTimeoutMs = resolveDelegateTimeoutMs() } = {},
@@ -1428,7 +1441,7 @@ export function createHubServer(
         : [...HUB_TOOL_NAMES];
   const server = new Server({ name: 'antigravity-subagent-hub', version: '1.0.0' }, {
     capabilities: { tools: { listChanged: true } },
-    instructions: buildHubInstructions(null, profile),
+    instructions: buildHubInstructions(null, profile, readStartupMode(options?.dataDirectory)),
   });
 
   server.setRequestHandler(ListToolsRequestSchema, async () => {
@@ -1436,7 +1449,7 @@ export function createHubServer(
     try {
       snapshot = (await fetchSnapshot(options, AbortSignal.timeout(5000), { allowAutoStart: false })).snapshot;
     } catch { snapshot = null; } // Graceful offline fallback: advertise the unlocked schema.
-    return { tools: buildServerHubTools(profile, snapshot) };
+    return { tools: buildServerHubTools(profile, snapshot, resolveConfiguredSessionId(options)) };
   });
 
   server.setRequestHandler(CallToolRequestSchema, async ({ params }, extra) => {
@@ -1638,7 +1651,7 @@ export function createHubServer(
             task_status: match.status,
             ...(match.title ? { task_title: match.title } : {}),
           } : {}),
-          hint: 'Do not blind-retry or start a second writer on the same files. Call get_task_status with task_id, abort_subagent if returning to edit, wait/backoff on provider cooldown (404/429/500), then continue.',
+          hint: 'Do not blind-retry or start a second writer on the same files. Call get_task_status with task_id (the task counts as done only once its verification.status is passed, when it has one), abort_subagent if returning to edit, wait/backoff on provider cooldown (404/429/500), then continue.',
           routing_status: formatHubRoutingStatus(snap, null),
         };
         return textResult(JSON.stringify(payload), true);

@@ -509,6 +509,46 @@ function registerCustomModelHandlers(hubOrGetter) {
             };
         }
     });
+    handle('hub:advisor-control', async (payload) => {
+        const hub = getHub();
+        if (!hub)
+            return hubUnavailable;
+        const obj = payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {};
+        const action = typeof obj.action === 'string' ? obj.action.trim().toLowerCase() : '';
+        try {
+            if (action === 'write-edits') {
+                const res = hub.advisorCoordinator.setAllowWriteEdits(obj.allowWriteEdits === true);
+                if (typeof hub.broadcastState === 'function')
+                    hub.broadcastState(true);
+                return { success: true, ...res };
+            }
+            if (action === 'poll-once') {
+                const sid = typeof obj.sessionId === 'string' && obj.sessionId.trim() ? obj.sessionId.trim() : undefined;
+                const res = await hub.advisorCoordinator.pollOnce(sid ? { sessionId: sid } : {});
+                if (typeof hub.broadcastState === 'function')
+                    hub.broadcastState(true);
+                return { success: true, ...res };
+            }
+            if (action === 'emergency-stop') {
+                const reason = typeof obj.reason === 'string' && obj.reason.trim() ? obj.reason.trim() : undefined;
+                const res = hub.advisorCoordinator.emergencyStop(reason);
+                if (typeof hub.broadcastState === 'function')
+                    hub.broadcastState(true);
+                return { success: true, ...res };
+            }
+            if (action === 'enable') {
+                const ws = typeof obj.workspacePath === 'string' && obj.workspacePath.trim() ? obj.workspacePath.trim() : undefined;
+                const res = hub.advisorCoordinator.enable(ws ? { workspacePath: ws } : {});
+                if (typeof hub.broadcastState === 'function')
+                    hub.broadcastState(true);
+                return { success: true, ...res };
+            }
+            return { success: false, error: 'invalid_advisor_action' };
+        }
+        catch (error) {
+            return { success: false, error: error instanceof Error ? error.message : String(error) };
+        }
+    });
     handle('hub:set-architecture', (payload) => {
         const hub = getHub();
         if (!hub)
@@ -524,6 +564,8 @@ function registerCustomModelHandlers(hubOrGetter) {
         let mode;
         let restorePrevious;
         let customRule;
+        let autoLevel;
+        let strictRestrictions;
         let setRuleOnly = false;
         if (typeof payload === 'string') {
             mode = payload;
@@ -547,6 +589,22 @@ function registerCustomModelHandlers(hubOrGetter) {
                     return { success: false, error: 'invalid_custom_rule', hint: 'customRule must be an object.' };
                 }
                 customRule = obj.customRule;
+            }
+            if (obj.autoLevel !== undefined) {
+                if (typeof obj.autoLevel !== 'string' || !sessionLookup.sessionId) {
+                    return { success: false, error: 'invalid_auto_level', hint: 'autoLevel (light|project) needs a sessionId.' };
+                }
+                autoLevel = obj.autoLevel;
+            }
+            if (obj.strictRestrictions !== undefined) {
+                if (typeof obj.strictRestrictions !== 'boolean') {
+                    return {
+                        success: false,
+                        error: 'invalid_strict_restrictions',
+                        hint: 'strictRestrictions must be a boolean.',
+                    };
+                }
+                strictRestrictions = obj.strictRestrictions;
             }
             setRuleOnly = !mode && restorePrevious !== true && customRule !== undefined;
         }
@@ -584,6 +642,10 @@ function registerCustomModelHandlers(hubOrGetter) {
                     architecturePatch.restorePrevious = restorePrevious;
                 if (customRule !== undefined)
                     architecturePatch.customRule = customRule;
+                if (autoLevel !== undefined)
+                    architecturePatch.autoLevel = autoLevel;
+                if (strictRestrictions !== undefined)
+                    architecturePatch.strictRestrictions = strictRestrictions;
                 const state = hub.store.setSessionSettings(sessionLookup.sessionId, {
                     architecture: architecturePatch,
                 });
@@ -608,6 +670,7 @@ function registerCustomModelHandlers(hubOrGetter) {
                 : hub.store.setArchitectureMode(mode, {
                     ...(restorePrevious !== undefined ? { restorePrevious } : {}),
                     ...(customRule !== undefined ? { customRule } : {}),
+                    ...(strictRestrictions !== undefined ? { strictRestrictions } : {}),
                 });
             if (typeof hub.broadcastState === 'function')
                 hub.broadcastState(true);
@@ -2824,6 +2887,49 @@ function registerCustomModelHandlers(hubOrGetter) {
                         };
                     }
                     patch.idleTimeoutMs = Math.round(ms);
+                }
+                for (const key of ['cliEnabled', 'ideEnabled']) {
+                    if (obj[key] !== undefined) {
+                        if (typeof obj[key] !== 'boolean') {
+                            return {
+                                success: false,
+                                ok: false,
+                                error: `invalid_${key}`,
+                                hint: `${key} must be a boolean.`,
+                            };
+                        }
+                        patch[key] = obj[key];
+                    }
+                }
+                const categoryTimeouts = [
+                    { minutesKey: 'cliIdleTimeoutMinutes', msKey: 'cliIdleTimeoutMs', patchKey: 'cliIdleTimeoutMs' },
+                    { minutesKey: 'ideIdleTimeoutMinutes', msKey: 'ideIdleTimeoutMs', patchKey: 'ideIdleTimeoutMs' },
+                ];
+                for (const { minutesKey, msKey, patchKey } of categoryTimeouts) {
+                    if (obj[minutesKey] !== undefined) {
+                        const minutes = Number(obj[minutesKey]);
+                        if (!Number.isFinite(minutes) || minutes <= 0) {
+                            return {
+                                success: false,
+                                ok: false,
+                                error: 'invalid_idle_timeout',
+                                hint: `${minutesKey} must be a positive number.`,
+                            };
+                        }
+                        patch[patchKey] = Math.round(minutes * 60000);
+                    }
+                    else if (obj[msKey] !== undefined) {
+                        const ms = Number(obj[msKey]);
+                        if (!Number.isFinite(ms) || ms <= 0) {
+                            return {
+                                success: false,
+                                ok: false,
+                                error: 'invalid_idle_timeout',
+                                hint: `${msKey} must be a positive number.`,
+                            };
+                        }
+                        patch[patchKey] = Math.round(ms);
+                    }
                 }
             }
             else {

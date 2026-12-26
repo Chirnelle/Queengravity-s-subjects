@@ -294,7 +294,7 @@ export class AdvisorDirectiveBridge {
   private readonly runtimeFilePath?: string;
   private readonly doFetch: typeof fetch;
   private readonly now: () => number;
-  private readonly allowWriteEdits: boolean;
+  private allowWriteEdits: boolean;
   private readonly processedFilePath?: string;
   private readonly allowedSessionIds?: () => string[] | null;
   private readonly allowedKinds: ReadonlyArray<AdvisorDirectiveV1['kind']>;
@@ -350,6 +350,11 @@ export class AdvisorDirectiveBridge {
 
   markConnected(connected: boolean): void {
     this.connected = Boolean(connected);
+  }
+
+  setAllowWriteEdits(enabled: boolean): boolean {
+    this.allowWriteEdits = Boolean(enabled);
+    return this.allowWriteEdits;
   }
 
   disable(): void {

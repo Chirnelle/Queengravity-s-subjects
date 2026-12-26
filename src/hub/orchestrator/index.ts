@@ -11,3 +11,4 @@ export * from './store';
 export * from './peerReviewGate';
 export * from './dispatcher';
 export * from './checkpoint';
+export * from './evidence';

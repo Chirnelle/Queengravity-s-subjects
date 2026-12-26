@@ -637,6 +637,7 @@ function createStreamJsonAccumulator(options = {}) {
     const deltaChunks = [];
     const usageByKey = new Map();
     let structuredError;
+    let lastRawLine;
     let freeQuota;
     let serverFreeQuota;
     const fieldEntryMap = new Map();
@@ -805,12 +806,26 @@ function createStreamJsonAccumulator(options = {}) {
             errObj !== undefined ||
             (frameType === 'result' && /^error/i.test(asStr(f.subtype) ?? ''));
         if (isErrFrame) {
+            let rawFrameSnippet;
+            try {
+                const serialized = JSON.stringify(f);
+                if (serialized && serialized !== '{}') {
+                    rawFrameSnippet = serialized.slice(0, 240);
+                }
+            }
+            catch {
+                rawFrameSnippet = undefined;
+            }
             const errMsg = asStr(nestedObj?.message) ??
                 asStr(errObj?.message) ??
                 asStr(f.message) ??
+                asStr(f.error_message) ??
+                asStr(f.detail) ??
+                asStr(errObj?.detail) ??
+                asStr(f.reason) ??
                 (typeof errRaw === 'string' && errRaw ? errRaw : undefined) ??
                 asStr(f.result) ??
-                'CLI reported an error';
+                (rawFrameSnippet ? `CLI reported an error (${rawFrameSnippet})` : 'CLI reported an error');
             structuredError = {
                 kind: classifyStructuredError(rawCode, errMsg),
                 ...(rawCode !== undefined ? { code: rawCode } : {}),
@@ -822,6 +837,7 @@ function createStreamJsonAccumulator(options = {}) {
         const trimmed = line.trim();
         if (!trimmed)
             return false;
+        lastRawLine = trimmed.slice(0, 300);
         try {
             const parsed = JSON.parse(trimmed);
             if (!asObj(parsed))
@@ -870,6 +886,7 @@ function createStreamJsonAccumulator(options = {}) {
         getFreeQuotaFieldEntries: () => [...fieldEntryMap.values()].map((entry) => ({ ...entry })),
         getMaxTurnsReached: () => maxTurnsReached,
         getStopReason: () => stopReason,
+        getLastRawLine: () => lastRawLine,
     };
 }
 /**
@@ -1346,6 +1363,12 @@ function runSingleCliSegment(seg) {
                 if (!message || message === 'CLI reported an error') {
                     message = sanitizeErrorSnippet(stderrBuf);
                     if (!message) {
+                        const rawTail = sanitizeErrorSnippet(acc.getLastRawLine?.() ?? '');
+                        if (rawTail) {
+                            message = `CLI reported an error (${rawTail})`;
+                        }
+                    }
+                    if (!message) {
                         message =
                             errorCategory === 'quota_exhausted'
                                 ? 'WorkBuddy quota/credits exhausted'
@@ -1359,6 +1382,9 @@ function runSingleCliSegment(seg) {
                                                 ? 'WorkBuddy CLI network error'
                                                 : sanitizeErrorSnippet(structuredErr.message);
                     }
+                }
+                if (exitCode !== null && exitCode !== 0 && !/exit(?:ed|Code|=|\s+code)/i.test(message)) {
+                    message = `${message} (exit=${exitCode})`;
                 }
                 if (treatAsMaxTurns && !/max\s*[_-]?turns?/i.test(message)) {
                     message = message ? `Max turns exceeded: ${message}` : 'Max turns exceeded.';

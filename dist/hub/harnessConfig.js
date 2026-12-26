@@ -1,11 +1,12 @@
 "use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.readHarnessConfig = readHarnessConfig;
+exports.normalizeHarnessPathname = normalizeHarnessPathname;
 /**
  * R46 — Subject Harness compatibility config and route normalization.
  * Supports `SUBJECT_HARNESS_*` with `SUBAGENT_HUB_*` fallback.
  */
-Object.defineProperty(exports, "__esModule", { value: true });
-exports.readHarnessConfig = readHarnessConfig;
-exports.normalizeHarnessPathname = normalizeHarnessPathname;
+const receiptKey_1 = require("./receiptKey");
 function pickEnv(env, suffix) {
     const primary = env[`SUBJECT_HARNESS_${suffix}`];
     if (primary !== undefined && String(primary).trim() !== '')
@@ -55,6 +56,7 @@ function normalizeRoutingMode(raw) {
     return 'external_cheap_first';
 }
 function readHarnessConfig(env = process.env) {
+    const receipt = (0, receiptKey_1.resolveReceiptSecret)(env);
     return {
         nativeSubagentEnabled: envBool(env, 'NATIVE_SUBAGENT_ENABLED', false),
         nativeRoutingMode: normalizeRoutingMode(pickEnv(env, 'NATIVE_ROUTING_MODE')),
@@ -79,7 +81,8 @@ function readHarnessConfig(env = process.env) {
         turboRequireLocalConfirm: envBool(env, 'TURBO_REQUIRE_LOCAL_CONFIRM', true),
         harnessBaseUrl: pickEnv(env, 'HARNESS_BASE_URL') ?? 'http://127.0.0.1:50999',
         agyBinPath: pickEnv(env, 'AGY_BIN_PATH') ?? pickEnv(env, 'AGY_BIN') ?? '',
-        receiptSecret: pickEnv(env, 'RECEIPT_SECRET') ?? env.AG_ADVISOR_DAEMON_SECRET ?? '',
+        receiptSecret: receipt.secret,
+        receiptSecretSource: receipt.source,
     };
 }
 /**

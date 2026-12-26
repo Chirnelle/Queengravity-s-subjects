@@ -3,7 +3,7 @@ import type { TaskManager, TaskResult } from '../taskManager';
 import type { PeerReviewPolicy } from '../types';
 import type { OrchestratorSummary } from '../telemetry';
 import { WorkbuddyProfileLock } from '../workspaceLock';
-import { type DagSpec, type DagTaskNode, type EscalationItem, type HandoffFields, type HandoffParseResult, type OrchestratorCheckpointMessage, type OrchestratorStore, type RunEvent, type RunOutcome, type RunStats, type TaskManifest, type WorkerExecutor, type WorkerSlot, type WorkerTier } from './types';
+import { type DagSpec, type DagTaskNode, type EscalationItem, type HandoffFields, type HandoffParseResult, type OrchestratorCheckpointMessage, type OrchestratorStore, type RunEvent, type RunOutcome, type RunStats, type RunVerification, type RunVerifier, type TaskManifest, type WorkerExecutor, type WorkerSlot, type WorkerTier } from './types';
 export interface OrchestratorTaskBridge {
     runOffload(request: Record<string, unknown>): Promise<TaskResult>;
     runDelegate(request: Record<string, unknown>): Promise<TaskResult>;
@@ -12,6 +12,14 @@ export interface CreateWorkerExecutorOptions {
     tasks: OrchestratorTaskBridge | TaskManager;
     cwd?: string;
     onRawOutput?: (runId: string, taskId: string, rawText: string, summary: string) => void;
+    /** Persists pre-task file fingerprints so evidence survives a Hub restart. */
+    blobs?: Pick<OrchestratorStore, 'saveTaskBlob' | 'loadTaskBlob'>;
+    /**
+     * `<runId>/<taskId>` keys whose interrupted attempt left the TaskManager's
+     * dirty-path guard armed. Share one set across executors so a resumed task
+     * can continue its own partial writes; other tasks' dirty paths stay guarded.
+     */
+    dirtiedTasks?: Set<string>;
 }
 export declare function createTaskManagerWorkerExecutor(options: CreateWorkerExecutorOptions): WorkerExecutor;
 export interface OrchestratorProviderAccountLike {
@@ -66,6 +74,7 @@ export interface OrchestratorWaitResponse {
     stats: RunStats;
     manifests: TaskManifest[];
     escalations: EscalationItem[];
+    verification?: RunVerification;
     overflowUri?: string;
 }
 export interface OrchestratorRunCreated {
@@ -140,7 +149,7 @@ export interface CreateOrchestratorServiceOptions {
     fileStore?: OrchestratorStore;
     workerSlots?: WorkerSlot[] | (() => WorkerSlot[]);
     executor?: WorkerExecutor;
-    cliReady?: boolean;
+    cliReady?: boolean | (() => boolean | undefined);
     now?: () => number;
     longPollMaxMs?: number;
     longPollDefaultMs?: number;
@@ -149,6 +158,8 @@ export interface CreateOrchestratorServiceOptions {
     providerAccounts?: OrchestratorProviderAccountSource;
     allowDeepseekWorker?: boolean;
     accountKeysByProvider?: Record<string, string[]>;
+    /** Defaults to the user's `<hubDir>/verify.json`. */
+    verify?: RunVerifier;
     telemetry?: {
         recordOrchestratorRun(stats: Partial<RunStats>): void;
         registerAbortHandler?(handler: (runId: string) => boolean | void): () => void;
@@ -174,7 +185,9 @@ export declare class OrchestratorService {
     private readonly allowDeepseekWorker?;
     private readonly accountKeysByProvider?;
     private readonly telemetry?;
+    private readonly verify;
     private readonly runs;
+    private readonly dirtiedTasks;
     constructor(options: CreateOrchestratorServiceOptions);
     private notifyWaiters;
     private waitForChange;
@@ -183,6 +196,12 @@ export declare class OrchestratorService {
     private checkpointStore;
     private requireRunTask;
     createRun(input: CreateOrchestratorRunInput): Promise<OrchestratorRunCreated>;
+    /** Start a dispatcher for `runId` in the background and register it as the live run. */
+    private launch;
+    /**
+     * Continue a run that crashed, failed or was aborted. Finished tasks are kept;
+     * everything else runs again. Only a run that is still executing is refused.
+     */
     resumeRun(runId: string): Promise<OrchestratorRunCreated & {
         resumed: true;
     }>;

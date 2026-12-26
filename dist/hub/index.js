@@ -63,6 +63,34 @@ const traeWorkerManager_1 = require("./ide/traeWorkerManager");
 const swarm_1 = require("./swarm");
 const contractV1_1 = require("./contractV1");
 const hudVisualState_1 = require("./hudVisualState");
+const IDLE_CLI_PROVIDER_IDS = new Set([
+    'workbuddy-cn',
+    'workbuddy-intl',
+    'qoder-cn',
+    'qoder-global',
+    'trae-cn',
+    'trae-global',
+    'opencode',
+]);
+function classifyIdleShutdownCategory(providerId, driver, providerCategory) {
+    const id = String(providerId || '').trim().toLowerCase();
+    const drv = typeof driver === 'string' ? driver.trim().toLowerCase() : '';
+    const cat = typeof providerCategory === 'string' ? providerCategory.trim().toLowerCase() : '';
+    if (id === 'trae_local' || drv === 'ide' || drv === 'ide_cdp' || cat === 'ide')
+        return 'ide';
+    if (drv === 'cli_subagent' || cat === 'cli' || IDLE_CLI_PROVIDER_IDS.has(id))
+        return 'cli';
+    return 'local';
+}
+function isTrackableIdleProvider(providerId, driver, providerCategory) {
+    const id = String(providerId || '').trim().toLowerCase();
+    const drv = typeof driver === 'string' ? driver.trim().toLowerCase() : '';
+    if (id === 'trae_local' || IDLE_CLI_PROVIDER_IDS.has(id))
+        return true;
+    if (drv === 'ide' || drv === 'ide_cdp' || drv === 'cli_subagent')
+        return true;
+    return providerCategory === 'local' || providerCategory === 'cli' || providerCategory === 'ide';
+}
 var hudVisualState_2 = require("./hudVisualState");
 Object.defineProperty(exports, "createHudVisualStateTracker", { enumerable: true, get: function () { return hudVisualState_2.createHudVisualStateTracker; } });
 Object.defineProperty(exports, "createHudVisualTracker", { enumerable: true, get: function () { return hudVisualState_2.createHudVisualTracker; } });
@@ -333,6 +361,15 @@ async function createHubRuntime(options) {
         ...(options.watch !== undefined ? { watch: options.watch } : {}),
         ...(options.compaction ? { compaction: options.compaction } : {}),
     });
+    const envAllowWriteRaw = String((options.env ?? process.env).SUBJECT_HARNESS_ADVISOR_ALLOW_WRITE_EDITS ?? '')
+        .trim()
+        .toLowerCase();
+    const envAllowWrite = envAllowWriteRaw === '1' || envAllowWriteRaw === 'true'
+        ? true
+        : envAllowWriteRaw === '0' || envAllowWriteRaw === 'false'
+            ? false
+            : undefined;
+    const resolvedAllowWriteEdits = typeof options.advisor?.allowWriteEdits === 'boolean' ? options.advisor.allowWriteEdits : envAllowWrite;
     const advisorCoordinator = new advisorCoordinator_1.AdvisorCoordinator({
         store,
         hubDir,
@@ -341,7 +378,7 @@ async function createHubRuntime(options) {
         ...(options.env ? { env: options.env } : {}),
         ...(options.advisor?.fetch ? { fetch: options.advisor.fetch } : {}),
         ...(options.advisor?.now ? { now: options.advisor.now } : {}),
-        allowWriteEdits: options.advisor?.allowWriteEdits === true,
+        ...(resolvedAllowWriteEdits !== undefined ? { allowWriteEdits: resolvedAllowWriteEdits } : {}),
         allowUnattendedExecutor: options.advisor?.allowUnattendedExecutor === true,
         ...(options.advisor?.runtimeFilePath ? { runtimeFilePath: options.advisor.runtimeFilePath } : {}),
         ...(options.advisor?.managerStoreFilePath
@@ -1335,6 +1372,7 @@ async function createHubRuntime(options) {
             }
         },
     });
+    localModelLifecycle.registerManagedStopper('trae_local', () => traeWorker.stop(), 'ide');
     const tasks = new taskManager_1.TaskManager({
         store,
         quota,
@@ -1350,11 +1388,12 @@ async function createHubRuntime(options) {
         onLocalModelActivity: (activity) => {
             try {
                 const provider = store.getVisibleProviders().find((entry) => entry.id === activity.providerId);
-                if (!provider || provider.category !== 'local')
+                if (!isTrackableIdleProvider(activity.providerId, provider?.driver, provider?.category))
                     return;
-                const endpoint = activity.endpoint || provider.baseUrl || provider.endpoint;
+                const category = classifyIdleShutdownCategory(activity.providerId, provider?.driver, provider?.category);
+                const endpoint = activity.endpoint || provider?.baseUrl || provider?.endpoint;
                 if (activity.phase === 'start') {
-                    localModelLifecycle.markStart(activity.key, activity.providerId, activity.modelId, endpoint);
+                    localModelLifecycle.markStart(activity.key, activity.providerId, activity.modelId, endpoint, category);
                 }
                 else {
                     localModelLifecycle.markEnd(activity.key);
@@ -1993,10 +2032,11 @@ async function createHubRuntime(options) {
             const modelId = typeof event.modelId === 'string' && event.modelId ? event.modelId : providerId;
             try {
                 const provider = store.getVisibleProviders().find((entry) => entry.id === providerId);
-                if (provider?.category === 'local') {
-                    const endpoint = provider.baseUrl || provider.endpoint;
+                if (isTrackableIdleProvider(providerId, provider?.driver, provider?.category)) {
+                    const category = classifyIdleShutdownCategory(providerId, provider?.driver, provider?.category);
+                    const endpoint = provider?.baseUrl || provider?.endpoint;
                     if (phase === 'start') {
-                        localModelLifecycle.markStart(`proxy:${event.id}`, providerId, modelId, endpoint);
+                        localModelLifecycle.markStart(`proxy:${event.id}`, providerId, modelId, endpoint, category);
                     }
                     else if (phase === 'end' || phase === 'error') {
                         localModelLifecycle.markEnd(`proxy:${event.id}`);

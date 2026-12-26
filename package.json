@@ -29,6 +29,7 @@
     "patch:restore": "node scripts/deploy.mjs --restore",
     "hub:mcp": "node scripts/hub-mcp-server.mjs",
     "hub:daemon": "node scripts/hub-daemon.mjs",
+    "hub:verify": "node scripts/hub-verify.mjs",
     "hub:mcp:install": "node scripts/hub-mcp-install.mjs",
     "hub:plugin:install": "node scripts/hub-plugin-install.mjs apply",
     "hub:plugin:status": "node scripts/hub-plugin-install.mjs status",

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -20,6 +20,7 @@ import {
   estimateDispatcherPromptTokens,
   isDispatcherToolAllowed,
 } from '../hub/orchestrator';
+import { isSoloModeActive } from '../hub/contractV1';
 
 const repoRoot = process.cwd();
 const dispatcherMdPath = path.join(repoRoot, '.agents', 'agents', 'dispatcher.md');
@@ -122,9 +123,12 @@ interface HookRunResult {
 function runHook(
   command: string,
   input: string,
-  options: { guard?: boolean; cwd?: string; hubStatePath?: string } = {},
+  options: { guard?: boolean; cwd?: string; hubStatePath?: string; env?: Record<string, string> } = {},
 ): HookRunResult {
-  const env = { ...process.env };
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  // The developer's own session must not decide what the hook sees.
+  for (const key of ['AGY_SOLO', 'AGY_DELEGATION_DEPTH', 'AGY_SESSION_ID', 'AGY_CONVERSATION_ID']) delete env[key];
+  Object.assign(env, options.env);
   if (options.guard) {
     env.AGY_DISPATCHER_GUARD = '1';
   } else {
@@ -367,32 +371,160 @@ describe('workspace .agents/hooks.json guards', () => {
     expect(failOpenOff.parsed.decision).toBe('allow');
   });
 
-  it('denies direct I/O in Demiurge mode only while Hub runtime is active', () => {
-    const { pre } = hookCommands();
-    const dir = tmp();
-    const statePath = path.join(dir, 'hub-state.json');
-    const runtimePath = path.join(dir, 'runtime.json');
-    const payload = JSON.stringify({
-      toolCall: { id: 'pre-2', name: 'edit_file', args: { Path: 'src/x.ts' } },
-      stepIdx: 1,
-      cwd: dir,
+  describe('Demiurge direct I/O guard', () => {
+    const children: ChildProcess[] = [];
+    const stop = async (child: ChildProcess): Promise<void> => {
+      if (child.exitCode !== null || child.signalCode !== null) return;
+      await new Promise<void>((resolve) => {
+        child.once('exit', () => resolve());
+        child.kill('SIGKILL');
+      });
+    };
+    afterEach(async () => {
+      for (const child of children.splice(0)) await stop(child);
     });
-    fs.writeFileSync(statePath, JSON.stringify({ architecture: { mode: 'demiurge' } }), 'utf8');
-    fs.writeFileSync(runtimePath, JSON.stringify({ port: 1 }), 'utf8');
-    const denied = runHook(pre, payload, { guard: false, cwd: dir, hubStatePath: statePath });
-    expect(denied.status).toBe(0);
-    expect(denied.parsed.decision).toBe('deny');
-    expect(String(denied.parsed.reason)).toContain('Demiurge mandatory tool-use guard');
-    expect(String(denied.parsed.reason)).toContain('Hub MCP tools');
 
-    fs.writeFileSync(statePath, JSON.stringify({ architecture: { mode: 'solo' } }), 'utf8');
-    const solo = runHook(pre, payload, { guard: false, cwd: dir, hubStatePath: statePath });
-    expect(solo.parsed.decision).toBe('allow');
+    /** Runs in its own process because runHook blocks this one. */
+    async function liveHub(
+      handler = "(q,r)=>{r.statusCode=q.url==='/_hub/health'?200:404;r.end(JSON.stringify({ok:q.url==='/_hub/health'}))}",
+    ): Promise<{ dir: string; statePath: string; runtimePath: string; port: number }> {
+      const child = spawn(
+        process.execPath,
+        ['-e', `const s=require('http').createServer(${handler});s.listen(0,'127.0.0.1',()=>console.log(s.address().port))`],
+        { stdio: ['ignore', 'pipe', 'inherit'], windowsHide: true },
+      );
+      children.push(child);
+      const port = await new Promise<number>((resolve, reject) => {
+        child.stdout!.once('data', (chunk) => resolve(Number(String(chunk).trim())));
+        child.once('exit', () => reject(new Error('fake Hub exited early')));
+      });
+      const dir = tmp();
+      const statePath = path.join(dir, 'hub-state.json');
+      const runtimePath = path.join(dir, 'runtime.json');
+      fs.writeFileSync(statePath, JSON.stringify({ architecture: { mode: 'demiurge' } }), 'utf8');
+      fs.writeFileSync(runtimePath, JSON.stringify({ version: 1, port, pid: child.pid, token: 'test-token' }), 'utf8');
+      return { dir, statePath, runtimePath, port };
+    }
 
-    fs.writeFileSync(statePath, JSON.stringify({ architecture: { mode: 'demiurge' } }), 'utf8');
-    fs.unlinkSync(runtimePath);
-    const stopped = runHook(pre, payload, { guard: false, cwd: dir, hubStatePath: statePath });
-    expect(stopped.parsed.decision).toBe('allow');
+    function decide(
+      hub: { dir: string; statePath: string },
+      options: { conversationId?: string; workspacePaths?: string[]; env?: Record<string, string>; guard?: boolean } = {},
+    ): HookRunResult {
+      const payload = JSON.stringify({
+        toolCall: { id: 'pre-2', name: 'edit_file', args: { Path: 'src/x.ts' } },
+        stepIdx: 1,
+        cwd: hub.dir,
+        ...(options.conversationId ? { conversationId: options.conversationId } : {}),
+        ...(options.workspacePaths ? { workspacePaths: options.workspacePaths } : {}),
+      });
+      const result = runHook(hookCommands().pre, payload, {
+        guard: options.guard ?? false,
+        cwd: hub.dir,
+        hubStatePath: hub.statePath,
+        env: options.env,
+      });
+      expect(result.status).toBe(0);
+      expect(result.stderr.trim()).toBe('');
+      return result;
+    }
+
+    it('denies while the Hub is reachable and Demiurge is the effective mode', async () => {
+      const hub = await liveHub();
+      const denied = decide(hub);
+      expect(denied.parsed.decision).toBe('deny');
+      expect(String(denied.parsed.reason)).toContain('Demiurge mandatory tool-use guard');
+      expect(String(denied.parsed.reason)).toContain('Hub MCP tools');
+      fs.writeFileSync(hub.statePath, JSON.stringify({ architecture: { mode: 'solo' } }), 'utf8');
+      expect(decide(hub).parsed.decision).toBe('allow');
+    });
+
+    it('allows Solo fallback when the Hub is gone, even if runtime.json was left behind', async () => {
+      const hub = await liveHub();
+      const deadPid = spawnSync(process.execPath, ['-e', '']).pid;
+      fs.writeFileSync(hub.runtimePath, JSON.stringify({ port: hub.port, pid: deadPid }), 'utf8');
+      expect(decide(hub).parsed.decision).toBe('allow');
+
+      // The pid was reused by another program, but nothing listens on the Hub port.
+      await stop(children[0]);
+      fs.writeFileSync(hub.runtimePath, JSON.stringify({ port: hub.port, pid: process.pid }), 'utf8');
+      expect(decide(hub).parsed.decision).toBe('allow');
+
+      fs.unlinkSync(hub.runtimePath);
+      expect(decide(hub).parsed.decision).toBe('allow');
+    });
+
+    it('allows Solo fallback when the Hub hangs or another program owns its port', async () => {
+      expect(decide(await liveHub('()=>{}')).parsed.decision).toBe('allow');
+      expect(decide(await liveHub("(q,r)=>r.end('<html>not the hub</html>')")).parsed.decision).toBe('allow');
+    });
+
+    it('respects a per-session mode over the global one until it expires', async () => {
+      const hub = await liveHub();
+      const saveSession = (updatedAt: number) =>
+        fs.writeFileSync(
+          hub.statePath,
+          JSON.stringify({
+            architecture: { mode: 'demiurge' },
+            sessionSettings: { s1: { updatedAt, architecture: { mode: 'solo' } } },
+          }),
+          'utf8',
+        );
+      saveSession(Date.now());
+      expect(decide(hub, { conversationId: 's1' }).parsed.decision).toBe('allow');
+      expect(decide(hub, { conversationId: 's2' }).parsed.decision).toBe('deny');
+      expect(decide(hub, { conversationId: 'toString' }).parsed.decision).toBe('deny');
+      saveSession(Date.now() - 8 * 24 * 60 * 60 * 1000);
+      expect(decide(hub, { conversationId: 's1' }).parsed.decision).toBe('deny');
+    });
+
+    it('opens only for the session whose circuit told it to work solo, and only until it closes', async () => {
+      const hub = await liveHub();
+      const grant = (sessions: Record<string, { until: number }>) =>
+        fs.writeFileSync(path.join(hub.dir, 'solo-fallback.json'), JSON.stringify({ version: 1, sessions }), 'utf8');
+      grant({ s1: { until: Date.now() + 60_000 } });
+      expect(decide(hub, { conversationId: 's1' }).parsed.decision).toBe('allow');
+      expect(decide(hub, { conversationId: 's2' }).parsed.decision).toBe('deny');
+      grant({ default: { until: Date.now() + 60_000 } });
+      expect(decide(hub, { conversationId: 's2' }).parsed.decision).toBe('allow');
+      grant({ s1: { until: Date.now() - 1 } });
+      expect(decide(hub, { conversationId: 's1' }).parsed.decision).toBe('deny');
+    });
+
+    it('agrees with the Hub on which projects declare Solo in AGENTS.md or GEMINI.md', async () => {
+      const hub = await liveHub();
+      const workspace = path.join(hub.dir, 'toy');
+      const nested = path.join(workspace, '.agents');
+      fs.mkdirSync(nested, { recursive: true });
+      const file = path.join(workspace, 'AGENTS.md');
+      const decisions = (content: string) => {
+        fs.writeFileSync(file, content, 'utf8');
+        return {
+          hub: isSoloModeActive({ env: {}, dirs: [workspace] }) ? 'allow' : 'deny',
+          hook: decide({ dir: workspace, statePath: hub.statePath }).parsed.decision,
+        };
+      };
+      for (const declared of ['AGY_SOLO=1', '# Toy\r\n- agy_solo = 1\r\n', 'Solo mode: on.', '## 单人模式：开启。']) {
+        expect(decisions(declared), declared).toEqual({ hub: 'allow', hook: 'allow' });
+      }
+      for (const other of ['AGY_SOLO=0', 'Solo (`AGY_SOLO=1`) skips delegation.', 'Solo mode: off', '单人模式：关闭', '']) {
+        expect(decisions(other), other).toEqual({ hub: 'deny', hook: 'deny' });
+      }
+
+      fs.unlinkSync(file);
+      fs.writeFileSync(path.join(workspace, 'GEMINI.md'), 'AGY_SOLO=1\n', 'utf8');
+      expect(decide({ dir: nested, statePath: hub.statePath }).parsed.decision).toBe('allow');
+      expect(decide(hub, { workspacePaths: [workspace] }).parsed.decision).toBe('allow');
+      expect(decide(hub).parsed.decision).toBe('deny');
+      expect(decide({ dir: workspace, statePath: hub.statePath }, { guard: true }).parsed.decision).toBe('deny');
+    });
+
+    it('lets explicit Solo and delegated processes through, but never past the dispatcher guard', async () => {
+      const hub = await liveHub();
+      expect(decide(hub, { env: { AGY_SOLO: '1' } }).parsed.decision).toBe('allow');
+      expect(decide(hub, { env: { AGY_DELEGATION_DEPTH: '1' } }).parsed.decision).toBe('allow');
+      expect(decide(hub, { env: { AGY_DELEGATION_DEPTH: '0' } }).parsed.decision).toBe('deny');
+      expect(decide(hub, { env: { AGY_SOLO: '1' }, guard: true }).parsed.decision).toBe('deny');
+    });
   });
 
   it('PostToolUse redacts and spills >3000 chars to overflow while short results stay untouched', () => {

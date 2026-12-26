@@ -9,7 +9,16 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import * as asar from '@electron/asar';
 import { Script } from 'node:vm';
-import { planRuntimePatch } from './runtime-patch.mjs';
+import { planRuntimePatch, RUNTIME_PATCH_MARKER } from './runtime-patch.mjs';
+import {
+  readModRegistry,
+  registrySummary,
+  modSpans,
+  stripModSpans,
+  composePreloadWithMods,
+  writeOwnerFile,
+} from './mod-registry.mjs';
+import { detectRunningProcesses } from './app-process.mjs';
 import { planLanguageServerBinary } from './language-server-binary-patch.mjs';
 import { configureHubMcp } from './hub-mcp-install.mjs';
 import { configureHubPlugin } from './hub-plugin-install.mjs';
@@ -463,7 +472,17 @@ export function preflight(options = {}) {
   let runtimePatch;
   let overlay = null;
   let externalSuffix = null;
+  let registry = null;
+  let baselineSpans = [];
   if (!options.restore) {
+    // Registered tools' fragments are composed into dist/preload.js by this
+    // installer, the single app.asar writer (see mod-registry.mjs).
+    registry = readModRegistry({ env: options.env, directory: options.modsDir });
+    const spans = modSpans(registry);
+    // A tool that registered once may have patched the app itself before this
+    // installer took its original backup. Its block is removed from that baseline
+    // even after it unregisters, so withdrawing a registration really removes it.
+    baselineSpans = mergeSpans(spans, state?.mods?.spans);
     verifyBuildClosure(dist);
     if (walk(dist).some(({ stat }) => stat.isSymbolicLink()))
       fail('UNSAFE_BUILD', 'Compiled dist must not contain symlinks.');
@@ -482,19 +501,43 @@ export function preflight(options = {}) {
         current,
         dist,
         userDataDir: options.userDataDir,
+        modSpans: spans,
       });
       if (overlay) {
         vendorFiles = locations(overlay.backup || verifyBackup(state));
         info = inspectArchive(vendorFiles.archive);
         // Preserve a valid external block; drop a corrupted suffix by rebuilding clean.
-        externalSuffix = overlay.validSuffix ? Buffer.from(overlay.suffix) : null;
+        // A registered tool's own block is not kept: its fragment is composed below.
+        externalSuffix = overlay.validSuffix ? unregisteredSuffix(overlay.suffix, spans) : null;
       }
     }
     runtimePatch = planRuntimePatch(
-      (name) => extractFile(vendorFiles.archive, name),
+      // A registered tool may have patched the archive before this installer took its
+      // baseline; drop that copy so the fragment is never included twice.
+      (name) =>
+        name === PRELOAD_OVERLAY_FILE
+          ? stripModSpans(extractFile(vendorFiles.archive, name), baselineSpans)
+          : extractFile(vendorFiles.archive, name),
       (name) => fs.readFileSync(path.join(dist, name)),
       options.userDataDir,
     );
+    if (registry.mods.length)
+      runtimePatch.set(
+        PRELOAD_OVERLAY_FILE,
+        composePreloadWithMods(runtimePatch.get(PRELOAD_OVERLAY_FILE), registry.mods),
+      );
+    if (externalSuffix) {
+      try {
+        new Script(
+          Buffer.concat([Buffer.from(runtimePatch.get(PRELOAD_OVERLAY_FILE)), externalSuffix]).toString('utf8'),
+          {
+            filename: PRELOAD_OVERLAY_FILE,
+          },
+        );
+      } catch {
+        externalSuffix = null;
+      }
+    }
   }
   const plan = options.restore ? null : binaryPlan(resources, options.patchLanguageServer);
   if (options.restore && (!state || !equal(state.patched, current))) {
@@ -521,7 +564,28 @@ export function preflight(options = {}) {
     runtimePatch,
     overlaid: Boolean(overlay),
     externalOverlaySuffix: externalSuffix,
+    mods: registry ? { ...registrySummary(registry), spans: baselineSpans, skipped: registry.skipped } : null,
   };
+}
+/** Union of marker spans, keeping only well-formed entries (state files are not trusted blindly). */
+function mergeSpans(...lists) {
+  const merged = [];
+  for (const list of lists) {
+    if (!Array.isArray(list)) continue;
+    for (const span of list) {
+      const ok = (value) =>
+        typeof value === 'string' && value.length > 0 && value.length <= 200 && !/[\r\n]/.test(value);
+      if (!span || !ok(span.start) || !ok(span.end) || span.start === span.end) continue;
+      if (!merged.some((known) => known.start === span.start && known.end === span.end))
+        merged.push({ start: span.start, end: span.end });
+    }
+  }
+  return merged;
+}
+/** The part of an external preload suffix that is not a registered tool's block, or null. */
+function unregisteredSuffix(suffix, spans) {
+  const rest = stripModSpans(Buffer.from(suffix), spans);
+  return rest.toString('utf8').trim() ? rest : null;
 }
 function copyIfPresent(source, destination) {
   if (exists(source))
@@ -574,7 +638,7 @@ function sameEntryContent(firstArchive, firstEntry, secondArchive, secondEntry) 
  * match except dist/preload.js, which must be the reference preload followed by
  * a non-empty external suffix (the block another patch tool appended).
  */
-function matchPreloadOverlayEntries(archive, referenceArchive) {
+function matchPreloadOverlayEntries(archive, referenceArchive, spans = []) {
   let liveEntries;
   let referenceEntries;
   try {
@@ -604,9 +668,23 @@ function matchPreloadOverlayEntries(archive, referenceArchive) {
     const second = { ...referenceEntry, path: name };
     if (!sameEntryContent(archive, first, referenceArchive, second)) return null;
   }
-  if (!livePreload || !referencePreload || livePreload.length <= referencePreload.length) return null;
-  if (!livePreload.subarray(0, referencePreload.length).equals(referencePreload)) return null;
-  const suffix = Buffer.from(livePreload.subarray(referencePreload.length));
+  if (!livePreload || !referencePreload) return null;
+  let suffix;
+  if (
+    livePreload.length > referencePreload.length &&
+    livePreload.subarray(0, referencePreload.length).equals(referencePreload)
+  ) {
+    suffix = Buffer.from(livePreload.subarray(referencePreload.length));
+  } else {
+    // Our deployment, except that a registered tool rewrote its own block in place
+    // (for example an older release that still patched the archive itself).
+    if (!spans.length) return null;
+    const live = stripModSpans(livePreload, spans);
+    const reference = stripModSpans(referencePreload, spans);
+    if (live.equals(livePreload) && reference.equals(referencePreload)) return null;
+    if (live.length < reference.length || !live.subarray(0, reference.length).equals(reference)) return null;
+    suffix = Buffer.from(live.subarray(reference.length));
+  }
   let valid = true;
   try {
     new Script(livePreload.toString('utf8'), { filename: PRELOAD_OVERLAY_FILE });
@@ -748,7 +826,8 @@ export function detectExternalPreloadOverlay(resources, options = {}) {
           valid = false;
         }
         if (valid) {
-          const matched = matchPreloadOverlayEntries(archive, reference);
+          const spans = options.modSpans || modSpans(readModRegistry({ env: options.env, directory: options.modsDir }));
+          const matched = matchPreloadOverlayEntries(archive, reference, spans);
           if (!matched) return null;
           return { state, info, suffix: matched.suffix, validSuffix: Boolean(matched.valid), current, reference: 'archive' };
         }
@@ -1187,6 +1266,8 @@ async function deployUnlocked(options = {}, operations = {}) {
         backupId: backupId(version, original),
         original,
         patched: externalSuffix ? { ...installedFingerprint, archive: hashFile(cleanArchive) } : installedFingerprint,
+        // Which registered fragments this deployment composed; auto-adapt redeploys when they change.
+        mods: info.mods ? { digest: info.mods.digest, ids: info.mods.ids, spans: info.mods.spans } : undefined,
       };
       originalBackup = path.join(meta, 'backups', nextState.backupId);
       assertNoLinks(home, originalBackup);
@@ -1244,12 +1325,22 @@ async function deployUnlocked(options = {}, operations = {}) {
       }
     }
     succeeded = true;
+    let owner = null;
+    if (!options.restore && options.declareOwner !== false) {
+      try {
+        owner = { file: writeOwnerFile(RUNTIME_PATCH_MARKER, { env: options.env, directory: options.modsDir }) };
+      } catch (error) {
+        owner = { error: error?.message || String(error) };
+      }
+    }
     return {
       action: options.restore ? 'restore' : 'apply',
       resources,
       version: info.version,
       binaryMode: info.plan?.mode,
       backup: originalBackup,
+      mods: info.mods,
+      owner,
     };
   } catch (error) {
     keepStaging = Boolean(error.keepStaging);
@@ -1292,6 +1383,7 @@ export function parseArgs(argv) {
     else if (arg === '--restore') options.restore = true;
     else if (arg === '--patch-language-server') options.patchLanguageServer = true;
     else if (arg === '--skip-hub-setup') options.skipHubSetup = true;
+    else if (arg === '--force') options.force = true;
     else if (arg === '--help' || arg === '-h') options.help = true;
     else fail('USAGE', `Unknown argument: ${arg}`);
   }
@@ -1304,7 +1396,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
     const options = parseArgs(process.argv.slice(2));
     if (options.help)
       console.log(
-        'Usage: node scripts/deploy.mjs [--resources PATH] [--check|--restore] [--patch-language-server] [--skip-hub-setup]\nClose Antigravity before applying/restoring; reopen it manually afterward.',
+        'Usage: node scripts/deploy.mjs [--resources PATH] [--check|--restore] [--patch-language-server] [--skip-hub-setup] [--force]\nClose Antigravity before applying/restoring; reopen it manually afterward. --force skips the running-app check.',
       );
     else {
       if (!options.check)
@@ -1317,11 +1409,24 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
         console.warn(
           'WARNING: patching a macOS .app in place invalidates its code signature, so macOS may report the app as damaged. To leave the official app untouched, run "npm run mac:clone" to patch a separate, re-signed copy instead.',
         );
+      if (!options.check && !options.force) {
+        // Replacing app.asar under a running app mixes old and new code across its windows.
+        const running = detectRunningProcesses();
+        if (running.antigravity || running.languageServer)
+          fail(
+            'APP_RUNNING',
+            'Antigravity (or its language server) is running. Close it before deploying or restoring; pass --force to skip this check.',
+          );
+      }
       const result = await deploy(options);
       console.log(
         `${result.action === 'check' ? 'CHECK PASSED (no files changed)' : result.action === 'restore' ? 'RESTORED' : 'PATCH INSTALLED'}: standalone ${result.version} at ${result.resources}`,
       );
       if (result.backup) console.log(`Original backup: ${result.backup}`);
+      if (result.mods?.ids?.length) console.log(`Registered preload fragments: ${result.mods.ids.join(', ')}`);
+      for (const { id, reason } of result.mods?.skipped || [])
+        console.warn(`WARNING: skipped registered fragment ${id}: ${reason}`);
+      if (result.owner?.error) console.warn(`WARNING: could not declare app.asar owner: ${result.owner.error}`);
       if (result.binaryMode === 'fixed')
         console.log('The recognized language-server endpoint requires local proxy port 50999.');
       if (!options.check)

@@ -4,7 +4,7 @@
  *
  * Pure string renderer (no DOM access). Only relative imports allowed.
  */
-import { type AnalyticsMetric, type AnalyticsRange, type AnalyticsSeries, type AgentArchitectureMode, type CapsuleMetricId, type HudMetricRange, type HudFreeAuthSession, type HudVisualTelemetry, type HubPublicSnapshot, type Stats, type SubagentConfig, type VisibleProviderSummary, createDefaultHudCustomRule } from './types';
+import { type AnalyticsMetric, type AnalyticsRange, type AnalyticsSeries, type AgentArchitectureMode, type NonSoloArchitectureMode, type CapsuleMetricId, type HudMetricRange, type HudFreeAuthSession, type HudVisualTelemetry, type HubPublicSnapshot, type Stats, type SubagentConfig, type VisibleProviderSummary, createDefaultHudCustomRule } from './types';
 import { type HudScopeMode } from './sessionBinding';
 export interface ProviderCardDeps {
     stats: Stats | null;
@@ -175,8 +175,9 @@ export interface ArchitectureOption {
 export declare const ARCHITECTURE_MODE_OPTIONS: ReadonlyArray<ArchitectureOption>;
 export interface ActiveArchitectureView {
     mode: AgentArchitectureMode;
-    previousNonSoloMode?: 'demiurge' | 'orchestrator' | 'boss' | 'custom';
+    previousNonSoloMode?: NonSoloArchitectureMode;
     customRule: ReturnType<typeof createDefaultHudCustomRule>;
+    strictRestrictions: boolean;
 }
 export interface ArchitectureScopeOpts {
     activeSessionId?: string | null;
@@ -189,6 +190,8 @@ export declare function renderSoloShortcut(snapshot: HubPublicSnapshot | null, o
 export declare function renderCustomArchitectureEditor(snapshot: HubPublicSnapshot | null, mode?: AgentArchitectureMode, opts?: ArchitectureScopeOpts): string;
 /** REQ-023 \u2014 bounded peer-review toggle; disabled/greyed while Solo is active. */
 export declare function renderPeerReviewRow(snapshot: HubPublicSnapshot | null, opts?: ArchitectureScopeOpts): string;
+/** Auto mode only: this conversation's level and a switch to pin the other one. */
+export declare function renderAutoLevelRow(snapshot: HubPublicSnapshot | null, opts?: ArchitectureScopeOpts): string;
 /** REQ-005 / REQ-022 / REQ-023 — compact architecture bar rendered directly above the metrics/stats card. */
 export declare function renderArchitectureBar(snapshotOrDeps: {
     snapshot: HubPublicSnapshot | null;
@@ -232,7 +235,7 @@ export declare const CAPSULE_METRIC_OPTIONS: ReadonlyArray<{
     label: string;
 }>;
 export declare function normalizeCapsuleMetric(value: unknown): CapsuleMetricId;
-/** REQ-011 — compact local-model idle auto-shutdown controls (only shown for local providers). */
+/** REQ-011 — compact provider idle auto-shutdown controls (local models, CLI and IDE workers). */
 export declare function renderLocalModelIdleCard(snapshot: HubPublicSnapshot | null, now?: number): string;
 /** REQ-059 — Swarm status & policy card placed right above the Task drawer. */
 export declare function renderSwarmCard(deps: ProviderCardDeps): string;

@@ -7,5 +7,45 @@
         "timeout": 5
       }
     ]
+  },
+  "antigravity-subagent-hub-demiurge-guard": {
+    "PreToolUse": [
+      {
+        "matcher": "^(read_file|edit_file|write_file|write_to_file|replace_file_content|multi_replace_file_content|run_command|run_workflow|mcp_agy-fast_fast_.*)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "__HUB_DEMIURGE_GUARD_COMMAND__",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  },
+  "antigravity-subagent-hub-auto-mode": {
+    "PreToolUse": [
+      {
+        "matcher": "^(write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "__HUB_AUTO_MODE_COMMAND__",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "^run_command$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "__HUB_AUTO_MODE_COMMAND__",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
   }
 }

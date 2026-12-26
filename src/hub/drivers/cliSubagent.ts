@@ -645,6 +645,8 @@ export interface CliFrameAccumulator {
   /** True when stream-json reports hitting `--max-turns`. */
   getMaxTurnsReached(): boolean;
   getStopReason(): string | undefined;
+  /** Last raw stdout line seen by the accumulator (truncated, for error diagnostics). */
+  getLastRawLine?(): string | undefined;
 }
 
 interface FrameUsage {
@@ -788,6 +790,7 @@ export function createStreamJsonAccumulator(
   const deltaChunks: string[] = [];
   const usageByKey = new Map<string, FrameUsage>();
   let structuredError: CliStructuredError | undefined;
+  let lastRawLine: string | undefined;
   let freeQuota: WorkbuddyFreeQuota | undefined;
   let serverFreeQuota: ServerFreeQuotaExtraction | undefined;
   const fieldEntryMap = new Map<string, SanitizedFieldEntry>();
@@ -970,13 +973,26 @@ export function createStreamJsonAccumulator(
       (frameType === 'result' && /^error/i.test(asStr(f.subtype) ?? ''));
 
     if (isErrFrame) {
+      let rawFrameSnippet: string | undefined;
+      try {
+        const serialized = JSON.stringify(f);
+        if (serialized && serialized !== '{}') {
+          rawFrameSnippet = serialized.slice(0, 240);
+        }
+      } catch {
+        rawFrameSnippet = undefined;
+      }
       const errMsg =
         asStr(nestedObj?.message) ??
         asStr(errObj?.message) ??
         asStr(f.message) ??
+        asStr(f.error_message) ??
+        asStr(f.detail) ??
+        asStr(errObj?.detail) ??
+        asStr(f.reason) ??
         (typeof errRaw === 'string' && errRaw ? errRaw : undefined) ??
         asStr(f.result) ??
-        'CLI reported an error';
+        (rawFrameSnippet ? `CLI reported an error (${rawFrameSnippet})` : 'CLI reported an error');
       structuredError = {
         kind: classifyStructuredError(rawCode, errMsg),
         ...(rawCode !== undefined ? { code: rawCode } : {}),
@@ -988,6 +1004,7 @@ export function createStreamJsonAccumulator(
   function pushLine(line: string): boolean {
     const trimmed = line.trim();
     if (!trimmed) return false;
+    lastRawLine = trimmed.slice(0, 300);
     try {
       const parsed: unknown = JSON.parse(trimmed);
       if (!asObj(parsed)) return false;
@@ -1036,6 +1053,7 @@ export function createStreamJsonAccumulator(
     getFreeQuotaFieldEntries: () => [...fieldEntryMap.values()].map((entry) => ({ ...entry })),
     getMaxTurnsReached: () => maxTurnsReached,
     getStopReason: () => stopReason,
+    getLastRawLine: () => lastRawLine,
   };
 }
 
@@ -1708,6 +1726,12 @@ function runSingleCliSegment(seg: RunSingleCliSegmentOptions): Promise<CliSubage
         if (!message || message === 'CLI reported an error') {
           message = sanitizeErrorSnippet(stderrBuf);
           if (!message) {
+            const rawTail = sanitizeErrorSnippet(acc.getLastRawLine?.() ?? '');
+            if (rawTail) {
+              message = `CLI reported an error (${rawTail})`;
+            }
+          }
+          if (!message) {
             message =
               errorCategory === 'quota_exhausted'
                 ? 'WorkBuddy quota/credits exhausted'
@@ -1721,6 +1745,9 @@ function runSingleCliSegment(seg: RunSingleCliSegmentOptions): Promise<CliSubage
                         ? 'WorkBuddy CLI network error'
                         : sanitizeErrorSnippet(structuredErr.message);
           }
+        }
+        if (exitCode !== null && exitCode !== 0 && !/exit(?:ed|Code|=|\s+code)/i.test(message)) {
+          message = `${message} (exit=${exitCode})`;
         }
         if (treatAsMaxTurns && !/max\s*[_-]?turns?/i.test(message)) {
           message = message ? `Max turns exceeded: ${message}` : 'Max turns exceeded.';

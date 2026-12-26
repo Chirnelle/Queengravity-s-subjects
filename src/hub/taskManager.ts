@@ -318,6 +318,8 @@ export interface TaskResult {
   compactionCount?: number;
   savedTokensEst?: number;
   thinking?: string;
+  /** Workspace files written through the Hub's own file tools (API providers only). */
+  modifiedFiles?: string[];
 }
 
 export interface TaskSendMessageResult {
@@ -598,9 +600,29 @@ function defaultCooldownSec(kind: string): number {
     case 'quota_exhausted': return 600;
     case '429': return 120;
     case 'timeout': return 30;
-    case '503': return kind === 'network' ? 30 : 60;
+    case '503': return 60;
     default: return 60;
   }
+}
+
+const FAILURE_STREAK_DECAY_MS = 30 * 60 * 1000;
+const MAX_FALLBACK_FAILURES_PER_TASK = 4;
+const MIN_FALLBACK_REMAINING_MS = 15_000;
+
+export function computeExponentialCooldownSec(kind: string, consecutiveFailures: number): number {
+  const base = defaultCooldownSec(kind);
+  const token = canonicalFallbackToken(kind);
+  if (consecutiveFailures <= 1) return base;
+  if (token === 'quota_exhausted') {
+    return consecutiveFailures === 2 ? 1200 : 1800;
+  }
+  if (token === '429') {
+    return consecutiveFailures === 2 ? 300 : 900;
+  }
+  if (consecutiveFailures === 2) {
+    return Math.min(900, Math.max(300, base * 5));
+  }
+  return 900;
 }
 
 const DISPATCH_GUARD_CODES = new Set([
@@ -865,6 +887,7 @@ export class TaskManager {
   private readonly compaction?: Partial<ContextCompactionConfig>;
   private readonly summarize?: SemanticSummarizer;
   private readonly controllers = new Map<string, AbortController>();
+  private readonly failureStreaks = new Map<string, { count: number; lastFailedAt: number }>();
 
   constructor(options: TaskManagerOptions) {
     this.store = options.store;
@@ -950,6 +973,49 @@ export class TaskManager {
 
   resetSessionCircuit(sessionId: string): void {
     this.demiurgeScheduler.reset(sessionId || 'default');
+    this.publishSoloFallback(sessionId || 'default');
+  }
+
+  /**
+   * An open circuit tells the main agent to work solo, but `.agents/hooks.json`
+   * blocks its direct I/O in Demiurge mode. Publish the open window next to
+   * runtime.json so that hook lets the session through until the circuit closes.
+   */
+  private publishSoloFallback(sessionId: string): void {
+    if (!this.hubDir) return;
+    const file = path.join(this.hubDir, 'solo-fallback.json');
+    const now = this.now();
+    const { open, openUntil } = this.demiurgeScheduler.getCircuit(sessionId, now);
+    try {
+      const sessions: Record<string, { until: number }> = {};
+      if (fs.existsSync(file)) {
+        try {
+          const stored = JSON.parse(fs.readFileSync(file, 'utf8')) as { sessions?: Record<string, { until?: unknown }> };
+          for (const [sid, entry] of Object.entries(stored?.sessions ?? {})) {
+            if (sid !== sessionId && typeof entry?.until === 'number' && entry.until > now) {
+              sessions[sid] = { until: entry.until };
+            }
+          }
+        } catch {
+          /* unreadable file: rewrite it below */
+        }
+      } else if (!open) {
+        return;
+      }
+      if (open && openUntil !== undefined) sessions[sessionId] = { until: openUntil };
+      const temporary = `${file}.${process.pid}.tmp`;
+      fs.writeFileSync(temporary, `${JSON.stringify({ version: 1, sessions }, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
+      fs.renameSync(temporary, file);
+    } catch {
+      /* best-effort: the circuit itself keeps working without the hook signal */
+    }
+  }
+
+  /** Record a failed Demiurge dispatch and open the Solo window when it trips the circuit. */
+  private recordDemiurgeFailure(sessionId: string): void {
+    const outcome = this.demiurgeScheduler.recordOutcome(sessionId, false);
+    if (outcome.circuitOpened) this.recordDemiurgeMetric('circuitOpens');
+    this.publishSoloFallback(sessionId);
   }
 
   /**
@@ -1051,6 +1117,11 @@ export class TaskManager {
     const current = this.store.getState().tasks.find((t) => t.taskId === taskId);
     if (!current) return;
     this.store.upsertTask({ ...current, ...patch, updatedAt: iso(this.now()) });
+  }
+
+  /** Record how the project's verification of a finished task is going. */
+  setTaskVerification(taskId: string, verification: NonNullable<TaskSnapshot['verification']>): void {
+    this.patchTask(taskId, { verification });
   }
 
   private log(taskId: string, line: string): void {
@@ -1251,7 +1322,9 @@ export class TaskManager {
     const effectiveStallTimeoutMs =
       typeof request.stallTimeoutMs === 'number' && Number.isFinite(request.stallTimeoutMs) && request.stallTimeoutMs > 0
         ? request.stallTimeoutMs
-        : (demiurgeMode ? 90_000 : undefined);
+        : (demiurgeMode
+            ? (effectiveDeadlineMs !== undefined ? Math.min(135_000, effectiveDeadlineMs) : 135_000)
+            : undefined);
     let watchdogReason: 'DEADLINE_EXCEEDED' | 'STALL_TIMEOUT' | undefined;
     let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
     let stallTimer: ReturnType<typeof setTimeout> | undefined;
@@ -1389,6 +1462,7 @@ export class TaskManager {
         now: initialNow,
         ...(routingSessionId ? { sessionId: routingSessionId } : {}),
         ...(pinnedProviderId ? { pinnedProviderId, disableInternalFailover: noInternalFailover } : {}),
+        requiresLocalFiles: Boolean(request.files && request.files.length > 0),
       },
       initialState,
       initialConfigs,
@@ -1713,11 +1787,64 @@ export class TaskManager {
 
       let lastError: unknown;
       const failedProvidersInTask = new Set<string>();
+      let fallbackFailuresInTask = 0;
+
+      const recordFailureCooldown = (
+        key: string,
+        kind: string,
+        overrideRetryAfterSec?: number,
+        providerScopeId?: string,
+      ): { cooldownSec: number; consecutiveFailures: number; until: string } => {
+        const nowMs = this.now();
+        const prev = this.failureStreaks.get(key);
+        const count =
+          prev && nowMs - prev.lastFailedAt <= FAILURE_STREAK_DECAY_MS ? prev.count + 1 : 1;
+        this.failureStreaks.set(key, { count, lastFailedAt: nowMs });
+        const cooldownSec =
+          typeof overrideRetryAfterSec === 'number' &&
+          Number.isFinite(overrideRetryAfterSec) &&
+          overrideRetryAfterSec > 0
+            ? overrideRetryAfterSec
+            : computeExponentialCooldownSec(kind, count);
+        const until = iso(nowMs + cooldownSec * 1000);
+        const payload = {
+          until,
+          reason: kind,
+          retryAfterSec: cooldownSec,
+          consecutiveFailures: count,
+          lastFailedAt: iso(nowMs),
+        };
+        this.store.setCooldown(key, payload);
+        if (providerScopeId) {
+          this.store.setCooldown(`${providerScopeId}:*`, payload);
+        }
+        return { cooldownSec, consecutiveFailures: count, until };
+      };
 
       for (let index = 0; index < candidates.length; index += 1) {
         if (controller.signal.aborted) {
           if (lastError !== undefined) throw lastError;
           throw new CliSubagentError('ABORTED', 'Task aborted.');
+        }
+
+        if (fallbackFailuresInTask > 0 && !explicitSingleTarget) {
+          if (fallbackFailuresInTask >= MAX_FALLBACK_FAILURES_PER_TASK) {
+            this.log(
+              task.taskId,
+              `fallback stopped: reached max fallback attempts (${fallbackFailuresInTask})`,
+            );
+            break;
+          }
+          if (effectiveDeadlineMs !== undefined) {
+            const remainingMs = effectiveDeadlineMs - (this.now() - initialNow);
+            if (remainingMs < MIN_FALLBACK_REMAINING_MS) {
+              this.log(
+                task.taskId,
+                `fallback stopped: insufficient deadline budget (${Math.max(0, Math.round(remainingMs))}ms remaining)`,
+              );
+              break;
+            }
+          }
         }
 
         const candidate = candidates[index];
@@ -2373,22 +2500,22 @@ export class TaskManager {
             }
             if (explicitSingleTarget || !shouldFallback(kind, fallbackOn)) throw error;
             lastError = error;
+            fallbackFailuresInTask += 1;
             const cooldownKey = nodeKey;
-            const until = iso(this.now() + (retryAfterSec ?? defaultCooldownSec(kind)) * 1000);
-            this.store.setCooldown(cooldownKey, {
-              until,
-              reason: kind,
-              ...(retryAfterSec !== undefined ? { retryAfterSec } : {}),
-            });
+            const { cooldownSec, consecutiveFailures } = recordFailureCooldown(
+              cooldownKey,
+              kind,
+              retryAfterSec,
+            );
             this.store.emitFlash({
               kind: 'fallback',
-              text: `Cooling down ${cooldownKey} (${kind})`,
+              text: `Cooling down ${cooldownKey} (${kind}, ${cooldownSec}s, #${consecutiveFailures})`,
               provider: cooldownKey.split(':')[0],
               providerId: sourceId,
               sourceId,
               edition,
             });
-            this.log(task.taskId, `cooldown: ${cooldownKey} (${kind})`);
+            this.log(task.taskId, `cooldown: ${cooldownKey} (${kind}, ${cooldownSec}s, streak=${consecutiveFailures})`);
             this.telemetry?.updateActivity(activityId, { retryIncrement: 1 });
             const next = candidates[index + 1];
             if (next && !controller.signal.aborted) {
@@ -2577,10 +2704,10 @@ export class TaskManager {
             }
             if (explicitSingleTarget || !shouldFallback(kind, fallbackOn)) throw error;
             lastError = error;
+            fallbackFailuresInTask += 1;
             lastFailedKey = nodeKey;
-            const until = iso(this.now() + defaultCooldownSec(kind) * 1000);
-            this.store.setCooldown(nodeKey, { until, reason: kind });
-            this.log(task.taskId, `cooldown: ${nodeKey} (${kind})`);
+            const { cooldownSec, consecutiveFailures } = recordFailureCooldown(nodeKey, kind);
+            this.log(task.taskId, `cooldown: ${nodeKey} (${kind}, ${cooldownSec}s, streak=${consecutiveFailures})`);
             this.telemetry?.updateActivity(activityId, { retryIncrement: 1 });
             if (candidates[index + 1] && !controller.signal.aborted) continue;
             throw error;
@@ -2714,14 +2841,14 @@ export class TaskManager {
             }
             if (explicitSingleTarget || !shouldFallback(kind, fallbackOn)) throw error;
             lastError = error;
+            fallbackFailuresInTask += 1;
             lastFailedKey = nodeKey;
-            const until = iso(this.now() + (retryAfterSec ?? defaultCooldownSec(kind)) * 1000);
-            this.store.setCooldown(nodeKey, {
-              until,
-              reason: kind,
-              ...(retryAfterSec !== undefined ? { retryAfterSec } : {}),
-            });
-            this.log(task.taskId, `cooldown: ${nodeKey} (${kind})`);
+            const { cooldownSec, consecutiveFailures } = recordFailureCooldown(
+              nodeKey,
+              kind,
+              retryAfterSec,
+            );
+            this.log(task.taskId, `cooldown: ${nodeKey} (${kind}, ${cooldownSec}s, streak=${consecutiveFailures})`);
             this.telemetry?.updateActivity(activityId, { retryIncrement: 1 });
             if (candidates[index + 1] && !controller.signal.aborted) continue;
             throw error;
@@ -2851,6 +2978,7 @@ export class TaskManager {
             sessionId,
             compactionCount,
             savedTokensEst,
+            ...(apiResult.modifiedFiles?.length ? { modifiedFiles: [...apiResult.modifiedFiles] } : {}),
           };
           final.metaLine = metaFooter(final);
           this.patchTask(task.taskId, {
@@ -2918,28 +3046,27 @@ export class TaskManager {
           }
           if (!shouldFallback(kind, fallbackOn)) throw error;
           lastError = error;
+          fallbackFailuresInTask += 1;
           const providerScoped = isProviderScopedFailure(error, kind);
-          const effectiveCooldownSec = providerScoped
-            ? retryAfterSec ?? (isTransientInFlightBudgetError(error) ? 60 : 900)
-            : retryAfterSec ?? 60;
+          const explicitOverrideSec = providerScoped
+            ? (retryAfterSec ?? (isTransientInFlightBudgetError(error) ? undefined : 900))
+            : retryAfterSec;
+          const { cooldownSec: effectiveCooldownSec, consecutiveFailures } = recordFailureCooldown(
+            nodeKey,
+            kind,
+            explicitOverrideSec,
+            providerScoped ? freshProvider.id : undefined,
+          );
           const cooldownKey = providerScoped ? `${freshProvider.id}:*` : nodeKey;
-          const until = iso(this.now() + effectiveCooldownSec * 1000);
-          const cooldownPayload = {
-            until,
-            reason: kind,
-            retryAfterSec: effectiveCooldownSec,
-          };
-          this.store.setCooldown(nodeKey, cooldownPayload);
           if (providerScoped) {
-            this.store.setCooldown(`${freshProvider.id}:*`, cooldownPayload);
             failedProvidersInTask.add(freshProvider.id);
           }
           this.store.emitFlash({
             kind: 'fallback',
-            text: `Cooling down ${cooldownKey} (${kind})`,
+            text: `Cooling down ${cooldownKey} (${kind}, ${effectiveCooldownSec}s, #${consecutiveFailures})`,
             provider: freshProvider.id,
           });
-          this.log(task.taskId, `cooldown: ${cooldownKey} (${kind})`);
+          this.log(task.taskId, `cooldown: ${cooldownKey} (${kind}, ${effectiveCooldownSec}s, streak=${consecutiveFailures})`);
           this.telemetry?.updateActivity(activityId, { retryIncrement: 1 });
           const next = candidates.slice(index + 1).find((c) => !failedProvidersInTask.has(c.provider.id));
           if (next && !controller.signal.aborted) {
@@ -3084,6 +3211,10 @@ export class TaskManager {
       });
 
       if (chosenProviderId) {
+        if (chosenModelId) {
+          this.failureStreaks.delete(`${chosenProviderId}:${chosenModelId}`);
+        }
+        this.failureStreaks.delete(`${chosenProviderId}:*`);
         this.analytics?.record({
           providerId: chosenProviderId,
           timestamp: endedAt,
@@ -3189,10 +3320,7 @@ export class TaskManager {
       if (error instanceof TaskManagerError) {
         const errorCode = (error as { code?: unknown }).code;
         const countsForCircuit = demiurgeMode && !(typeof errorCode === 'string' && DISPATCH_GUARD_CODES.has(errorCode));
-        if (countsForCircuit) {
-          const outcome = this.demiurgeScheduler.recordOutcome(sessionKey, false);
-          if (outcome.circuitOpened) this.recordDemiurgeMetric('circuitOpens');
-        }
+        if (countsForCircuit) this.recordDemiurgeFailure(sessionKey);
         const shouldMarkDirty = Boolean(pathLockLease && inflightKey && (aborted || watchdogReason));
         const failurePathDetails = computeFailureDirtyDetails(shouldMarkDirty);
         if (watchdogReason) {
@@ -3220,8 +3348,7 @@ export class TaskManager {
       }
       const rawCodeForCircuit = (error as { code?: unknown } | null)?.code;
       if (demiurgeMode && !(typeof rawCodeForCircuit === 'string' && DISPATCH_GUARD_CODES.has(rawCodeForCircuit))) {
-        const outcome = this.demiurgeScheduler.recordOutcome(sessionKey, false);
-        if (outcome.circuitOpened) this.recordDemiurgeMetric('circuitOpens');
+        this.recordDemiurgeFailure(sessionKey);
       }
       const shouldMarkGenericDirty = Boolean(pathLockLease && inflightKey && (aborted || watchdogReason));
       const genericPathDetails = computeFailureDirtyDetails(shouldMarkGenericDirty);

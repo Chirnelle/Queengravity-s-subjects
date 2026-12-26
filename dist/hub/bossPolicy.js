@@ -1,9 +1,11 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
+exports.RECEIPT_TAG = exports.RECEIPT_VERSION = void 0;
 exports.normalizeActorRole = normalizeActorRole;
 exports.classifyToolAction = classifyToolAction;
 exports.isBossStrictActive = isBossStrictActive;
 exports.evaluateBossConstraint = evaluateBossConstraint;
+exports.receiptMessage = receiptMessage;
 exports.computeReceiptSha256 = computeReceiptSha256;
 exports.verifyWorkerReceipt = verifyWorkerReceipt;
 /**
@@ -145,27 +147,58 @@ function evaluateBossConstraint(req) {
     }
     return { allowed: true, actionClass, active: true };
 }
-function computeReceiptSha256(input) {
-    const payload = [
-        input.taskId,
-        input.workerId,
-        input.billingDomain,
-        input.postSnapshotHash,
+/**
+ * Worker receipt v2, shared with Ask-Neon `compute_receipt_sha256`
+ * (daemon/harness_ledger.py): HMAC-SHA256 keyed by the UTF-8 bytes of the
+ * trimmed secret, over netstrings ("<utf8 byte length>:<bytes>,") of
+ * RECEIPT_TAG, taskId, workerId, billingDomain, postSnapshotHash and the
+ * decimal verifyExitCode. Vectors: src/__tests__/receipt-signing.test.ts.
+ */
+exports.RECEIPT_VERSION = 'v2';
+exports.RECEIPT_TAG = 'agy-receipt-v2';
+function netstring(value) {
+    const data = Buffer.from(value, 'utf8');
+    return Buffer.concat([Buffer.from(`${data.length}:`, 'ascii'), data, Buffer.from(',', 'ascii')]);
+}
+function receiptMessage(input) {
+    if (!Number.isSafeInteger(input.verifyExitCode)) {
+        throw new Error('verifyExitCode must be an integer');
+    }
+    return Buffer.concat([
+        exports.RECEIPT_TAG,
+        String(input.taskId ?? ''),
+        String(input.workerId ?? ''),
+        String(input.billingDomain ?? ''),
+        String(input.postSnapshotHash ?? ''),
         String(input.verifyExitCode),
-        input.daemonSecret ?? '',
-    ].join('|');
-    return (0, node_crypto_1.createHash)('sha256').update(payload, 'utf8').digest('hex');
+    ].map(netstring));
+}
+/** Throws when no secret is given: an unkeyed receipt would prove nothing. */
+function computeReceiptSha256(input) {
+    const secret = String(input.daemonSecret ?? '').trim();
+    if (!secret)
+        throw new Error('RECEIPT_KEY_MISSING: a receipt secret is required to sign receipts');
+    return (0, node_crypto_1.createHmac)('sha256', Buffer.from(secret, 'utf8')).update(receiptMessage(input)).digest('hex');
 }
 function verifyWorkerReceipt(input, reportedSha256) {
-    const expected = computeReceiptSha256(input);
     const got = String(reportedSha256 ?? '').trim().toLowerCase();
     if (!/^[0-9a-f]{64}$/.test(got)) {
-        return { ok: false, code: 'RECEIPT_MISSING', reason: 'receipt_sha256 is missing or malformed', expectedPrefix: expected.slice(0, 12) };
+        return { ok: false, code: 'RECEIPT_MISSING', reason: 'receipt_sha256 is missing or malformed' };
+    }
+    if (!String(input.daemonSecret ?? '').trim()) {
+        return { ok: false, code: 'RECEIPT_KEY_MISSING', reason: 'no receipt secret is configured' };
+    }
+    let expected;
+    try {
+        expected = computeReceiptSha256(input);
+    }
+    catch {
+        return { ok: false, code: 'RECEIPT_MISMATCH', reason: 'receipt fields are invalid' };
     }
     const a = Buffer.from(expected, 'hex');
     const b = Buffer.from(got, 'hex');
     if (a.length !== b.length || !(0, node_crypto_1.timingSafeEqual)(a, b)) {
-        return { ok: false, code: 'RECEIPT_MISMATCH', reason: 'receipt_sha256 does not match execution ledger', expectedPrefix: expected.slice(0, 12) };
+        return { ok: false, code: 'RECEIPT_MISMATCH', reason: 'receipt_sha256 does not match the signed execution facts' };
     }
     return { ok: true };
 }

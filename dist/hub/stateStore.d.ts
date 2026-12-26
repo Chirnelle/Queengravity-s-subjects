@@ -1,6 +1,7 @@
 import { createDefaultProvidersConfig, createDefaultTiersConfig, type AddProviderInput, type CustomModelLike, type DeleteProviderOptions, type ResolveDeps, type UpdateProviderConfigInput } from './config';
 import { type LocalModelIdleConfig, type LocalModelLifecyclePublicSnapshot } from './localModelLifecycle';
 import type { AgentArchitectureMode, ArchitectureState, CapsuleMetricId, CooldownEntry, CustomArchitectureRule, HubFlashEvent, HubPublicSnapshot, HubRuntimeInfo, HubState, MainAgentPublicSnapshot, MainAgentState, PeerReviewPolicy, ProviderPriorityConfig, ProviderQuotaSnapshot, ProvidersConfigFile, SessionOverrideSettings, SessionSettingsPatch, SubagentDefaultPolicy, SubagentOverridePolicy, TaskSnapshot, ThinkingLevel, TiersConfigFile, VisibleProviderSummary, WorkbuddySourceId, WorkbuddySourceState } from './types';
+import { type AutoLevelState } from './types';
 import { type ContextCompactionConfig } from './contextCompactor';
 import { type SubagentReport, type TaskPacket } from './contractV1';
 import type { MainAgentCandidateView, MainAgentIdentity, MainAgentOperatingMode, MainAgentPermissions } from './types';
@@ -147,6 +148,8 @@ export declare class HubStateStore {
     getEffectiveState(sessionIdInput?: string | null): HubState;
     /** REQ-029 — update per-session architecture and/or routing overrides. */
     setSessionSettings(sessionIdInput: string, patch: SessionSettingsPatch): HubState;
+    /** Record the Auto level of one conversation without touching its other overrides. */
+    setSessionAutoLevel(sessionIdInput: string, next: Omit<AutoLevelState, 'at'>): HubState;
     /** REQ-029 — drop one session's overrides so it falls back to global defaults. */
     getProviderGroups(): NonNullable<HubState['providerGroups']>;
     setProviderGroups(groups: NonNullable<HubState['providerGroups']>): HubState;
@@ -201,6 +204,7 @@ export declare class HubStateStore {
     setArchitectureMode(modeInput?: AgentArchitectureMode | string | null, opts?: {
         restorePrevious?: boolean;
         customRule?: Record<string, unknown>;
+        strictRestrictions?: boolean;
     }): HubState;
     /** REQ-022 — update the persisted Custom architecture rule without changing mode. */
     setCustomArchitectureRule(patch: Record<string, unknown> | Partial<CustomArchitectureRule>): HubState;

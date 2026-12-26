@@ -12,6 +12,7 @@ import type { ProviderCheckinStatePublic } from './providers/types';
 import type { LocalModelIdleConfig, LocalModelLifecyclePublicSnapshot } from './localModelLifecycle';
 import type { FreeAuthPublicSession } from './freeProviderAuth';
 import type { TraeWorkerPublicStatus } from './ide/types';
+import type { VerificationResult } from './verify';
 export type {
   CapsuleVisualPhase,
   HudDegradedReason,
@@ -109,6 +110,8 @@ export interface CooldownEntry {
   until: string;
   reason: string;
   retryAfterSec?: number;
+  consecutiveFailures?: number;
+  lastFailedAt?: string;
 }
 
 export type TaskStatus = 'queued' | 'running' | 'completed' | 'failed' | 'aborted' | 'interrupted';
@@ -163,6 +166,8 @@ export interface TaskSnapshot {
   /** Contract UI v3.6 §1 — context compaction observability. */
   compactionCount?: number;
   savedTokensEst?: number;
+  /** The project's verification of this task's changes; `completed` only means the worker stopped. */
+  verification?: { status: 'running' | VerificationResult['status']; command?: string; message?: string };
   logs: string[];
   error?: string;
 }
@@ -502,16 +507,37 @@ export interface WorkbuddySourceState {
 export type CapsuleMetricId = 'auto' | 'rate' | 'quota' | 'today_tokens' | 'today_cost' | 'checkin';
 
 /** REQ-022 — main-agent architecture control plane (Batch 1 skeleton). */
-export type AgentArchitectureMode = 'solo' | 'demiurge' | 'orchestrator' | 'boss' | 'custom';
+export type AgentArchitectureMode = 'solo' | 'auto' | 'demiurge' | 'orchestrator' | 'boss' | 'custom';
 export type NonSoloArchitectureMode = Exclude<AgentArchitectureMode, 'solo'>;
 export const AGENT_ARCHITECTURE_MODES: readonly AgentArchitectureMode[] = [
   'solo',
+  'auto',
   'demiurge',
   'orchestrator',
   'boss',
   'custom',
 ];
+/** Fallback for persisted state that has no usable mode. */
 export const DEFAULT_ARCHITECTURE_MODE: AgentArchitectureMode = 'demiurge';
+/** Mode written into a brand-new hub-state.json. */
+export const FRESH_INSTALL_ARCHITECTURE_MODE: AgentArchitectureMode = 'auto';
+
+/** Auto mode: `light` lets the main agent work directly, `project` applies the Demiurge gates. */
+export type AutoArchitectureLevel = 'light' | 'project';
+export type AutoLevelReason = 'files' | 'verify' | 'dag' | 'request' | 'panel';
+export const AUTO_LEVEL_REASONS: readonly AutoLevelReason[] = ['files', 'verify', 'dag', 'request', 'panel'];
+export const MAX_AUTO_LEVEL_FILES = 32;
+
+/** Per-conversation Auto level. Absent means `light`, not pinned. */
+export interface AutoLevelState {
+  level: AutoArchitectureLevel;
+  /** Chosen by the user, so automatic signals must not change it. */
+  pinned: boolean;
+  reason: AutoLevelReason;
+  at: number;
+  /** Files the main agent had already changed; they stay directly editable at project level. */
+  files?: string[];
+}
 
 export interface CustomArchitectureRule {
   version: 1;
@@ -527,6 +553,9 @@ export interface ArchitectureState {
   mode: AgentArchitectureMode;
   previousNonSoloMode?: NonSoloArchitectureMode;
   customRule?: CustomArchitectureRule;
+  /** Derived per conversation when `mode` is `auto`; never persisted here. */
+  autoLevel?: AutoArchitectureLevel;
+  strictRestrictions?: boolean;
 }
 
 export type PeerReviewerStrategy = 'different_provider' | 'higher_tier' | 'any_other_worker';
@@ -564,6 +593,10 @@ export function normalizeAgentArchitectureMode(value: unknown): AgentArchitectur
 export function normalizeNonSoloArchitectureMode(value: unknown): NonSoloArchitectureMode | null {
   const mode = normalizeAgentArchitectureMode(value);
   return mode && mode !== 'solo' ? mode : null;
+}
+
+export function isStrictRestrictionsAllowedMode(mode: AgentArchitectureMode): boolean {
+  return mode !== 'solo' && mode !== 'custom';
 }
 
 export function createDefaultCustomArchitectureRule(): CustomArchitectureRule {
@@ -644,6 +677,11 @@ export function normalizeArchitectureState(raw: unknown, base?: ArchitectureStat
     out.customRule = normalizeCustomArchitectureRule(baseRule, baseRule);
   }
   if (mode === 'custom' && !out.customRule) out.customRule = createDefaultCustomArchitectureRule();
+  const strictValue =
+    typeof obj.strictRestrictions === 'boolean' ? obj.strictRestrictions : fallback.strictRestrictions;
+  if (isStrictRestrictionsAllowedMode(mode) && strictValue === true) {
+    out.strictRestrictions = true;
+  }
   return out;
 }
 
@@ -664,6 +702,8 @@ export function normalizeSessionId(value: unknown): string | null {
 
 export interface SessionOverrideSettings {
   architecture?: ArchitectureState;
+  /** Auto mode level for this conversation; ignored in every other mode. */
+  auto?: AutoLevelState;
   routing?: HubState['routing'];
   /** REQ-039 — per-session disabled providers override (replaces global list when present). */
   disabledProviders?: string[];
@@ -684,6 +724,9 @@ export interface SessionArchitecturePatch {
   mode?: AgentArchitectureMode | string | null;
   restorePrevious?: boolean;
   customRule?: Record<string, unknown>;
+  /** User-chosen Auto level; only valid while the conversation is in Auto mode. */
+  autoLevel?: AutoArchitectureLevel | string;
+  strictRestrictions?: boolean;
 }
 
 export interface SessionRoutingPatch {
@@ -698,6 +741,26 @@ export interface SessionSettingsPatch {
   routing?: SessionRoutingPatch;
   disabledProviders?: string[];
   providerPriority?: Partial<ProviderPriorityConfig>;
+}
+
+export function normalizeAutoLevelState(raw: unknown): AutoLevelState | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  if (obj.level !== 'light' && obj.level !== 'project') return null;
+  const reason = AUTO_LEVEL_REASONS.find((value) => value === obj.reason);
+  if (!reason) return null;
+  const files = Array.isArray(obj.files)
+    ? obj.files
+        .filter((value): value is string => typeof value === 'string' && value.length > 0 && value.length <= 4096)
+        .slice(0, MAX_AUTO_LEVEL_FILES)
+    : [];
+  return {
+    level: obj.level,
+    pinned: obj.pinned === true,
+    reason,
+    at: typeof obj.at === 'number' && Number.isFinite(obj.at) ? obj.at : 0,
+    ...(files.length > 0 ? { files } : {}),
+  };
 }
 
 /** REQ-029 — pure session overlay resolver: missing/invalid session returns global state unchanged. */
@@ -734,13 +797,17 @@ export function resolveEffectiveStateForSession(
     typeof entry.providerPriority === 'object' &&
     !Array.isArray(entry.providerPriority);
   const hasLowPrivacy = entry.lowPrivacyDisabled === true;
-  if (!hasArch && !hasRouting && !hasDisabled && !hasPriority && !hasLowPrivacy) return state;
+  const auto = normalizeAutoLevelState(entry.auto);
+  if (!hasArch && !hasRouting && !hasDisabled && !hasPriority && !hasLowPrivacy && !auto) return state;
   const out: HubState = { ...state };
   if (hasArch) {
     out.architecture = normalizeArchitectureState(
       entry.architecture,
       normalizeArchitectureState(state.architecture),
     );
+  }
+  if (auto && out.architecture?.mode === 'auto') {
+    out.architecture = { ...out.architecture, autoLevel: auto.level };
   }
   if (hasRouting) {
     const routing = entry.routing as HubState['routing'];

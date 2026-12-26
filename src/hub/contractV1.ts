@@ -21,6 +21,7 @@ import {
   normalizeRoutingTarget,
   type AgentArchitectureMode,
   type ArchitectureState,
+  type AutoArchitectureLevel,
   type HubToolName,
   type WorkbuddyPermissionMode,
   type SubagentCheckpoint,
@@ -266,7 +267,9 @@ export function isSoloModeActive(input: { env?: NodeJS.ProcessEnv; dirs?: string
 export type ArchitectureAction = 'dispatch' | 'dag' | 'direct-implement' | 'set-direct-mode';
 
 export interface ArchitecturePolicy {
+  /** Auto at project level resolves to the Demiurge gates, so it reports `demiurge` here. */
   mode: AgentArchitectureMode;
+  autoLevel?: AutoArchitectureLevel;
   allowSubagents: boolean;
   allowDagOrchestrator: boolean;
   blindMainAgent: boolean;
@@ -293,7 +296,7 @@ export interface ArchitecturePolicy {
 }
 
 const ARCHITECTURE_MODES_FOR_POLICY: readonly AgentArchitectureMode[] = [
-  'solo', 'demiurge', 'orchestrator', 'boss', 'custom',
+  'solo', 'auto', 'demiurge', 'orchestrator', 'boss', 'custom',
 ];
 
 function isArchitecturePolicyInput(value: unknown): value is ArchitecturePolicy {
@@ -369,12 +372,28 @@ export function resolveArchitecturePolicy(
       ...(customPromptSnippet ? { customPromptSnippet } : {}),
     };
   }
+  const autoLevel: AutoArchitectureLevel | undefined =
+    mode === 'auto' ? (safeArchitecture?.autoLevel === 'project' ? 'project' : 'light') : undefined;
+  if (autoLevel === 'light') {
+    return {
+      mode,
+      autoLevel,
+      allowSubagents: true,
+      allowDagOrchestrator: true,
+      blindMainAgent: false,
+      dispatchOnly: false,
+      canImplement: true,
+      requiresPacket: false,
+      verificationRequired: false,
+    };
+  }
   // Demiurge is a controlled "subagents as a tool" mode with deterministic write gates.
   // Orchestrator and legacy states remain permissive for DAG/backward compatibility.
   const resolvedMode = mode === 'orchestrator' ? 'orchestrator' : 'demiurge';
   if (resolvedMode === 'demiurge') {
     return {
       mode: resolvedMode,
+      ...(autoLevel ? { autoLevel } : {}),
       allowSubagents: true,
       allowDagOrchestrator: true,
       blindMainAgent: false,
@@ -862,18 +881,22 @@ export function buildDispatchEnvelope(
     ...(policy ? { architecturePolicy: policy } : {}),
   };
 }
+/** Redact credentials only; keeps indentation and long lines intact, unlike sanitizeContractText. */
+export function redactContractSecrets(text: string): string {
+  return text
+    .replace(/\b(?:sk|pk|rk)-[A-Za-z0-9]{16,}\b/gi, '[REDACTED]')
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, '[REDACTED]')
+    .replace(/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g, '[REDACTED]')
+    .replace(/\b(api_key|access_token|refresh_token|local_token|password|secret|authorization)(\s*[:=]\s*)(["']?)([^\s"',;}\[\]]+)\3/gi, '$1$2$3[REDACTED]$3');
+}
+
 export function sanitizeContractText(text: string): string {
   if (typeof text !== 'string') return '';
   const out: string[] = [];
   for (const line of text.split(/\r?\n/)) {
     const clean = sanitizeHistoryLogLine(line);
     if (clean === null || clean === undefined) continue;
-    const redacted = clean
-      .replace(/\b(?:sk|pk|rk)-[A-Za-z0-9]{16,}\b/gi, '[REDACTED]')
-      .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, '[REDACTED]')
-      .replace(/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g, '[REDACTED]')
-      .replace(/\b(api_key|access_token|refresh_token|local_token|password|secret|authorization)(\s*[:=]\s*)(["']?)([^\s"',;}\[\]]+)\3/gi, '$1$2$3[REDACTED]$3');
-    out.push(redacted);
+    out.push(redactContractSecrets(clean));
   }
   return out.join('\n');
 }

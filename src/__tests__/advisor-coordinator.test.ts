@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as http from 'node:http';
 import * as os from 'node:os';
@@ -16,6 +17,22 @@ const runtimes: HubRuntime[] = [];
 function makeTmp(prefix = 'agy-req010c-'): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   tempDirs.push(dir);
+  return dir;
+}
+
+/** A git repository with one commit: the snapshot hash (like Ask-Neon's) only covers repo roots. */
+function makeGitWs(prefix = 'agy-ws-'): string {
+  const dir = makeTmp(prefix);
+  const run = (...args: string[]): void => {
+    execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args], {
+      cwd: dir,
+      stdio: 'ignore',
+    });
+  };
+  run('init', '-q');
+  fs.writeFileSync(path.join(dir, 'README.md'), '# workspace\n', 'utf8');
+  run('add', '-A');
+  run('commit', '-qm', 'init');
   return dir;
 }
 
@@ -129,7 +146,7 @@ describe('REQ-010: AdvisorCoordinator session-scoped BOSS + manager queue', () =
   it('enters Gemini lead for one session only, pushes redacted facts, queues for manager, reports, and restores on exit', async () => {
     const dataDir = makeTmp('agy-data-');
     const hubDir = path.join(dataDir, 'hub');
-    const ws = makeTmp('agy-ws-');
+    const ws = makeGitWs('agy-ws-');
     fs.mkdirSync(path.join(ws, 'src', 'allowed'), { recursive: true });
     fs.writeFileSync(path.join(ws, 'src', 'allowed', 'file.ts'), 'export const ok = true;\n', 'utf8');
     fs.writeFileSync(path.join(ws, '.env'), 'SECRET=do-not-leak\n', 'utf8');
@@ -321,7 +338,7 @@ describe('REQ-010: AdvisorCoordinator session-scoped BOSS + manager queue', () =
     const exitPrev = await coord.leadExit({ sessionId: 'sess-prev' });
     expect(exitPrev.restoredSessions).toEqual(['sess-prev']);
     expect(store.getSessionSettings('sess-prev')?.architecture?.mode).toBe('demiurge');
-    expect(store.getState().architecture?.mode).toBe('demiurge');
+    expect(store.getState().architecture?.mode).toBe('auto');
 
     // If the user manually changes the architecture during lead, exit must not overwrite it.
     await coord.leadEnter({ sessionId: 'sess-user', workspacePath: ws });
@@ -329,7 +346,7 @@ describe('REQ-010: AdvisorCoordinator session-scoped BOSS + manager queue', () =
     const exitUser = await coord.leadExit({ sessionId: 'sess-user' });
     expect(exitUser.restoredSessions).toEqual([]);
     expect(store.getSessionSettings('sess-user')?.architecture?.mode).toBe('orchestrator');
-    expect(store.getState().architecture?.mode).toBe('demiurge');
+    expect(store.getState().architecture?.mode).toBe('auto');
 
     // Hub restart restores the persisted lead scope while the session is still effectively boss.
     await coord.leadEnter({ sessionId: 'sess-restart', workspacePath: ws });
@@ -348,7 +365,7 @@ describe('REQ-010: AdvisorCoordinator session-scoped BOSS + manager queue', () =
     expect(restoredExit.restored).toBe(true);
     expect(restoredExit.restoredSessions).toEqual(['sess-restart']);
     expect(store.getSessionSettings('sess-restart')).toBeUndefined();
-    expect(store.getState().architecture?.mode).toBe('demiurge');
+    expect(store.getState().architecture?.mode).toBe('auto');
     expect(fs.existsSync(stateFile)).toBe(false);
 
     // If the user switched that session away from boss, restart must NOT restore it (scope pruned).
@@ -499,7 +516,7 @@ describe('REQ-010: AdvisorCoordinator session-scoped BOSS + manager queue', () =
     });
     expect(archAafter.json.architecture.mode).not.toBe('boss');
     const archGlobalAfter = await hubFetch(runtime.port, runtime.token, 'GET', '/_hub/architecture');
-    expect(archGlobalAfter.json.architecture.mode).toBe('demiurge');
+    expect(archGlobalAfter.json.architecture.mode).toBe('auto');
     const finalStatus = await hubFetch(runtime.port, runtime.token, 'GET', '/_hub/advisor/status');
     expect(finalStatus.json.advisor.leadActive).toBe(false);
     expect(finalStatus.json.advisor.enabled).toBe(false);
@@ -517,13 +534,13 @@ describe('REQ-010: AdvisorCoordinator session-scoped BOSS + manager queue', () =
       env: makeNonSoloEnv(),
     });
 
-    expect(store.getPublicSnapshot().state.architecture?.mode).toBe('demiurge');
+    expect(store.getPublicSnapshot().state.architecture?.mode).toBe('auto');
     await coord.leadEnter({ sessionId: 'sess-global', workspacePath: ws });
     expect(store.getPublicSnapshot().state.architecture?.mode).toBe('boss');
     expect(store.getEffectiveState('sess-global').architecture?.mode).toBe('boss');
 
     await coord.leadExit({ sessionId: 'sess-global' });
-    expect(store.getPublicSnapshot().state.architecture?.mode).toBe('demiurge');
+    expect(store.getPublicSnapshot().state.architecture?.mode).toBe('auto');
     expect(store.getEffectiveState('sess-global').architecture?.mode).not.toBe('boss');
   });
 
@@ -563,5 +580,112 @@ describe('REQ-010: AdvisorCoordinator session-scoped BOSS + manager queue', () =
     await coord.leadExit({ sessionId: 'd', restoreArchitecture: false });
     expect(store.getPublicSnapshot().state.architecture?.mode).toBe('boss');
     store.setArchitectureMode('demiurge');
+  });
+
+  it('defaults allowWriteEdits to true on leadEnter, supports runtime toggle + persistence, and respects explicit false', async () => {
+    const dataDir = makeTmp('agy-data-');
+    const hubDir = path.join(dataDir, 'hub');
+    const ws = makeTmp('agy-ws-');
+    const store = new HubStateStore({ dataDir });
+    const coord = new AdvisorCoordinator({
+      store,
+      hubDir,
+      instance: 'inst-write-default',
+      env: makeNonSoloEnv(),
+    });
+
+    expect(coord.getStatus().allowWriteEdits).toBe(false);
+    await coord.leadEnter({ sessionId: 'sess-w', workspacePath: ws });
+    expect(coord.getStatus().allowWriteEdits).toBe(true);
+
+    const toggledOff = coord.setAllowWriteEdits(false);
+    expect(toggledOff.allowWriteEdits).toBe(false);
+    expect(coord.getStatus().allowWriteEdits).toBe(false);
+
+    // Persisted toggle survives coordinator restart
+    const coord2 = new AdvisorCoordinator({
+      store,
+      hubDir,
+      instance: 'inst-write-default',
+      env: makeNonSoloEnv(),
+    });
+    expect(coord2.getStatus().allowWriteEdits).toBe(false);
+    coord2.setAllowWriteEdits(true);
+    expect(coord2.getStatus().allowWriteEdits).toBe(true);
+
+    // Explicit allowWriteEdits: false in constructor stays false on leadEnter
+    const dataDir2 = makeTmp('agy-data-explicit-');
+    const store2 = new HubStateStore({ dataDir: dataDir2 });
+    const coordExplicitFalse = new AdvisorCoordinator({
+      store: store2,
+      hubDir: path.join(dataDir2, 'hub'),
+      instance: 'inst-explicit-false',
+      env: makeNonSoloEnv(),
+      allowWriteEdits: false,
+    });
+    await coordExplicitFalse.leadEnter({ sessionId: 'sess-ef', workspacePath: ws });
+    expect(coordExplicitFalse.getStatus().allowWriteEdits).toBe(false);
+  });
+
+  it('exposes /_hub/advisor/write-edits, /_hub/advisor/lead/workers, and /_hub/advisor/lead/dispatch guards', async () => {
+    const dataDir = makeTmp('agy-data-http-');
+    const ws = makeGitWs();
+    const runtime = await createHubRuntime({
+      dataDir,
+      port: 0,
+      host: '127.0.0.1',
+      cliReady: false,
+      watch: false,
+      env: makeNonSoloEnv(),
+      loadCustomModels: () => [],
+    });
+    runtimes.push(runtime);
+    const entered = await hubFetch(runtime.port, runtime.token, 'POST', '/_hub/advisor/lead/enter', {
+      sessionId: 'sess-boss-http',
+      workspacePath: ws,
+    });
+    expect(entered.status).toBe(200);
+    const status1 = await hubFetch(runtime.port, runtime.token, 'GET', '/_hub/advisor/status');
+    expect(status1.json.advisor.allowWriteEdits).toBe(true);
+
+    const toggled = await hubFetch(runtime.port, runtime.token, 'POST', '/_hub/advisor/write-edits', {
+      allowWriteEdits: false,
+    });
+    expect(toggled.status).toBe(200);
+    expect(toggled.json.allowWriteEdits).toBe(false);
+
+    const workers = await hubFetch(runtime.port, runtime.token, 'GET', '/_hub/advisor/lead/workers');
+    expect(workers.status).toBe(200);
+    expect(workers.json.ok).toBe(true);
+    expect(Array.isArray(workers.json.workers)).toBe(true);
+
+    // Middle-manager /_hub/delegate is still strictly blocked by BOSS_DIRECTIVE_REQUIRED
+    const blockedMgr = await hubFetch(
+      runtime.port,
+      runtime.token,
+      'POST',
+      '/_hub/delegate',
+      { prompt: 'unauthorized manager call' },
+      { 'X-AGY-Session-Id': 'sess-boss-http' },
+    );
+    expect(blockedMgr.status).toBe(409);
+    expect(blockedMgr.json.code).toBe('BOSS_DIRECTIVE_REQUIRED');
+
+    // Direct lead dispatch rejects missing leadCommandId and honors kill switch
+    const missingId = await hubFetch(runtime.port, runtime.token, 'POST', '/_hub/advisor/lead/dispatch', {
+      action: 'offload',
+      prompt: 'hello',
+    });
+    expect(missingId.status).toBe(400);
+    expect(missingId.json.code).toBe('LEAD_COMMAND_ID_REQUIRED');
+
+    await hubFetch(runtime.port, runtime.token, 'POST', '/_hub/advisor/emergency-stop', { reason: 'test stop' });
+    const pausedDispatch = await hubFetch(runtime.port, runtime.token, 'POST', '/_hub/advisor/lead/dispatch', {
+      leadCommandId: 'lcmd_test_1',
+      action: 'offload',
+      prompt: 'hello',
+    });
+    expect(pausedDispatch.status).toBe(403);
+    expect(pausedDispatch.json.code).toBe('WRITE_PAUSED');
   });
 });

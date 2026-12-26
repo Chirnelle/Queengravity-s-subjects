@@ -17,9 +17,15 @@ exports.isDispatcherToolAllowed = isDispatcherToolAllowed;
  *    workers are terminally EXHAUSTED/ERROR; otherwise waits for earliest
  *    cooldown (abortable; respects maxWaitMs).
  *  - Atomic run.json + events.jsonl + manifests/<taskId>.json via OrchestratorStore.
- *  - Crash resume: persisted RUNNING tasks reset to READY, BUSY workers to IDLE.
+ *  - Resume: DONE tasks are kept; interrupted, failed, skipped and canceled
+ *    tasks run again with a fresh failure budget.
+ *  - Full task replies are stored and handed to dependent tasks.
  *  - Optional REQ-023 PeerReviewGate between DONE and final completion for write
  *    tasks (bounded rounds/cost/shared-fix budget, distinct reviewer worker).
+ *  - The project's verification command runs once every task is DONE, because
+ *    tasks share one directory and the state between them may legitimately be
+ *    broken. ALL_DONE requires it to pass; a failure sends the tasks it points
+ *    at back for repair a bounded number of times, then escalates.
  */
 const node_crypto_1 = require("node:crypto");
 const types_1 = require("../types");
@@ -32,6 +38,7 @@ const peerReviewGate_1 = require("./peerReviewGate");
 const checkpoint_1 = require("./checkpoint");
 const store_1 = require("./store");
 Object.defineProperty(exports, "FileBlackboardStore", { enumerable: true, get: function () { return store_1.FileBlackboardStore; } });
+const verify_1 = require("../verify");
 function formatCheckpointResumePrompt(result) {
     const lines = [
         `Checkpoint resume strategy: ${result.strategy}`,
@@ -87,9 +94,42 @@ function safeStatusFailure(code, faultClass, message) {
         message: String(message ?? '').slice(0, 300),
     };
 }
+const ESCALATION_HANDOFF_NEXT = 'escalate for main-agent review';
+/** How often one execution may send tasks back after a failed verification. */
+const MAX_VERIFY_REPAIRS = 2;
+const REQUEUED_ON_RESUME = new Set([
+    'ESCALATED',
+    'FAILED_LOGIC',
+    'SKIPPED',
+    'CANCELED',
+]);
+/**
+ * The current worker list decides who exists: accounts may have been added,
+ * removed or topped up since the run stopped. Only a rate limit that is still
+ * running is carried over; an explicit resume retries every other worker.
+ */
+function mergeResumeWorkers(current, persisted, now) {
+    if (!Array.isArray(current) || current.length === 0)
+        return persisted;
+    const previous = new Map(persisted.map((slot) => [slot.workerId, slot]));
+    return current.map((slot) => {
+        const old = previous.get(slot.workerId);
+        const stillLimited = old?.state === 'COOLDOWN_429' && (old.cooldownUntilMs ?? 0) > now;
+        if (!stillLimited || slot.state !== 'IDLE')
+            return slot;
+        return {
+            ...slot,
+            state: old.state,
+            cooldownUntilMs: old.cooldownUntilMs,
+            ...(old.lastErrorCode ? { lastErrorCode: old.lastErrorCode } : {}),
+        };
+    });
+}
 class OrchestratorDispatcher {
     constructor(options) {
         this.lastRunId = null;
+        /** Full replies of this process's finished attempts, keyed `<runId>/<taskId>`. */
+        this.outputs = new Map();
         if (!options || !options.executor || typeof options.executor.run !== 'function') {
             throw new types_2.OrchestratorValidationError('ORCH_TASK_SPEC_INVALID', 'OrchestratorDispatcher requires an executor');
         }
@@ -144,8 +184,9 @@ class OrchestratorDispatcher {
         });
     }
     /**
-     * Resume an interrupted/crashed run from the persistent blackboard.
-     * Persisted RUNNING tasks are reset to READY and BUSY workers to IDLE.
+     * Resume a crashed, failed or aborted run from the persistent blackboard.
+     * DONE tasks are kept. Persisted RUNNING tasks go back to READY; escalated,
+     * skipped and canceled tasks are re-queued with a fresh failure budget.
      */
     async resume(runId, options = {}) {
         const store = this.opts.store;
@@ -163,6 +204,7 @@ class OrchestratorDispatcher {
         const normalized = (0, dag_1.validateDagSpec)(record.dag);
         record.dag = normalized;
         const now = this.nowFn();
+        this.lastRunId = record.runId;
         for (const task of normalized.tasks) {
             if (!record.taskStates[task.taskId]) {
                 record.taskStates[task.taskId] = {
@@ -181,19 +223,23 @@ class OrchestratorDispatcher {
                 state.assignedWorkerId = undefined;
                 state.updatedAt = now;
             }
+            else if (REQUEUED_ON_RESUME.has(state.status)) {
+                this.requeueTask(record, store, state, now);
+            }
         }
-        const workers = Array.isArray(record.workerSnapshots) && record.workerSnapshots.length > 0
-            ? record.workerSnapshots
-            : options.workers ?? this.opts.workers;
+        // Everything unfinished is queued again, so earlier escalations are history
+        // (kept in events.jsonl) rather than open problems.
+        record.escalations = [];
+        delete record.verification;
+        const workers = mergeResumeWorkers(options.workers ?? this.opts.workers, Array.isArray(record.workerSnapshots) ? record.workerSnapshots : [], now);
         const pool = new workerPool_1.WorkerPool(workers, this.opts.workerPoolOptions);
         pool.prepareForResume(now);
         record.status = 'RUNNING';
         record.stats = {
             ...(0, types_2.createEmptyRunStats)(normalized.tasks.length),
             ...(record.stats ?? {}),
-            total: normalized.tasks.length,
         };
-        this.lastRunId = record.runId;
+        this.recomputeTerminalStats(record, pool);
         this.emit(record, store, {
             type: 'run_resumed',
             detail: `Resumed with ${normalized.tasks.length} tasks`,
@@ -206,6 +252,100 @@ class OrchestratorDispatcher {
             maxParallel: options.maxParallel ?? this.opts.maxParallel ?? normalized.maxParallel,
             maxWaitMs: options.maxWaitMs ?? this.opts.maxWaitMs ?? normalized.maxWaitMs,
         });
+    }
+    requeueTask(record, store, state, now) {
+        const previous = state.failure?.code ?? state.status;
+        const wasEscalated = state.status === 'ESCALATED' || state.status === 'FAILED_LOGIC';
+        // Hand the last review blockers to the retry; otherwise they would be lost.
+        if (wasEscalated && state.reviewBlockers?.length) {
+            state.repairFeedback = {
+                blockers: [...state.reviewBlockers],
+                ...(state.reviewSummary ? { summary: state.reviewSummary } : {}),
+            };
+        }
+        Object.assign(state, {
+            status: 'PENDING',
+            logicFailures: 0,
+            reviewRejects: 0,
+            preferDifferentWorker: wasEscalated,
+            updatedAt: now,
+        });
+        delete state.assignedWorkerId;
+        delete state.startedAt;
+        delete state.completedAt;
+        delete state.failure;
+        delete state.summary;
+        delete state.changedPaths;
+        delete state.diffHash;
+        delete state.reviewRounds;
+        delete state.reviewCostUsd;
+        delete state.reviewLastDiffHash;
+        delete state.reviewVerdict;
+        delete state.reviewBlockers;
+        delete state.reviewSummary;
+        delete state.reviewPassed;
+        const checkpointStore = (0, store_1.getCheckpointStore)(store);
+        try {
+            const handoff = checkpointStore?.loadHandoff(record.runId, state.taskId)?.handoff;
+            // The stored next step was written for the main agent, not for the retrying worker.
+            if (checkpointStore && handoff?.next === ESCALATION_HANDOFF_NEXT) {
+                checkpointStore.saveHandoff(record.runId, state.taskId, {
+                    ...handoff,
+                    next: 'resolve the blocker above, then finish the task',
+                });
+            }
+        }
+        catch {
+            /* checkpoint persistence is best-effort */
+        }
+        this.emit(record, store, {
+            type: 'task_requeued',
+            taskId: state.taskId,
+            detail: `resume after ${previous}`,
+        });
+    }
+    saveTaskOutput(record, store, taskId, output) {
+        this.outputs.set(`${record.runId}/${taskId}`, output);
+        try {
+            store?.saveTaskBlob?.(record.runId, taskId, 'output.md', output);
+        }
+        catch (error) {
+            this.emit(record, store, {
+                type: 'task_output_save_failed',
+                taskId,
+                detail: error instanceof Error ? error.message : String(error),
+            });
+        }
+    }
+    /** Results of direct dependencies, plus any finished task whose output is listed in `inputUris`. */
+    collectUpstream(record, store, tasks, task) {
+        const out = [];
+        for (const candidate of tasks) {
+            if (candidate.taskId === task.taskId)
+                continue;
+            const wanted = task.dependsOn.includes(candidate.taskId) || task.inputUris.includes(candidate.outputUri);
+            const state = record.taskStates[candidate.taskId];
+            if (!wanted || state?.status !== 'DONE')
+                continue;
+            let output = this.outputs.get(`${record.runId}/${candidate.taskId}`);
+            if (output === undefined) {
+                try {
+                    output = store?.loadTaskBlob?.(record.runId, candidate.taskId, 'output.md') ?? undefined;
+                }
+                catch {
+                    output = undefined;
+                }
+            }
+            out.push({
+                taskId: candidate.taskId,
+                title: candidate.title,
+                outputUri: state.outputUri ?? candidate.outputUri,
+                changedPaths: [...(state.changedPaths ?? [])],
+                summary: state.summary ?? '',
+                ...(output !== undefined ? { output } : {}),
+            });
+        }
+        return out;
     }
     emit(record, store, ev) {
         record.seq += 1;
@@ -437,6 +577,7 @@ class OrchestratorDispatcher {
         state.tokensUsed = manifest.metrics.tokensUsed;
         state.failure = manifest.failure;
         state.repairFeedback = undefined;
+        state.verifyFeedback = undefined;
         record.stats.done += 1;
         try {
             store?.saveManifest(record.runId, manifest);
@@ -629,11 +770,14 @@ class OrchestratorDispatcher {
                     /* checkpoint I/O is best-effort and must not break task launch */
                 }
             }
+            const upstream = this.collectUpstream(record, store, tasks, task);
             const ctx = {
                 runId: record.runId,
                 attempt: attemptNumber,
                 signal: controller.signal,
+                ...(upstream.length > 0 ? { upstream } : {}),
                 ...(state.repairFeedback ? { reviewFeedback: { ...state.repairFeedback } } : {}),
+                ...(state.verifyFeedback ? { verifyFeedback: state.verifyFeedback } : {}),
                 ...(checkpointResume ? { checkpointResume } : {}),
             };
             state.status = 'RUNNING';
@@ -815,9 +959,12 @@ class OrchestratorDispatcher {
                         const s = record.taskStates[t.taskId]?.status;
                         return s === 'ESCALATED' || s === 'FAILED_LOGIC' || s === 'CANCELED';
                     });
+                    const verdict = hasProblem ? 'rejected' : await this.verifyRun(record, pool, store, tasks, manifests, signal);
+                    if (verdict === 'repair' || signal?.aborted)
+                        continue;
                     if (signal)
                         signal.removeEventListener('abort', onParentAbort);
-                    return this.finishRun(record, pool, store, tasks, manifests, hasProblem ? 'ESCALATION' : 'ALL_DONE');
+                    return this.finishRun(record, pool, store, tasks, manifests, verdict === 'accepted' ? 'ALL_DONE' : 'ESCALATION');
                 }
                 // Defensive deadlock recovery: pending tasks whose dependencies can never finish are skipped.
                 for (const task of pendingTasks) {
@@ -888,6 +1035,72 @@ class OrchestratorDispatcher {
             continue;
         }
     }
+    /** Every task is DONE: let the project's own checks decide whether the run is. */
+    async verifyRun(record, pool, store, tasks, manifests, signal) {
+        const finished = tasks
+            .filter((task) => (0, dag_1.isWriteTask)(task) && record.taskStates[task.taskId]?.status === 'DONE')
+            .map((task) => ({ task, changedPaths: record.taskStates[task.taskId].changedPaths ?? [] }));
+        if (!this.opts.verify || finished.length === 0)
+            return 'accepted';
+        const previous = record.verification;
+        const rounds = (previous && 'rounds' in previous ? previous.rounds : 0) + 1;
+        this.emit(record, store, { type: 'verification_started', detail: `round=${rounds}` });
+        this.persist(record, pool, store);
+        // Another run may be using the project's verification turn; an abort must not wait for it.
+        const aborted = new Promise((resolve) => {
+            if (signal?.aborted)
+                resolve(null);
+            else
+                signal?.addEventListener('abort', () => resolve(null), { once: true });
+        });
+        const outcome = await Promise.race([this.opts.verify(finished, signal), aborted]);
+        if (signal?.aborted)
+            return 'rejected';
+        if (!outcome) {
+            record.verification = { ...verify_1.VERIFY_NOT_CONFIGURED };
+            return 'accepted';
+        }
+        const { result } = outcome;
+        record.verification = { ...result, rounds };
+        this.emit(record, store, { type: `verification_${result.status}`, detail: `${result.command}: ${result.message}` });
+        if (result.status === 'passed')
+            return 'accepted';
+        const culprits = finished.filter(({ task }) => outcome.culprits.includes(task.taskId));
+        if (result.status === 'failed' && culprits.length > 0 && rounds <= MAX_VERIFY_REPAIRS) {
+            for (const { task } of culprits)
+                this.sendBackForRepair(record, store, manifests, task, result);
+            this.persist(record, pool, store);
+            return 'repair';
+        }
+        record.escalations.push({
+            code: `VERIFY_${result.status.toUpperCase()}`,
+            message: `The project's verification command did not pass, so this run is not done. ${result.command}: ${result.message}`.slice(0, 500),
+        });
+        return 'rejected';
+    }
+    sendBackForRepair(record, store, manifests, task, result) {
+        const state = record.taskStates[task.taskId];
+        state.status = 'READY';
+        state.preferDifferentWorker = true;
+        state.updatedAt = this.nowFn();
+        state.verifyFeedback = [`Command: ${result.command}`, result.message, result.output ?? ''].join('\n').trim();
+        delete state.completedAt;
+        // The repaired version is new work for the reviewer; only the money already spent carries over.
+        delete state.reviewRounds;
+        delete state.reviewLastDiffHash;
+        delete state.reviewVerdict;
+        delete state.reviewBlockers;
+        delete state.reviewSummary;
+        delete state.reviewPassed;
+        record.stats.done -= 1;
+        manifests.delete(task.taskId);
+        this.persistTaskCheckpoint(record, store, task, {
+            done: `Attempt ${Math.max(1, state.attempts)} finished, but the project's verification failed`,
+            blocker: result.message,
+            next: 'fix the cause of the verification failure',
+        }, `Project verification failed after attempt ${Math.max(1, state.attempts)}: ${result.message}`);
+        this.emit(record, store, { type: 'task_retry', taskId: task.taskId, detail: `VERIFY_FAILED: ${result.message}` });
+    }
     finalizeAbort(record, pool, running, tasks, manifests) {
         for (const active of running.values()) {
             try {
@@ -930,7 +1143,7 @@ class OrchestratorDispatcher {
         this.persistTaskCheckpoint(record, store, task, {
             done: `Attempt ${Math.max(1, state.attempts)} failed with ${code || 'TASK_FAILED'}`,
             blocker: message,
-            next: state.logicFailures >= maxLogicFailures ? 'escalate for main-agent review' : 'retry from checkpoint',
+            next: state.logicFailures >= maxLogicFailures ? ESCALATION_HANDOFF_NEXT : 'retry from checkpoint',
         }, `Attempt ${Math.max(1, state.attempts)} failed: ${message}`);
         if (state.logicFailures >= maxLogicFailures) {
             this.escalateTask(record, pool, store, tasks, manifests, task, code || 'TASK_ESCALATED', `Logic failure limit (${maxLogicFailures}) reached: ${message}`, now);
@@ -1046,6 +1259,9 @@ class OrchestratorDispatcher {
             return;
         }
         pool.markSuccess(workerId);
+        const output = result.manifest?.output;
+        if (typeof output === 'string')
+            this.saveTaskOutput(record, store, task.taskId, output);
         // REQ-023: peer review gate before a write task is marked DONE.
         const gateActiveForTask = policy.enabled && architectureMode !== 'solo' && (0, dag_1.isWriteTask)(task);
         if (!gateActiveForTask) {

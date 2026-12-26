@@ -4,6 +4,7 @@
  * Zero Electron / network / filesystem dependencies beyond pure types.
  * All modules under `src/hub/orchestrator/` are deterministic and injectable.
  */
+import type { VerificationResult } from '../verify';
 
 export type WorkerTier = 'tier_reasoning' | 'tier_standard' | 'tier_fast';
 
@@ -53,6 +54,8 @@ export interface DagTaskNode {
   outputUri: string;
   acceptanceCriteria: string[];
   maxLogicFailures?: number;
+  /** Write tasks only: accept a completed report even when no file changed. */
+  allowNoChanges?: boolean;
 }
 
 export interface DagSpec {
@@ -179,6 +182,8 @@ export interface TaskStateRecord {
   reviewSummary?: string;
   reviewPassed?: boolean;
   repairFeedback?: { blockers: string[]; summary?: string };
+  /** Why the project's verification command failed, for the attempt that has to fix it. */
+  verifyFeedback?: string;
 }
 
 export interface RunEvent {
@@ -202,7 +207,23 @@ export interface RunRecord {
   workerSnapshots: WorkerSlot[];
   escalations: EscalationItem[];
   stats: RunStats;
+  verification?: RunVerification;
 }
+
+/**
+ * Outcome of the project's verification command after the last write task.
+ * `not_configured` means nobody checked the result: DONE then rests on worker
+ * reports and changed files alone.
+ */
+export type RunVerification =
+  | (VerificationResult & { rounds: number })
+  | { status: 'not_configured'; message: string };
+
+/** Runs the project's verification command and names the tasks a failure points at. */
+export type RunVerifier = (
+  finished: Array<{ task: DagTaskNode; changedPaths: string[] }>,
+  signal?: AbortSignal,
+) => Promise<{ result: VerificationResult; culprits: string[] } | null>;
 
 export interface RunWaitResult {
   runId: string;
@@ -210,15 +231,30 @@ export interface RunWaitResult {
   stats: RunStats;
   manifests: TaskManifest[];
   escalations: EscalationItem[];
+  verification?: RunVerification;
   overflowUri?: string;
+}
+
+/** Result of a finished upstream task, handed to the tasks that depend on it. */
+export interface UpstreamTaskResult {
+  taskId: string;
+  title: string;
+  outputUri: string;
+  changedPaths: string[];
+  summary: string;
+  /** Full stored reply; absent only when it could not be loaded. */
+  output?: string;
 }
 
 export interface ExecutorContext {
   runId: string;
   attempt: number;
   signal: AbortSignal;
+  upstream?: UpstreamTaskResult[];
   /** Present on repair attempts triggered by a REJECT peer review verdict. */
   reviewFeedback?: { blockers: string[]; summary?: string };
+  /** Present on repair attempts after the project's verification command failed. */
+  verifyFeedback?: string;
 }
 
 export interface PeerReviewVerdict {
@@ -239,13 +275,18 @@ export interface PeerReviewReviewInput {
   acceptanceCriteria: string[];
 }
 
+/** Manifest plus the full reply, which the dispatcher stores for dependent tasks. */
+export interface WorkerRunResult extends TaskManifest {
+  output?: string;
+}
+
 /**
  * Executor adapter contract. `review` is optional; when REQ-023 is enabled and
  * a distinct reviewer worker is available, the dispatcher invokes it with the
  * isolated manifest blackboard fields only (no executor transcript).
  */
 export interface WorkerExecutor {
-  run(task: DagTaskNode, worker: WorkerSlot, ctx: ExecutorContext): Promise<TaskManifest>;
+  run(task: DagTaskNode, worker: WorkerSlot, ctx: ExecutorContext): Promise<WorkerRunResult>;
   review?(
     input: PeerReviewReviewInput,
     worker: WorkerSlot,
@@ -262,7 +303,12 @@ export interface OrchestratorStore {
   loadManifest?(runId: string, taskId: string): TaskManifest | null;
   loadEvents?(runId: string): RunEvent[];
   saveOverflow?(runId: string, data: unknown): string;
+  saveTaskBlob?(runId: string, taskId: string, name: TaskBlobName, content: string): void;
+  loadTaskBlob?(runId: string, taskId: string, name: TaskBlobName): string | null;
 }
+
+/** Per-task files kept next to the checkpoint: full reply and pre-task file fingerprints. */
+export type TaskBlobName = 'output.md' | 'baseline.json';
 
 export type NeutralMessageRole = 'system' | 'user' | 'assistant' | 'tool';
 

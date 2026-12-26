@@ -1,6 +1,6 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.THINKING_LEVELS = exports.HUB_LIVE_DELTA_CHANNEL = exports.MAX_SESSION_SETTINGS_ENTRIES = exports.SESSION_SETTINGS_TTL_MS = exports.MAX_SESSION_ID_LENGTH = exports.MAX_CUSTOM_PROMPT_SNIPPET_LENGTH = exports.PEER_REVIEW_ON_EXHAUSTED = exports.PEER_REVIEW_STRATEGIES = exports.DEFAULT_ARCHITECTURE_MODE = exports.AGENT_ARCHITECTURE_MODES = exports.WORKBUDDY_LOW_COST_MAX_MULTIPLIER = exports.WORKBUDDY_PERMISSION_MODES = exports.WORKBUDDY_SOURCE_IDS = exports.WORKBUDDY_SOURCE_INTL = exports.WORKBUDDY_SOURCE_CN = exports.WORKBUDDY_EDITIONS = void 0;
+exports.THINKING_LEVELS = exports.HUB_LIVE_DELTA_CHANNEL = exports.MAX_SESSION_SETTINGS_ENTRIES = exports.SESSION_SETTINGS_TTL_MS = exports.MAX_SESSION_ID_LENGTH = exports.MAX_CUSTOM_PROMPT_SNIPPET_LENGTH = exports.PEER_REVIEW_ON_EXHAUSTED = exports.PEER_REVIEW_STRATEGIES = exports.MAX_AUTO_LEVEL_FILES = exports.AUTO_LEVEL_REASONS = exports.FRESH_INSTALL_ARCHITECTURE_MODE = exports.DEFAULT_ARCHITECTURE_MODE = exports.AGENT_ARCHITECTURE_MODES = exports.WORKBUDDY_LOW_COST_MAX_MULTIPLIER = exports.WORKBUDDY_PERMISSION_MODES = exports.WORKBUDDY_SOURCE_IDS = exports.WORKBUDDY_SOURCE_INTL = exports.WORKBUDDY_SOURCE_CN = exports.WORKBUDDY_EDITIONS = void 0;
 exports.normalizeWorkbuddyEdition = normalizeWorkbuddyEdition;
 exports.normalizeRoutingTarget = normalizeRoutingTarget;
 exports.parseRoutingTargetInput = parseRoutingTargetInput;
@@ -8,11 +8,13 @@ exports.validateRoutingTargetInput = validateRoutingTargetInput;
 exports.normalizeLockedTarget = normalizeLockedTarget;
 exports.normalizeAgentArchitectureMode = normalizeAgentArchitectureMode;
 exports.normalizeNonSoloArchitectureMode = normalizeNonSoloArchitectureMode;
+exports.isStrictRestrictionsAllowedMode = isStrictRestrictionsAllowedMode;
 exports.createDefaultCustomArchitectureRule = createDefaultCustomArchitectureRule;
 exports.normalizeCustomArchitectureRule = normalizeCustomArchitectureRule;
 exports.createDefaultArchitectureState = createDefaultArchitectureState;
 exports.normalizeArchitectureState = normalizeArchitectureState;
 exports.normalizeSessionId = normalizeSessionId;
+exports.normalizeAutoLevelState = normalizeAutoLevelState;
 exports.resolveEffectiveStateForSession = resolveEffectiveStateForSession;
 exports.createDefaultPeerReviewPolicy = createDefaultPeerReviewPolicy;
 exports.normalizePeerReviewPolicy = normalizePeerReviewPolicy;
@@ -180,12 +182,18 @@ function normalizeLockedTarget(target) {
 }
 exports.AGENT_ARCHITECTURE_MODES = [
     'solo',
+    'auto',
     'demiurge',
     'orchestrator',
     'boss',
     'custom',
 ];
+/** Fallback for persisted state that has no usable mode. */
 exports.DEFAULT_ARCHITECTURE_MODE = 'demiurge';
+/** Mode written into a brand-new hub-state.json. */
+exports.FRESH_INSTALL_ARCHITECTURE_MODE = 'auto';
+exports.AUTO_LEVEL_REASONS = ['files', 'verify', 'dag', 'request', 'panel'];
+exports.MAX_AUTO_LEVEL_FILES = 32;
 exports.PEER_REVIEW_STRATEGIES = [
     'different_provider',
     'higher_tier',
@@ -208,6 +216,9 @@ function normalizeAgentArchitectureMode(value) {
 function normalizeNonSoloArchitectureMode(value) {
     const mode = normalizeAgentArchitectureMode(value);
     return mode && mode !== 'solo' ? mode : null;
+}
+function isStrictRestrictionsAllowedMode(mode) {
+    return mode !== 'solo' && mode !== 'custom';
 }
 function createDefaultCustomArchitectureRule() {
     return { version: 1, allowSubagents: true, allowDagOrchestrator: true, blindMainAgent: false };
@@ -287,6 +298,10 @@ function normalizeArchitectureState(raw, base) {
     }
     if (mode === 'custom' && !out.customRule)
         out.customRule = createDefaultCustomArchitectureRule();
+    const strictValue = typeof obj.strictRestrictions === 'boolean' ? obj.strictRestrictions : fallback.strictRestrictions;
+    if (isStrictRestrictionsAllowedMode(mode) && strictValue === true) {
+        out.strictRestrictions = true;
+    }
     return out;
 }
 exports.MAX_SESSION_ID_LENGTH = 128;
@@ -305,6 +320,28 @@ function normalizeSessionId(value) {
     if (/[\u0000-\u001f\u007f]/.test(trimmed))
         return null;
     return trimmed;
+}
+function normalizeAutoLevelState(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw))
+        return null;
+    const obj = raw;
+    if (obj.level !== 'light' && obj.level !== 'project')
+        return null;
+    const reason = exports.AUTO_LEVEL_REASONS.find((value) => value === obj.reason);
+    if (!reason)
+        return null;
+    const files = Array.isArray(obj.files)
+        ? obj.files
+            .filter((value) => typeof value === 'string' && value.length > 0 && value.length <= 4096)
+            .slice(0, exports.MAX_AUTO_LEVEL_FILES)
+        : [];
+    return {
+        level: obj.level,
+        pinned: obj.pinned === true,
+        reason,
+        at: typeof obj.at === 'number' && Number.isFinite(obj.at) ? obj.at : 0,
+        ...(files.length > 0 ? { files } : {}),
+    };
 }
 /** REQ-029 — pure session overlay resolver: missing/invalid session returns global state unchanged. */
 function resolveEffectiveStateForSession(state, sessionId, now) {
@@ -338,11 +375,15 @@ function resolveEffectiveStateForSession(state, sessionId, now) {
         typeof entry.providerPriority === 'object' &&
         !Array.isArray(entry.providerPriority);
     const hasLowPrivacy = entry.lowPrivacyDisabled === true;
-    if (!hasArch && !hasRouting && !hasDisabled && !hasPriority && !hasLowPrivacy)
+    const auto = normalizeAutoLevelState(entry.auto);
+    if (!hasArch && !hasRouting && !hasDisabled && !hasPriority && !hasLowPrivacy && !auto)
         return state;
     const out = { ...state };
     if (hasArch) {
         out.architecture = normalizeArchitectureState(entry.architecture, normalizeArchitectureState(state.architecture));
+    }
+    if (auto && out.architecture?.mode === 'auto') {
+        out.architecture = { ...out.architecture, autoLevel: auto.level };
     }
     if (hasRouting) {
         const routing = entry.routing;

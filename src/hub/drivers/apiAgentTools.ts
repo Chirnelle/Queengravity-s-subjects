@@ -14,6 +14,7 @@
 import { execFile } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { isChangedPathAllowed } from '../contractV1';
 
 export interface LocalToolSwarmBridge {
   runId: string;
@@ -47,9 +48,9 @@ export interface LocalToolContext {
   modifiedFiles: Set<string>;
   /** When true, write tools are hidden and rejected; only read-only tools are available. */
   readOnly?: boolean;
-  /** Optional write domain (relative to cwd). Writes must stay inside this directory. */
+  /** Optional write domain (absolute, or relative to cwd). Writes must stay inside this directory. */
   writeDomain?: string;
-  /** Optional explicit write allowlist (relative to cwd). Writes must match one of these paths. */
+  /** Optional explicit write allowlist (absolute, relative to cwd, or globs). Writes must match one entry. */
   allowedWritePaths?: string[];
   /** Optional caller-supplied denylist hook; return true to block read or write. */
   denyPath?: (rel: string, abs: string, op: 'read' | 'write') => boolean;
@@ -100,7 +101,17 @@ function normalizeRelForPolicy(rel: string): string {
   return rel.replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '');
 }
 
-function isPathWithin(rel: string, allowed: string): boolean {
+/** `allowed` may be relative to cwd, absolute (orchestrator write domains usually are), or a glob. */
+function isPathWithin(rel: string, abs: string, allowed: string): boolean {
+  if (/[*?]/.test(allowed)) {
+    return path.isAbsolute(allowed)
+      ? isChangedPathAllowed(abs.replace(/\\/g, '/'), path.parse(abs).root.replace(/\\/g, '/'), [allowed])
+      : isChangedPathAllowed(rel, '.', [allowed]);
+  }
+  if (path.isAbsolute(allowed)) {
+    const inside = path.relative(path.resolve(allowed), abs);
+    return inside === '' || (!/^\.\.(?:[\\/]|$)/.test(inside) && !path.isAbsolute(inside));
+  }
   const r = normalizeRelForPolicy(rel);
   const a = normalizeRelForPolicy(allowed);
   if (!a || a === '.') return true;
@@ -130,13 +141,13 @@ function assertPathPolicyAllowed(
   if (op === 'write') {
     if (ctx.readOnly) throw new Error('Write tools are disabled in read-only mode.');
     const domain = typeof ctx.writeDomain === 'string' ? ctx.writeDomain.trim() : '';
-    if (domain && !isPathWithin(normalized, domain)) {
+    if (domain && !isPathWithin(normalized, abs, domain)) {
       throw new Error(`Path is outside writeDomain "${domain}": ${normalized}`);
     }
     const allowList = Array.isArray(ctx.allowedWritePaths)
       ? ctx.allowedWritePaths.filter((p) => typeof p === 'string' && p.trim())
       : [];
-    if (allowList.length > 0 && !allowList.some((p) => isPathWithin(normalized, p))) {
+    if (allowList.length > 0 && !allowList.some((p) => isPathWithin(normalized, abs, p.trim()))) {
       throw new Error(`Path is outside allowed write paths: ${normalized}`);
     }
   }

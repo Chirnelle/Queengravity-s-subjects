@@ -3,6 +3,8 @@ import { Script } from 'node:vm';
 import ts from 'typescript';
 
 const MARKER = '/* antigravity-model-patch: vendor-runtime-v1 */';
+/** Present in every vendor file this installer patched; other tools use it to recognize the owner. */
+export const RUNTIME_PATCH_MARKER = MARKER;
 const LOCAL_URL = '__antigravityModelPatchUrl';
 
 function unsupported(file, reason) {

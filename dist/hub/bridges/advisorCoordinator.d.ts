@@ -46,7 +46,8 @@ export declare class AdvisorCoordinator {
     private readonly env?;
     private readonly fetchImpl?;
     private readonly now;
-    private readonly allowWriteEdits;
+    private allowWriteEdits;
+    private allowWriteEditsExplicit;
     private readonly allowUnattendedExecutor;
     private readonly runtimeFilePath?;
     private readonly lock?;
@@ -123,6 +124,11 @@ export declare class AdvisorCoordinator {
     };
     disable(): {
         ok: boolean;
+        status: AdvisorPublicSnapshot;
+    };
+    setAllowWriteEdits(enabled: boolean): {
+        ok: true;
+        allowWriteEdits: boolean;
         status: AdvisorPublicSnapshot;
     };
     emergencyStop(reason?: string): {

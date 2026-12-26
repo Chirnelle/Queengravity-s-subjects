@@ -120,7 +120,7 @@ export declare class AdvisorDirectiveBridge {
     private readonly runtimeFilePath?;
     private readonly doFetch;
     private readonly now;
-    private readonly allowWriteEdits;
+    private allowWriteEdits;
     private readonly processedFilePath?;
     private readonly allowedSessionIds?;
     private readonly allowedKinds;
@@ -140,6 +140,7 @@ export declare class AdvisorDirectiveBridge {
     constructor(options: AdvisorDirectiveBridgeOptions);
     enable(): void;
     markConnected(connected: boolean): void;
+    setAllowWriteEdits(enabled: boolean): boolean;
     disable(): void;
     emergencyStop(reason?: string): void;
     getStatus(): AdvisorBridgeStatus;

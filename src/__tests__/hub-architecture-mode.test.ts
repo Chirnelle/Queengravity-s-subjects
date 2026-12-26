@@ -94,9 +94,9 @@ afterEach(async () => {
 });
 
 describe('Batch 1 — architecture & peer review state persistence', () => {
-  it('initializes new stores with Demiurge + safe peer review defaults', () => {
+  it('initializes new stores with Auto + safe peer review defaults', () => {
     const store = makeStore();
-    expect(store.getState().architecture).toEqual({ mode: 'demiurge' });
+    expect(store.getState().architecture).toEqual({ mode: 'auto' });
     expect(store.getState().peerReview).toEqual({
       enabled: false,
       maxRounds: 1,
@@ -240,9 +240,9 @@ describe('Batch 1 — architecture & peer review state persistence', () => {
     store.setArchitectureMode('orchestrator');
     expect(store.getState().architecture).toEqual({ mode: 'orchestrator' });
 
-    expect(() => store.setArchitectureMode('auto')).toThrowError(/Unknown architecture mode/);
+    expect(() => store.setArchitectureMode('automatic')).toThrowError(/Unknown architecture mode/);
     try {
-      store.setArchitectureMode('auto');
+      store.setArchitectureMode('automatic');
     } catch (error) {
       expect((error as { code?: string }).code).toBe('invalid_architecture_mode');
     }
@@ -377,7 +377,7 @@ describe('Batch 1 — Solo architecture dispatch guards', () => {
     const solo = await hubFetch(runtime.port, runtime.token, 'POST', '/_hub/architecture', { mode: 'solo' });
     expect(solo.status).toBe(200);
     expect(solo.json.ok).toBe(true);
-    expect(solo.json.architecture).toMatchObject({ mode: 'solo', previousNonSoloMode: 'demiurge' });
+    expect(solo.json.architecture).toMatchObject({ mode: 'solo', previousNonSoloMode: 'auto' });
     expect(solo.json.peerReview).toMatchObject({ enabled: false, maxRounds: 1 });
 
     const blocked = await hubFetch(runtime.port, runtime.token, 'POST', '/_hub/offload', { prompt: 'hello' });
@@ -388,7 +388,7 @@ describe('Batch 1 — Solo architecture dispatch guards', () => {
       restorePrevious: true,
     });
     expect(restored.status).toBe(200);
-    expect(restored.json.architecture).toEqual({ mode: 'demiurge' });
+    expect(restored.json.architecture).toEqual({ mode: 'auto' });
 
     const custom = await hubFetch(runtime.port, runtime.token, 'POST', '/_hub/architecture', {
       mode: 'custom',
@@ -565,13 +565,13 @@ describe('Batch 1 — Solo architecture dispatch guards', () => {
 
     const solo = (await invoke('hub:set-architecture', { mode: 'solo' })) as any;
     expect(solo.success).toBe(true);
-    expect(solo.architecture).toMatchObject({ mode: 'solo', previousNonSoloMode: 'demiurge' });
+    expect(solo.architecture).toMatchObject({ mode: 'solo', previousNonSoloMode: 'auto' });
     expect(solo.peerReview.enabled).toBe(false);
     expect(broadcasts).toBe(1);
 
     const restored = (await invoke('hub:set-architecture', { restorePrevious: true })) as any;
     expect(restored.success).toBe(true);
-    expect(restored.architecture.mode).toBe('demiurge');
+    expect(restored.architecture.mode).toBe('auto');
 
     const custom = (await invoke('hub:set-architecture', {
       mode: 'custom',
@@ -631,14 +631,49 @@ describe('Batch 1 — Solo architecture dispatch guards', () => {
       idleTimeoutMinutes: 30,
     })) as any;
     expect(idleCfg.success).toBe(true);
-    expect(idleCfg.config).toEqual({ enabled: true, idleTimeoutMs: 1_800_000 });
-    expect(localModelLifecycle.getConfig()).toEqual({ enabled: true, idleTimeoutMs: 1_800_000 });
-    expect(idleCfg.localModelsStatus?.config).toEqual({ enabled: true, idleTimeoutMs: 1_800_000 });
+    expect(idleCfg.config).toEqual({
+      enabled: true,
+      idleTimeoutMs: 1_800_000,
+      cliEnabled: true,
+      cliIdleTimeoutMs: 1_800_000,
+      ideEnabled: true,
+      ideIdleTimeoutMs: 600_000,
+    });
+    expect(localModelLifecycle.getConfig()).toEqual({
+      enabled: true,
+      idleTimeoutMs: 1_800_000,
+      cliEnabled: true,
+      cliIdleTimeoutMs: 1_800_000,
+      ideEnabled: true,
+      ideIdleTimeoutMs: 600_000,
+    });
+    expect(idleCfg.localModelsStatus?.config).toEqual({
+      enabled: true,
+      idleTimeoutMs: 1_800_000,
+      cliEnabled: true,
+      cliIdleTimeoutMs: 1_800_000,
+      ideEnabled: true,
+      ideIdleTimeoutMs: 600_000,
+    });
 
     const idleOff = (await invoke('hub:set-local-model-idle', false)) as any;
     expect(idleOff.success).toBe(true);
-    expect(idleOff.config).toEqual({ enabled: false, idleTimeoutMs: 1_800_000 });
-    expect(idleOff.localModelsStatus?.config).toEqual({ enabled: false, idleTimeoutMs: 1_800_000 });
+    expect(idleOff.config).toEqual({
+      enabled: false,
+      idleTimeoutMs: 1_800_000,
+      cliEnabled: true,
+      cliIdleTimeoutMs: 1_800_000,
+      ideEnabled: true,
+      ideIdleTimeoutMs: 600_000,
+    });
+    expect(idleOff.localModelsStatus?.config).toEqual({
+      enabled: false,
+      idleTimeoutMs: 1_800_000,
+      cliEnabled: true,
+      cliIdleTimeoutMs: 1_800_000,
+      ideEnabled: true,
+      ideIdleTimeoutMs: 600_000,
+    });
 
     const badIdle = (await invoke('hub:set-local-model-idle', { enabled: 'yes' })) as any;
     expect(badIdle.success).toBe(false);
@@ -665,6 +700,13 @@ describe('Batch 1 — Solo architecture dispatch guards', () => {
     expect(reloaded.getState().peerReview?.maxReviewCostUsd).toBe(0.25);
     expect(reloaded.getEffectiveState('ipc-s1').architecture?.mode).toBe('solo');
     expect(reloaded.getEffectiveState('ipc-s1').routing.lockedTarget).toBe('workbuddy-cn');
-    expect(reloaded.getLocalModelLifecycleConfig()).toEqual({ enabled: false, idleTimeoutMs: 1_800_000 });
+    expect(reloaded.getLocalModelLifecycleConfig()).toEqual({
+      enabled: false,
+      idleTimeoutMs: 1_800_000,
+      cliEnabled: true,
+      cliIdleTimeoutMs: 1_800_000,
+      ideEnabled: true,
+      ideIdleTimeoutMs: 600_000,
+    });
   });
 });

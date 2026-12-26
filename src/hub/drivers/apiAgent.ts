@@ -478,6 +478,29 @@ function extractText(format: ApiFormat, json: Record<string, unknown>): string {
   }
   const choices = json.choices as Array<Record<string, unknown>> | undefined;
   const message = choices?.[0]?.message as Record<string, unknown> | undefined;
+  if (typeof message?.content === 'string' && message.content.length > 0) {
+    return message.content;
+  }
+  if (Array.isArray(message?.content)) {
+    const joined = (message.content as Array<unknown>)
+      .map((part) => {
+        if (typeof part === 'string') return part;
+        if (part && typeof part === 'object') {
+          const rec = part as Record<string, unknown>;
+          if (typeof rec.text === 'string') return rec.text;
+          if (typeof rec.content === 'string') return rec.content;
+        }
+        return '';
+      })
+      .join('');
+    if (joined.length > 0) return joined;
+  }
+  if (typeof message?.reasoning_content === 'string' && message.reasoning_content.trim().length > 0) {
+    return message.reasoning_content;
+  }
+  if (typeof message?.reasoning === 'string' && message.reasoning.trim().length > 0) {
+    return message.reasoning;
+  }
   return typeof message?.content === 'string' ? message.content : '';
 }
 
@@ -636,6 +659,8 @@ export async function runApiAgentTask(options: RunApiAgentOptions): Promise<ApiA
     if (typeof u.reasoning === 'number') totalUsage.reasoning = (totalUsage.reasoning ?? 0) + u.reasoning;
   };
 
+  let lastNonEmptyText = '';
+  const executedToolCalls: Array<{ name: string; ok: boolean }> = [];
   for (let turn = 0; turn < maxToolTurns; turn += 1) {
     const controller = new AbortController();
     const onAbort = () => controller.abort();
@@ -715,7 +740,11 @@ export async function runApiAgentTask(options: RunApiAgentOptions): Promise<ApiA
     }
 
     mergeUsage(parseUsage(format, json));
-    finalText = extractText(format, json);
+    const turnText = extractText(format, json);
+    finalText = turnText;
+    if (turnText.trim().length > 0) {
+      lastNonEmptyText = turnText;
+    }
 
     if (!localToolsActive || !toolCtx || turn >= maxToolTurns - 1) break;
 
@@ -731,6 +760,7 @@ export async function runApiAgentTask(options: RunApiAgentOptions): Promise<ApiA
           { name: String(tu.name), args: (tu.input && typeof tu.input === 'object' ? tu.input : {}) as Record<string, unknown> },
           toolCtx,
         );
+        executedToolCalls.push({ name: String(tu.name), ok: res.ok });
         toolResults.push({
           type: 'tool_result',
           tool_use_id: String(tu.id || ''),
@@ -759,6 +789,7 @@ export async function runApiAgentTask(options: RunApiAgentOptions): Promise<ApiA
           { name, args: (fc.args && typeof fc.args === 'object' ? fc.args : {}) as Record<string, unknown> },
           toolCtx,
         );
+        executedToolCalls.push({ name, ok: res.ok });
         respParts.push({ functionResponse: { name, response: { output: res.output, ok: res.ok } } });
       }
       contents.push({ role: 'user', parts: respParts });
@@ -791,6 +822,7 @@ export async function runApiAgentTask(options: RunApiAgentOptions): Promise<ApiA
         parsedArgs = fn.arguments as Record<string, unknown>;
       }
       const res = await executeLocalToolCall({ name, args: parsedArgs }, toolCtx);
+      executedToolCalls.push({ name, ok: res.ok });
       msgs.push({
         role: 'tool',
         tool_call_id: String(tc.id || ''),
@@ -801,6 +833,23 @@ export async function runApiAgentTask(options: RunApiAgentOptions): Promise<ApiA
   }
 
   const modifiedFiles = toolCtx ? Array.from(toolCtx.modifiedFiles) : [];
+  if (!finalText.trim()) {
+    if (lastNonEmptyText.trim()) {
+      finalText = lastNonEmptyText;
+    } else if (modifiedFiles.length > 0 || executedToolCalls.length > 0) {
+      const uniqueTools = Array.from(new Set(executedToolCalls.map((c) => c.name).filter(Boolean)));
+      const parts: string[] = [];
+      if (executedToolCalls.length > 0) {
+        parts.push(
+          `Completed ${executedToolCalls.length} tool call(s)${uniqueTools.length > 0 ? ` (${uniqueTools.join(', ')})` : ''}.`,
+        );
+      }
+      if (modifiedFiles.length > 0) {
+        parts.push(`Modified files: ${modifiedFiles.join(', ')}.`);
+      }
+      finalText = parts.join(' ');
+    }
+  }
   if (unsupportedToolsNotice) {
     finalText = `${finalText}\n\n[Notice: This API model does not support tool-calling; no local files were modified.]`.trim();
   }

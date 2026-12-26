@@ -18,7 +18,7 @@ import { configureHubMcp } from '../../scripts/hub-mcp-install.mjs';
 const REPO_ROOT = fileURLToPath(new URL('../..', import.meta.url));
 const SOURCE_DIR = path.join(REPO_ROOT, 'plugin', 'antigravity-subagent-hub');
 const PLUGIN_NAME = 'antigravity-subagent-hub';
-const PLUGIN_FILES = ['plugin.json', 'rules/AGENTS.md', 'scripts/hub-daemon.mjs', 'scripts/hub-daemon-guardian.mjs'];
+const PLUGIN_FILES = ['plugin.json', 'rules/AGENTS.md', 'scripts/hub-daemon.mjs', 'scripts/hub-daemon-guardian.mjs', 'scripts/auto-mode-hook.mjs'];
 const RUNTIME_SAMPLES = [
   'runtime/hub/index.js',
   'runtime/modelStore.js',
@@ -174,6 +174,25 @@ describe('generated daemon guardian hook', () => {
     }
     expect(configureHubPlugin({ action: 'status', ...options }).status).toBe('configured');
     expect(configureHubPlugin({ action: 'status', pluginsDir, dataDir: path.join(tmp, 'other-data') }).status).toBe('outdated');
+  });
+
+  it('registers the installed Auto mode hook for file writes and finished commands', () => {
+    const pluginsDir = path.join(tmp, 'plugins');
+    const dataDir = path.join(tmp, 'custom data');
+    configureHubPlugin({ action: 'apply', pluginsDir, dataDir });
+    const targetDir = path.join(pluginsDir, PLUGIN_NAME);
+    const raw = fs.readFileSync(path.join(targetDir, 'hooks.json'), 'utf8');
+    expect(raw).not.toContain('__HUB_');
+    const group = JSON.parse(raw)['antigravity-subagent-hub-auto-mode'];
+    const covers = (event: string, tool: string) =>
+      group[event].some((entry: { matcher: string }) => new RegExp(`^(?:${entry.matcher})$`).test(tool));
+    expect([covers('PreToolUse', 'write_file'), covers('PreToolUse', 'edit_file'), covers('PostToolUse', 'run_command')]).toEqual([true, true, true]);
+    expect([covers('PreToolUse', 'read_file'), covers('PreToolUse', 'run_command')]).toEqual([false, false]);
+    for (const event of ['PreToolUse', 'PostToolUse']) {
+      const command: string = group[event][0].hooks[0].command;
+      expect(command).toContain(path.join(targetDir, 'scripts', 'auto-mode-hook.mjs'));
+      expect(command).toContain(dataDir);
+    }
   });
 
   it('never emits missing node.exe or Electron binaries and falls back to portable node', () => {

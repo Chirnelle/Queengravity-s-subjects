@@ -1,5 +1,5 @@
 import { type ContextCompactionConfig } from './contextCompactor';
-import { type AgentArchitectureMode, type ArchitectureState, type HubToolName, type WorkbuddyPermissionMode, type SubagentCheckpoint } from './types';
+import { type AgentArchitectureMode, type ArchitectureState, type AutoArchitectureLevel, type HubToolName, type WorkbuddyPermissionMode, type SubagentCheckpoint } from './types';
 import type { OffloadRequest, DelegateRequest, TaskResult } from './taskManager';
 export declare const CONTRACT_VERSION = "req-015-contract-v1";
 export type ContractVersion = typeof CONTRACT_VERSION;
@@ -85,7 +85,9 @@ export declare function isSoloModeActive(input?: {
 }): boolean;
 export type ArchitectureAction = 'dispatch' | 'dag' | 'direct-implement' | 'set-direct-mode';
 export interface ArchitecturePolicy {
+    /** Auto at project level resolves to the Demiurge gates, so it reports `demiurge` here. */
     mode: AgentArchitectureMode;
+    autoLevel?: AutoArchitectureLevel;
     allowSubagents: boolean;
     allowDagOrchestrator: boolean;
     blindMainAgent: boolean;
@@ -155,6 +157,8 @@ export declare function buildDispatchEnvelope(packet: TaskPacket, options?: {
     compaction?: Partial<ContextCompactionConfig>;
     architectureState?: ArchitectureState | null;
 }): DispatchEnvelope;
+/** Redact credentials only; keeps indentation and long lines intact, unlike sanitizeContractText. */
+export declare function redactContractSecrets(text: string): string;
 export declare function sanitizeContractText(text: string): string;
 export declare function shouldOffloadContractText(text: string): boolean;
 export declare function summarizeContractText(text: string, maxTokens?: number): string;

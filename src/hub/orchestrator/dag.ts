@@ -264,6 +264,7 @@ export function validateDagSpec(spec: DagSpec): NormalizedDagSpec {
       outputUri,
       acceptanceCriteria: acceptanceRaw as string[],
       ...(maxLogicFailures !== undefined ? { maxLogicFailures } : {}),
+      ...(raw.allowNoChanges === true ? { allowNoChanges: true } : {}),
     });
   }
 

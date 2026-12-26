@@ -62,6 +62,8 @@ const timezone_1 = require("./timezone");
 const contextCompactor_1 = require("./contextCompactor");
 const contractV1_1 = require("./contractV1");
 const stateStore_1 = require("./stateStore");
+const autoMode_1 = require("./autoMode");
+const verify_1 = require("./verify");
 const types_3 = require("./swarm/types");
 const fileAnalysisRouter_1 = require("./fileAnalysisRouter");
 const accounts_1 = require("./providers/accounts");
@@ -146,27 +148,92 @@ function sendGroupSchedulerError(res, error) {
     });
     return true;
 }
+/**
+ * One service per task manager. The options object is rebuilt for every request, so keying by it
+ * would give each request a service that knows nothing about runs started by an earlier one.
+ */
 const lazyOrchestratorServices = new WeakMap();
 function getOrchestratorService(options) {
     if (options.orchestrator)
         return options.orchestrator;
-    let service = lazyOrchestratorServices.get(options);
-    if (!service) {
-        service = (0, adapters_1.createOrchestratorService)({
-            store: options.store,
-            tasks: options.tasks,
-            hubDir: options.hubDir,
-            profileLock: options.profileLock,
-            cliReady: options.cliReady,
-            now: options.now,
-            telemetry: options.telemetry,
-            ...(options.providerAccounts ? { providerAccounts: options.providerAccounts } : {}),
-            ...(options.allowDeepseekWorker === true ? { allowDeepseekWorker: true } : {}),
-            ...(options.accountKeysByProvider ? { accountKeysByProvider: options.accountKeysByProvider } : {}),
-        });
-        lazyOrchestratorServices.set(options, service);
+    const known = lazyOrchestratorServices.get(options.tasks);
+    if (known) {
+        known.options = options;
+        return known.service;
     }
-    return service;
+    const entry = { options };
+    entry.service = (0, adapters_1.createOrchestratorService)({
+        store: options.store,
+        tasks: options.tasks,
+        hubDir: options.hubDir,
+        profileLock: options.profileLock,
+        // The CLI can be re-probed while the Hub runs.
+        cliReady: () => entry.options.cliReady,
+        now: options.now,
+        telemetry: options.telemetry,
+        ...(options.providerAccounts ? { providerAccounts: options.providerAccounts } : {}),
+        ...(options.allowDeepseekWorker === true ? { allowDeepseekWorker: true } : {}),
+        ...(options.accountKeysByProvider ? { accountKeysByProvider: options.accountKeysByProvider } : {}),
+    });
+    lazyOrchestratorServices.set(options.tasks, entry);
+    return entry.service;
+}
+const VERIFY_NOTHING_CHANGED = { status: 'skipped', message: 'The worker changed no files, so there was nothing to verify.' };
+function verificationHeadline(result) {
+    if (result.status === 'passed')
+        return `[Hub verification passed] ${result.command}`;
+    return `[Hub verification ${result.status.toUpperCase()}] This task is NOT done. ${result.command}: ${result.message}`;
+}
+/**
+ * Prepare the verification of one delegated task. Its state is kept on the task
+ * as well, for a caller that stopped waiting and polls get_task_status.
+ */
+async function trackDelegatedChanges(options, dir) {
+    const verify = await new verify_1.ProjectVerifier(options.hubDir).track(dir);
+    if (!verify)
+        return null;
+    return async (taskId) => {
+        const result = await verify(() => options.tasks.setTaskVerification?.(taskId, { status: 'running' }));
+        if (result) {
+            const { status, command, message } = result;
+            options.tasks.setTaskVerification?.(taskId, { status, command, message });
+        }
+        return result;
+    };
+}
+function withFailedVerification(report, result) {
+    const failed = result.status === 'failed';
+    return {
+        ...report,
+        status: report.status === 'needs_input' ? report.status : 'failed',
+        failure: {
+            code: `VERIFY_${result.status.toUpperCase()}`,
+            kind: failed ? 'app-logic' : 'env/dep',
+            terminal: false,
+            retryable: failed,
+        },
+    };
+}
+/** Keyed by store: the options object is rebuilt for every request, and the counts must outlive it. */
+const autoModeControllers = new WeakMap();
+function getAutoMode(options) {
+    let controller = autoModeControllers.get(options.store);
+    if (!controller) {
+        controller = new autoMode_1.AutoModeController({
+            store: options.store,
+            env: options.env,
+            canDispatch: (sessionId) => {
+                const circuitOpen = typeof options.tasks.getSessionCircuit === 'function' && options.tasks.getSessionCircuit(sessionId).open;
+                if (circuitOpen)
+                    return false;
+                return getOrchestratorService(options)
+                    .getCapabilities(sessionId)
+                    .workers.some((worker) => worker.routable && (worker.state === 'IDLE' || worker.state === 'BUSY'));
+            },
+        });
+        autoModeControllers.set(options.store, controller);
+    }
+    return controller;
 }
 function isSameOriginLoopback(origin, host) {
     if (!origin || typeof host !== 'string')
@@ -775,7 +842,7 @@ function enrichSnapshot(snapshot, options, tracker) {
     const compaction = enriched.compaction ?? resolveCompactionConfig(options);
     let orchestratorSummary = telemetrySnapshot?.orchestratorSummary;
     try {
-        const orchestratorService = options.orchestrator ?? lazyOrchestratorServices.get(options);
+        const orchestratorService = options.orchestrator ?? lazyOrchestratorServices.get(options.tasks)?.service;
         if (orchestratorService && typeof orchestratorService.getSummary === 'function') {
             const candidate = orchestratorService.getSummary();
             if (candidate && candidate.totalRuns > 0 && Array.isArray(candidate.runs) && candidate.runs.length > 0) {
@@ -906,6 +973,7 @@ function handleHubRequest(req, res, options) {
                 turboRequireLocalConfirm: cfg.turboRequireLocalConfirm,
                 agyBinPathConfigured: Boolean(cfg.agyBinPath),
                 receiptSecretConfigured: Boolean(cfg.receiptSecret),
+                receiptSecretSource: cfg.receiptSecretSource,
             },
             architecture: options.store.getState().architecture ?? null,
         });
@@ -987,9 +1055,10 @@ function handleHubRequest(req, res, options) {
             return true;
         }
         const state = options.store.getEffectiveState(sessionLookup.sessionId);
+        const arch = state.architecture;
         sendJson(res, 200, {
             ok: true,
-            architecture: state.architecture,
+            architecture: { ...arch, strictRestrictions: Boolean(arch?.strictRestrictions) },
             policy: (0, contractV1_1.resolveArchitecturePolicy)(state.architecture),
             peerReview: state.peerReview,
             ...(sessionLookup.sessionId ? { sessionId: sessionLookup.sessionId } : {}),
@@ -1034,6 +1103,22 @@ function handleHubRequest(req, res, options) {
         }
         if (pathname === '/_hub/advisor/status') {
             sendJson(res, 200, { ok: true, advisor: coordinator.getStatus() });
+            return true;
+        }
+        if (pathname === '/_hub/advisor/lead/workers') {
+            const sessionLookup = extractSessionIdFromRequest(req, url);
+            if (sessionLookup.provided && !sessionLookup.sessionId) {
+                sendJson(res, 400, { ok: false, error: 'invalid_session_id', hint: 'Provide a valid sessionId (1-128 chars).' });
+                return true;
+            }
+            try {
+                const caps = getOrchestratorService(options).getCapabilities(sessionLookup.sessionId ?? undefined);
+                const busyChannels = typeof options.tasks.getBusyChannels === 'function' ? options.tasks.getBusyChannels() : [];
+                sendJson(res, 200, { ok: true, ...caps, busyChannels });
+            }
+            catch (error) {
+                sendOrchestratorRouteError(res, error);
+            }
             return true;
         }
         if (pathname === '/_hub/advisor/facts' || pathname === '/_hub/advisor/manager/inbox') {
@@ -1302,6 +1387,7 @@ function handleHubRequest(req, res, options) {
         }
         try {
             const caps = getOrchestratorService(options).getCapabilities(sessionLookup.sessionId ?? undefined);
+            const effectiveArch = options.store.getEffectiveState(sessionLookup.sessionId).architecture;
             const busyChannels = typeof options.tasks.getBusyChannels === 'function'
                 ? options.tasks.getBusyChannels()
                 : [];
@@ -1315,6 +1401,10 @@ function handleHubRequest(req, res, options) {
                 (swarmEnabledSessions.length === 1 ? swarmEnabledSessions[0] : 'default');
             sendJson(res, 200, {
                 ...caps,
+                architecture: {
+                    ...caps.architecture,
+                    strictRestrictions: Boolean(effectiveArch?.strictRestrictions),
+                },
                 ...(sessionLookup.sessionId ? { sessionId: sessionLookup.sessionId } : {}),
                 busyChannels,
                 ...(typeof options.tasks.getDemiurgeMetrics === 'function'
@@ -1664,6 +1754,7 @@ function handleHubRequest(req, res, options) {
                         return;
                     }
                     const created = await getOrchestratorService(options).createRun(body);
+                    getAutoMode(options).noteDag(routingSessionId, (0, autoMode_1.countDagWriteTasks)(body));
                     sendJson(res, 200, created);
                     return;
                 }
@@ -2247,6 +2338,90 @@ function handleHubRequest(req, res, options) {
                         sendJson(res, 200, coordinator.emergencyStop(reason || undefined));
                         return;
                     }
+                    if (pathname === '/_hub/advisor/write-edits') {
+                        if (typeof body.allowWriteEdits !== 'boolean') {
+                            sendJson(res, 400, { ok: false, error: 'allowWriteEdits (boolean) is required', code: 'INVALID_REQUEST' });
+                            return;
+                        }
+                        sendJson(res, 200, coordinator.setAllowWriteEdits(body.allowWriteEdits));
+                        return;
+                    }
+                    if (pathname === '/_hub/advisor/lead/abort') {
+                        const taskId = str(body.taskId) || str(body.task_id);
+                        const runId = str(body.runId) || str(body.run_id);
+                        if (!taskId && !runId) {
+                            sendJson(res, 400, { ok: false, error: 'taskId or runId is required', code: 'INVALID_REQUEST' });
+                            return;
+                        }
+                        if (runId) {
+                            const aborted = await getOrchestratorService(options).abortRun(runId);
+                            sendJson(res, 200, aborted);
+                            return;
+                        }
+                        const aborted = options.tasks.abortTask(taskId);
+                        sendJson(res, 200, aborted);
+                        return;
+                    }
+                    if (pathname === '/_hub/advisor/lead/dispatch') {
+                        const leadCommandId = str(body.leadCommandId) || str(body.lead_command_id);
+                        const action = (str(body.action) || '').toLowerCase();
+                        if (!leadCommandId) {
+                            sendJson(res, 400, { ok: false, error: 'leadCommandId is required', code: 'LEAD_COMMAND_ID_REQUIRED' });
+                            return;
+                        }
+                        if (!['offload', 'delegate', 'dag'].includes(action)) {
+                            sendJson(res, 400, { ok: false, error: 'action must be offload, delegate, or dag', code: 'INVALID_ACTION' });
+                            return;
+                        }
+                        if (coordinator.getStatus().state === 'paused_kill_switch') {
+                            sendJson(res, 403, { ok: false, error: 'Advisor bridge is paused by Kill Switch.', code: 'WRITE_PAUSED' });
+                            return;
+                        }
+                        const sessionLookup = extractSessionIdFromRequest(req, url, body);
+                        const dispatchSessionId = sessionLookup.sessionId ?? undefined;
+                        const effArch = options.store.getEffectiveState(dispatchSessionId).architecture;
+                        if ((0, contractV1_1.resolveArchitecturePolicy)(effArch).mode === 'solo') {
+                            sendJson(res, 409, { ok: false, error: 'Solo mode is active; Gemini direct dispatch is blocked.', code: 'SOLO_MODE_ACTIVE' });
+                            return;
+                        }
+                        if (action === 'dag') {
+                            const dagSpec = (body.dag && typeof body.dag === 'object' ? body.dag : body);
+                            const created = await getOrchestratorService(options).createRun(dagSpec);
+                            sendJson(res, 200, { ok: true, leadCommandId, action, ...created });
+                            return;
+                        }
+                        const prompt = str(body.prompt);
+                        if (!prompt) {
+                            sendJson(res, 400, { ok: false, error: 'prompt is required', code: 'INVALID_REQUEST' });
+                            return;
+                        }
+                        const reqPayload = {
+                            prompt,
+                            ...(str(body.cwd) ? { cwd: str(body.cwd) } : {}),
+                            ...(str(body.context) ? { context: str(body.context) } : {}),
+                            ...(Array.isArray(body.files) ? { files: body.files.filter((x) => typeof x === 'string') } : {}),
+                            ...(str(body.permissionMode) || str(body.permission_mode)
+                                ? { permission_mode: str(body.permissionMode) || str(body.permission_mode) }
+                                : {}),
+                            ...(str(body.engine) ? { engine: str(body.engine) } : {}),
+                            ...(str(body.tier) ? { tier: str(body.tier) } : {}),
+                            ...(str(body.thinkingLevel) || str(body.thinking_level)
+                                ? { thinking_level: str(body.thinkingLevel) || str(body.thinking_level) }
+                                : {}),
+                            ...(str(body.sessionId) || str(body.session_id)
+                                ? { session_id: str(body.sessionId) || str(body.session_id) }
+                                : {}),
+                            ...(str(body.workbuddyModel) || str(body.workbuddy_model)
+                                ? { workbuddy_model: str(body.workbuddyModel) || str(body.workbuddy_model) }
+                                : {}),
+                            ...(dispatchSessionId ? { routing_session_id: dispatchSessionId } : {}),
+                        };
+                        const result = action === 'offload'
+                            ? await options.tasks.runOffload(reqPayload)
+                            : await options.tasks.runDelegate(reqPayload);
+                        sendJson(res, 200, { ok: true, leadCommandId, action, ...result });
+                        return;
+                    }
                     if (pathname === '/_hub/advisor/push-facts') {
                         const sessionId = str(body.sessionId);
                         const result = await coordinator.pushFacts(sessionId ? { sessionId } : {});
@@ -2302,6 +2477,49 @@ function handleHubRequest(req, res, options) {
                         if (sessionLookup.provided && !sessionLookup.sessionId) {
                             sendJson(res, 400, { ok: false, error: 'invalid_session_id', hint: 'Provide a valid sessionId (1-128 chars).' });
                             return;
+                        }
+                        const reportSessionId = typeof body.sessionId === 'string' && body.sessionId.trim()
+                            ? body.sessionId.trim()
+                            : sessionLookup.sessionId;
+                        if (body.status === 'COMPLETED') {
+                            const reportArch = options.store.getEffectiveState(reportSessionId).architecture;
+                            if (reportArch?.mode === 'boss' && reportArch.strictRestrictions === true) {
+                                const rawPaths = body.modifiedPaths ?? body.modified_paths;
+                                const modifiedPaths = Array.isArray(rawPaths) ? rawPaths : [];
+                                const recentTasks = (options.store.getState().tasks ?? [])
+                                    .filter((task) => !reportSessionId || task.sessionId === reportSessionId)
+                                    .slice()
+                                    .sort((a, b) => {
+                                    const ta = Date.parse(a.updatedAt || a.startedAt || '') || 0;
+                                    const tb = Date.parse(b.updatedAt || b.startedAt || '') || 0;
+                                    return tb - ta;
+                                })
+                                    .slice(0, 20);
+                                const verifications = recentTasks
+                                    .map((task) => task.verification)
+                                    .filter((v) => Boolean(v));
+                                const orchestratorSummary = options.orchestrator?.getSummary?.();
+                                if (Array.isArray(orchestratorSummary?.runs)) {
+                                    for (const run of orchestratorSummary.runs) {
+                                        if (!run?.verification || typeof run.verification.status !== 'string')
+                                            continue;
+                                        if (reportSessionId && run.sessionId && run.sessionId !== reportSessionId)
+                                            continue;
+                                        verifications.push(run.verification);
+                                    }
+                                }
+                                const hasFailedVerification = verifications.some((v) => v.status !== 'passed');
+                                const hasPassedVerification = verifications.some((v) => v.status === 'passed');
+                                if (hasFailedVerification || (modifiedPaths.length > 0 && !hasPassedVerification)) {
+                                    sendJson(res, 409, {
+                                        ok: false,
+                                        error: 'BOSS_VERIFICATION_REQUIRED',
+                                        code: 'BOSS_VERIFICATION_REQUIRED',
+                                        message: 'BOSS strict mode requires project verification to pass before completing a directive.',
+                                    });
+                                    return;
+                                }
+                            }
                         }
                         const result = await coordinator.reportManagerItem({
                             directiveId: body.directiveId,
@@ -2511,12 +2729,23 @@ function handleHubRequest(req, res, options) {
                             envelope.request.workbuddy_model = str(body.workbuddy_model);
                         }
                         const reportOpts = options.hubDir ? { hubDir: options.hubDir } : {};
+                        const verifyChanges = isOffload ? null : await trackDelegatedChanges(options, effectivePacket.writeDomain);
                         try {
                             const result = isOffload
                                 ? await options.tasks.runOffload(envelope.request)
                                 : await options.tasks.runDelegate(envelope.request);
-                            const report = (0, contractV1_1.buildSubagentReportFromTaskResult)(effectivePacket, result, reportOpts);
+                            const verification = verifyChanges ? await verifyChanges(result.taskId) : null;
+                            const rejected = Boolean(verification && verification.status !== 'passed');
+                            const workerReport = (0, contractV1_1.buildSubagentReportFromTaskResult)(effectivePacket, result, reportOpts);
+                            const report = verification && rejected ? withFailedVerification(workerReport, verification) : workerReport;
                             const acceptance = (0, contractV1_1.acceptSubagentReport)(effectivePacket, report, reportOpts);
+                            const contract = {
+                                version: contractV1_1.CONTRACT_VERSION,
+                                accepted: acceptance.accepted,
+                                reasons: acceptance.reasons,
+                                ...(isOffload ? {} : { verification: verification ?? (verifyChanges ? VERIFY_NOTHING_CHANGED : verify_1.VERIFY_NOT_CONFIGURED) }),
+                            };
+                            const headline = verification && rejected ? `${verificationHeadline(verification)}\n` : '';
                             const blind = archPolicy.blindMainAgent === true;
                             if (packetOnly || blind) {
                                 const compact = (0, stateStore_1.buildMainAgentCompactReturn)({
@@ -2549,8 +2778,8 @@ function handleHubRequest(req, res, options) {
                                     spent: result.spent,
                                     tokens: result.tokens,
                                     ...(result.metaLine ? { metaLine: result.metaLine } : {}),
-                                    text: compact.summary,
-                                    contract: { version: contractV1_1.CONTRACT_VERSION, accepted: acceptance.accepted, reasons: acceptance.reasons },
+                                    text: `${headline}${compact.summary}`,
+                                    contract,
                                     mainAgent: compact,
                                     architecturePolicy: archPolicy,
                                     ...(blind ? { blind: true } : {}),
@@ -2567,11 +2796,11 @@ function handleHubRequest(req, res, options) {
                                     sendJson(res, 200, {
                                         ok: true,
                                         ...result,
-                                        text: clipped,
+                                        text: `${headline}${clipped}`,
                                         returnTruncated: true,
                                         originalChars: rawText.length,
                                         report,
-                                        contract: { version: contractV1_1.CONTRACT_VERSION, accepted: acceptance.accepted, reasons: acceptance.reasons },
+                                        contract,
                                         architecturePolicy: archPolicy,
                                     });
                                     return;
@@ -2580,8 +2809,9 @@ function handleHubRequest(req, res, options) {
                             sendJson(res, 200, {
                                 ok: true,
                                 ...result,
+                                ...(headline ? { text: `${headline}${result.text}` } : {}),
                                 report,
-                                contract: { version: contractV1_1.CONTRACT_VERSION, accepted: acceptance.accepted, reasons: acceptance.reasons },
+                                contract,
                                 architecturePolicy: archPolicy,
                             });
                             return;
@@ -2741,9 +2971,15 @@ function handleHubRequest(req, res, options) {
                         ...(str(body.cwd) ? { cwd: str(body.cwd) } : {}),
                         ...(Array.isArray(body.messages) ? { messages: body.messages } : {}),
                     };
-                    const result = isOffload
+                    const verifyChanges = isOffload || !request.cwd ? null : await trackDelegatedChanges(options, request.cwd);
+                    const rawResult = isOffload
                         ? await options.tasks.runOffload(request)
                         : await options.tasks.runDelegate(request);
+                    const verification = verifyChanges ? await verifyChanges(rawResult.taskId) : null;
+                    const verified = verification
+                        ? `${verificationHeadline(verification)}\n${verification.output ? `${verification.output}\n\n` : ''}`
+                        : '';
+                    const result = verification ? { ...rawResult, text: `${verified}${rawResult.text}`, verification } : rawResult;
                     if (archPolicy.blindMainAgent) {
                         const outputChars = typeof result.text === 'string' ? result.text.length : 0;
                         const manifestSummary = `[manifests-only] task=${result.taskId} status=completed provider=${result.provider} ` +
@@ -2752,7 +2988,7 @@ function handleHubRequest(req, res, options) {
                         sendJson(res, 200, {
                             ok: true,
                             ...rest,
-                            text: manifestSummary,
+                            text: verification ? `${verificationHeadline(verification)}\n${manifestSummary}` : manifestSummary,
                             blind: true,
                             architecturePolicy: archPolicy,
                             manifest: {
@@ -3262,13 +3498,23 @@ function handleHubRequest(req, res, options) {
                         });
                     }
                     const restorePrevious = body.restorePrevious === true;
+                    const hasStrictRestrictions = body.strictRestrictions !== undefined;
+                    if (hasStrictRestrictions && typeof body.strictRestrictions !== 'boolean') {
+                        return sendJson(res, 400, {
+                            ok: false,
+                            error: 'invalid_strict_restrictions',
+                            hint: 'strictRestrictions must be a boolean.',
+                        });
+                    }
+                    const strictRestrictions = hasStrictRestrictions ? body.strictRestrictions : undefined;
                     const hasMode = body.mode !== undefined && body.mode !== null && String(body.mode).trim() !== '';
                     const hasCustomRule = body.customRule !== undefined;
-                    if (!restorePrevious && !hasMode && !hasCustomRule) {
+                    const hasAutoLevel = body.autoLevel !== undefined && Boolean(sessionLookup.sessionId);
+                    if (!restorePrevious && !hasMode && !hasCustomRule && !hasStrictRestrictions && !hasAutoLevel) {
                         return sendJson(res, 400, {
                             ok: false,
                             error: 'mode_required',
-                            hint: 'Provide mode (solo|demiurge|orchestrator|boss|custom), restorePrevious: true, or customRule.',
+                            hint: 'Provide mode (solo|auto|demiurge|orchestrator|boss|custom), restorePrevious: true, customRule, strictRestrictions, or autoLevel with a sessionId.',
                         });
                     }
                     if (hasCustomRule && (body.customRule === null || typeof body.customRule !== 'object' || Array.isArray(body.customRule))) {
@@ -3287,6 +3533,10 @@ function handleHubRequest(req, res, options) {
                                 architecturePatch.restorePrevious = true;
                             if (hasCustomRule)
                                 architecturePatch.customRule = body.customRule;
+                            if (hasAutoLevel)
+                                architecturePatch.autoLevel = String(body.autoLevel);
+                            if (hasStrictRestrictions)
+                                architecturePatch.strictRestrictions = strictRestrictions;
                             const state = options.store.setSessionSettings(sessionLookup.sessionId, {
                                 architecture: architecturePatch,
                             });
@@ -3310,7 +3560,7 @@ function handleHubRequest(req, res, options) {
                         }
                         else {
                             let state;
-                            if (!hasMode && !restorePrevious && hasCustomRule) {
+                            if (!hasMode && !restorePrevious && hasCustomRule && !hasStrictRestrictions) {
                                 state = options.store.setCustomArchitectureRule(body.customRule);
                             }
                             else {
@@ -3319,6 +3569,8 @@ function handleHubRequest(req, res, options) {
                                     opts.restorePrevious = true;
                                 if (hasCustomRule)
                                     opts.customRule = body.customRule;
+                                if (hasStrictRestrictions)
+                                    opts.strictRestrictions = strictRestrictions;
                                 state = options.store.setArchitectureMode(hasMode ? body.mode : undefined, opts);
                             }
                             try {
@@ -3338,13 +3590,19 @@ function handleHubRequest(req, res, options) {
                     }
                     catch (error) {
                         const routeError = error;
-                        sendJson(res, 400, {
+                        const statusMap = { strict_restrictions_not_allowed: 400 };
+                        const status = typeof routeError.code === 'string' ? (statusMap[routeError.code] ?? 400) : 400;
+                        sendJson(res, status, {
                             ok: false,
                             error: routeError.code ?? 'invalid_architecture',
                             ...(routeError.hint ? { hint: routeError.hint } : {}),
                             ...(routeError.message ? { message: routeError.message } : {}),
                         });
                     }
+                    return;
+                }
+                if (pathname === '/_hub/auto/activity') {
+                    sendJson(res, 200, { ok: true, ...getAutoMode(options).observe(body) });
                     return;
                 }
                 if (pathname === '/_hub/session-settings') {

@@ -872,10 +872,11 @@ export interface WorkbuddySourceState {
 export type CapsuleMetricId = 'auto' | 'rate' | 'quota' | 'today_tokens' | 'today_cost' | 'checkin';
 
 /** REQ-022 — main-agent architecture control plane (HUD mirror). */
-export type AgentArchitectureMode = 'solo' | 'demiurge' | 'orchestrator' | 'boss' | 'custom';
+export type AgentArchitectureMode = 'solo' | 'auto' | 'demiurge' | 'orchestrator' | 'boss' | 'custom';
 export type NonSoloArchitectureMode = Exclude<AgentArchitectureMode, 'solo'>;
 export const AGENT_ARCHITECTURE_MODES: readonly AgentArchitectureMode[] = [
   'solo',
+  'auto',
   'demiurge',
   'orchestrator',
   'boss',
@@ -893,10 +894,21 @@ export interface CustomArchitectureRule {
   customPromptSnippet?: string;
 }
 
+export type AutoArchitectureLevel = 'light' | 'project';
+export type AutoLevelReason = 'files' | 'verify' | 'dag' | 'request' | 'panel';
+
+/** Auto level of one conversation (HUD mirror of the Hub's `sessionSettings[id].auto`). */
+export interface AutoLevelState {
+  level: AutoArchitectureLevel;
+  pinned: boolean;
+  reason: AutoLevelReason;
+}
+
 export interface ArchitectureState {
   mode: AgentArchitectureMode;
   previousNonSoloMode?: NonSoloArchitectureMode;
   customRule?: CustomArchitectureRule;
+  strictRestrictions?: boolean;
 }
 
 export type PeerReviewerStrategy = 'different_provider' | 'higher_tier' | 'any_other_worker';
@@ -1177,11 +1189,16 @@ export interface ProviderAccountPublic {
 export interface LocalModelIdleConfig {
   enabled: boolean;
   idleTimeoutMs: number;
+  cliEnabled?: boolean;
+  cliIdleTimeoutMs?: number;
+  ideEnabled?: boolean;
+  ideIdleTimeoutMs?: number;
 }
 
 export interface LocalModelProviderStatus {
   providerId: string;
   endpoint?: string;
+  category?: 'local' | 'cli' | 'ide';
   models: string[];
   inFlight: number;
   lastActivityAt: number | null;
@@ -2182,6 +2199,7 @@ export const HUB_CHANNELS = {
   setLocalModelIdle: 'hub:set-local-model-idle',
   unloadLocalModel: 'hub:unload-local-model',
   traeWorkerAction: 'hub:trae-worker-action',
+  advisorControl: 'hub:advisor-control',
 } as const;
 
 /** Every `hub:*` invoke action understood by the HUD. */
@@ -2189,6 +2207,7 @@ export type HubIpcAction =
   | 'get-state'
   | 'set-routing'
   | 'set-architecture'
+  | 'advisor-control'
   | 'set-peer-review'
   | 'set-workbuddy'
   | 'set-provider-setting'

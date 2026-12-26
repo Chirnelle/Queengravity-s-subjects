@@ -2,6 +2,7 @@
  * R46 — Subject Harness compatibility config and route normalization.
  * Supports `SUBJECT_HARNESS_*` with `SUBAGENT_HUB_*` fallback.
  */
+import { type ReceiptSecretSource } from './receiptKey';
 export type NativeRoutingMode = 'external_cheap_first' | 'native_first' | 'native_only' | 'external_only';
 export interface HarnessRuntimeConfig {
     nativeSubagentEnabled: boolean;
@@ -27,7 +28,9 @@ export interface HarnessRuntimeConfig {
     turboRequireLocalConfirm: boolean;
     harnessBaseUrl: string;
     agyBinPath: string;
+    /** Worker-receipt HMAC secret; see receiptKey.ts for the lookup order. */
     receiptSecret: string;
+    receiptSecretSource: ReceiptSecretSource;
 }
 export declare function readHarnessConfig(env?: NodeJS.ProcessEnv): HarnessRuntimeConfig;
 /**

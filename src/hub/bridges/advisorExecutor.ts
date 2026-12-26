@@ -34,7 +34,7 @@ import {
 export interface AdvisorExecutorDeps {
   store: HubStateStore;
   workspacePath: string;
-  allowWriteEdits?: boolean;
+  allowWriteEdits?: boolean | (() => boolean);
   env?: NodeJS.ProcessEnv;
   fetch?: typeof fetch;
   lock?: WorkspaceLock;
@@ -74,7 +74,8 @@ export function createAdvisorDirectiveExecutor(
 
   return async (input: DirectiveExecutionInput): Promise<DirectiveExecutionOutput> => {
     const directive = input.directive;
-    const allowWriteEdits = deps.allowWriteEdits === true;
+    const allowWriteEdits =
+      typeof deps.allowWriteEdits === 'function' ? deps.allowWriteEdits() === true : deps.allowWriteEdits === true;
 
     const effectiveState = deps.store.getEffectiveState(directive.sessionId);
     const archMode = effectiveState.architecture?.mode ?? 'demiurge';

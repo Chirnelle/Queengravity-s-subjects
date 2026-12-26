@@ -8,6 +8,7 @@ import type { ProviderCheckinStatePublic } from './providers/types';
 import type { LocalModelIdleConfig, LocalModelLifecyclePublicSnapshot } from './localModelLifecycle';
 import type { FreeAuthPublicSession } from './freeProviderAuth';
 import type { TraeWorkerPublicStatus } from './ide/types';
+import type { VerificationResult } from './verify';
 export type { CapsuleVisualPhase, HudDegradedReason, HudVisualSignals, HudVisualTelemetry, } from './hudVisualState';
 export type { ContextCompactionConfig } from './contextCompactor';
 export type ThinkingLevel = 'off' | 'low' | 'medium' | 'high';
@@ -98,6 +99,8 @@ export interface CooldownEntry {
     until: string;
     reason: string;
     retryAfterSec?: number;
+    consecutiveFailures?: number;
+    lastFailedAt?: string;
 }
 export type TaskStatus = 'queued' | 'running' | 'completed' | 'failed' | 'aborted' | 'interrupted';
 export type HubToolName = 'offload_fast_task' | 'delegate_heavy_subagent';
@@ -152,6 +155,12 @@ export interface TaskSnapshot {
     /** Contract UI v3.6 §1 — context compaction observability. */
     compactionCount?: number;
     savedTokensEst?: number;
+    /** The project's verification of this task's changes; `completed` only means the worker stopped. */
+    verification?: {
+        status: 'running' | VerificationResult['status'];
+        command?: string;
+        message?: string;
+    };
     logs: string[];
     error?: string;
 }
@@ -335,10 +344,28 @@ export interface WorkbuddySourceState {
 }
 export type CapsuleMetricId = 'auto' | 'rate' | 'quota' | 'today_tokens' | 'today_cost' | 'checkin';
 /** REQ-022 — main-agent architecture control plane (Batch 1 skeleton). */
-export type AgentArchitectureMode = 'solo' | 'demiurge' | 'orchestrator' | 'boss' | 'custom';
+export type AgentArchitectureMode = 'solo' | 'auto' | 'demiurge' | 'orchestrator' | 'boss' | 'custom';
 export type NonSoloArchitectureMode = Exclude<AgentArchitectureMode, 'solo'>;
 export declare const AGENT_ARCHITECTURE_MODES: readonly AgentArchitectureMode[];
+/** Fallback for persisted state that has no usable mode. */
 export declare const DEFAULT_ARCHITECTURE_MODE: AgentArchitectureMode;
+/** Mode written into a brand-new hub-state.json. */
+export declare const FRESH_INSTALL_ARCHITECTURE_MODE: AgentArchitectureMode;
+/** Auto mode: `light` lets the main agent work directly, `project` applies the Demiurge gates. */
+export type AutoArchitectureLevel = 'light' | 'project';
+export type AutoLevelReason = 'files' | 'verify' | 'dag' | 'request' | 'panel';
+export declare const AUTO_LEVEL_REASONS: readonly AutoLevelReason[];
+export declare const MAX_AUTO_LEVEL_FILES = 32;
+/** Per-conversation Auto level. Absent means `light`, not pinned. */
+export interface AutoLevelState {
+    level: AutoArchitectureLevel;
+    /** Chosen by the user, so automatic signals must not change it. */
+    pinned: boolean;
+    reason: AutoLevelReason;
+    at: number;
+    /** Files the main agent had already changed; they stay directly editable at project level. */
+    files?: string[];
+}
 export interface CustomArchitectureRule {
     version: 1;
     allowSubagents: boolean;
@@ -352,6 +379,9 @@ export interface ArchitectureState {
     mode: AgentArchitectureMode;
     previousNonSoloMode?: NonSoloArchitectureMode;
     customRule?: CustomArchitectureRule;
+    /** Derived per conversation when `mode` is `auto`; never persisted here. */
+    autoLevel?: AutoArchitectureLevel;
+    strictRestrictions?: boolean;
 }
 export type PeerReviewerStrategy = 'different_provider' | 'higher_tier' | 'any_other_worker';
 export type PeerReviewOnExhausted = 'escalate' | 'accept_with_warn' | 'fail';
@@ -368,6 +398,7 @@ export declare const PEER_REVIEW_ON_EXHAUSTED: readonly PeerReviewOnExhausted[];
 export declare const MAX_CUSTOM_PROMPT_SNIPPET_LENGTH = 2000;
 export declare function normalizeAgentArchitectureMode(value: unknown): AgentArchitectureMode | null;
 export declare function normalizeNonSoloArchitectureMode(value: unknown): NonSoloArchitectureMode | null;
+export declare function isStrictRestrictionsAllowedMode(mode: AgentArchitectureMode): boolean;
 export declare function createDefaultCustomArchitectureRule(): CustomArchitectureRule;
 export declare function normalizeCustomArchitectureRule(raw: unknown, base?: CustomArchitectureRule): CustomArchitectureRule;
 export declare function createDefaultArchitectureState(): ArchitectureState;
@@ -379,6 +410,8 @@ export declare const MAX_SESSION_SETTINGS_ENTRIES = 64;
 export declare function normalizeSessionId(value: unknown): string | null;
 export interface SessionOverrideSettings {
     architecture?: ArchitectureState;
+    /** Auto mode level for this conversation; ignored in every other mode. */
+    auto?: AutoLevelState;
     routing?: HubState['routing'];
     /** REQ-039 — per-session disabled providers override (replaces global list when present). */
     disabledProviders?: string[];
@@ -398,6 +431,9 @@ export interface SessionArchitecturePatch {
     mode?: AgentArchitectureMode | string | null;
     restorePrevious?: boolean;
     customRule?: Record<string, unknown>;
+    /** User-chosen Auto level; only valid while the conversation is in Auto mode. */
+    autoLevel?: AutoArchitectureLevel | string;
+    strictRestrictions?: boolean;
 }
 export interface SessionRoutingPatch {
     allowAgentPickEngine?: boolean;
@@ -411,6 +447,7 @@ export interface SessionSettingsPatch {
     disabledProviders?: string[];
     providerPriority?: Partial<ProviderPriorityConfig>;
 }
+export declare function normalizeAutoLevelState(raw: unknown): AutoLevelState | null;
 /** REQ-029 — pure session overlay resolver: missing/invalid session returns global state unchanged. */
 export declare function resolveEffectiveStateForSession(state: HubState, sessionId?: string | null, now?: number): HubState;
 export declare function createDefaultPeerReviewPolicy(): PeerReviewPolicy;

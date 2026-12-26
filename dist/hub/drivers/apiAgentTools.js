@@ -57,6 +57,7 @@ exports.isUnsupportedToolsError = isUnsupportedToolsError;
 const node_child_process_1 = require("node:child_process");
 const fs = __importStar(require("node:fs"));
 const path = __importStar(require("node:path"));
+const contractV1_1 = require("../contractV1");
 const MAX_READ_BYTES = 32 * 1024;
 const MAX_READ_FILE_BYTES = 2 * 1024 * 1024;
 const MAX_READ_LINES = 400;
@@ -80,7 +81,17 @@ const FORBIDDEN_LOCAL_PATH_PATTERNS = [
 function normalizeRelForPolicy(rel) {
     return rel.replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '');
 }
-function isPathWithin(rel, allowed) {
+/** `allowed` may be relative to cwd, absolute (orchestrator write domains usually are), or a glob. */
+function isPathWithin(rel, abs, allowed) {
+    if (/[*?]/.test(allowed)) {
+        return path.isAbsolute(allowed)
+            ? (0, contractV1_1.isChangedPathAllowed)(abs.replace(/\\/g, '/'), path.parse(abs).root.replace(/\\/g, '/'), [allowed])
+            : (0, contractV1_1.isChangedPathAllowed)(rel, '.', [allowed]);
+    }
+    if (path.isAbsolute(allowed)) {
+        const inside = path.relative(path.resolve(allowed), abs);
+        return inside === '' || (!/^\.\.(?:[\\/]|$)/.test(inside) && !path.isAbsolute(inside));
+    }
     const r = normalizeRelForPolicy(rel);
     const a = normalizeRelForPolicy(allowed);
     if (!a || a === '.')
@@ -103,13 +114,13 @@ function assertPathPolicyAllowed(ctx, rel, abs, op) {
         if (ctx.readOnly)
             throw new Error('Write tools are disabled in read-only mode.');
         const domain = typeof ctx.writeDomain === 'string' ? ctx.writeDomain.trim() : '';
-        if (domain && !isPathWithin(normalized, domain)) {
+        if (domain && !isPathWithin(normalized, abs, domain)) {
             throw new Error(`Path is outside writeDomain "${domain}": ${normalized}`);
         }
         const allowList = Array.isArray(ctx.allowedWritePaths)
             ? ctx.allowedWritePaths.filter((p) => typeof p === 'string' && p.trim())
             : [];
-        if (allowList.length > 0 && !allowList.some((p) => isPathWithin(normalized, p))) {
+        if (allowList.length > 0 && !allowList.some((p) => isPathWithin(normalized, abs, p.trim()))) {
             throw new Error(`Path is outside allowed write paths: ${normalized}`);
         }
     }

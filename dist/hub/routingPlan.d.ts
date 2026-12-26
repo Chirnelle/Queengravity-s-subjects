@@ -37,6 +37,8 @@ export interface RoutingPlanRequest {
     pinnedProviderId?: string;
     /** REQ-054 — internal: disables cross-provider failover inside TaskManager. */
     disableInternalFailover?: boolean;
+    /** Prefer file-capable CLI subagent workers when the request supplies local files. */
+    requiresLocalFiles?: boolean;
 }
 export interface ScopeDecision {
     source: RoutingScopeSource;
@@ -105,6 +107,7 @@ export interface ProviderPriorityEffectiveStatus {
 }
 export interface RankCandidatesOptions {
     preferExpiring?: boolean;
+    requiresLocalFiles?: boolean;
 }
 export interface BuildPlanCandidatesResult {
     scope: ScopeDecision;

@@ -144,7 +144,8 @@ export class AdvisorCoordinator {
   private readonly env?: NodeJS.ProcessEnv;
   private readonly fetchImpl?: typeof fetch;
   private readonly now: () => number;
-  private readonly allowWriteEdits: boolean;
+  private allowWriteEdits: boolean;
+  private allowWriteEditsExplicit: boolean;
   private readonly allowUnattendedExecutor: boolean;
   private readonly runtimeFilePath?: string;
   private readonly lock?: WorkspaceLock;
@@ -170,6 +171,7 @@ export class AdvisorCoordinator {
     this.env = options.env;
     this.fetchImpl = options.fetch;
     this.now = options.now ?? (() => Date.now());
+    this.allowWriteEditsExplicit = typeof options.allowWriteEdits === 'boolean';
     this.allowWriteEdits = options.allowWriteEdits === true;
     this.allowUnattendedExecutor = options.allowUnattendedExecutor === true;
     this.runtimeFilePath = options.runtimeFilePath;
@@ -218,6 +220,8 @@ export class AdvisorCoordinator {
         version: LEAD_STATE_VERSION,
         workspacePath: this.workspacePath,
         previousGlobalArchitectureMode: this.previousGlobalArchitectureMode,
+        allowWriteEdits: this.allowWriteEdits,
+        allowWriteEditsExplicit: this.allowWriteEditsExplicit,
         scopes,
       });
       if (Buffer.byteLength(payload, 'utf8') > MAX_LEAD_STATE_BYTES) return;
@@ -328,6 +332,11 @@ export class AdvisorCoordinator {
         const normalized = normalizeAgentArchitectureMode(rawPrevGlobal);
         if (normalized) this.previousGlobalArchitectureMode = normalized;
       }
+      if (!this.allowWriteEditsExplicit && typeof data.allowWriteEdits === 'boolean') {
+        this.allowWriteEdits = data.allowWriteEdits;
+        this.allowWriteEditsExplicit = data.allowWriteEditsExplicit === true;
+        this.bridge?.setAllowWriteEdits(this.allowWriteEdits);
+      }
       if (this.leadScopes.size > 0) {
         this.bridge?.enable();
       }
@@ -372,7 +381,7 @@ export class AdvisorCoordinator {
     const executor = createAdvisorDirectiveExecutor({
       store: this.store,
       workspacePath: wsPath,
-      allowWriteEdits: this.allowWriteEdits,
+      allowWriteEdits: () => this.allowWriteEdits,
       ...(this.env ? { env: this.env } : {}),
       ...(this.fetchImpl ? { fetch: this.fetchImpl } : {}),
       ...(this.lock ? { lock: this.lock } : {}),
@@ -861,6 +870,14 @@ export class AdvisorCoordinator {
     return { ok: true, status: this.getSnapshotSummary() };
   }
 
+  setAllowWriteEdits(enabled: boolean): { ok: true; allowWriteEdits: boolean; status: AdvisorPublicSnapshot } {
+    this.allowWriteEdits = Boolean(enabled);
+    this.allowWriteEditsExplicit = true;
+    this.bridge?.setAllowWriteEdits(this.allowWriteEdits);
+    this.persistLeadState();
+    return { ok: true, allowWriteEdits: this.allowWriteEdits, status: this.getSnapshotSummary() };
+  }
+
   emergencyStop(reason?: string): { ok: boolean; status: AdvisorPublicSnapshot } {
     this.bridge?.emergencyStop(reason && reason.trim() ? reason.trim() : 'Emergency stop requested');
     return { ok: true, status: this.getSnapshotSummary() };
@@ -890,6 +907,11 @@ export class AdvisorCoordinator {
     this.ensureSoloPermits(sessionId, canonical);
     const ws = this.ensureBridge(canonical);
     const { bridge } = this.requireInitialized();
+
+    if (!this.allowWriteEditsExplicit && !this.allowWriteEdits) {
+      this.allowWriteEdits = true;
+      bridge.setAllowWriteEdits(true);
+    }
 
     if (this.leadScopes.size === 0) {
       this.previousGlobalArchitectureMode = this.getGlobalArchitectureMode();

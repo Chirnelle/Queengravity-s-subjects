@@ -1,14 +1,27 @@
 /**
- * REQ-010 — Deterministic workspace snapshot hash + sanitized-safe workspace evidence.
+ * REQ-010 — Workspace snapshot hash + sanitized-safe workspace evidence.
  *
- * Snapshot hash contract (§4.2 / §6):
- *   sha256("agy-snap-v1\n" + git HEAD + "\n" + sorted status rel + size + mtime)
- * Excludes `docs/planning/` and `.orchestrator/`. Non-git workspaces degrade to
- * a bounded manifest hash (writeDomain when provided, otherwise workspace root).
+ * Snapshot hash contract — must stay identical to Ask-Neon
+ * `daemon/snapshot_manager.py` (SnapshotManager.capture_snapshot). The daemon
+ * stamps each directive with its own hash and the Hub re-checks it, so both
+ * sides must produce the same value for the same working tree:
+ *   - entries come from `git status --porcelain=v1 -z` (untracked directories
+ *     expanded via `git ls-files --others --exclude-standard`), sorted by path;
+ *   - each entry is the line `<path>|<status>|<staged blob sha or "">|<working sha256 or "">`;
+ *   - snapshot = sha256(lines joined by "\n", utf-8);
+ *   - working sha256: regular file -> sha256(bytes); symlink -> sha256("symlink:" + target);
+ *     submodule -> sha256("gitlink:" + HEAD); deleted or missing -> "".
+ * Only a Git repository root is accepted (as in Ask-Neon); anything else returns
+ * null, which fails closed for write directives. HEAD and mtimes are not hashed,
+ * so `touch` or an editor re-save with identical content does not drift.
+ * Cross-language vectors: src/__tests__/advisor-snapshot-hash.test.ts.
+ *
+ * Workspace evidence (BossFacts) keeps its own dirty-summary and planning digest.
  */
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
+import * as os from 'node:os';
 import * as path from 'node:path';
 
 export interface WorkspaceDirtySummary {
@@ -33,7 +46,9 @@ const SNAPSHOT_EXCLUDED_PREFIXES = ['docs/planning/', '.orchestrator/'];
 const SNAPSHOT_EXCLUDED_ROOTS = new Set(['docs/planning', '.orchestrator']);
 const MAX_DIRTY_SUMMARY_FILES = 20;
 const MAX_PLANNING_EXCERPT_CHARS = 800;
-const MAX_MANIFEST_FILES = 500;
+// Same ceiling as Ask-Neon's SnapshotManager._run_git.
+const SNAPSHOT_GIT_TIMEOUT_MS = 15_000;
+const SNAPSHOT_GIT_MAX_BUFFER = 64 * 1024 * 1024;
 
 function toPosixRel(rel: string): string {
   return rel.replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '');
@@ -79,116 +94,252 @@ function parsePorcelainZ(raw: string): Array<{ rel: string; status: string }> {
   return out;
 }
 
-function fileFingerprint(absPath: string): { size: number; mtime: number; link: string } {
+// ───────────────────────── snapshot hash (Ask-Neon parity) ─────────────────────────
+
+/** Git call with Ask-Neon's flags. Returns raw bytes, or null on any failure. */
+function runGitBytes(cwd: string, args: string[]): Buffer | null {
   try {
-    const st = fs.lstatSync(absPath);
-    if (st.isSymbolicLink()) {
-      let target = '';
-      try {
-        target = fs.readlinkSync(absPath);
-      } catch {
-        /* ignore */
-      }
-      return { size: 0, mtime: 0, link: `link:${target}` };
-    }
-    return { size: st.size, mtime: Math.floor(st.mtimeMs), link: '' };
-  } catch {
-    // Deleted/missing working-tree entry: deterministic tombstone.
-    return { size: 0, mtime: 0, link: '' };
-  }
-}
-
-function normalizeRelativeDomain(domain: string | undefined): string | undefined {
-  if (typeof domain !== 'string') return undefined;
-  const cleaned = domain.trim().replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '');
-  if (!cleaned || cleaned === '.') return '.';
-  if (cleaned.includes('\0') || cleaned.startsWith('/') || /^[a-zA-Z]:/.test(cleaned)) return undefined;
-  if (cleaned.split('/').includes('..')) return undefined;
-  return cleaned;
-}
-
-function collectManifestFiles(root: string, relDomain?: string): string[] {
-  const out: string[] = [];
-  const start = relDomain && relDomain !== '.' ? path.resolve(root, relDomain) : root;
-  const relCheck = path.relative(root, start);
-  if (relCheck.startsWith('..') || path.isAbsolute(relCheck)) return out;
-  const walk = (absDir: string): void => {
-    if (out.length >= MAX_MANIFEST_FILES) return;
-    let entries: fs.Dirent[];
-    try {
-      entries = fs.readdirSync(absDir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    entries.sort((a, b) => a.name.localeCompare(b.name));
-    for (const d of entries) {
-      if (out.length >= MAX_MANIFEST_FILES) break;
-      if (d.name === '.git' || d.name === 'node_modules' || d.name === 'dist' || d.name === '.next') continue;
-      const abs = path.join(absDir, d.name);
-      const rel = toPosixRel(path.relative(root, abs));
-      if (isExcludedFromSnapshot(rel)) continue;
-      let st: fs.Stats;
-      try {
-        st = fs.lstatSync(abs);
-      } catch {
-        continue;
-      }
-      if (st.isSymbolicLink()) {
-        let target = '';
-        try {
-          target = fs.readlinkSync(abs);
-        } catch {
-          /* ignore */
-        }
-        out.push(`${rel}\tSymlink\t0\t0\t${target}`);
-        continue;
-      }
-      if (st.isDirectory()) {
-        walk(abs);
-      } else if (st.isFile()) {
-        out.push(`${rel}\tFile\t${st.size}\t${Math.floor(st.mtimeMs)}`);
-      }
-    }
-  };
-  walk(start);
-  return out;
-}
-
-/**
- * Compute a deterministic SHA-256 workspace snapshot hash.
- * Returns null when the workspace path does not exist / is not a directory.
- */
-export function computeWorkspaceSnapshotHash(
-  workspacePath: string,
-  opts: { writeDomain?: string } = {},
-): string | null {
-  const root = path.resolve(workspacePath);
-  try {
-    if (!fs.statSync(root).isDirectory()) return null;
+    return execFileSync('git', ['--no-optional-locks', '-c', 'core.fsmonitor=false', '-c', 'gc.auto=0', ...args], {
+      cwd,
+      encoding: 'buffer',
+      env: { ...process.env, GIT_OPTIONAL_LOCKS: '0', GIT_TERMINAL_PROMPT: '0' },
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: SNAPSHOT_GIT_TIMEOUT_MS,
+      windowsHide: true,
+      maxBuffer: SNAPSHOT_GIT_MAX_BUFFER,
+    });
   } catch {
     return null;
   }
-
-  const headRaw = runGit(root, ['rev-parse', 'HEAD']);
-  const statusRaw = headRaw !== null ? runGit(root, ['status', '--porcelain=v1', '-z', '--untracked-files=all']) : null;
-  if (headRaw !== null && statusRaw !== null) {
-    const entries = parsePorcelainZ(statusRaw)
-      .filter((entry) => !isExcludedFromSnapshot(entry.rel))
-      .map((entry) => {
-        const abs = path.join(root, ...entry.rel.split('/'));
-        const fp = fileFingerprint(abs);
-        return `${entry.rel}\t${fp.size}\t${fp.mtime}\t${fp.link}`;
-      })
-      .sort();
-    const material = `agy-snap-v1\n${headRaw.trim()}\n${entries.join('\n')}`;
-    return createHash('sha256').update(material, 'utf8').digest('hex');
-  }
-
-  const domain = normalizeRelativeDomain(opts.writeDomain) ?? '.';
-  const manifest = collectManifestFiles(root, domain).sort();
-  const material = `agy-snap-v1-manifest\n${domain}\n${manifest.join('\n')}`;
-  return createHash('sha256').update(material, 'utf8').digest('hex');
 }
+
+/** Split NUL-separated git output into raw tokens (kept as bytes). */
+function splitNul(raw: Buffer): Buffer[] {
+  const out: Buffer[] = [];
+  let start = 0;
+  for (let i = 0; i <= raw.length; i += 1) {
+    if (i === raw.length || raw[i] === 0) {
+      out.push(raw.subarray(start, i));
+      start = i + 1;
+    }
+  }
+  return out;
+}
+
+/** Mirrors Ask-Neon `_decode_git_path`: utf-8 with replacement, backslashes to slashes. */
+function decodeGitPath(raw: Buffer): string {
+  return raw.toString('utf8').replace(/\\/g, '/');
+}
+
+/** Byte-wise UTF-8 order equals Python's str sort order (code points). */
+function compareUtf8(a: string, b: string): number {
+  return Buffer.compare(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8'));
+}
+
+function sha256Hex(data: string | Buffer): string {
+  return createHash('sha256').update(data).digest('hex');
+}
+
+function sha256FileHex(abs: string): string {
+  const hash = createHash('sha256');
+  const fd = fs.openSync(abs, 'r');
+  try {
+    const buf = Buffer.alloc(65536);
+    for (;;) {
+      const n = fs.readSync(fd, buf, 0, buf.length, null);
+      if (n === 0) break;
+      hash.update(buf.subarray(0, n));
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  return hash.digest('hex');
+}
+
+function normCase(p: string): string {
+  return process.platform === 'win32' ? p.toLowerCase() : p;
+}
+
+function isWithin(child: string, parent: string): boolean {
+  const rel = path.relative(normCase(parent), normCase(child));
+  if (rel === '') return true;
+  return rel.split(path.sep)[0] !== '..' && !path.isAbsolute(rel);
+}
+
+/** Mirrors `validate_relative_path`: rejects empty, absolute, drive-qualified and traversal paths. */
+function validateRelativePath(rel: string): string | null {
+  if (!rel.trim() || rel.includes('\0')) return null;
+  const normalized = rel.replace(/\\/g, '/');
+  if (normalized.startsWith('/') || /^[A-Za-z]:/.test(normalized)) return null;
+  const parts = normalized.split('/');
+  if (parts.some((part) => part === '' || part === '.' || part === '..')) return null;
+  return parts.join('/');
+}
+
+/** Mirrors `_require_git_root`: the workspace must be the repository top level. */
+function resolveGitRoot(root: string): string | null {
+  const top = runGitBytes(root, ['rev-parse', '--show-toplevel']);
+  if (top === null) return null;
+  try {
+    const toplevel = fs.realpathSync.native(top.toString('utf8').trim());
+    return normCase(toplevel) === normCase(root) ? root : null;
+  } catch {
+    return null;
+  }
+}
+
+interface StatusEntry {
+  path: string;
+  status: string;
+}
+
+/** Untracked directories show as `dir/`; expand them to the files git would track. */
+function expandUntrackedDir(root: string, dirPath: string): StatusEntry[] | null {
+  const raw = runGitBytes(root, ['ls-files', '--others', '--exclude-standard', '-z', '--', dirPath]);
+  if (raw === null) return null;
+  const out: StatusEntry[] = [];
+  for (const token of splitNul(raw)) {
+    if (token.length === 0) continue;
+    const p = decodeGitPath(token);
+    if (p.endsWith('/')) continue;
+    out.push({ path: p, status: '??' });
+  }
+  return out;
+}
+
+/** Mirrors `_read_porcelain_entries`: parse, expand untracked dirs, dedupe, sort. */
+function readStatusEntries(root: string): StatusEntry[] | null {
+  const raw = runGitBytes(root, ['status', '--porcelain=v1', '-z']);
+  if (raw === null) return null;
+  const tokens = splitNul(raw);
+  const entries: StatusEntry[] = [];
+  let index = 0;
+  while (index < tokens.length) {
+    const token = tokens[index];
+    index += 1;
+    if (token.length === 0) continue;
+    if (token.length < 4 || token[2] !== 0x20) return null;
+    const status = token.subarray(0, 2).toString('latin1');
+    const p = decodeGitPath(token.subarray(3));
+    if (status.includes('R') || status.includes('C')) {
+      // Rename/copy: the original path is a following token and is not hashed.
+      if (index >= tokens.length) return null;
+      const original = decodeGitPath(tokens[index]);
+      index += 1;
+      if (validateRelativePath(original) === null) return null;
+    }
+    if (status === '??' && p.endsWith('/')) {
+      const expanded = expandUntrackedDir(root, p);
+      if (expanded === null) return null;
+      entries.push(...expanded);
+    } else {
+      entries.push({ path: p, status });
+    }
+  }
+  const dedup = new Map<string, StatusEntry>();
+  for (const entry of entries) {
+    const key = entry.path.replace(/\/+$/, '');
+    if (!dedup.has(key)) dedup.set(key, { path: key, status: entry.status });
+  }
+  return [...dedup.values()].sort((a, b) => compareUtf8(a.path, b.path));
+}
+
+/** Staged blob sha and mode per path (stage 0 only), as `ls-files --stage` reports them. */
+function readIndexEntries(root: string): Map<string, { mode: string; sha: string }> | null {
+  const raw = runGitBytes(root, ['ls-files', '--stage', '-z']);
+  if (raw === null) return null;
+  const out = new Map<string, { mode: string; sha: string }>();
+  for (const token of splitNul(raw)) {
+    if (token.length === 0) continue;
+    const tab = token.indexOf(0x09);
+    if (tab < 0) continue;
+    const meta = token.subarray(0, tab).toString('ascii').split(/\s+/).filter(Boolean);
+    if (meta.length < 3 || meta[2] !== '0') continue;
+    out.set(decodeGitPath(token.subarray(tab + 1)), { mode: meta[0], sha: meta[1] });
+  }
+  return out;
+}
+
+/** Mirrors `_read_submodule_head`. */
+function readSubmoduleHead(dir: string): string | null {
+  if (!fs.existsSync(path.join(dir, '.git'))) return null;
+  const out = runGitBytes(dir, ['rev-parse', 'HEAD']);
+  if (out === null) return null;
+  return out.toString('utf8').trim() || null;
+}
+
+/**
+ * Working-tree hash for one entry (see the header). Returns '' for deleted or
+ * missing entries and null when Ask-Neon would refuse the snapshot (symlink
+ * escaping the repo, unreadable file).
+ */
+function workingSha256(repoRoot: string, rel: string, stagedMode: string): string | null {
+  const abs = path.join(repoRoot, ...rel.split('/'));
+  let st: fs.Stats | null;
+  try {
+    st = fs.lstatSync(abs);
+  } catch {
+    st = null;
+  }
+  if (st !== null && st.isSymbolicLink()) {
+    const target = fs.readlinkSync(abs);
+    let resolved: string;
+    try {
+      resolved = fs.realpathSync.native(abs);
+    } catch {
+      resolved = path.resolve(path.dirname(abs), target);
+    }
+    if (!isWithin(resolved, repoRoot)) return null;
+    return sha256Hex(`symlink:${target}`);
+  }
+  const isSubmodule =
+    stagedMode === '160000' || (st !== null && st.isDirectory() && fs.existsSync(path.join(abs, '.git')));
+  if (isSubmodule) {
+    const head = readSubmoduleHead(abs);
+    return head ? sha256Hex(`gitlink:${head}`) : '';
+  }
+  if (st !== null && st.isFile()) {
+    try {
+      return sha256FileHex(abs);
+    } catch {
+      return null;
+    }
+  }
+  return '';
+}
+
+/**
+ * Deterministic snapshot hash, identical to Ask-Neon's SnapshotManager.capture_snapshot.
+ * Returns null when the path is not a Git repository root or git fails; callers treat
+ * null as "no hash" and fail closed for write directives.
+ */
+export function computeWorkspaceSnapshotHash(workspacePath: string): string | null {
+  try {
+    const root = fs.realpathSync.native(path.resolve(workspacePath));
+    if (!fs.statSync(root).isDirectory()) return null;
+    const repoRoot = resolveGitRoot(root);
+    if (repoRoot === null) return null;
+    const statusEntries = readStatusEntries(repoRoot);
+    if (statusEntries === null) return null;
+    const index = statusEntries.length > 0 ? readIndexEntries(repoRoot) : new Map();
+    if (index === null) return null;
+    const lines: Array<{ path: string; line: string }> = [];
+    for (const entry of statusEntries) {
+      const rel = validateRelativePath(entry.path);
+      if (rel === null) return null;
+      const staged = index.get(rel);
+      const working = workingSha256(repoRoot, rel, staged?.mode ?? '');
+      if (working === null) return null;
+      lines.push({ path: rel, line: `${rel}|${entry.status}|${staged?.sha ?? ''}|${working}` });
+    }
+    lines.sort((a, b) => compareUtf8(a.path, b.path));
+    return sha256Hex(lines.map((l) => l.line).join('\n'));
+  } catch {
+    return null;
+  }
+}
+
+// ───────────────────────── workspace evidence (BossFacts) ─────────────────────────
 
 function readPlanningExcerpt(root: string, relPath: string): string | null {
   try {
@@ -239,7 +390,64 @@ export function collectWorkspaceEvidence(
   };
 }
 
+// ───────────────────────── workspace id (Ask-Neon parity) ─────────────────────────
+
+/**
+ * Canonical workspace path, mirroring Ask-Neon `normalize_workspace_path`
+ * (daemon/config.py): trim, expand `~`, make absolute (lexical `..` removal),
+ * then resolve symlinks/junctions with realpath. Existing paths get their
+ * on-disk spelling (including letter case on Windows); a missing tail is
+ * appended to the deepest existing ancestor, like Python's non-strict realpath.
+ */
+export function canonicalWorkspacePath(workspacePath: string): string {
+  const raw = workspacePath.trim();
+  const expanded =
+    raw === '~' || raw.startsWith('~/') || raw.startsWith('~\\') ? path.join(os.homedir(), raw.slice(1)) : raw;
+  return realpathNonStrict(path.resolve(expanded), 0);
+}
+
+const MAX_SYMLINK_HOPS = 40;
+
+function realpathNonStrict(absolute: string, hops: number): string {
+  const tail: string[] = [];
+  let current = absolute;
+  for (;;) {
+    try {
+      const real = fs.realpathSync.native(current);
+      return tail.length > 0 ? path.join(real, ...[...tail].reverse()) : real;
+    } catch {
+      // A dangling link is still followed, as Python's non-strict realpath does.
+      if (hops < MAX_SYMLINK_HOPS) {
+        try {
+          if (fs.lstatSync(current).isSymbolicLink()) {
+            const target = path.resolve(path.dirname(current), fs.readlinkSync(current));
+            return realpathNonStrict(path.join(target, ...[...tail].reverse()), hops + 1);
+          }
+        } catch {
+          /* not a readable link: keep walking up */
+        }
+      }
+      const parent = path.dirname(current);
+      if (parent === current) return absolute;
+      tail.push(path.basename(current));
+      current = parent;
+    }
+  }
+}
+
+/**
+ * Workspace id shared with Ask-Neon `compute_hub_workspace_id`:
+ * "ws_" + first 12 hex chars of sha256(canonical path). Lead scopes, BossFacts
+ * and the manager queue are keyed by it on both sides, so the two must agree.
+ */
 export function computeWorkspaceId(workspacePath: string): string {
-  const normalized = path.resolve(workspacePath);
-  return `ws_${createHash('sha256').update(normalized, 'utf8').digest('hex').slice(0, 12)}`;
+  return `ws_${sha256Hex(canonicalWorkspacePath(workspacePath)).slice(0, 12)}`;
+}
+
+/**
+ * Id produced before canonicalization (path.resolve only, no realpath). Only
+ * used to read stores written by older Hub builds; never written.
+ */
+export function computeLegacyWorkspaceId(workspacePath: string): string {
+  return `ws_${sha256Hex(path.resolve(workspacePath)).slice(0, 12)}`;
 }

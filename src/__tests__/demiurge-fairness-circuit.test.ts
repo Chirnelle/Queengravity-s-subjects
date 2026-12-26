@@ -229,6 +229,59 @@ describe('Demiurge admission metrics + HTTP 503 wiring', () => {
     );
   });
 
+  it('publishes the Solo window for the direct I/O hook when real failures open the circuit', async () => {
+    const dataDir = tmp();
+    const hubDir = path.join(dataDir, 'hub');
+    fs.mkdirSync(hubDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(hubDir, 'providers.json'),
+      JSON.stringify({
+        version: 1,
+        providers: [
+          {
+            id: 'mockapi',
+            label: 'Mock API',
+            driver: 'api_agent',
+            quota_driver: 'balance_api',
+            api_format: 'openai_chat',
+            base_url: 'https://api.mock.test/v1',
+            api_key_ref: 'env:TEST_MOCK_KEY',
+            models: [{ id: 'mock-model', label: 'Mock Model', is_free: true }],
+          },
+        ],
+      }),
+      'utf8',
+    );
+    const env = { TEST_MOCK_KEY: 'test-key' } as NodeJS.ProcessEnv;
+    const store = new HubStateStore({ dataDir, watch: false, cliReady: true, env });
+    store.setArchitectureMode('demiurge');
+    const quota = new QuotaManager({ store, hubDir });
+    const hang = ((_url: unknown, init?: RequestInit) =>
+      new Promise((_resolve, reject) => {
+        const abort = () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+        init?.signal?.addEventListener('abort', abort, { once: true });
+      })) as unknown as typeof fetch;
+    const tasks = new TaskManager({ store, quota, hubDir, cliReady: true, fetch: hang, resolveDeps: { env } });
+    const file = path.join(hubDir, 'solo-fallback.json');
+    const sessions = () => JSON.parse(fs.readFileSync(file, 'utf8')).sessions;
+    const fail = (sessionId: string) =>
+      expect(
+        tasks.runDelegate({ prompt: 'x', engine: 'mockapi', stallTimeoutMs: 50, routing_session_id: sessionId } as any),
+      ).rejects.toMatchObject({ code: 'STALL_TIMEOUT' });
+
+    await fail('s1');
+    await fail('s1');
+    expect(fs.existsSync(file)).toBe(false);
+    await fail('s1');
+    expect(tasks.getSessionCircuit('s1').open).toBe(true);
+    expect(sessions()).toEqual({ s1: { until: tasks.getSessionCircuit('s1').openUntil } });
+
+    for (let i = 0; i < 3; i += 1) await fail('s2');
+    expect(Object.keys(sessions()).sort()).toEqual(['s1', 's2']);
+    tasks.resetSessionCircuit('s1');
+    expect(Object.keys(sessions())).toEqual(['s2']);
+  });
+
   it('returns 503 HUB_SATURATED / SESSION_CIRCUIT_OPEN before dispatch on Demiurge routes', async () => {
     const dataDir = tmp();
     const runtime = await createHubRuntime({ dataDir, cliReady: true, watch: false, env: {} });

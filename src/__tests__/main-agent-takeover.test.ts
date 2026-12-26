@@ -476,7 +476,7 @@ describe('REQ-015 MVP2+ MainAgent HTTP, store and HUD integration', () => {
   it('exposes compact-return endpoint and keeps Solo guard blocking dispatch before/after takeover', async () => {
     const { runtime, dataDir } = await makeRuntime({ AGY_SOLO: '1' });
     const initial = await hubFetch(runtime.port, runtime.token, 'GET', '/_hub/main-agent');
-    expect(initial.json.mainAgent.soloGuard).toMatchObject({ active: true, architectureMode: 'demiurge' });
+    expect(initial.json.mainAgent.soloGuard).toMatchObject({ active: true, architectureMode: 'auto' });
     const packet = makePacket(dataDir, { packetId: 'pkt-solo' });
     const spy = vi.spyOn(runtime.tasks, 'runDelegate').mockResolvedValue({ taskId: 'x', text: 'x', tokens: { input: 1, output: 1 } } as any);
     const blocked = await hubFetch(runtime.port, runtime.token, 'POST', '/_hub/delegate', { packet });
