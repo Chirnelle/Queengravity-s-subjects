@@ -9,7 +9,7 @@
  * `[Hub Routing: ...]` (see formatHubRoutingStatus).
  */
 
-export const HUB_TOOL_NAMES = ['offload_fast_task', 'delegate_heavy_subagent', 'abort_subagent', 'get_task_status', 'offload_file_analysis'];
+export const HUB_TOOL_NAMES = ['offload_fast_task', 'delegate_heavy_subagent', 'abort_subagent', 'get_task_status', 'offload_file_analysis', 'hub_inspect_health', 'hub_propose_or_apply_tuning'];
 
 export const HUB_ADVISOR_TOOL_NAMES = [
   'boss_advisor_status',
@@ -41,9 +41,9 @@ const LIGHT_TOOL_NOTE =
   'Auto mode is at light level: do small jobs directly and use this only when it saves main context.';
 
 const OFFLOAD_DESCRIPTION =
-  'Run one short, cheap, read-mostly task on the hub fast path (tier free_first / cheap_workhorse). ' +
-  'Use it for summarising, extracting, translating, formatting or drafting text. ' +
-  'It cannot edit files in your workspace and cannot use your tools. ' +
+  'Run one short, cheap, read-only task on the hub fast path (tier free_first / cheap_workhorse). ' +
+  'Use it for codebase reading, summarising, extracting, translating, formatting or drafting text. ' +
+  'Supports local read-only file/search tools (cannot edit workspace files). Prefer fanning out independent read tasks across free providers via submit_and_wait. ' +
   'Pass the returned session_id to a later call to refine the same subagent session. ' +
   DEMIURGE_TOOL_NOTE;
 
@@ -99,6 +99,17 @@ function baseProperties() {
       enum: [...WORKBUDDY_PERMISSION_MODES],
     },
     cwd: stringProperty('Optional workspace directory. Never run parallel writes against the same cwd.'),
+    web_access: {
+      type: 'boolean',
+      description:
+        'Enable web browsing for this subagent: L1 web_search (Google Search Grounding + DuckDuckGo fallback) & web_fetch, plus L2 interactive Edge/Chrome CDP browser (browser_open, browser_act, browser_extract, browser_screenshot). Enforces local read-only isolation (no local writes or shell).',
+    },
+    web_mode: {
+      type: 'string',
+      enum: ['fetch', 'browser', 'auth_browser'],
+      description:
+        'Web mode when web_access=true: fetch (L1 only), browser (L1 + headless Edge/Chrome, default), or auth_browser (L1 + persistent real Edge/Chrome with saved logins opened via HUD Login Browser).',
+    },
   };
 }
 
@@ -127,7 +138,13 @@ function offloadTool() {
 }
 
 function delegateTool() {
-  const properties = addRoutingProperties(baseProperties());
+  const properties = {
+    ...addRoutingProperties(baseProperties()),
+    acknowledge_dirty: {
+      type: 'boolean',
+      description: 'Acknowledge unverified dirty writes from a prior failed task on the same allowedPaths and clear the dirty lock.',
+    },
+  };
   return {
     name: 'delegate_heavy_subagent',
     description: DELEGATE_DESCRIPTION,
@@ -143,6 +160,39 @@ function abortTool() {
       type: 'object',
       properties: { task_id: stringProperty('Exact task_id returned by a previous hub call.', { minLength: 1, maxLength: 256 }) },
       required: ['task_id'],
+      additionalProperties: false,
+    },
+  };
+}
+
+function inspectHealthTool() {
+  return {
+    name: 'hub_inspect_health',
+    description: 'Read-only health diagnostics for Subject Harness: per-provider/model recent success rates, avg durations, top errors, active/stale cooldown counts, providerPriority order, and current Agent Auto-Tune authorization mode.',
+    inputSchema: {
+      type: 'object',
+      properties: {},
+      additionalProperties: false,
+    },
+  };
+}
+
+function autoTuneTool() {
+  return {
+    name: 'hub_propose_or_apply_tuning',
+    description: 'Propose or apply whitelisted Subject Harness routing/cooldown optimizations (providerPriorityOrder, clearStaleCooldowns, quarantineModels, enableProviders, disableProviders, idleShutdownMinutes). Gated by HUD Agent Auto-Tune mode: OFF returns 403 AUTO_TUNE_DISABLED; APPROVE queues a HUD proposal for user click; AUTO_SAFE applies with automatic rollback snapshot. Security-critical settings (architecture, strictRestrictions, swarm, permissions, credentials, agentAutoTune) are hard-forbidden (403 FORBIDDEN_SETTING).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        reason: stringProperty('Short explanation of why this optimization improves free-subagent utilization or reliability.', { minLength: 1, maxLength: 200 }),
+        dry_run: { type: 'boolean', description: 'Validate whitelisted changes without modifying state.' },
+        changes: {
+          type: 'object',
+          description: 'Whitelisted tuning changes: { providerPriorityOrder?, clearStaleCooldowns?, quarantineModels?, enableProviders?, disableProviders?, idleShutdownMinutes? }.',
+          additionalProperties: true,
+        },
+      },
+      required: ['reason', 'changes'],
       additionalProperties: false,
     },
   };
@@ -290,7 +340,7 @@ export function formatHubRoutingStatus(snapshot, result = null) {
 
 /** Fresh, unshared static tool descriptors (snapshot intentionally ignored). */
 export function buildHubTools(_snapshot) {
-  return [offloadTool(), delegateTool(), abortTool(), getTaskStatusTool(), fileAnalysisTool()];
+  return [offloadTool(), delegateTool(), abortTool(), getTaskStatusTool(), fileAnalysisTool(), inspectHealthTool(), autoTuneTool()];
 }
 
 function submitAndWaitTool() {
@@ -323,6 +373,10 @@ function submitAndWaitTool() {
           minimum: 0,
           maximum: 600000,
         },
+        session_id: stringProperty('Optional host session id (used for per-session architecture/BOSS scope).', {
+          minLength: 1,
+          maxLength: 128,
+        }),
       },
       anyOf: [{ required: ['dag'] }, { required: ['goal', 'tasks'] }],
       additionalProperties: false,
@@ -567,7 +621,7 @@ export function buildHubInstructions(_snapshot, profile = 'legacy', mode = '') {
   if (mode === 'auto' && resolved === 'all') return AUTO_MODE_INSTRUCTIONS;
   const legacy = [
     'Unified Subject Harness - dispatch entry points:',
-    '- offload_fast_task: short, cheap, read-mostly work (summarise, extract, translate, draft). It cannot edit workspace files or use main-agent tools.',
+    '- offload_fast_task: short, cheap, read-only work (file reading, summarise, extract, translate, draft). Supports read-only file/search tools; cannot edit workspace files.',
     '- delegate_heavy_subagent: large multi-step reasoning, code review or multi-file execution that would fill the main context.',
     '- abort_subagent: cancel a running task by its task_id from the [subagent_meta: ...] footer.',
     '- get_task_status: read a bounded status/result summary for a running or recent task by task_id; omit task_id to list recent tasks. Does not start tasks.',

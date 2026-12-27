@@ -10,6 +10,48 @@ export type ThinkingLevel = 'off' | 'low' | 'medium' | 'high';
 export type ProviderCategory = 'official' | 'cli' | 'relay' | 'local' | 'ide';
 export type AnomalyKind = 'tool_loop' | 'retry_storm' | 'hanging' | 'awaiting_approval' | 'provider_auth_401' | 'provider_billing_402' | 'provider_rate_limit_429' | 'context_high' | 'fatal' | 'circuit_broken';
 export type AnomalySeverity = 'urgent_loop' | 'blocking' | 'hanging' | 'context' | 'fatal_transient';
+export type AgentAutoTuneMode = 'off' | 'approve' | 'auto_safe';
+export interface AutoTuneChanges {
+    providerPriorityOrder?: string[];
+    clearStaleCooldowns?: boolean;
+    quarantineModels?: Array<{
+        nodeKey: string;
+        reason?: string;
+        durationSec?: number;
+    }>;
+    enableProviders?: string[];
+    disableProviders?: string[];
+    idleShutdownMinutes?: {
+        local?: number;
+        cli?: number;
+        ide?: number;
+    };
+}
+export interface AutoTuneProposal {
+    proposalId: string;
+    createdAt: string;
+    reason: string;
+    changes: AutoTuneChanges;
+    status: 'pending' | 'applied' | 'rejected' | 'rolled_back';
+    appliedAt?: string;
+    snapshotId?: string;
+}
+export interface AutoTuneSnapshot {
+    snapshotId: string;
+    createdAt: string;
+    reason: string;
+}
+export interface AgentAutoTuneState {
+    mode: AgentAutoTuneMode;
+    proposals: AutoTuneProposal[];
+    snapshots: AutoTuneSnapshot[];
+    auditLog: Array<{
+        at: string;
+        action: string;
+        summary: string;
+        actor: 'user' | 'agent';
+    }>;
+}
 export interface SubagentAnomaly {
     kind: AnomalyKind;
     severity: AnomalySeverity;
@@ -652,6 +694,14 @@ export interface HubState {
     peerReview?: PeerReviewPolicy;
     /** REQ-011 — local model idle auto-shutdown config (optional for legacy persisted state). */
     localModelLifecycle?: LocalModelIdleConfig;
+    /** Persisted web access configuration (optional for legacy persisted state). */
+    webAccess?: {
+        enabled: boolean;
+        allowLocalhost?: boolean;
+        searchEngine?: 'auto' | 'google' | 'duckduckgo';
+    };
+    /** Authorized Agent Self-Tuning state (HUD-only mode toggle + proposals + rollback snapshots). */
+    agentAutoTune?: AgentAutoTuneState;
 }
 export type CapsuleVisualPhase = 'idle' | 'running' | 'parallel' | 'waiting' | 'degraded' | 'anomaly_low' | 'anomaly_high' | 'settled';
 export interface HudVisualTelemetry {
@@ -826,6 +876,13 @@ export interface AdvisorPublicManagerItem {
     instructions: string[];
 }
 /** REQ-010 — sanitized public projection for Gemini-Advisor bridge / Gemini lead state. */
+export interface AdvisorPendingConfirmationItem {
+    directiveId: string;
+    status: string;
+    objective: string;
+    writeDomain?: string;
+    expiresAt?: string;
+}
 export interface AdvisorPublicSnapshot {
     initialized: boolean;
     enabled: boolean;
@@ -859,6 +916,8 @@ export interface AdvisorPublicSnapshot {
     manager: AdvisorPublicManagerCounts;
     pendingManagerItems: AdvisorPublicManagerItem[];
     pendingManagerCount: number;
+    /** REQ-047 — local proposals awaiting one-click user confirmation in HUD. */
+    pendingConfirmationItems?: AdvisorPendingConfirmationItem[];
 }
 /** REQ-052 — HUD mirror of free-provider auth flow (see src/hub/freeProviderAuth.ts). */
 export type HudFreeAuthFlowKind = 'oauth_pkce_loopback' | 'guided_console' | 'guided_template_console';
@@ -1274,12 +1333,15 @@ export declare const HUB_CHANNELS: {
     readonly discoverProviderModels: "hub:discover-provider-models";
     readonly refreshProviderPricing: "hub:refresh-provider-pricing";
     readonly setLocalModelIdle: "hub:set-local-model-idle";
+    readonly setWebAccess: "hub:set-web-access";
+    readonly openBrowserLogin: "hub:open-browser-login";
+    readonly autoTune: "hub:auto-tune";
     readonly unloadLocalModel: "hub:unload-local-model";
     readonly traeWorkerAction: "hub:trae-worker-action";
     readonly advisorControl: "hub:advisor-control";
 };
 /** Every `hub:*` invoke action understood by the HUD. */
-export type HubIpcAction = 'get-state' | 'set-routing' | 'set-architecture' | 'advisor-control' | 'set-peer-review' | 'set-workbuddy' | 'set-provider-setting' | 'set-pinned-slots' | 'set-capsule-metric' | 'refresh-quota' | 'reload-config' | 'abort-task' | 'get-task' | 'send-task-message' | 'get-analytics' | 'abort-activity' | 'recover-activity' | 'set-active-subagent' | 'set-subagent-override' | 'set-provider-priority' | 'get-icon' | 'reconcile-workbuddy-credits' | 'set-provider-disabled' | 'set-low-privacy' | 'open-provider-login' | 'install-workbuddy-cli' | 'workbuddy-snapshot' | 'workbuddy-action' | 'provider-checkin-action' | 'update-provider-config' | 'add-provider' | 'delete-provider' | 'discover-provider-models' | 'refresh-provider-pricing' | 'set-local-model-idle' | 'unload-local-model' | 'trae-worker-action' | 'swarm-action';
+export type HubIpcAction = 'get-state' | 'set-routing' | 'set-architecture' | 'advisor-control' | 'set-peer-review' | 'set-workbuddy' | 'set-provider-setting' | 'set-pinned-slots' | 'set-capsule-metric' | 'refresh-quota' | 'reload-config' | 'abort-task' | 'get-task' | 'send-task-message' | 'get-analytics' | 'abort-activity' | 'recover-activity' | 'set-active-subagent' | 'set-subagent-override' | 'set-provider-priority' | 'get-icon' | 'reconcile-workbuddy-credits' | 'set-provider-disabled' | 'set-low-privacy' | 'open-provider-login' | 'install-workbuddy-cli' | 'workbuddy-snapshot' | 'workbuddy-action' | 'provider-checkin-action' | 'update-provider-config' | 'add-provider' | 'delete-provider' | 'discover-provider-models' | 'refresh-provider-pricing' | 'set-local-model-idle' | 'set-web-access' | 'open-browser-login' | 'auto-tune' | 'unload-local-model' | 'trae-worker-action' | 'swarm-action';
 export declare function hubIpcChannel(name: HubIpcAction): string;
 export declare function esc(value: unknown): string;
 export declare function formatTokens(value: number): string;

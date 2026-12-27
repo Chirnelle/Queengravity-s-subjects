@@ -27,8 +27,14 @@ import {
 import { TraeWorkerError } from './ide/types';
 import type { TraeWorkerManager } from './ide/traeWorkerManager';
 import { resolveProviderApiKey, type ResolveDeps } from './config';
+import { createLocalBrowserBridge, type CdpBrowserManager } from './browser/cdpBrowser';
+import { createAuthBrowserBridge, type AuthBrowserManager } from './browser/authBrowserManager';
+import type { LocalToolWebBridge } from './drivers/apiAgentTools';
+import { createLocalWebBridge, type LocalWebBridge } from './webTools';
 import {
   estimateRequestTokens,
+  MODEL_QUARANTINE_COOLDOWN_SEC,
+  isModelUnavailableError,
   isProviderScopedFailure,
   isTransientInFlightBudgetError,
   type Candidate,
@@ -217,6 +223,10 @@ export interface TaskManagerOptions {
   runQoderTraeTask?: typeof runQoderTraeCliTask;
   /** REQ-056 — TRAE desktop IDE worker (CDP dispatch + local MCP callback). */
   traeWorker?: TraeWorkerManager;
+  /** Shared CDP browser manager for interactive browser tools in web-enabled subagents. */
+  cdpBrowser?: CdpBrowserManager;
+  /** Authenticated browser manager used when webMode === 'auth_browser'. */
+  authBrowser?: AuthBrowserManager;
   fetch?: typeof fetch;
   now?: () => number;
   telemetry?: SubagentTelemetry;
@@ -264,6 +274,9 @@ export interface OffloadRequest {
   swarm?: import('./drivers/apiAgentTools').LocalToolSwarmBridge;
   /** REQ-059 — internal: exclude IDE-type providers from candidate routing. */
   excludeIdeProviders?: boolean;
+  /** Enable L1 web search/fetch tools for API-agent workers. */
+  webAccess?: boolean;
+  webMode?: 'fetch' | 'browser' | 'auth_browser';
   readOnly?: boolean;
   writeDomain?: string;
 }
@@ -299,6 +312,9 @@ export interface DelegateRequest {
   swarm?: import('./drivers/apiAgentTools').LocalToolSwarmBridge;
   /** REQ-059 — internal: exclude IDE-type providers from candidate routing. */
   excludeIdeProviders?: boolean;
+  /** Enable L1 web search/fetch tools for API-agent workers. */
+  webAccess?: boolean;
+  webMode?: 'fetch' | 'browser' | 'auth_browser';
   readOnly?: boolean;
   writeDomain?: string;
 }
@@ -878,6 +894,8 @@ export class TaskManager {
   private readonly runCliTask: typeof runCliSubagentTask;
   private readonly runQoderTraeTask: typeof runQoderTraeCliTask;
   private readonly traeWorker?: TraeWorkerManager;
+  private readonly cdpBrowser?: CdpBrowserManager;
+  private readonly authBrowser?: AuthBrowserManager;
   private readonly fetchImpl?: typeof fetch;
   private readonly now: () => number;
   private readonly telemetry?: SubagentTelemetry;
@@ -912,6 +930,8 @@ export class TaskManager {
     this.runCliTask = options.runCliTask ?? runCliSubagentTask;
     this.runQoderTraeTask = options.runQoderTraeTask ?? runQoderTraeCliTask;
     this.traeWorker = options.traeWorker;
+    this.cdpBrowser = options.cdpBrowser;
+    this.authBrowser = options.authBrowser;
     this.fetchImpl = options.fetch;
     this.now = options.now ?? Date.now;
     this.telemetry = options.telemetry;
@@ -1284,7 +1304,7 @@ export class TaskManager {
 
   private async run(
     tool: HubToolName,
-    request: { prompt: string; context?: string; files?: string[]; tier?: string; engine?: string; thinking_level?: ThinkingLevel; permission_mode?: string; cwd?: string; workbuddy_model?: string; session_id?: string; routing_session_id?: string; messages?: ContextMessage[]; compaction?: Partial<ContextCompactionConfig>; maxTurns?: number; architecturePromptApplied?: boolean; signal?: AbortSignal; resumeTaskId?: string; allowedPaths?: string[]; deadlineMs?: number; stallTimeoutMs?: number; acknowledgeDirty?: boolean; pinnedProviderId?: string; disableInternalFailover?: boolean; swarm?: import('./drivers/apiAgentTools').LocalToolSwarmBridge; excludeIdeProviders?: boolean; readOnly?: boolean; writeDomain?: string },
+    request: { prompt: string; context?: string; files?: string[]; tier?: string; engine?: string; thinking_level?: ThinkingLevel; permission_mode?: string; cwd?: string; workbuddy_model?: string; session_id?: string; routing_session_id?: string; messages?: ContextMessage[]; compaction?: Partial<ContextCompactionConfig>; maxTurns?: number; architecturePromptApplied?: boolean; signal?: AbortSignal; resumeTaskId?: string; allowedPaths?: string[]; deadlineMs?: number; stallTimeoutMs?: number; acknowledgeDirty?: boolean; pinnedProviderId?: string; disableInternalFailover?: boolean; swarm?: import('./drivers/apiAgentTools').LocalToolSwarmBridge; excludeIdeProviders?: boolean; webAccess?: boolean; webMode?: 'fetch' | 'browser' | 'auth_browser'; readOnly?: boolean; writeDomain?: string },
   ): Promise<TaskResult> {
     const initialState = this.store.getState();
     const pinnedProviderId =
@@ -1448,6 +1468,69 @@ export class TaskManager {
     } catch {
       visibleProviderIds = new Set(initialConfigs.providers.providers.map((p) => p.id));
     }
+    let webBridge: LocalToolWebBridge | undefined;
+    if (request.webAccess === true) {
+      const webConfig = this.store.getWebAccessConfig();
+      if (!webConfig.enabled) {
+        throw new TaskManagerError(
+          'WEB_ACCESS_DISABLED',
+          'Web access for subagents is disabled in Subject Harness HUD.',
+          { status: 403 },
+        );
+      }
+      let googleApiKey: string | undefined;
+      try {
+        const providers = this.store.getConfigs().providers.providers || [];
+        for (const id of ['google_ai_studio', 'google_gemini']) {
+          const provider = providers.find((p) => p.id === id);
+          if (!provider) continue;
+          try {
+            const key = resolveProviderApiKey(provider, this.resolveDeps);
+            if (key) {
+              googleApiKey = key;
+              break;
+            }
+          } catch {
+            /* provider unconfigured */
+          }
+        }
+      } catch {
+        googleApiKey = undefined;
+      }
+      const baseWebBridge: LocalWebBridge = createLocalWebBridge({ config: webConfig, googleApiKey });
+      const webMode = request.webMode ?? 'browser';
+      let browserBridge: ReturnType<typeof createLocalBrowserBridge> | undefined;
+      if (webMode === 'auth_browser' && this.authBrowser) {
+        browserBridge = createAuthBrowserBridge(this.authBrowser, {
+          allowLocalhost: webConfig.allowLocalhost,
+        });
+      } else if (webMode !== 'fetch' && this.cdpBrowser) {
+        browserBridge = createLocalBrowserBridge(this.cdpBrowser, {
+          allowLocalhost: webConfig.allowLocalhost,
+        });
+      }
+      if (browserBridge) {
+        const activeBridge = browserBridge;
+        webBridge = {
+          ...baseWebBridge,
+          ...activeBridge,
+          browserAct: (input) =>
+            activeBridge.browserAct({
+              action: input.action as Parameters<typeof activeBridge.browserAct>[0]['action'],
+              ...(input.ref !== undefined ? { ref: input.ref } : {}),
+              ...(input.value !== undefined ? { value: input.value } : {}),
+            }),
+          browserExtract: (selector, maxChars, format) =>
+            activeBridge.browserExtract({
+              ...(selector ? { selector } : {}),
+              ...(maxChars !== undefined ? { maxChars } : {}),
+              ...(format !== undefined ? { format } : {}),
+            }),
+        };
+      } else {
+        webBridge = baseWebBridge;
+      }
+    }
     const plan = resolveRoutingPlan(
       {
         channel: 'hub_mcp',
@@ -1463,6 +1546,7 @@ export class TaskManager {
         ...(routingSessionId ? { sessionId: routingSessionId } : {}),
         ...(pinnedProviderId ? { pinnedProviderId, disableInternalFailover: noInternalFailover } : {}),
         requiresLocalFiles: Boolean(request.files && request.files.length > 0),
+        ...(request.webAccess === true ? { webAccess: true } : {}),
       },
       initialState,
       initialConfigs,
@@ -2702,12 +2786,18 @@ export class TaskManager {
                 typeof pinCode === 'string' && pinCode ? pinCode : undefined,
               );
             }
-            if (explicitSingleTarget || !shouldFallback(kind, fallbackOn)) throw error;
+            const modelUnavailable = isModelUnavailableError(error);
+            const effectiveKind = modelUnavailable ? '503' : kind;
+            if (explicitSingleTarget || !shouldFallback(effectiveKind, fallbackOn)) throw error;
             lastError = error;
             fallbackFailuresInTask += 1;
             lastFailedKey = nodeKey;
-            const { cooldownSec, consecutiveFailures } = recordFailureCooldown(nodeKey, kind);
-            this.log(task.taskId, `cooldown: ${nodeKey} (${kind}, ${cooldownSec}s, streak=${consecutiveFailures})`);
+            const { cooldownSec, consecutiveFailures } = recordFailureCooldown(
+              nodeKey,
+              effectiveKind,
+              modelUnavailable ? MODEL_QUARANTINE_COOLDOWN_SEC : undefined,
+            );
+            this.log(task.taskId, `cooldown: ${nodeKey} (${effectiveKind}, ${cooldownSec}s, streak=${consecutiveFailures})`);
             this.telemetry?.updateActivity(activityId, { retryIncrement: 1 });
             if (candidates[index + 1] && !controller.signal.aborted) continue;
             throw error;
@@ -2916,6 +3006,7 @@ export class TaskManager {
               : {}),
             signal: controller.signal,
             ...(timeoutMs ? { timeoutMs } : {}),
+            ...(webBridge ? { web: webBridge, readOnly: true } : {}),
             fetch: ((...args: Parameters<typeof fetch>) => {
               touchProgress();
               return (this.fetchImpl ?? fetch)(...args);
@@ -3319,7 +3410,10 @@ export class TaskManager {
 
       if (error instanceof TaskManagerError) {
         const errorCode = (error as { code?: unknown }).code;
-        const countsForCircuit = demiurgeMode && !(typeof errorCode === 'string' && DISPATCH_GUARD_CODES.has(errorCode));
+        const countsForCircuit =
+          demiurgeMode &&
+          !isModelUnavailableError(error) &&
+          !(typeof errorCode === 'string' && DISPATCH_GUARD_CODES.has(errorCode));
         if (countsForCircuit) this.recordDemiurgeFailure(sessionKey);
         const shouldMarkDirty = Boolean(pathLockLease && inflightKey && (aborted || watchdogReason));
         const failurePathDetails = computeFailureDirtyDetails(shouldMarkDirty);
@@ -3347,7 +3441,11 @@ export class TaskManager {
         });
       }
       const rawCodeForCircuit = (error as { code?: unknown } | null)?.code;
-      if (demiurgeMode && !(typeof rawCodeForCircuit === 'string' && DISPATCH_GUARD_CODES.has(rawCodeForCircuit))) {
+      if (
+        demiurgeMode &&
+        !isModelUnavailableError(error) &&
+        !(typeof rawCodeForCircuit === 'string' && DISPATCH_GUARD_CODES.has(rawCodeForCircuit))
+      ) {
         this.recordDemiurgeFailure(sessionKey);
       }
       const shouldMarkGenericDirty = Boolean(pathLockLease && inflightKey && (aborted || watchdogReason));

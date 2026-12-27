@@ -38,8 +38,9 @@ function tempDir(): string {
   return dir;
 }
 
-function openStore(dataDir = tempDir()): HubStateStore {
+function openStore(dataDir = tempDir(), mode: 'auto' | 'fresh' = 'auto'): HubStateStore {
   const store = new HubStateStore({ dataDir, watch: false, cliReady: true, env: {} as NodeJS.ProcessEnv });
+  if (mode === 'auto') store.setArchitectureMode('auto');
   cleanups.push(() => store.dispose());
   return store;
 }
@@ -61,12 +62,12 @@ describe('Auto mode policy and persistence', () => {
   });
 
   it('is the default for new installs only', () => {
-    expect(openStore().getState().architecture).toEqual({ mode: 'auto' });
+    expect(openStore(tempDir(), 'fresh').getState().architecture).toEqual({ mode: 'demiurge' });
     for (const [saved, expected] of [[{ mode: 'demiurge' }, 'demiurge'], [undefined, 'demiurge'], [{ mode: 'auto' }, 'auto']] as const) {
       const dir = tempDir();
       fs.mkdirSync(path.join(dir, 'hub'));
       fs.writeFileSync(path.join(dir, 'hub', 'hub-state.json'), JSON.stringify({ version: 1, architecture: saved }));
-      expect(openStore(dir).getState().architecture?.mode).toBe(expected);
+      expect(openStore(dir, 'fresh').getState().architecture?.mode).toBe(expected);
     }
   });
 
@@ -306,6 +307,7 @@ describe('Auto mode end to end', () => {
       env: { TEST_LOCAL_KEY: 'local-dummy' } as NodeJS.ProcessEnv,
       loadCustomModels: () => [],
     });
+    runtime.store.setArchitectureMode('auto');
     let stopped = false;
     const stop = async () => { if (!stopped) { stopped = true; await runtime.stop(); } };
     cleanups.push(stop);

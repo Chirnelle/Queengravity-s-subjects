@@ -111,7 +111,7 @@ exports.FREE_PROVIDER_BLUEPRINTS = [
         tierKind: 'permanent_free',
         noCardRequired: true,
         defaultModels: [
-            { id: 'gemini-2.5-flash', contextWindow: 1048576, isFree: true },
+            { id: 'gemini-3.5-flash-lite', contextWindow: 1048576, isFree: true },
             { id: 'gemini-2.5-pro', contextWindow: 1048576, isFree: true },
         ],
         authSpec: {

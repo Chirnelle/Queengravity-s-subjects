@@ -17,7 +17,7 @@ import { fileURLToPath } from 'node:url';
 const DEFAULT_DATA_DIR = path.join(os.homedir(), '.gemini', 'antigravity');
 const HUB_TIMEOUT_MS = 1500;
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
-const ACTIVITY_TTL_MS = 10 * 60 * 1000;
+const ACTIVITY_TTL_MS = 90 * 1000;
 const ACTIVITY_MAX = 16;
 const DISPATCHER_REASON = 'Dispatcher blind guard: direct I/O is blocked; use Hub MCP tools instead.';
 const DEMIURGE_WRITE_REASON =
@@ -223,12 +223,15 @@ function recordAndDetectLoop({ dataDir, sessionKey, category, command, now }) {
     }
   }
 
-  const nextEntry = { cat: category, at: now };
-  if (category === 'run_command') {
-    const cmd = normalizeCommand(command);
-    if (cmd) nextEntry.cmd = cmd;
+  // Do not append blocked attempts; otherwise retries self-poison the window indefinitely.
+  if (!blocked) {
+    const nextEntry = { cat: category, at: now };
+    if (category === 'run_command') {
+      const cmd = normalizeCommand(command);
+      if (cmd) nextEntry.cmd = cmd;
+    }
+    entries.push(nextEntry);
   }
-  entries.push(nextEntry);
   const bounded = entries.slice(-ACTIVITY_MAX);
   sessions[sessionKey] = bounded;
   const keys = Object.keys(sessions);
@@ -290,9 +293,12 @@ export async function evaluateDemiurgeGuard(
     const session = id ? own(state.sessionSettings, id) : null;
     const fresh = isObject(session) && Number(session.updatedAt) > 0 && now - Number(session.updatedAt) <= SESSION_TTL_MS;
     const globalArch = isObject(state.architecture) ? state.architecture : {};
+    const globalMode = String(globalArch.mode || 'demiurge').trim().toLowerCase();
+    // Global Solo overrides session mode to avoid blocking local tools while Hub MCP rejects with 409 SOLO_MODE_ACTIVE.
+    if (globalMode === 'solo') return ALLOW;
     const sessionArch = fresh && isObject(session.architecture) ? session.architecture : null;
     const mode = String(
-      (sessionArch && sessionArch.mode) || globalArch.mode || 'demiurge',
+      (sessionArch && sessionArch.mode) || globalMode || 'demiurge',
     ).trim().toLowerCase();
     const strict = sessionArch && typeof sessionArch.strictRestrictions === 'boolean'
       ? sessionArch.strictRestrictions

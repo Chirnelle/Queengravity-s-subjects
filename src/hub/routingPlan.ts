@@ -117,6 +117,8 @@ export interface RoutingPlanRequest {
   disableInternalFailover?: boolean;
   /** Prefer file-capable CLI subagent workers when the request supplies local files. */
   requiresLocalFiles?: boolean;
+  /** Prefer API-agent providers so web_search/web_fetch tools are available. */
+  webAccess?: boolean;
 }
 
 export interface ScopeDecision {
@@ -196,6 +198,7 @@ export interface ProviderPriorityEffectiveStatus {
 export interface RankCandidatesOptions {
   preferExpiring?: boolean;
   requiresLocalFiles?: boolean;
+  webAccess?: boolean;
 }
 
 export interface BuildPlanCandidatesResult {
@@ -404,6 +407,33 @@ function cmpString(a: string, b: string): number {
  * Rank eligible nodes using the unified tuple comparator.
  * Key 0 is always `pinOrder ?? 2`; strategy tuple follows.
  */
+const NON_TOOL_TEXT_MODEL_RE =
+  /(?:^|[-_/])(tts|image|imagen|transcribe|embedding|embed|robotics|computer-use|nano-banana|veo|lyria|aqa)(?:[-_/]|$)|^antigravity-preview/i;
+
+/**
+ * Hard filter for models that must never be dispatched as text/tool subagents:
+ * - Paid models accidentally discovered inside `openrouter_free`
+ * - Non-text / non-tool-calling Google models (TTS, image, transcribe, robotics, preview)
+ */
+export function isUnsupportedSubagentModel(
+  providerId: string,
+  model: Pick<ProviderModelSpec, 'id' | 'is_free' | 'price_per_1m_in' | 'price_per_1m_out'>,
+): string | null {
+  const pid = canonicalProviderId(providerId);
+  const id = String(model?.id || '').trim();
+  if (!id) return 'invalid_model_id';
+  if (pid === 'openrouter_free') {
+    const isFreeModel =
+      id.endsWith(':free') ||
+      (model.price_per_1m_in === 0 && model.price_per_1m_out === 0);
+    if (!isFreeModel) return 'paid_model_in_free_provider';
+  }
+  if (pid === 'google_gemini' || pid === 'google_ai_studio') {
+    if (NON_TOOL_TEXT_MODEL_RE.test(id)) return 'non_tool_calling_model';
+  }
+  return null;
+}
+
 export function rankCandidates(
   nodes: EligibleNode[],
   strategy: RoutingStrategy,
@@ -412,6 +442,11 @@ export function rankCandidates(
 ): RankedCandidate[] {
   const preferExpiring = options.preferExpiring !== false;
   const preferCliForLocalFiles = options.requiresLocalFiles === true;
+  const preferApiForWebAccess = options.webAccess === true;
+  const isWebCapableApiAgent = (node: RankedCandidate): boolean => {
+    const driver = String(node.provider.driver);
+    return driver !== 'cli_subagent' && driver !== 'ide_cdp' && driver !== 'ide';
+  };
   const rankMap = buildPriorityRankMap(state);
   const enriched: RankedCandidate[] = (nodes || []).map((node) => ({
     ...node,
@@ -430,7 +465,15 @@ export function rankCandidates(
       return cmpString(a.nodeKey, b.nodeKey);
     }
 
-    if (preferCliForLocalFiles) {
+    if (preferApiForWebAccess) {
+      const apiCmp = cmpNumber(
+        isWebCapableApiAgent(a) ? 0 : 1,
+        isWebCapableApiAgent(b) ? 0 : 1,
+      );
+      if (apiCmp !== 0) return apiCmp;
+    }
+
+    if (preferCliForLocalFiles && strategy !== 'free_first' && strategy !== 'free_then_cheap') {
       const cliCmp = cmpNumber(
         a.provider.driver === 'cli_subagent' ? 0 : 1,
         b.provider.driver === 'cli_subagent' ? 0 : 1,
@@ -441,6 +484,13 @@ export function rankCandidates(
     if (strategy === 'free_first') {
       let cmp = cmpNumber(a.bucket, b.bucket);
       if (cmp !== 0) return cmp;
+      if (preferCliForLocalFiles) {
+        cmp = cmpNumber(
+          a.provider.driver === 'cli_subagent' ? 0 : 1,
+          b.provider.driver === 'cli_subagent' ? 0 : 1,
+        );
+        if (cmp !== 0) return cmp;
+      }
       cmp = cmpNumber(effectiveProviderRank(a, rankMap), effectiveProviderRank(b, rankMap));
       if (cmp !== 0) return cmp;
       cmp = cmpNumber(
@@ -2198,6 +2248,14 @@ function gateNode(
     return addSkipped('cooldown');
   }
 
+  // 6b. Unsupported / paid-in-free / non-tool-calling model filter
+  if (!scope.isExplicitSingleTarget && !scope.isExplicitLock) {
+    const unsupportedReason = isUnsupportedSubagentModel(provider.id, model);
+    if (unsupportedReason) {
+      return addSkipped(unsupportedReason);
+    }
+  }
+
   // 7. Context budget
   const budget = computeContextBudget(model, provider.driver, maxContextPct);
   if (request.estimatedTokens > budget) {
@@ -2697,8 +2755,16 @@ export function resolveRoutingPlan(
     !scope.isExplicitSingleTarget &&
     !scope.isCliSingleLock &&
     scope.strategy !== 'single_target';
+  const preferApiForWebAccess =
+    request.webAccess === true &&
+    !pinnedRequestedId &&
+    !scope.isExplicitLock &&
+    !scope.isExplicitSingleTarget &&
+    !scope.isCliSingleLock &&
+    scope.strategy !== 'single_target';
   const ranked = rankCandidates(eligibleNodes, scope.strategy, effectiveState, {
     ...(preferCliForLocalFiles ? { requiresLocalFiles: true } : {}),
+    ...(preferApiForWebAccess ? { webAccess: true } : {}),
   });
   const first = ranked[0];
   const reason = buildAllowedReason(reasonHint, scope, first);

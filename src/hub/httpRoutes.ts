@@ -54,6 +54,7 @@ import type { ProviderCheckinScheduler } from './providers/providerCheckinSchedu
 import { buildProviderCheckinSnapshot } from './providers/providerCheckinSnapshot';
 import { parseProviderId, type ProviderRegistry } from './providers/types';
 import { deleteProviderForHub } from './providerDelete';
+import { buildHubHealthReport } from './autoTune';
 import { discoverProviderModelsForHub } from './providerDiscovery';
 import type { FreeProviderAuthManager } from './freeProviderAuth';
 import { autoRefreshProviderPricingForHub, refreshProviderPricingForHub } from './providerPricing';
@@ -153,6 +154,7 @@ export interface HubRoutesOptions {
   groupScheduler?: import('./providerGroupScheduler').ProviderGroupScheduler;
   /** REQ-056 — TRAE desktop IDE worker (CDP dispatch + local MCP callback). */
   traeWorker?: import('./ide/traeWorkerManager').TraeWorkerManager;
+  authBrowser?: import('./browser/authBrowserManager').AuthBrowserManager;
   /** REQ-059 — Subject Harness Swarm coordinator. */
   swarm?: import('./swarm/coordinator').SwarmService;
   providerPricingDeps?: import('./providerPricing').ProviderPricingDeps;
@@ -1090,6 +1092,11 @@ export function handleHubRequest(
 
   if (method === 'GET' && pathname === '/_hub/health') {
     sendJson(res, 200, { ok: true, instance: options.instance, version: 1, name: 'subject-harness', legacyName: 'antigravity-subagent-hub' });
+    return true;
+  }
+  if (method === 'GET' && pathname === '/_hub/health/report') {
+    const report = buildHubHealthReport(options.store.getState(), options.store.getConfigs());
+    sendJson(res, 200, { ok: true, ...report });
     return true;
   }
   if (method === 'GET' && pathname === '/_hub/harness/status') {
@@ -2823,6 +2830,9 @@ export function handleHubRequest(
               packetRaw && typeof packetRaw === 'object' && !Array.isArray(packetRaw)
                 ? {
                     ...(packetRaw as Record<string, unknown>),
+                    ...(!(packetRaw as Record<string, unknown>).cwd && str(body.cwd)
+                      ? { cwd: str(body.cwd) }
+                      : {}),
                     ...(!(packetRaw as Record<string, unknown>).engine && str(body.engine)
                       ? { engine: str(body.engine) }
                       : {}),
@@ -2871,14 +2881,30 @@ export function handleHubRequest(
             if (routingSessionId) {
               (envelope.request as { routing_session_id?: string }).routing_session_id = routingSessionId;
             }
-            if (body.acknowledgeDirty === true || body.acknowledge_dirty === true) {
+            const rawPacket =
+              body.packet && typeof body.packet === 'object' ? (body.packet as Record<string, unknown>) : null;
+            if (
+              body.acknowledgeDirty === true ||
+              body.acknowledge_dirty === true ||
+              rawPacket?.acknowledgeDirty === true ||
+              rawPacket?.acknowledge_dirty === true
+            ) {
               (envelope.request as { acknowledgeDirty?: boolean }).acknowledgeDirty = true;
+            }
+            if (body.webAccess === true || body.web_access === true) {
+              (envelope.request as { webAccess?: boolean }).webAccess = true;
+            }
+            const rawWebMode = body.webMode ?? body.web_mode;
+            if (rawWebMode === 'fetch' || rawWebMode === 'browser' || rawWebMode === 'auth_browser') {
+              (envelope.request as { webMode?: 'fetch' | 'browser' | 'auth_browser' }).webMode = rawWebMode;
             }
             if (str(body.workbuddy_model) && !(envelope.request as { workbuddy_model?: string }).workbuddy_model) {
               (envelope.request as { workbuddy_model?: string }).workbuddy_model = str(body.workbuddy_model);
             }
             const reportOpts = options.hubDir ? { hubDir: options.hubDir } : {};
-            const verifyChanges = isOffload ? null : await trackDelegatedChanges(options, effectivePacket.writeDomain);
+            const verifyChanges = isOffload
+              ? null
+              : await trackDelegatedChanges(options, envelope.request.cwd || effectivePacket.writeDomain);
             try {
               const result = isOffload
                 ? await options.tasks.runOffload(
@@ -3118,6 +3144,11 @@ export function handleHubRequest(
           }
           const prompt = str(body.prompt);
           if (!prompt) return sendJson(res, 400, { ok: false, error: 'prompt_required' });
+          const rawWebMode = body.webMode ?? body.web_mode;
+          const webMode: 'fetch' | 'browser' | 'auth_browser' | undefined =
+            rawWebMode === 'fetch' || rawWebMode === 'browser' || rawWebMode === 'auth_browser'
+              ? rawWebMode
+              : undefined;
           const request = {
             prompt,
             ...(str(body.context) ? { context: str(body.context)! } : {}),
@@ -3131,6 +3162,8 @@ export function handleHubRequest(
             ...(typeof body.permission_mode === 'string' ? { permission_mode: body.permission_mode } : {}),
             ...(str(body.cwd) ? { cwd: str(body.cwd)! } : {}),
             ...(Array.isArray(body.messages) ? { messages: body.messages as ContextMessage[] } : {}),
+            ...(body.webAccess === true || body.web_access === true ? { webAccess: true } : {}),
+            ...(webMode ? { webMode } : {}),
           };
           const verifyChanges =
             isOffload || !request.cwd ? null : await trackDelegatedChanges(options, request.cwd);
@@ -3975,6 +4008,87 @@ export function handleHubRequest(
           });
           return;
         }
+        if (pathname === '/_hub/auto-tune') {
+          if (!body || typeof body !== 'object' || Array.isArray(body)) {
+            return sendJson(res, 400, { ok: false, code: 'INVALID_CHANGES', error: 'Provide a JSON object with reason and changes.' });
+          }
+          const result = options.store.proposeOrApplyAutoTune({
+            reason: body.reason,
+            changes: body.changes,
+            dryRun: body.dryRun,
+          });
+          return sendJson(res, result.status, result);
+        }
+        if (pathname === '/_hub/web-access') {
+          if (!body || typeof body !== 'object' || Array.isArray(body)) {
+            return sendJson(res, 400, {
+              ok: false,
+              error: 'invalid_web_access',
+              hint: 'Provide a JSON object with enabled, allowLocalhost and/or searchEngine.',
+            });
+          }
+          const patch: { enabled?: boolean; allowLocalhost?: boolean; searchEngine?: 'auto' | 'google' | 'duckduckgo' } = {};
+          if (body.enabled !== undefined) {
+            if (typeof body.enabled !== 'boolean') {
+              return sendJson(res, 400, {
+                ok: false,
+                error: 'invalid_enabled',
+                hint: 'enabled must be a boolean.',
+              });
+            }
+            patch.enabled = body.enabled;
+          }
+          if (body.allowLocalhost !== undefined) {
+            if (typeof body.allowLocalhost !== 'boolean') {
+              return sendJson(res, 400, {
+                ok: false,
+                error: 'invalid_allow_localhost',
+                hint: 'allowLocalhost must be a boolean.',
+              });
+            }
+            patch.allowLocalhost = body.allowLocalhost;
+          }
+          if (body.searchEngine !== undefined) {
+            if (body.searchEngine !== 'auto' && body.searchEngine !== 'google' && body.searchEngine !== 'duckduckgo') {
+              return sendJson(res, 400, {
+                ok: false,
+                error: 'invalid_search_engine',
+                hint: "searchEngine must be 'auto', 'google' or 'duckduckgo'.",
+              });
+            }
+            patch.searchEngine = body.searchEngine;
+          }
+          options.store.setWebAccessConfig(patch);
+          try {
+            options.broadcastState?.();
+          } catch {
+            /* best-effort */
+          }
+          sendJson(res, 200, { ok: true, webAccess: options.store.getWebAccessConfig() });
+          return;
+        }
+        if (pathname === '/_hub/browser/login-window') {
+          if (!options.authBrowser || typeof options.authBrowser.openLoginWindow !== 'function') {
+            return sendJson(res, 503, {
+              ok: false,
+              error: 'auth_browser_unavailable',
+              hint: 'Authenticated browser is not available in this runtime.',
+            });
+          }
+          try {
+            const result = await options.authBrowser.openLoginWindow(
+              typeof body?.url === 'string' ? body.url : undefined,
+            );
+            sendJson(res, 200, { ok: true, ...result });
+          } catch (error) {
+            sendJson(res, 400, {
+              ok: false,
+              error: 'invalid_login_url',
+              message: error instanceof Error ? error.message : String(error),
+            });
+          }
+          return;
+        }
         if (pathname === '/_hub/local-model/config') {
           if (!body || typeof body !== 'object' || Array.isArray(body)) {
             return sendJson(res, 400, {
@@ -4198,6 +4312,7 @@ export function handleHubRequest(
           BOSS_PACKET_REQUIRED: 400,
           NO_CANDIDATES: 422,
           POLICY_DISABLED: 422,
+          WEB_ACCESS_DISABLED: 403,
           CONTEXT_TOO_LARGE: 422,
           ARCHITECTURE_TIER_NOT_ALLOWED: 422,
           ARCHITECTURE_MAX_TURNS_EXCEEDED: 422,

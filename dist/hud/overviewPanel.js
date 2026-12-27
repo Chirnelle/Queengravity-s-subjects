@@ -32,6 +32,7 @@ exports.computeAllGroupProviderIds = computeAllGroupProviderIds;
 exports.mergeProviderPriorityOrder = mergeProviderPriorityOrder;
 exports.normalizeCapsuleMetric = normalizeCapsuleMetric;
 exports.renderLocalModelIdleCard = renderLocalModelIdleCard;
+exports.renderTraeWorkerPanel = renderTraeWorkerPanel;
 exports.renderSwarmCard = renderSwarmCard;
 exports.renderSwarmModal = renderSwarmModal;
 exports.renderOverviewPanel = renderOverviewPanel;
@@ -41,7 +42,6 @@ const types_1 = require("./types");
 const sourceDock_1 = require("./sourceDock");
 const taskDrawer_1 = require("./taskDrawer");
 const pricingFormat_1 = require("./pricingFormat");
-const providerCheckinCards_1 = require("./providerCheckinCards");
 const sessionBinding_1 = require("./sessionBinding");
 function parseHudFreeBatchKeys(rawText) {
     const items = [];
@@ -80,7 +80,7 @@ function parseHudFreeBatchKeys(rawText) {
 }
 /** REQ-035 / REQ-055 — 19 built-in free API provider blueprints (self-contained for HUD bundle). */
 exports.HUD_FREE_BLUEPRINTS = [
-    { id: 'google_gemini', label: 'Google AI Studio', apiFormat: 'google', baseUrl: 'https://generativelanguage.googleapis.com/v1beta', defaultModel: 'gemini-2.5-flash' },
+    { id: 'google_gemini', label: 'Google AI Studio', apiFormat: 'google', baseUrl: 'https://generativelanguage.googleapis.com/v1beta', defaultModel: 'gemini-3.5-flash-lite' },
     { id: 'nvidia_nim', label: 'NVIDIA NIM', apiFormat: 'openai', baseUrl: 'https://integrate.api.nvidia.com/v1', defaultModel: 'deepseek-ai/deepseek-r1' },
     { id: 'cloudflare_workers_ai', label: 'Cloudflare Workers AI', apiFormat: 'openai', baseUrl: 'https://api.cloudflare.com/client/v4/accounts/{accountId}/ai/v1', defaultModel: '@cf/meta/llama-3.3-70b-instruct-fp8-fast' },
     { id: 'groq_free', label: 'Groq (Free)', apiFormat: 'openai', baseUrl: 'https://api.groq.com/openai/v1', defaultModel: 'llama-3.3-70b-versatile' },
@@ -423,12 +423,11 @@ function renderAutoLevelRow(snapshot, opts) {
         `title="Keeps this conversation at the level you choose">` +
         `${level === 'project' ? 'Switch to Light' : 'Switch to Project'}</button></div>`);
 }
-/** Primary non-solo architecture buttons shown alongside Solo above the stats card. */
+/** Primary non-solo execution architecture buttons (Gemini Lead is initiated only from Gemini-Advisor). */
 const PRIMARY_ARCHITECTURE_MODES = [
-    'auto',
     'demiurge',
     'orchestrator',
-    'boss',
+    'auto',
 ];
 /** REQ-005 / REQ-022 / REQ-023 — compact architecture bar rendered directly above the metrics/stats card. */
 function renderArchitectureBar(snapshotOrDeps) {
@@ -439,8 +438,8 @@ function renderArchitectureBar(snapshotOrDeps) {
         ? snapshotOrDeps.activeSessionId ?? null
         : null;
     const hudScopeMode = snapshotOrDeps && typeof snapshotOrDeps === 'object' && 'hudScopeMode' in snapshotOrDeps
-        ? (snapshotOrDeps.hudScopeMode ?? 'session')
-        : 'session';
+        ? (snapshotOrDeps.hudScopeMode ?? 'global')
+        : 'global';
     const lowPrivacyStatus = snapshotOrDeps && typeof snapshotOrDeps === 'object' && 'lowPrivacyStatus' in snapshotOrDeps
         ? String(snapshotOrDeps.lowPrivacyStatus ?? '').trim()
         : '';
@@ -448,10 +447,12 @@ function renderArchitectureBar(snapshotOrDeps) {
     const effectiveScope = shortSid && hudScopeMode === 'session' ? 'session' : 'global';
     const sessionScopeHtml = shortSid
         ? `<div class="agy-hub-session-scope" data-agy-session-scope="${(0, types_1.esc)(effectiveScope)}" data-agy-session-id="${(0, types_1.esc)(activeSessionId ?? '')}">` +
+            `<button type="button" class="agy-hub-arch-mode-btn${effectiveScope === 'global' ? ' agy-hub-active' : ''}" ` +
+            `data-agy-hub-control="toggle-session-scope" data-agy-hub-value="global" ` +
+            `title="Edit Hub global default architecture &amp; routing">Global</button>` +
             `<button type="button" class="agy-hub-arch-mode-btn${effectiveScope === 'session' ? ' agy-hub-active' : ''}" ` +
-            `data-agy-hub-control="toggle-session-scope" data-agy-hub-value="${effectiveScope === 'session' ? 'global' : 'session'}" ` +
-            `title="Toggle between per-session override and global default">` +
-            `${effectiveScope === 'session' ? `Session: ${(0, types_1.esc)(shortSid)}` : 'Global'}</button>` +
+            `data-agy-hub-control="toggle-session-scope" data-agy-hub-value="session" ` +
+            `title="Override architecture &amp; routing for this session only">Session: ${(0, types_1.esc)(shortSid)}</button>` +
             (effectiveScope === 'session'
                 ? `<button type="button" class="agy-hub-arch-mode-btn" data-agy-hub-control="reset-session-scope" ` +
                     `title="Clear current session override and inherit global defaults">Reset</button>`
@@ -508,6 +509,82 @@ function renderArchitectureBar(snapshotOrDeps) {
         `aria-pressed="${strictActive ? 'true' : 'false'}"${strictDisabled ? ' disabled aria-disabled="true"' : ''} ` +
         `title="${(0, types_1.esc)(STRICT_RESTRICTIONS_TITLES[arch.mode])}">${strictActive ? 'Strict ON' : 'Strict'}</button>` +
         `</div>`;
+    const webEnabled = snapshot?.state?.webAccess?.enabled !== false;
+    const webButton = `<button type="button" class="agy-hub-arch-mode-btn agy-hub-web-btn${webEnabled ? ' agy-hub-active' : ''}" ` +
+        `data-agy-hub-control="toggle-web-access" data-agy-hub-value="${webEnabled ? 'false' : 'true'}" ` +
+        `aria-pressed="${webEnabled ? 'true' : 'false'}" ` +
+        `title="Web: allow L1 web_search (Google Search Grounding + DuckDuckGo) &amp; web_fetch + L2 interactive Edge/Chrome CDP browser (read-only local isolation)">` +
+        `Web: ${webEnabled ? 'ON' : 'OFF'}</button>` +
+        `<button type="button" class="agy-hub-arch-mode-btn agy-hub-web-login-btn" data-agy-hub-control="open-browser-login" title="Open real Edge/Chrome window with persistent login profile — sign in once, reused by auth_browser subagents without re-login">Login Browser</button>`;
+    const autoTune = snapshot?.state?.agentAutoTune;
+    const autoTuneMode = autoTune?.mode === 'approve' || autoTune?.mode === 'auto_safe' ? autoTune.mode : 'off';
+    const pendingTuneProposals = Array.isArray(autoTune?.proposals)
+        ? autoTune.proposals.filter((p) => p && p.status === 'pending').slice(0, 3)
+        : [];
+    const tuneSnapCount = Array.isArray(autoTune?.snapshots) ? autoTune.snapshots.length : 0;
+    const tuneAuditLog = Array.isArray(autoTune?.auditLog) ? autoTune.auditLog.slice(0, 8) : [];
+    const formatTuneChanges = (ch) => {
+        if (!ch || typeof ch !== 'object')
+            return '';
+        const parts = [];
+        if (Array.isArray(ch.providerPriorityOrder) && ch.providerPriorityOrder.length > 0) {
+            parts.push(`Priority: ${ch.providerPriorityOrder.slice(0, 4).join(' → ')}${ch.providerPriorityOrder.length > 4 ? '…' : ''}`);
+        }
+        if (ch.clearStaleCooldowns === true)
+            parts.push('Clear stale cooldowns');
+        if (Array.isArray(ch.quarantineModels) && ch.quarantineModels.length > 0) {
+            parts.push(`Quarantine ${ch.quarantineModels.length} model(s)`);
+        }
+        if (Array.isArray(ch.enableProviders) && ch.enableProviders.length > 0) {
+            parts.push(`Enable: ${ch.enableProviders.join(', ')}`);
+        }
+        if (Array.isArray(ch.disableProviders) && ch.disableProviders.length > 0) {
+            parts.push(`Disable: ${ch.disableProviders.join(', ')}`);
+        }
+        if (ch.idleShutdownMinutes && typeof ch.idleShutdownMinutes === 'object') {
+            parts.push(`Idle TTL: ${JSON.stringify(ch.idleShutdownMinutes)}`);
+        }
+        return parts.join(' · ');
+    };
+    const autoTuneRow = `<div class="agy-hub-privacy-row" data-agy-auto-tune-bar="true" data-agy-auto-tune-mode="${(0, types_1.esc)(autoTuneMode)}">` +
+        `<span class="agy-hub-low-privacy-status">Auto-Tune:</span>` +
+        ['off', 'approve', 'auto_safe']
+            .map((m) => {
+            const label = m === 'off' ? 'OFF' : m === 'approve' ? 'Approve' : 'Auto-Safe';
+            const active = autoTuneMode === m;
+            return (`<button type="button" class="agy-hub-arch-mode-btn${active ? ' agy-hub-active' : ''}" ` +
+                `data-agy-hub-control="auto-tune-mode" data-agy-hub-value="${m}" aria-pressed="${active ? 'true' : 'false'}" ` +
+                `title="Agent Auto-Tune (${label}): HUD-only authorization for Antigravity to optimize routing/cooldowns">${label}</button>`);
+        })
+            .join('') +
+        (tuneSnapCount > 0
+            ? `<button type="button" class="agy-hub-arch-mode-btn" data-agy-hub-control="auto-tune-rollback" data-agy-hub-value="" title="Rollback last Agent Auto-Tune change (${tuneSnapCount} snapshot(s) saved)">Rollback (${tuneSnapCount})</button>`
+            : '') +
+        `</div>` +
+        (pendingTuneProposals.length > 0
+            ? `<div class="agy-hub-auto-tune-proposals" data-agy-auto-tune-proposals="true">` +
+                pendingTuneProposals
+                    .map((p) => {
+                    const detail = formatTuneChanges(p.changes);
+                    return (`<div class="agy-hub-boss-item" data-agy-auto-tune-proposal="${(0, types_1.esc)(p.proposalId)}">` +
+                        `<div class="agy-hub-boss-item-head"><span class="agy-hub-boss-item-objective">${(0, types_1.esc)(p.reason)}</span><span class="agy-hub-boss-item-status">Proposal</span></div>` +
+                        (detail ? `<div class="agy-hub-boss-item-meta">${(0, types_1.esc)(detail)}</div>` : '') +
+                        `<div style="display:flex;gap:6px;margin-top:4px">` +
+                        `<button type="button" class="agy-hub-chip-btn" data-agy-hub-control="auto-tune-apply" data-agy-hub-value="${(0, types_1.esc)(p.proposalId)}">Apply</button>` +
+                        `<button type="button" class="agy-hub-chip-btn agy-hub-chip-btn--danger" data-agy-hub-control="auto-tune-reject" data-agy-hub-value="${(0, types_1.esc)(p.proposalId)}">Reject</button>` +
+                        `</div></div>`);
+                })
+                    .join('') +
+                `</div>`
+            : '') +
+        (tuneAuditLog.length > 0
+            ? `<details class="agy-hub-arch-custom" data-agy-auto-tune-log="true"><summary>Auto-Tune Log (${tuneAuditLog.length})</summary>` +
+                `<div class="agy-hub-arch-custom-body">` +
+                tuneAuditLog
+                    .map((e) => `<div class="agy-hub-boss-item-meta">${(0, types_1.esc)(String(e.at || '').slice(11, 19))} · ${(0, types_1.esc)(e.actor)} · ${(0, types_1.esc)(e.action)}: ${(0, types_1.esc)(e.summary)}</div>`)
+                    .join('') +
+                `</div></details>`
+            : '');
     return (`<section class="agy-hub-card agy-hub-arch-bar" data-agy-arch-bar="true" data-agy-arch-mode="${(0, types_1.esc)(arch.mode)}">` +
         `<div class="agy-hub-arch-primary agy-hub-arch-modes" role="group" aria-label="Main Agent Architecture">` +
         renderSoloShortcut(snapshot, archOpts) +
@@ -517,6 +594,8 @@ function renderArchitectureBar(snapshotOrDeps) {
         sessionScopeHtml +
         lowPrivacyRow +
         strictButton +
+        webButton +
+        autoTuneRow +
         `<details class="agy-hub-arch-dropdown" data-agy-arch-dropdown="true"${customActive ? ' open' : ''}>` +
         `<summary class="agy-hub-arch-dropdown-summary">` +
         `<span>Architecture &amp; Rules</span>` +
@@ -546,7 +625,9 @@ function renderBossAdvisorBadge(snapshotOrDeps, opts) {
             ...(deps?.activeSessionId !== undefined ? { activeSessionId: deps.activeSessionId } : {}),
             ...(deps?.hudScopeMode !== undefined ? { hudScopeMode: deps.hudScopeMode } : {}),
         };
-    if (activeArchitectureState(snapshot, scopeOpts).mode !== 'boss')
+    const isBossOrLead = advisor.leadActive ||
+        activeArchitectureState(snapshot, scopeOpts).mode === 'boss';
+    if (!isBossOrLead)
         return '';
     if (!advisor.initialized && !advisor.leadActive && !advisor.enabled)
         return '';
@@ -589,10 +670,15 @@ function renderBossManagerCard(snapshotOrDeps, opts) {
             ...(deps?.activeSessionId !== undefined ? { activeSessionId: deps.activeSessionId } : {}),
             ...(deps?.hudScopeMode !== undefined ? { hudScopeMode: deps.hudScopeMode } : {}),
         };
-    if (activeArchitectureState(snapshot, scopeOpts).mode !== 'boss')
-        return '';
     const pending = advisor.manager?.pending ?? Math.max(0, Number(advisor.pendingManagerCount || 0));
     const claimed = advisor.manager?.claimed ?? 0;
+    const hasProposals = Array.isArray(advisor.pendingConfirmationItems) && advisor.pendingConfirmationItems.length > 0;
+    const isBossOrLead = advisor.leadActive ||
+        hasProposals ||
+        pending + claimed > 0 ||
+        activeArchitectureState(snapshot, scopeOpts).mode === 'boss';
+    if (!isBossOrLead)
+        return '';
     const items = Array.isArray(advisor.pendingManagerItems) ? advisor.pendingManagerItems.slice(0, 5) : [];
     if (!advisor.initialized && !advisor.leadActive && !advisor.enabled && pending + claimed === 0 && items.length === 0) {
         return '';
@@ -646,15 +732,47 @@ function renderBossManagerCard(snapshotOrDeps, opts) {
             ? `<button type="button" class="agy-hub-chip-btn" data-agy-hub-action="advisor-enable" data-agy-boss-resume-btn="true">Resume Bridge</button>`
             : `<button type="button" class="agy-hub-chip-btn agy-hub-chip-btn--danger" data-agy-hub-action="advisor-emergency-stop" data-agy-boss-stop-btn="true">Emergency Stop</button>`) +
         `</div>`;
+    const pendingConfirmItems = Array.isArray(advisor.pendingConfirmationItems)
+        ? advisor.pendingConfirmationItems.slice(0, 5)
+        : [];
+    const confirmRows = pendingConfirmItems
+        .map((item) => {
+        const scopeLine = [
+            `Proposal ${bossAdvisorShortId(item.directiveId)}`,
+            item.writeDomain ? `Domain ${item.writeDomain}` : '',
+        ]
+            .filter(Boolean)
+            .join(' · ');
+        return (`<div class="agy-hub-boss-item" data-agy-boss-proposal="true" data-agy-boss-directive-id="${(0, types_1.esc)(item.directiveId)}">` +
+            `<div class="agy-hub-boss-item-head">` +
+            `<span class="agy-hub-boss-item-objective">${(0, types_1.esc)(item.objective || '(no objective)')}</span>` +
+            `<span class="agy-hub-boss-item-status">Awaiting Auth</span>` +
+            `</div>` +
+            `<div class="agy-hub-boss-item-meta">${(0, types_1.esc)(scopeLine)}</div>` +
+            `<div style="display:flex;gap:6px;margin-top:4px">` +
+            `<button type="button" class="agy-hub-chip-btn" data-agy-hub-action="advisor-confirm-directive" data-agy-hub-value="${(0, types_1.esc)(item.directiveId)}" data-agy-boss-confirm-btn="true">Authorize &amp; Release</button>` +
+            `<button type="button" class="agy-hub-chip-btn agy-hub-chip-btn--danger" data-agy-hub-action="advisor-reject-directive" data-agy-hub-value="${(0, types_1.esc)(item.directiveId)}" data-agy-boss-reject-btn="true">Reject</button>` +
+            `</div>` +
+            `</div>`);
+    })
+        .join('');
+    const emptyDiagnostic = !advisor.connected
+        ? 'Advisor daemon offline — start Ask-Neon daemon to receive Gemini proposals.'
+        : paused
+            ? `Bridge paused (${advisor.state}) — click Resume Bridge to accept directives.`
+            : !advisor.leadActive
+                ? 'Gemini Lead not active for this session — enable Gemini Lead in Advisor panel.'
+                : 'No pending directives or proposals. Ask Gemini to propose a task, then click Poll Once.';
     return (`<section class="agy-hub-card agy-hub-boss-card" data-agy-boss-manager-card="true" ` +
         `data-agy-boss-card-lead="${advisor.leadActive ? 'true' : 'false'}">` +
         `<div class="agy-hub-boss-card-head">` +
         `<span class="agy-hub-boss-card-title">Gemini Lead · Manager Queue</span>` +
-        `<span class="agy-hub-boss-card-counts" data-agy-boss-manager-counts="true">Pending ${pending} · Claimed ${claimed}</span>` +
+        `<span class="agy-hub-boss-card-counts" data-agy-boss-manager-counts="true">Pending ${pending} · Claimed ${claimed}${pendingConfirmItems.length > 0 ? ` · Auth ${pendingConfirmItems.length}` : ''}</span>` +
         `</div>` +
         `<div class="agy-hub-boss-card-meta">${metaParts.map((part) => `<span>${(0, types_1.esc)(part)}</span>`).join('')}</div>` +
         controls +
-        (rows || `<div class="agy-hub-boss-card-empty">No pending directives. New directives arrive via Hub push.</div>`) +
+        confirmRows +
+        (rows || (confirmRows ? '' : `<div class="agy-hub-boss-card-empty">${(0, types_1.esc)(emptyDiagnostic)}</div>`)) +
         `</section>`);
 }
 /** REQ-015 MVP2+ — read-only MainAgent status strip (mode, owner, context budget, takeover candidates). */
@@ -1791,47 +1909,13 @@ function buildTimeoutOptions(timeoutMinutes) {
         .map((m) => `<option value="${m}"${m === timeoutMinutes ? ' selected' : ''}>${m} min</option>`)
         .join('');
 }
-/** REQ-011 — compact provider idle auto-shutdown controls (local models, CLI and IDE workers). */
-function renderLocalModelIdleCard(snapshot, now = Date.now()) {
+/** REQ-011 — compact single-line provider idle shutdown controls (Local / CLI / IDE, OFF at bottom of select). */
+function renderLocalModelIdleCard(snapshot, _now = Date.now()) {
     const providers = snapshot?.providers || [];
     const status = snapshot?.localModelsStatus;
     const statusProviders = status?.providers || [];
-    const providerById = new Map(providers.map((p) => [p.id, p]));
-    const statusById = new Map(statusProviders.map((entry) => [entry.providerId, entry]));
-    const statusCategoryOf = (id, entry) => {
-        if (entry?.category)
-            return entry.category;
-        const provider = providerById.get(id);
-        if (provider) {
-            const cat = idleCategoryOfProvider(provider);
-            if (cat)
-                return cat;
-        }
-        if (CLI_IDLE_PROVIDER_IDS.has(id))
-            return 'cli';
-        if (IDE_IDLE_PROVIDER_IDS.has(id))
-            return 'ide';
-        return 'local';
-    };
-    const orderedProviders = [];
-    const seenIds = new Set();
-    const addEntry = (id, category) => {
-        if (seenIds.has(id))
-            return;
-        seenIds.add(id);
-        orderedProviders.push({ id, category });
-    };
-    for (const category of ['local', 'cli', 'ide']) {
-        for (const p of providers) {
-            if (idleCategoryOfProvider(p) === category)
-                addEntry(p.id, category);
-        }
-        for (const entry of statusProviders) {
-            if (statusCategoryOf(entry.providerId, entry) === category)
-                addEntry(entry.providerId, category);
-        }
-    }
-    if (orderedProviders.length === 0)
+    const hasAnyIdleCandidate = statusProviders.length > 0 || providers.some((p) => idleCategoryOfProvider(p) !== null);
+    if (!hasAnyIdleCandidate)
         return '';
     const config = status?.config ??
         snapshot?.state?.localModelLifecycle ?? { enabled: true, idleTimeoutMs: 600000 };
@@ -1841,88 +1925,38 @@ function renderLocalModelIdleCard(snapshot, now = Date.now()) {
     const cliTimeoutMinutes = Math.max(1, Math.round(positiveDurationMs(config.cliIdleTimeoutMs, 1800000) / 60000));
     const ideEnabled = config.ideEnabled !== false;
     const ideTimeoutMinutes = Math.max(1, Math.round(positiveDurationMs(config.ideIdleTimeoutMs, 600000) / 60000));
-    const timeoutOptions = buildTimeoutOptions(timeoutMinutes);
-    const cliTimeoutOptions = buildTimeoutOptions(cliTimeoutMinutes);
-    const ideTimeoutOptions = buildTimeoutOptions(ideTimeoutMinutes);
-    const rows = orderedProviders
-        .map(({ id, category }) => {
-        const provider = providerById.get(id);
-        const entry = statusById.get(id);
-        const label = provider?.label || id;
-        const models = entry?.models?.length
-            ? entry.models
-            : (provider?.models || []).map((m) => m.id).filter(Boolean);
-        const modelText = models.slice(0, 3).join(', ') + (models.length > 3 ? ` +${models.length - 3}` : '');
-        const categoryEnabled = enabled &&
-            (category === 'cli' ? cliEnabled : category === 'ide' ? ideEnabled : true);
-        let stateText;
-        if (entry && entry.inFlight > 0) {
-            stateText = `busy · ${entry.inFlight} in flight`;
-        }
-        else if (!categoryEnabled) {
-            stateText = 'auto-unload off';
-        }
-        else if (entry && entry.nextUnloadAt !== null && entry.nextUnloadAt > now) {
-            stateText = `unloads in ${formatLocalIdleRemaining(entry.nextUnloadAt - now)}`;
-        }
-        else if (entry?.lastUnloadError) {
-            stateText = `error: ${entry.lastUnloadError.slice(0, 80)}`;
-        }
-        else if (entry?.lastUnloadAt) {
-            stateText = 'unloaded';
-        }
-        else if (!entry || entry.lastActivityAt === null) {
-            stateText = 'no recent activity';
-        }
-        else {
-            stateText = 'idle';
-        }
-        const dotClass = !categoryEnabled
-            ? 'agy-hub-dot agy-hub-dot--idle'
-            : entry && entry.inFlight > 0
-                ? 'agy-hub-dot agy-hub-dot--ok'
-                : 'agy-hub-dot agy-hub-dot--idle';
-        return (`<div class="agy-hub-prov-row agy-hub-local-idle-row" data-agy-local-model-provider="${(0, types_1.esc)(id)}" data-agy-idle-category="${category}">` +
-            `<span class="${dotClass}" aria-hidden="true"></span>` +
-            `<span class="agy-hub-local-idle-badge agy-hub-local-idle-badge--${category}" data-agy-idle-badge="${category}">${category.toUpperCase()}</span>` +
-            `<span class="agy-hub-prov-name">${(0, types_1.esc)(label)}</span>` +
-            (modelText ? `<span class="agy-hub-prov-cat">${(0, types_1.esc)(modelText)}</span>` : '') +
-            `<span class="agy-hub-prov-status">${(0, types_1.esc)(stateText)}</span>` +
-            `</div>`);
-    })
-        .join('');
+    const buildCompactTimeoutOptions = (selectedMinutes, isEnabled) => {
+        const presets = Array.from(new Set([5, 10, 15, 30, 60, selectedMinutes])).sort((a, b) => a - b);
+        const timeOpts = presets
+            .map((m) => `<option value="${m}"${isEnabled && m === selectedMinutes ? ' selected' : ''}>${m}m</option>`)
+            .join('');
+        return `${timeOpts}<option value="0"${!isEnabled ? ' selected' : ''}>OFF</option>`;
+    };
     return (`<div class="agy-hub-card agy-hub-local-idle-card" data-agy-local-idle-card="true">` +
         `<div class="agy-hub-local-idle-head">` +
-        `<div class="agy-hub-local-idle-title">Provider Idle Shutdown ` +
-        `<span class="agy-hub-local-idle-state">${enabled ? 'ON' : 'OFF'}</span></div>` +
-        `<div class="agy-hub-local-idle-actions">` +
-        `<button type="button" class="agy-hub-btn agy-hub-btn--sm${enabled ? ' agy-hub-active' : ''}" ` +
-        `data-agy-hub-control="local-model-idle-toggle" data-agy-hub-value="${enabled ? '0' : '1'}" ` +
-        `aria-pressed="${enabled ? 'true' : 'false'}">${enabled ? 'ON' : 'OFF'}</button>` +
-        `<select class="agy-hub-select" data-agy-hub-control="local-model-idle-timeout" aria-label="Local model idle timeout">` +
-        timeoutOptions +
-        `</select>` +
+        `<div class="agy-hub-local-idle-title">Idle Shutdown</div>` +
         `<button type="button" class="agy-hub-btn agy-hub-btn--sm" data-agy-hub-control="local-model-unload">Unload Now</button>` +
         `</div>` +
-        `</div>` +
-        `<div class="agy-hub-local-idle-actions agy-hub-local-idle-category-controls">` +
-        `<span class="agy-hub-local-idle-cat-label">CLI</span>` +
-        `<button type="button" class="agy-hub-btn agy-hub-btn--sm${cliEnabled ? ' agy-hub-active' : ''}" ` +
-        `data-agy-hub-control="cli-idle-toggle" data-agy-hub-value="${cliEnabled ? '0' : '1'}" ` +
-        `aria-pressed="${cliEnabled ? 'true' : 'false'}">${cliEnabled ? 'ON' : 'OFF'}</button>` +
-        `<select class="agy-hub-select" data-agy-hub-control="cli-idle-timeout" aria-label="CLI provider idle timeout">` +
-        cliTimeoutOptions +
-        `</select>` +
-        `<span class="agy-hub-local-idle-cat-label">IDE</span>` +
-        `<button type="button" class="agy-hub-btn agy-hub-btn--sm${ideEnabled ? ' agy-hub-active' : ''}" ` +
-        `data-agy-hub-control="ide-idle-toggle" data-agy-hub-value="${ideEnabled ? '0' : '1'}" ` +
-        `aria-pressed="${ideEnabled ? 'true' : 'false'}">${ideEnabled ? 'ON' : 'OFF'}</button>` +
-        `<select class="agy-hub-select" data-agy-hub-control="ide-idle-timeout" aria-label="IDE provider idle timeout">` +
-        ideTimeoutOptions +
+        `<div class="agy-hub-idle-rows">` +
+        `<div class="agy-hub-idle-row">` +
+        `<span class="agy-hub-idle-label">Local</span>` +
+        `<select class="agy-hub-select agy-hub-idle-select" data-agy-hub-control="local-model-idle-timeout" aria-label="Local model idle timeout">` +
+        buildCompactTimeoutOptions(timeoutMinutes, enabled) +
         `</select>` +
         `</div>` +
-        `<div class="agy-hub-local-idle-hint">Auto-unload idle providers — Local ${timeoutMinutes} min · CLI ${cliTimeoutMinutes} min · IDE ${ideTimeoutMinutes} min.</div>` +
-        `<div class="agy-hub-local-idle-list">${rows}</div>` +
+        `<div class="agy-hub-idle-row">` +
+        `<span class="agy-hub-idle-label">CLI</span>` +
+        `<select class="agy-hub-select agy-hub-idle-select" data-agy-hub-control="cli-idle-timeout" aria-label="CLI provider idle timeout">` +
+        buildCompactTimeoutOptions(cliTimeoutMinutes, cliEnabled) +
+        `</select>` +
+        `</div>` +
+        `<div class="agy-hub-idle-row">` +
+        `<span class="agy-hub-idle-label">IDE</span>` +
+        `<select class="agy-hub-select agy-hub-idle-select" data-agy-hub-control="ide-idle-timeout" aria-label="IDE provider idle timeout">` +
+        buildCompactTimeoutOptions(ideTimeoutMinutes, ideEnabled) +
+        `</select>` +
+        `</div>` +
+        `</div>` +
         `</div>`);
 }
 function renderTraeWorkerPanel(deps) {
@@ -2150,13 +2184,7 @@ function renderOverviewPanel(deps) {
         renderOrchestratorCard(deps) +
         renderCapsuleDisplayCard(deps) +
         renderProviderRows(deps) +
-        renderTraeWorkerPanel(deps) +
-        (0, providerCheckinCards_1.renderProviderCheckinSection)(deps.snapshot, deps.now, {
-            ...(deps.providerAuthStatus ? { authStatus: deps.providerAuthStatus } : {}),
-            ...(deps.providerAuthBusy ? { authBusy: deps.providerAuthBusy } : {}),
-        }) +
         renderLocalModelIdleCard(deps.snapshot, deps.now) +
-        renderOverrides(deps) +
         renderSwarmCard(deps) +
         drawer +
         (deps.swarmModalOpen === true ? renderSwarmModal(deps) : '') +

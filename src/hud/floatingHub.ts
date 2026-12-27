@@ -9,6 +9,7 @@ import {
 import { getWorkbuddyEditionLabel, renderHubPanel, renderSourceRail } from './providerCards';
 import { createIconHydrator } from './iconHydrator';
 import { renderTaskDrawer, type TaskDetailUiState } from './taskDrawer';
+import { createInlineSubagentView, type InlineSubagentViewController } from './inlineSubagentView';
 import { sampleAntigravityTheme, applySampledTheme } from './themeSampler';
 import { MAX_DOCK_PRESETS, resolveKeystoneVisual, type DockStatus } from './sourceDock';
 import { createLiveMotion, type LiveMotionController } from './liveMotion';
@@ -266,7 +267,7 @@ export function createFloatingHub(deps: FloatingHubDeps): FloatingHub {
   let analyticsPopover: HTMLElement | null = null;
   let stopped = false;
   let activeSessionId: string | null = null;
-  let hudScopeMode: HudScopeMode = 'session';
+  let hudScopeMode: HudScopeMode = 'global';
   let sessionBinder: SessionBinderHandle | null = null;
   let providerSearchQuery = '';
   let connectionCheckBusy = false;
@@ -346,6 +347,7 @@ export function createFloatingHub(deps: FloatingHubDeps): FloatingHub {
   let liveMotion: LiveMotionController | null = null;
   let capsuleFrameRev = 0;
   let capsuleLiveDriver: CapsuleLiveDriver | null = null;
+  let inlineSubagentView: InlineSubagentViewController | null = null;
   let lastAnimationFrames = 0;
   let lastLiveMotionPausedReason = 'idle';
   let liveMotionAttachDirty = false;
@@ -498,19 +500,56 @@ export function createFloatingHub(deps: FloatingHubDeps): FloatingHub {
 
   /* ------------------------------ geometry ------------------------------ */
 
+  const COMPOSER_HOST_SELECTOR = '[data-testid="agent-input-box"], .no-focus-agent-input';
+  const COMPOSER_EDITOR_SELECTOR = 'textarea, [contenteditable="true"], [role="textbox"]';
+  const IGNORED_COMPOSER_ANCESTOR =
+    '.agy-hub-root, #agy-deepseek-hud, #agy-deepseek-popover, [data-agy-inline-subagent], [role="dialog"]';
+
+  const isUsableComposerRect = (rect: DOMRect, vh: number): boolean =>
+    rect.width >= 160 && rect.height >= 20 && rect.bottom >= vh * 0.25;
+
   const findComposer = (): HTMLElement | null => {
     const vh = win.innerHeight;
+    // Priority 1: real Antigravity chat composer input inside `[data-testid="agent-input-box"]` / `.no-focus-agent-input`.
+    try {
+      const shells = doc.querySelectorAll<HTMLElement>(COMPOSER_HOST_SELECTOR);
+      let bestPrimary: HTMLElement | null = null;
+      let bestPrimaryBottom = -1;
+      for (let i = 0; i < shells.length; i++) {
+        const shell = shells[i];
+        if (shell.closest?.(IGNORED_COMPOSER_ANCESTOR)) continue;
+        const inner = shell.matches?.(COMPOSER_EDITOR_SELECTOR)
+          ? shell
+          : shell.querySelector<HTMLElement>(COMPOSER_EDITOR_SELECTOR);
+        if (!inner) continue;
+        const rect = inner.getBoundingClientRect();
+        if (!isUsableComposerRect(rect, vh)) continue;
+        const cs = getComputedStyleFn(inner);
+        if (cs.display === 'none' || cs.visibility === 'hidden') continue;
+        if (rect.bottom > bestPrimaryBottom) {
+          bestPrimaryBottom = rect.bottom;
+          bestPrimary = inner;
+        }
+      }
+      if (bestPrimary) return bestPrimary;
+    } catch {
+      /* fall through to generic scan */
+    }
+
+    // Priority 2: fallback for minimal DOM fixtures — prefer bottom-most visible input, excluding HUD/dialogs/editors.
     let best: HTMLElement | null = null;
     let bestScore = -1;
     const candidates = doc.querySelectorAll<HTMLElement>('textarea, [contenteditable="true"], [role="textbox"]');
     for (let i = 0; i < candidates.length; i++) {
       const el = candidates[i];
+      if (el.closest?.(IGNORED_COMPOSER_ANCESTOR)) continue;
+      if (el.closest?.('.monaco-editor, .xterm, [data-testid="conversation-view"] [role="article"]')) continue;
       const rect = el.getBoundingClientRect();
       if (rect.width < 200 || rect.height < 24) continue;
       if (rect.bottom < vh * 0.3) continue;
       const cs = getComputedStyleFn(el);
       if (cs.display === 'none' || cs.visibility === 'hidden') continue;
-      const score = rect.width * rect.height + rect.bottom;
+      const score = rect.bottom * 1000 + Math.min(rect.width, 800);
       if (score > bestScore) {
         bestScore = score;
         best = el;
@@ -527,16 +566,25 @@ export function createFloatingHub(deps: FloatingHubDeps): FloatingHub {
     }
     if (cachedComposer && !cachedComposer.isConnected) cachedComposer = null;
     if (!cachedComposer) {
-      // Fast discovery cadence; avoids re-querying the DOM on every rect change.
       if (now - lastComposerScanAt >= 500) {
         cachedComposer = findComposer();
         lastComposerScanAt = now;
       }
       return cachedComposer;
     }
-    // Low-frequency validation of the cached composer reference.
+    // Keep locked onto a connected, visible composer inside the real input shell so
+    // fast thinking DOM churn never causes the capsule to jump to another node.
     if (now - lastComposerScanAt >= 500) {
-      cachedComposer = findComposer();
+      const vh = win.innerHeight;
+      const curRect = cachedComposer.getBoundingClientRect();
+      const lockedInShell = Boolean(
+        cachedComposer.matches?.(COMPOSER_EDITOR_SELECTOR) &&
+          cachedComposer.closest?.(COMPOSER_HOST_SELECTOR),
+      );
+      if (!lockedInShell || !isUsableComposerRect(curRect, vh)) {
+        const next = findComposer();
+        if (next) cachedComposer = next;
+      }
       lastComposerScanAt = now;
     }
     return cachedComposer;
@@ -664,6 +712,10 @@ export function createFloatingHub(deps: FloatingHubDeps): FloatingHub {
       const w = Math.max(0, badge.offsetWidth || Math.round(120 * scale));
       const h = Math.max(0, badge.offsetHeight || Math.round(26 * scale));
       const rect = composer.getBoundingClientRect();
+      // Guard against transient 0x0 / collapsed rects while fast thinking streams DOM updates.
+      if (rect.width < 100 || rect.height < 16) {
+        return badge.style.left ? 'left' : 'right';
+      }
       const maxRight = Math.max(margin, vw - w - margin);
       const right = hudClamp(vw - rect.right + (3.75 + 1 / 3) * h, margin, maxRight);
       const maxTop = Math.max(margin, vh - h - margin);
@@ -1742,6 +1794,11 @@ export function createFloatingHub(deps: FloatingHubDeps): FloatingHub {
     sig += `|rt:${routing?.allowAgentPickEngine ? 1 : 0},${routing?.lockedTarget ?? ''}`;
     const architecture = snap.state?.architecture;
     sig += `|arch:${architecture?.mode ?? ''},${architecture?.previousNonSoloMode ?? ''},${hashUnknown(architecture?.customRule)},${architecture?.strictRestrictions ? '1' : '0'}`;
+    sig += `|web:${snap.state?.webAccess?.enabled !== false ? 1 : 0}`;
+    sig += `|at:${hashUnknown(snap.state?.agentAutoTune)}`;
+    if (snap.advisor?.pendingConfirmationItems?.length) {
+      sig += `|advp:${hashUnknown(snap.advisor.pendingConfirmationItems)}`;
+    }
     const sessionArchitecture =
       hudScopeMode !== 'global' && activeSessionId
         ? (snap.state as any)?.sessionSettings?.[activeSessionId]?.architecture
@@ -5156,12 +5213,59 @@ export function createFloatingHub(deps: FloatingHubDeps): FloatingHub {
           await ipc.invoke(hubIpcChannel('advisor-control'), { action: 'enable' });
           break;
         }
+        case 'advisor-confirm-directive': {
+          if (!value) break;
+          await ipc.invoke(hubIpcChannel('advisor-control'), {
+            action: 'confirm-directive',
+            directiveId: value,
+          });
+          break;
+        }
+        case 'advisor-reject-directive': {
+          if (!value) break;
+          await ipc.invoke(hubIpcChannel('advisor-control'), {
+            action: 'reject-directive',
+            directiveId: value,
+          });
+          break;
+        }
         case 'toggle-strict-restrictions': {
           if (value !== 'true' && value !== 'false') break;
           await ipc.invoke(
             hubIpcChannel('set-architecture'),
             withSessionScope({ strictRestrictions: value === 'true' }),
           );
+          break;
+        }
+        case 'toggle-web-access': {
+          if (value !== 'true' && value !== 'false') break;
+          await ipc.invoke(hubIpcChannel('set-web-access'), { enabled: value === 'true' });
+          break;
+        }
+        case 'auto-tune-mode': {
+          if (value !== 'off' && value !== 'approve' && value !== 'auto_safe') break;
+          await ipc.invoke(hubIpcChannel('auto-tune'), { action: 'set-mode', mode: value });
+          break;
+        }
+        case 'auto-tune-apply': {
+          if (!value) break;
+          await ipc.invoke(hubIpcChannel('auto-tune'), { action: 'apply-proposal', proposalId: value });
+          break;
+        }
+        case 'auto-tune-reject': {
+          if (!value) break;
+          await ipc.invoke(hubIpcChannel('auto-tune'), { action: 'reject-proposal', proposalId: value });
+          break;
+        }
+        case 'auto-tune-rollback': {
+          await ipc.invoke(hubIpcChannel('auto-tune'), {
+            action: 'rollback',
+            ...(value ? { snapshotId: value } : {}),
+          });
+          break;
+        }
+        case 'open-browser-login': {
+          await ipc.invoke(hubIpcChannel('open-browser-login'), {});
           break;
         }
         case 'auto-level': {
@@ -5273,8 +5377,12 @@ export function createFloatingHub(deps: FloatingHubDeps): FloatingHub {
         }
         case 'local-model-idle-timeout': {
           const minutes = Number(value);
-          if (!Number.isFinite(minutes) || minutes <= 0) break;
-          await ipc.invoke(hubIpcChannel('set-local-model-idle'), { idleTimeoutMinutes: minutes });
+          if (!Number.isFinite(minutes) || minutes < 0) break;
+          if (minutes === 0) {
+            await ipc.invoke(hubIpcChannel('set-local-model-idle'), { enabled: false });
+          } else {
+            await ipc.invoke(hubIpcChannel('set-local-model-idle'), { enabled: true, idleTimeoutMinutes: minutes });
+          }
           break;
         }
         case 'local-model-unload': {
@@ -5289,8 +5397,12 @@ export function createFloatingHub(deps: FloatingHubDeps): FloatingHub {
         }
         case 'cli-idle-timeout': {
           const minutes = Number(value);
-          if (!Number.isFinite(minutes) || minutes <= 0) break;
-          await ipc.invoke(hubIpcChannel('set-local-model-idle'), { cliIdleTimeoutMinutes: minutes });
+          if (!Number.isFinite(minutes) || minutes < 0) break;
+          if (minutes === 0) {
+            await ipc.invoke(hubIpcChannel('set-local-model-idle'), { cliEnabled: false });
+          } else {
+            await ipc.invoke(hubIpcChannel('set-local-model-idle'), { cliEnabled: true, cliIdleTimeoutMinutes: minutes });
+          }
           break;
         }
         case 'ide-idle-toggle': {
@@ -5301,8 +5413,12 @@ export function createFloatingHub(deps: FloatingHubDeps): FloatingHub {
         }
         case 'ide-idle-timeout': {
           const minutes = Number(value);
-          if (!Number.isFinite(minutes) || minutes <= 0) break;
-          await ipc.invoke(hubIpcChannel('set-local-model-idle'), { ideIdleTimeoutMinutes: minutes });
+          if (!Number.isFinite(minutes) || minutes < 0) break;
+          if (minutes === 0) {
+            await ipc.invoke(hubIpcChannel('set-local-model-idle'), { ideEnabled: false });
+          } else {
+            await ipc.invoke(hubIpcChannel('set-local-model-idle'), { ideEnabled: true, ideIdleTimeoutMinutes: minutes });
+          }
           break;
         }
         case 'toggle-add-provider': {
@@ -6849,6 +6965,30 @@ export function createFloatingHub(deps: FloatingHubDeps): FloatingHub {
     }
     snapshot = resolvedNext && resolvedNext.state ? resolvedNext : null;
     invalidateSnapshotDerivedCaches();
+    if (!inlineSubagentView && snapshot) {
+      inlineSubagentView = createInlineSubagentView({
+        doc,
+        win,
+        ipc,
+        now: nowFn,
+        onOpenTaskDetail: (taskId: string) => {
+          const clean = String(taskId || '').trim();
+          if (!clean) return;
+          openPopoverImpl?.();
+          taskDetailState = { taskId: clean, loading: true, draft: '' };
+          renderPopover({ force: true });
+          void fetchTaskDetail(clean);
+        },
+        onAbortTask: async (taskId: string) => {
+          try {
+            await ipc.invoke(hubIpcChannel('abort-task'), taskId);
+          } catch {
+            /* ignore abort errors */
+          }
+        },
+      });
+    }
+    inlineSubagentView?.updateSnapshot(snapshot);
     if (snapshot) {
       lastHubStateAt = nowFn();
       subscribeLiveDelta();
@@ -7335,6 +7475,8 @@ export function createFloatingHub(deps: FloatingHubDeps): FloatingHub {
     openPopoverImpl = null;
     capsuleLiveDriver?.destroy();
     capsuleLiveDriver = null;
+    inlineSubagentView?.destroy();
+    inlineSubagentView = null;
     sessionBinder?.stop();
     sessionBinder = null;
     unsubscribeLiveDelta();

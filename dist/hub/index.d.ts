@@ -7,6 +7,7 @@ import { HubStateStore } from './stateStore';
 import { AdvisorCoordinator } from './bridges/advisorCoordinator';
 import { QuotaManager } from './quota/index';
 import { TaskManager } from './taskManager';
+import { AuthBrowserManager } from './browser/authBrowserManager';
 import { LocalModelLifecycleManager } from './localModelLifecycle';
 import { FreeProviderAuthManager } from './freeProviderAuth';
 import { ProviderGroupScheduler } from './providerGroupScheduler';
@@ -144,6 +145,7 @@ export interface HubRuntime {
     readonly providerAccounts?: ProviderAccountStore;
     freeProviderAuth?: FreeProviderAuthManager;
     readonly localModelLifecycle?: LocalModelLifecycleManager;
+    readonly authBrowser?: AuthBrowserManager;
     readonly hubDir: string;
     readonly pricingCatalog?: import('./pricingCatalog').PricingCatalog;
     readonly providerPricingDeps?: import('./providerPricing').ProviderPricingDeps;

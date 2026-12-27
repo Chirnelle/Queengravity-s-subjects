@@ -330,4 +330,33 @@ describe('REQ-016 capsule responsive anchor layout', () => {
     expect(px(popover.style.left)).toBeLessThanOrEqual(500 - 9);
     expect(px(popover.style.left)).not.toBeCloseTo((500 - 362) / 2, 0); // not centered
   });
+
+  it('ignores .no-focus-agent-input model toolbar without an editor even when wider and lower than composer', () => {
+    const html =
+      '<!doctype html><html><body>' +
+      '<div class="no-focus-agent-input">' +
+      '<div data-testid="agent-input-box" id="shell">' +
+      '<div id="composer" role="combobox" contenteditable="true" aria-label="Message input"></div>' +
+      '<div id="model-toolbar" class="min-w-0 no-focus-agent-input">' +
+      '<button data-testid="model-selector-trigger">Gemini Neon High</button>' +
+      '<span>75.1%</span><span>114.4 tok/s</span>' +
+      '</div></div></div>' +
+      '</body></html>';
+    const { hub, reposition } = makeLayoutHub({
+      width: 1440,
+      height: 900,
+      html,
+      setup: (_win, doc) => {
+        const editor = doc.getElementById('composer') as HTMLElement;
+        const toolbar = doc.getElementById('model-toolbar') as HTMLElement;
+        editor.getBoundingClientRect = () => makeRect(280, 760, 880, 52);
+        toolbar.getBoundingClientRect = () => makeRect(280, 824, 340, 28);
+      },
+    });
+    reposition();
+    const badge = hub.badge!;
+    expect(badge.getAttribute('data-agy-anchor')).toBe('right');
+    expect(px(badge.style.right)).toBeLessThan(450);
+    expect(px(badge.style.top)).toBeGreaterThan(800);
+  });
 });

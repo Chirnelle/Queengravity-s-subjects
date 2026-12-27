@@ -181,13 +181,14 @@ describe('Batch 1 — HUD architecture bar rendering', () => {
     expect(html).toContain('data-agy-hub-control="toggle-solo"');
     expect(html).toContain('aria-pressed="false"');
     expect(html).toContain('>Solo<');
-    // No duplicate Solo mode button; 3 primary architectures sit beside Solo, Custom sits inside the dropdown.
+    // No duplicate Solo mode button and no manual BOSS start button (Gemini Lead starts only from Gemini-Advisor).
     expect(html).not.toContain('data-agy-hub-control="architecture-mode" data-agy-hub-value="solo"');
-    for (const mode of ['demiurge', 'orchestrator', 'boss', 'custom']) {
+    expect(html).not.toContain('data-agy-hub-control="architecture-mode" data-agy-hub-value="boss"');
+    for (const mode of ['demiurge', 'orchestrator', 'auto', 'custom']) {
       expect(html).toContain(`data-agy-hub-control="architecture-mode" data-agy-hub-value="${mode}"`);
     }
     const dropdownPos = html.indexOf('data-agy-arch-dropdown="true"');
-    expect(dropdownPos).toBeGreaterThan(html.indexOf('data-agy-hub-value="boss"'));
+    expect(dropdownPos).toBeGreaterThan(html.indexOf('data-agy-hub-value="orchestrator"'));
     expect(html.indexOf('data-agy-hub-value="custom"')).toBeGreaterThan(dropdownPos);
     expect(html.indexOf('data-agy-hub-control="peer-review-toggle"')).toBeGreaterThan(dropdownPos);
     expect(html.indexOf('data-agy-hub-arch-custom="demiurge"')).toBeGreaterThan(dropdownPos);
@@ -351,10 +352,10 @@ describe('Batch 1 — floatingHub architecture control dispatch', () => {
     expect(ipc.invoke).toHaveBeenCalledWith('hub:set-architecture', { mode: 'solo' });
 
     popover.querySelector<HTMLElement>(
-      '[data-agy-hub-control="architecture-mode"][data-agy-hub-value="boss"]',
+      '[data-agy-hub-control="architecture-mode"][data-agy-hub-value="orchestrator"]',
     )!.click();
     await flush();
-    expect(ipc.invoke).toHaveBeenCalledWith('hub:set-architecture', { mode: 'boss' });
+    expect(ipc.invoke).toHaveBeenCalledWith('hub:set-architecture', { mode: 'orchestrator' });
 
     popover.querySelector<HTMLElement>('[data-agy-hub-control="peer-review-toggle"]')!.click();
     await flush();

@@ -624,8 +624,38 @@ function validateArguments(name, args) {
       throw fail('task_id must be a non-empty string of at most 256 characters.');
     return;
   }
-  const allowed = ['prompt', 'packet', 'context', 'files', 'tier', 'engine', 'thinking_level', 'cwd', 'workbuddy_model', 'session_id', 'permission_mode'];
+  if (name === 'hub_inspect_health') {
+    if (Object.keys(args).length > 0) throw fail('Unsupported tool argument.');
+    return;
+  }
+  if (name === 'hub_propose_or_apply_tuning') {
+    const allowed = ['reason', 'changes', 'dry_run'];
+    if (Object.keys(args).some((key) => !allowed.includes(key))) throw fail('Unsupported tool argument.');
+    if (typeof args.reason !== 'string' || !args.reason.trim()) throw fail('reason must be a non-empty string.');
+    if (!args.changes || typeof args.changes !== 'object' || Array.isArray(args.changes))
+      throw fail('changes must be a JSON object.');
+    return;
+  }
+  const allowed = [
+    'prompt',
+    'packet',
+    'context',
+    'files',
+    'tier',
+    'engine',
+    'thinking_level',
+    'cwd',
+    'workbuddy_model',
+    'session_id',
+    'permission_mode',
+    'acknowledge_dirty',
+    'web_access',
+    'web_mode',
+  ];
   if (Object.keys(args).some((key) => !allowed.includes(key))) throw fail('Unsupported tool argument. Credentials and URLs cannot be supplied.');
+  if (args.acknowledge_dirty !== undefined && typeof args.acknowledge_dirty !== 'boolean') {
+    throw fail('acknowledge_dirty must be a boolean.');
+  }
   const hasPrompt = args.prompt !== undefined;
   const hasPacket = args.packet !== undefined;
   if (!hasPrompt && !hasPacket) throw fail('Provide a non-empty prompt or packet.');
@@ -818,6 +848,7 @@ function validateOrchestratorArguments(name, args) {
       'timeout_ms',
       'resume_run_id',
       'checkpoint',
+      'session_id',
     ];
     if (Object.keys(args).some((key) => !allowed.includes(key))) throw fail('Unsupported tool argument.');
     const hasDag = args.dag !== undefined;
@@ -1021,11 +1052,15 @@ async function handleOrchestratorTool(name, args, extra, options, timeoutMs) {
     }
   }
   let created;
+  const runSessionOpt =
+    typeof args.session_id === 'string' && args.session_id.trim()
+      ? { sessionId: args.session_id.trim() }
+      : sessionOpt;
   if (hasResume) {
     created = await requestJson(
       runtime,
       `/_hub/orchestrator/runs/${encodeURIComponent(args.resume_run_id)}/resume`,
-      { signal: overallSignal, body: {}, limit: 65536 },
+      { signal: overallSignal, body: {}, limit: 65536, ...runSessionOpt },
     );
     if (created && typeof created === 'object' && typeof created.runId !== 'string') {
       created = { ...created, runId: args.resume_run_id };
@@ -1035,6 +1070,7 @@ async function handleOrchestratorTool(name, args, extra, options, timeoutMs) {
       signal: overallSignal,
       body: buildOrchestratorRunBody(args),
       limit: 65536,
+      ...runSessionOpt,
     });
   }
   const runId = created?.runId;
@@ -1538,6 +1574,22 @@ export function createHubServer(
       const fetched = await fetchSnapshot(snapshotOptions, signal);
       runtime = fetched.runtime;
       snapshot = fetched.snapshot;
+      if (params.name === 'hub_inspect_health') {
+        const report = await requestJson(runtime, '/_hub/health/report', { signal, limit: 65536 });
+        return textResult(JSON.stringify(sanitizeHubValue(report, runtime.token)));
+      }
+      if (params.name === 'hub_propose_or_apply_tuning') {
+        const result = await requestJson(runtime, '/_hub/auto-tune', {
+          signal,
+          body: {
+            reason: args.reason,
+            changes: args.changes,
+            ...(args.dry_run !== undefined ? { dryRun: args.dry_run } : {}),
+          },
+          limit: 65536,
+        });
+        return textResult(JSON.stringify(sanitizeHubValue(result, runtime.token)));
+      }
       if (params.name === 'abort_subagent') {
         const result = await requestJson(runtime, '/_hub/abort', { signal, body: { task_id: args.task_id }, limit: 65536 });
         const text = JSON.stringify({ ok: Boolean(result?.ok), taskId: result?.taskId ?? args.task_id, status: result?.status ?? 'unknown' });
@@ -1590,7 +1642,7 @@ export function createHubServer(
         return textResult(JSON.stringify({ ok: true, tasks: recent, routing_status: formatHubRoutingStatus(snap) }));
       }
       assertNotSoloEnv(options?.env ?? process.env);
-      const cwd = args.cwd || args.packet?.cwd || args.packet?.writeDomain;
+      const cwd = args.cwd || args.packet?.cwd;
       const writeCwdKey =
         params.name === 'delegate_heavy_subagent'
           ? normalizeCwdKey(cwd)
@@ -1603,7 +1655,47 @@ export function createHubServer(
       }
       if (writeCwdKey) activeWriteCwds.add(writeCwdKey);
       const route = params.name === 'offload_fast_task' ? '/_hub/offload' : '/_hub/delegate';
-      const body = { ...args };
+      let autoPacket = args.packet;
+      if (
+        params.name === 'delegate_heavy_subagent' &&
+        !autoPacket &&
+        typeof args.prompt === 'string' &&
+        args.prompt.trim() &&
+        Array.isArray(args.files) &&
+        args.files.length >= 1 &&
+        args.files.length <= 3
+      ) {
+        const effMode = String(snapshot?.state?.architecture?.mode || '').toLowerCase();
+        const effAutoLevel = String(snapshot?.state?.architecture?.autoLevel || '').toLowerCase();
+        if (effMode === 'demiurge' || (effMode === 'auto' && effAutoLevel === 'project')) {
+          const cleanPaths = args.files
+            .filter((f) => typeof f === 'string' && f.trim())
+            .map((f) => f.trim());
+          if (cleanPaths.length >= 1 && cleanPaths.length <= 3) {
+            autoPacket = {
+              schemaVersion: 'req-015-contract-v1',
+              taskId: `auto-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+              objective: args.prompt.trim(),
+              ...(cwd ? { cwd } : {}),
+              writeDomain: cleanPaths[0],
+              allowedPaths: cleanPaths,
+              permissionMode: args.permission_mode || 'acceptEdits',
+              maxTurns: 10,
+              deadlineMs: 150000,
+              acceptanceCriteria: ['Requested edits applied cleanly within allowedPaths without regressions.'],
+            };
+          }
+        }
+      }
+      const body = {
+        ...args,
+        ...(autoPacket ? { packet: autoPacket } : {}),
+        ...(args.acknowledge_dirty === true || args.acknowledgeDirty === true ? { acknowledgeDirty: true } : {}),
+        ...(args.web_access === true || args.webAccess === true ? { webAccess: true } : {}),
+        ...(typeof (args.web_mode ?? args.webMode) === 'string' && ['fetch', 'browser', 'auth_browser'].includes(args.web_mode ?? args.webMode)
+          ? { webMode: args.web_mode ?? args.webMode }
+          : {}),
+      };
       try {
         return toolText(
           await requestJson(runtime, route, {

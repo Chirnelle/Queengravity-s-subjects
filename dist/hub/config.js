@@ -429,8 +429,6 @@ function createDefaultProvidersConfig() {
             api_key_ref: 'env:OPENROUTER_API_KEY',
             dynamic_models: true,
             models: [
-                model('deepseek/deepseek-chat-v3-0324:free', 65536, { is_free: true }),
-                model('meta-llama/llama-3.3-70b-instruct:free', 65536, { is_free: true }),
                 model('qwen/qwen-2.5-72b-instruct:free', 32768, { is_free: true }),
             ],
         },
@@ -448,7 +446,7 @@ function createDefaultProvidersConfig() {
                 map: { off: 0, low: 1024, medium: 4096, high: 8192 },
             },
             models: [
-                model('gemini-2.5-flash', 1048576, { price_per_1m_in: 0.3, price_per_1m_out: 2.5 }),
+                model('gemini-3.5-flash-lite', 1048576, { price_per_1m_in: 0.3, price_per_1m_out: 2.5 }),
                 model('gemini-2.5-pro', 1048576, { price_per_1m_in: 1.25, price_per_1m_out: 10 }),
             ],
         },
@@ -713,8 +711,6 @@ function normalizeProviderEntry(p) {
             if (freeOnly.length > 0)
                 return freeOnly;
             return [
-                model('deepseek/deepseek-chat-v3-0324:free', 65536, { is_free: true }),
-                model('meta-llama/llama-3.3-70b-instruct:free', 65536, { is_free: true }),
                 model('qwen/qwen-2.5-72b-instruct:free', 32768, { is_free: true }),
             ];
         })()

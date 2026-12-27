@@ -33,12 +33,27 @@ export interface LocalToolSwarmBridge {
         status: string;
     };
 }
+export interface LocalToolWebBridge {
+    search: (query: string, count?: number) => Promise<LocalToolResult>;
+    fetch: (url: string, maxChars?: number, raw?: boolean) => Promise<LocalToolResult>;
+    /** L2 interactive browser tools (optional). */
+    browserOpen?: (url: string) => Promise<LocalToolResult>;
+    browserAct?: (input: {
+        action: string;
+        ref?: string;
+        value?: string;
+    }) => Promise<LocalToolResult>;
+    browserExtract?: (selector?: string, maxChars?: number, format?: 'text' | 'html') => Promise<LocalToolResult>;
+    browserScreenshot?: (fullPage?: boolean) => Promise<LocalToolResult>;
+}
 export interface LocalToolContext {
     cwd: string;
     allowShell: boolean;
     modifiedFiles: Set<string>;
     /** When true, write tools are hidden and rejected; only read-only tools are available. */
     readOnly?: boolean;
+    /** Optional L1 web bridge (web_search/web_fetch). Implies read-only isolation. */
+    web?: LocalToolWebBridge;
     /** Optional write domain (absolute, or relative to cwd). Writes must stay inside this directory. */
     writeDomain?: string;
     /** Optional explicit write allowlist (absolute, relative to cwd, or globs). Writes must match one entry. */
@@ -52,6 +67,8 @@ export interface LocalToolSpecOptions {
     readOnly?: boolean;
     swarmEnabled?: boolean;
     swarmAllowSpawn?: boolean;
+    webEnabled?: boolean;
+    browserEnabled?: boolean;
 }
 export interface LocalToolCall {
     name: string;

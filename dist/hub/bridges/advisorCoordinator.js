@@ -96,6 +96,7 @@ class AdvisorCoordinator {
         this.lastFacts = null;
         this.lastFactsPushAt = null;
         this.lastFactsPushError = null;
+        this.pendingConfirmationItems = [];
         this.wakeInFlight = null;
         this.store = options.store;
         this.hubDir = options.hubDir;
@@ -106,6 +107,7 @@ class AdvisorCoordinator {
         this.allowWriteEditsExplicit = typeof options.allowWriteEdits === 'boolean';
         this.allowWriteEdits = options.allowWriteEdits === true;
         this.allowUnattendedExecutor = options.allowUnattendedExecutor === true;
+        this.allowDirectSimpleTasks = options.allowDirectSimpleTasks === true;
         this.runtimeFilePath = options.runtimeFilePath;
         this.lock = options.lock;
         this.resolveDeps = options.resolveDeps;
@@ -343,7 +345,7 @@ class AdvisorCoordinator {
         });
         this.managerQueue = new advisorManager_1.AdvisorManagerQueue({
             workspacePath: wsPath,
-            ...(this.managerStoreFilePath ? { storeFilePath: this.managerStoreFilePath } : {}),
+            storeFilePath: this.managerStoreFilePath ?? path.join(this.hubDir, 'advisor-manager-queue.json'),
             now: this.now,
         });
         this.bridge = new advisorDirectiveBridge_1.AdvisorDirectiveBridge({
@@ -383,7 +385,21 @@ class AdvisorCoordinator {
             allowWriteEdits: this.allowWriteEdits,
             processedFilePath: this.processedFilePath ?? path.join(this.hubDir, 'advisor-bridge-processed.json'),
             allowedSessionIds: () => this.getAllowedLeadSessionIdsOrNull(),
-            shouldQueueDirective: () => this.allowUnattendedExecutor !== true,
+            shouldQueueDirective: (directive) => {
+                if (this.allowUnattendedExecutor === true)
+                    return false;
+                if (this.allowDirectSimpleTasks === true && directive) {
+                    const perm = String(directive.permissionMode || '').toLowerCase();
+                    const chain = String(directive.chainId || '').toLowerCase();
+                    const paths = Array.isArray(directive.allowedPaths) ? directive.allowedPaths : [];
+                    const isReadOnlyPlan = perm === 'plan' && directive.allowShell !== true;
+                    const isExplicitDirectSimple = chain.startsWith('hub-direct-') && directive.allowShell !== true && paths.length <= 2;
+                    if (isReadOnlyPlan || isExplicitDirectSimple) {
+                        return false;
+                    }
+                }
+                return true;
+            },
             queueDirective: async (input) => {
                 try {
                     if (!this.managerQueue) {
@@ -497,10 +513,9 @@ class AdvisorCoordinator {
     getGlobalArchitectureMode() {
         return (0, types_1.normalizeAgentArchitectureMode)(this.store.getPublicSnapshot().state.architecture?.mode);
     }
+    /** Gemini Lead is orthogonal to execution architecture: never overwrite global architecture mode. */
     ensureGlobalBossMode() {
-        if (this.getGlobalArchitectureMode() !== 'boss') {
-            this.store.setArchitectureMode('boss');
-        }
+        /* intentionally no-op: Gemini Lead overlays directives without mutating global architecture */
     }
     capturePreviousArchitecture(sessionId) {
         const settings = this.store.getSessionSettings(sessionId);
@@ -612,6 +627,7 @@ class AdvisorCoordinator {
             manager: counts,
             pendingManagerItems: pendingItems,
             pendingManagerCount: counts.pending + counts.claimed,
+            pendingConfirmationItems: this.pendingConfirmationItems.slice(0, 10),
         };
     }
     getFacts(opts = {}) {
@@ -700,6 +716,15 @@ class AdvisorCoordinator {
             throw makeErr('ADVISOR_NOT_INITIALIZED', 'Advisor coordinator is not initialized. Call lead/enter or enable with workspacePath first.', 409);
         }
         const result = await this.bridge.pollOnce();
+        try {
+            const inboxRes = await this.bridge.listPendingConfirmationDirectives();
+            if (inboxRes.ok) {
+                this.pendingConfirmationItems = inboxRes.items;
+            }
+        }
+        catch {
+            /* best-effort pending proposal refresh */
+        }
         let factsPushed;
         const terminalHandled = Boolean(result.handled &&
             result.directiveId &&
@@ -738,6 +763,46 @@ class AdvisorCoordinator {
             status: result.status ?? 'NOOP',
             code: result.code ?? null,
             ...(factsPushed !== undefined ? { factsPushed } : {}),
+        };
+    }
+    /** REQ-047 — local HUD one-click user confirmation & release, followed by immediate pollOnce. */
+    async confirmDirective(directiveId) {
+        if (!this.bridge) {
+            return { ok: false, directiveId, code: 'BRIDGE_NOT_INITIALIZED', error: 'Advisor bridge is not initialized.' };
+        }
+        const res = await this.bridge.confirmDirective(directiveId);
+        if (res.ok) {
+            this.pendingConfirmationItems = this.pendingConfirmationItems.filter((item) => item.directiveId !== directiveId);
+            try {
+                await this.pollOnce();
+            }
+            catch {
+                /* best-effort immediate poll after release */
+            }
+        }
+        return {
+            ok: res.ok,
+            directiveId,
+            ...(res.status ? { status: res.status } : {}),
+            ...(res.code ? { code: res.code } : {}),
+            ...(res.error ? { error: res.error } : {}),
+        };
+    }
+    /** REQ-047 — local HUD one-click user rejection of a pending directive proposal. */
+    async rejectDirective(directiveId) {
+        if (!this.bridge) {
+            return { ok: false, directiveId, code: 'BRIDGE_NOT_INITIALIZED', error: 'Advisor bridge is not initialized.' };
+        }
+        const res = await this.bridge.rejectDirective(directiveId);
+        if (res.ok) {
+            this.pendingConfirmationItems = this.pendingConfirmationItems.filter((item) => item.directiveId !== directiveId);
+        }
+        return {
+            ok: res.ok,
+            directiveId,
+            ...(res.status ? { status: res.status } : {}),
+            ...(res.code ? { code: res.code } : {}),
+            ...(res.error ? { error: res.error } : {}),
         };
     }
     wake(opts = {}) {
@@ -813,18 +878,16 @@ class AdvisorCoordinator {
         const existingScope = this.findScopeForSession(sessionId);
         if (existingScope) {
             const prevRecord = existingScope.previousBySession.get(sessionId) ?? this.capturePreviousArchitecture(sessionId);
-            if (this.store.getEffectiveState(sessionId).architecture?.mode !== 'boss') {
-                this.store.setSessionArchitectureOverride(sessionId, { mode: 'boss' });
-            }
             bridge.enable();
             this.persistLeadState();
             const facts = this.getFacts({ sessionId });
             const pushed = await this.pushFacts({ sessionId, facts });
+            const currentMode = this.store.getEffectiveState(sessionId).architecture?.mode ?? 'demiurge';
             return {
                 ok: true,
                 sessionId,
                 workspaceId: (0, advisorSnapshot_1.computeWorkspaceId)(ws),
-                architectureMode: 'boss',
+                architectureMode: currentMode,
                 bridgeEnabled: bridge.getStatus().enabled,
                 factsId: facts.meta.factsId,
                 factsSha256: facts.meta.factsSha256,
@@ -834,7 +897,6 @@ class AdvisorCoordinator {
             };
         }
         const prevRecord = this.capturePreviousArchitecture(sessionId);
-        this.store.setSessionArchitectureOverride(sessionId, { mode: 'boss' });
         const scope = {
             primarySessionId: sessionId,
             sessionIds: new Set([sessionId]),
@@ -847,11 +909,12 @@ class AdvisorCoordinator {
         this.persistLeadState();
         const facts = this.getFacts({ sessionId });
         const pushed = await this.pushFacts({ sessionId, facts });
+        const currentMode = this.store.getEffectiveState(sessionId).architecture?.mode ?? 'demiurge';
         return {
             ok: true,
             sessionId,
             workspaceId: (0, advisorSnapshot_1.computeWorkspaceId)(ws),
-            architectureMode: 'boss',
+            architectureMode: currentMode,
             bridgeEnabled: bridge.getStatus().enabled,
             factsId: facts.meta.factsId,
             factsSha256: facts.meta.factsSha256,

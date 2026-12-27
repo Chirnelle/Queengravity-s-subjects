@@ -19,7 +19,7 @@ const HUB_TELEMETRY_TIMEOUT_MS = 300;
 const MAX_RUNTIME_BYTES = 8192;
 const TOKEN = /^[a-f0-9]{64}$/;
 /** Current tool names plus the ones older Antigravity versions report. */
-const WRITE_TOOLS = new Set(['write_file', 'edit_file', 'write_to_file', 'replace_file_content', 'multi_replace_file_content']);
+const WRITE_TOOLS = new Set(['write_file', 'edit_file', 'write_to_file', 'replace_file_content', 'multi_replace_file_content', 'mcp_agy-fast_fast_apply_edits']);
 const TASK_VERBS = new Set(['test', 'build', 'lint', 'typecheck', 'type-check', 'check', 'verify']);
 const PACKAGE_MANAGERS = new Set(['npm', 'pnpm', 'yarn', 'bun']);
 const RUNNER_WRAPPERS = new Set(['npx', 'pnpx', 'bunx']);
@@ -167,7 +167,12 @@ export function buildActivity(payload) {
   if (typeof sessionId !== 'string' || !sessionId) return null;
   const isPost = payload.hookEventName === 'PostToolUse';
   const facts = {};
-  if (!isPost && WRITE_TOOLS.has(call.name)) facts.writePath = args.Path ?? args.TargetFile ?? args.AbsolutePath;
+  if (!isPost && WRITE_TOOLS.has(call.name)) {
+    const firstEditPath = Array.isArray(args.edits)
+      ? args.edits.find((e) => e && typeof e.path === 'string' && e.path.trim())?.path
+      : undefined;
+    facts.writePath = args.Path ?? args.TargetFile ?? args.AbsolutePath ?? firstEditPath;
+  }
   if (isPost && call.name === 'run_command') {
     const check = readCheckOutcome(args.CommandLine, payload.result, payload.error);
     if (check) facts.check = check;

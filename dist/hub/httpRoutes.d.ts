@@ -62,6 +62,7 @@ export interface HubRoutesOptions {
     groupScheduler?: import('./providerGroupScheduler').ProviderGroupScheduler;
     /** REQ-056 — TRAE desktop IDE worker (CDP dispatch + local MCP callback). */
     traeWorker?: import('./ide/traeWorkerManager').TraeWorkerManager;
+    authBrowser?: import('./browser/authBrowserManager').AuthBrowserManager;
     /** REQ-059 — Subject Harness Swarm coordinator. */
     swarm?: import('./swarm/coordinator').SwarmService;
     providerPricingDeps?: import('./providerPricing').ProviderPricingDeps;

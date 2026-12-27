@@ -2,6 +2,7 @@
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.discoverProviderModelsForHub = discoverProviderModelsForHub;
 const config_1 = require("./config");
+const routingPlan_1 = require("./routingPlan");
 const modelDiscovery_1 = require("../shared/modelDiscovery");
 const qoderTraeCli_1 = require("./drivers/qoderTraeCli");
 function isApiFormat(value) {
@@ -163,7 +164,7 @@ async function discoverProviderModelsForHub(params, deps = {}) {
             },
         };
     }
-    const models = result.models.map((m) => ({
+    const rawModels = result.models.map((m) => ({
         id: m.id,
         context_window: typeof m.contextWindow === 'number' && Number.isFinite(m.contextWindow) && m.contextWindow > 0
             ? m.contextWindow
@@ -174,6 +175,9 @@ async function discoverProviderModelsForHub(params, deps = {}) {
         ...(typeof m.supportsThinking === 'boolean' ? { supportsThinking: m.supportsThinking } : {}),
         ...(m.pricing ? priceFieldsFromDiscovery(m.pricing, providerHint, nowMs, result.resolvedUrl) : {}),
     }));
+    const models = rawId
+        ? rawModels.filter((m) => !(0, routingPlan_1.isUnsupportedSubagentModel)(rawId, m))
+        : rawModels;
     return {
         ok: true,
         models,

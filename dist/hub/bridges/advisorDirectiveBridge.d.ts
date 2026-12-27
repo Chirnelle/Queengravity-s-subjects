@@ -102,7 +102,7 @@ export interface AdvisorDirectiveBridgeOptions {
     /** Allowed directive kinds (default: ['task_packet']; order_release deferred to phase 2). */
     allowedKinds?: ReadonlyArray<AdvisorDirectiveV1['kind']>;
     /** When true (and queueDirective is provided), claimed directives are queued for the main agent instead of executed directly. */
-    shouldQueueDirective?: () => boolean;
+    shouldQueueDirective?: (directive?: AdvisorDirectiveV1) => boolean;
     queueDirective?: (input: DirectiveQueueInput) => Promise<DirectiveQueueResult>;
 }
 /**
@@ -167,5 +167,31 @@ export declare class AdvisorDirectiveBridge {
         modifiedPaths?: string[];
     }): Promise<boolean>;
     private sendReport;
+    /** REQ-047 — list local PENDING_LOCAL_CONFIRMATION proposals from Ask-Neon daemon. */
+    listPendingConfirmationDirectives(): Promise<{
+        ok: boolean;
+        connected: boolean;
+        items: Array<{
+            directiveId: string;
+            status: string;
+            objective: string;
+            writeDomain?: string;
+            expiresAt?: string;
+        }>;
+    }>;
+    /** REQ-047 — local user-only one-click confirmation & release via Ask-Neon loopback daemon. */
+    confirmDirective(directiveId: string): Promise<{
+        ok: boolean;
+        status?: string;
+        code?: string;
+        error?: string;
+    }>;
+    /** REQ-047 — local user-only rejection of a pending directive proposal. */
+    rejectDirective(directiveId: string): Promise<{
+        ok: boolean;
+        status?: string;
+        code?: string;
+        error?: string;
+    }>;
 }
 //# sourceMappingURL=advisorDirectiveBridge.d.ts.map

@@ -1,4 +1,5 @@
 import type { ApiFormat, ProviderConfig, ProviderModelSpec, ThinkingLevel, ThinkingMapping } from '../types';
+import { type LocalToolWebBridge } from './apiAgentTools';
 import { type ContextCompactionConfig, type ContextMessage, type SemanticSummarizer } from '../contextCompactor';
 export type ApiAgentErrorCode = 'rate_limit' | 'quota_exhausted' | 'timeout' | 'context' | 'http' | 'network' | 'config' | 'aborted';
 export declare class ApiAgentError extends Error {
@@ -86,6 +87,8 @@ export interface RunApiAgentOptions {
     denyPath?: (rel: string, abs: string, op: 'read' | 'write') => boolean;
     /** REQ-059: Optional Swarm board bridge for interconnected Swarm workers. */
     swarm?: import('./apiAgentTools').LocalToolSwarmBridge;
+    /** L1 web bridge; presence forces read-only isolation and exposes web_search/web_fetch. */
+    web?: LocalToolWebBridge;
 }
 /** Run a single API-agent completion. Never includes the API key in errors. */
 export declare function runApiAgentTask(options: RunApiAgentOptions): Promise<ApiAgentResult>;

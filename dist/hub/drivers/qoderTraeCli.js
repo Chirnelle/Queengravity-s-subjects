@@ -193,6 +193,7 @@ function buildTraeCliArgs(opts) {
     }
     if (opts.cwd)
         args.push('-C', opts.cwd);
+    args.push('--skip-git-repo-check');
     if (opts.model && opts.model.trim() && opts.model !== 'trae-default') {
         args.push('-m', opts.model.trim());
     }
@@ -307,8 +308,17 @@ async function runQoderTraeCliTask(options) {
             reject(new QoderTraeCliError('CLI_ABORTED', `${family} CLI task aborted before start`, { retryable: false }));
             return;
         }
+        let safeCwd = options.cwd || process.cwd();
+        try {
+            const st = node_fs_1.default.statSync(safeCwd);
+            if (!st.isDirectory())
+                safeCwd = node_path_1.default.dirname(safeCwd);
+        }
+        catch {
+            safeCwd = process.cwd();
+        }
         const child = (0, node_child_process_1.spawn)(bin.command, [...bin.argsPrefix, ...args], {
-            cwd: options.cwd || process.cwd(),
+            cwd: safeCwd,
             env,
             shell: useShell,
             windowsHide: true,
@@ -404,7 +414,7 @@ async function runQoderTraeCliTask(options) {
     });
 }
 const UNAVAILABLE_LINE_RE = /\b(locked|unavailable|disabled|upgrade|pro[\s_-]*only|enterprise[\s_-]*only|plan[\s_-]*required|not[\s_-]*included|no[\s_-]*access)\b|🔒|✗|不可用|需升级|套餐不支持/i;
-function parseQoderTraeModelList(stdout) {
+function parseQoderTraeModelList(stdout, opts) {
     const trimmed = (stdout || '').trim();
     if (!trimmed)
         return [];
@@ -475,12 +485,21 @@ function parseQoderTraeModelList(stdout) {
         if (out.length > 0)
             return out;
     }
-    // 3. Plain line/table output with optional unavailable/locked markers
+    // 3. Plain line/table output with optional unavailable/locked markers.
+    // Never parse CLI `--help` pages line-by-line (avoids polluting model lists with
+    // subcommands/prose like `Run`, `traecli`, `resume`, `fork`, `Additional`).
+    const looksLikeHelpPage = opts?.helpOutputOnly === true ||
+        (/^\s*usage\s*:/im.test(trimmed) && /\b(?:options|commands|flags|arguments)\s*:/im.test(trimmed));
+    if (looksLikeHelpPage)
+        return [];
     const out = [];
     const seen = new Set();
     for (const rawLine of trimmed.split(/\r?\n/)) {
         const line = rawLine.trim();
-        if (!line || /^[-=]+$/.test(line) || /^(?:model|name|available|id|usage|options|commands)\b/i.test(line)) {
+        if (!line ||
+            /^[-=]+$/.test(line) ||
+            line.endsWith(':') ||
+            /^(?:model|name|available|id|usage|options|commands|additional|examples?|notes?|flags|arguments|description|error|warning|see|for|the|use|run|default)\b/i.test(line)) {
             continue;
         }
         const cleaned = line.replace(/^[-*•✓✗🔒]\s*/, '');
@@ -529,7 +548,7 @@ function probeQoderTraeCliModels(family, env = process.env, override) {
         if (res.error || res.status !== 0 || !res.stdout)
             continue;
         sawSuccessfulCommand = true;
-        const parsed = parseQoderTraeModelList(res.stdout);
+        const parsed = parseQoderTraeModelList(res.stdout, { helpOutputOnly: args.includes('--help') });
         if (parsed.length > 0) {
             return {
                 available: true,

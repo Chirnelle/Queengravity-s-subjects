@@ -8,6 +8,15 @@
       }
     ]
   },
+  "antigravity-subagent-hub-reminder": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "__HUB_REMINDER_COMMAND__",
+        "timeout": 3
+      }
+    ]
+  },
   "antigravity-subagent-hub-demiurge-guard": {
     "PreToolUse": [
       {
@@ -25,7 +34,7 @@
   "antigravity-subagent-hub-auto-mode": {
     "PreToolUse": [
       {
-        "matcher": "^(write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content)$",
+        "matcher": "^(write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|mcp_agy-fast_fast_apply_edits)$",
         "hooks": [
           {
             "type": "command",

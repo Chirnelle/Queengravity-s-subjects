@@ -1,4 +1,5 @@
 import { HubConfigError, resolveProviderApiKey } from './config';
+import { isUnsupportedSubagentModel } from './routingPlan';
 import {
   discoverModels,
   officialCurrencyFor,
@@ -232,7 +233,7 @@ export async function discoverProviderModelsForHub(
       },
     };
   }
-  const models: ProviderDiscoveredModel[] = result.models.map((m) => ({
+  const rawModels: ProviderDiscoveredModel[] = result.models.map((m) => ({
     id: m.id,
     context_window:
       typeof m.contextWindow === 'number' && Number.isFinite(m.contextWindow) && m.contextWindow > 0
@@ -244,6 +245,9 @@ export async function discoverProviderModelsForHub(
     ...(typeof m.supportsThinking === 'boolean' ? { supportsThinking: m.supportsThinking } : {}),
     ...(m.pricing ? priceFieldsFromDiscovery(m.pricing, providerHint, nowMs, result.resolvedUrl) : {}),
   }));
+  const models = rawId
+    ? rawModels.filter((m) => !isUnsupportedSubagentModel(rawId, m))
+    : rawModels;
   return {
     ok: true,
     models,

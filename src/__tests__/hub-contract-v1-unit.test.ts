@@ -181,6 +181,20 @@ describe('REQ-015 contract v1 — envelope & text', () => {
     expect(buildSubagentReportDirective()).toContain('<subagent_report>');
   });
 
+  it('preserves absolute packet.cwd when writeDomain is a logical or relative label', () => {
+    const parsed = parseTaskPacket({
+      ...RAW,
+      cwd: 'C:/Users/dev/project',
+      writeDomain: 'hud_capsule_composer_anchor',
+      tool: 'delegate_heavy_subagent',
+      allowedPaths: ['src/hud/floatingHub.ts'],
+    });
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    const { request } = buildDispatchEnvelope(parsed.packet);
+    expect(request.cwd).toBe('C:/Users/dev/project');
+  });
+
   it('sanitizes text, offloads over threshold, summarizes <=800 tokens and parses trailers', () => {
     expect(sanitizeContractText('hello\nworld')).toContain('hello');
     const redacted = sanitizeContractText('x\nsk-abcdefghijklmnopqrstuvwxyz0123456789');

@@ -15,7 +15,15 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 
 import { runApiAgentTask } from '../hub/drivers/apiAgent';
-import { isProviderScopedFailure, isTransientInFlightBudgetError } from '../hub/fallbackRouter';
+import {
+  MODEL_QUARANTINE_COOLDOWN_SEC,
+  classifyError,
+  executeWithFallback,
+  isModelUnavailableError,
+  isProviderScopedFailure,
+  isTransientInFlightBudgetError,
+  type Candidate,
+} from '../hub/fallbackRouter';
 import { loadHubConfigs } from '../hub/config';
 import { HubStateStore } from '../hub/stateStore';
 import { QuotaManager } from '../hub/quota';
@@ -405,4 +413,106 @@ describe('Hub routing resilience & Demiurge stall fixes', () => {
       server.close();
     }
   });
+});
+
+describe('Coding pool fast circuit breaker (A2a)', () => {
+  const fastQuarantineCases: Array<[string, unknown]> = [
+    [
+      'ECONNREFUSED',
+      Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:8080'), {
+        code: 'ECONNREFUSED',
+      }),
+    ],
+    [
+      'fetch failed',
+      Object.assign(new TypeError('fetch failed'), {
+        cause: Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:8080'), {
+          code: 'ECONNREFUSED',
+        }),
+      }),
+    ],
+    [
+      'HTTP 404',
+      Object.assign(new Error('HTTP 404: model not found'), { status: 404 }),
+    ],
+    [
+      'HTTP 400 model unavailable',
+      Object.assign(
+        new Error('HTTP 400: Function calling is not enabled for models/antigravity-preview-05-2026'),
+        { status: 400 },
+      ),
+    ],
+  ];
+
+  it.each(fastQuarantineCases)(
+    'recognizes %s as model/endpoint unavailable and returns 503 + 6h quarantine',
+    (_label, err) => {
+      expect(isModelUnavailableError(err)).toBe(true);
+      expect(classifyError(err)).toEqual({
+        kind: '503',
+        retryAfterSec: MODEL_QUARANTINE_COOLDOWN_SEC,
+      });
+    },
+  );
+
+  it('also recognizes bare fetch-failed network errors and HTTP 400 model/endpoint failures', () => {
+    expect(isModelUnavailableError(new TypeError('fetch failed'))).toBe(true);
+    expect(
+      isModelUnavailableError(Object.assign(new Error('fetch failed'), { code: 'network' })),
+    ).toBe(true);
+    expect(
+      isModelUnavailableError(
+        Object.assign(new Error('HTTP 400: tool use is not supported by this model'), {
+          status: 400,
+        }),
+      ),
+    ).toBe(true);
+    expect(
+      isModelUnavailableError(
+        Object.assign(new Error('HTTP 400: invalid model: Qwen'), { status: 400 }),
+      ),
+    ).toBe(true);
+  });
+
+  it('does not quarantine generic HTTP 400 requests or timeout-wrapped fetch failures', () => {
+    const badRequest = Object.assign(new Error('HTTP 400: context length exceeded'), {
+      status: 400,
+    });
+    expect(isModelUnavailableError(badRequest)).toBe(false);
+    expect(classifyError(badRequest).kind).toBe('context');
+    expect(isModelUnavailableError({ status: 429, message: 'rate limit exceeded' })).toBe(false);
+    const timeoutFetch = Object.assign(new TypeError('fetch failed'), {
+      cause: Object.assign(new Error('Connect Timeout Error'), {
+        code: 'UND_ERR_CONNECT_TIMEOUT',
+      }),
+    });
+    expect(isModelUnavailableError(timeoutFetch)).toBe(false);
+    expect(classifyError(timeoutFetch).kind).toBe('timeout');
+  });
+
+  it.each(fastQuarantineCases)(
+    'executeWithFallback cools down %s for 6h and falls back to next candidate',
+    async (_label, err) => {
+      const dead: Candidate = { nodeKey: 'qwen:Qwen' } as Candidate;
+      const healthy: Candidate = { nodeKey: 'healthy:model' } as Candidate;
+      const onCooldown = vi.fn();
+      const onSwitch = vi.fn();
+
+      const res = await executeWithFallback({
+        candidates: [dead, healthy],
+        fallbackOn: ['429', '503', 'timeout', 'quota_exhausted', 'error'],
+        execute: async (cand) => {
+          if (cand.nodeKey === dead.nodeKey) throw err;
+          return 'healthy-ok';
+        },
+        onCooldown,
+        onSwitch,
+      });
+
+      expect(res.candidate.nodeKey).toBe(healthy.nodeKey);
+      expect(res.result).toBe('healthy-ok');
+      expect(onCooldown).toHaveBeenCalledWith(dead.nodeKey, '503', MODEL_QUARANTINE_COOLDOWN_SEC);
+      expect(onSwitch).toHaveBeenCalledWith(dead.nodeKey, healthy, '503');
+    },
+  );
 });

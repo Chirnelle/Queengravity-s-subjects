@@ -96,7 +96,7 @@ afterEach(async () => {
 describe('Batch 1 — architecture & peer review state persistence', () => {
   it('initializes new stores with Auto + safe peer review defaults', () => {
     const store = makeStore();
-    expect(store.getState().architecture).toEqual({ mode: 'auto' });
+    expect(store.getState().architecture).toEqual({ mode: 'demiurge' });
     expect(store.getState().peerReview).toEqual({
       enabled: false,
       maxRounds: 1,
@@ -377,7 +377,7 @@ describe('Batch 1 — Solo architecture dispatch guards', () => {
     const solo = await hubFetch(runtime.port, runtime.token, 'POST', '/_hub/architecture', { mode: 'solo' });
     expect(solo.status).toBe(200);
     expect(solo.json.ok).toBe(true);
-    expect(solo.json.architecture).toMatchObject({ mode: 'solo', previousNonSoloMode: 'auto' });
+    expect(solo.json.architecture).toMatchObject({ mode: 'solo', previousNonSoloMode: 'demiurge' });
     expect(solo.json.peerReview).toMatchObject({ enabled: false, maxRounds: 1 });
 
     const blocked = await hubFetch(runtime.port, runtime.token, 'POST', '/_hub/offload', { prompt: 'hello' });
@@ -388,7 +388,7 @@ describe('Batch 1 — Solo architecture dispatch guards', () => {
       restorePrevious: true,
     });
     expect(restored.status).toBe(200);
-    expect(restored.json.architecture).toEqual({ mode: 'auto' });
+    expect(restored.json.architecture).toEqual({ mode: 'demiurge' });
 
     const custom = await hubFetch(runtime.port, runtime.token, 'POST', '/_hub/architecture', {
       mode: 'custom',
@@ -565,13 +565,13 @@ describe('Batch 1 — Solo architecture dispatch guards', () => {
 
     const solo = (await invoke('hub:set-architecture', { mode: 'solo' })) as any;
     expect(solo.success).toBe(true);
-    expect(solo.architecture).toMatchObject({ mode: 'solo', previousNonSoloMode: 'auto' });
+    expect(solo.architecture).toMatchObject({ mode: 'solo', previousNonSoloMode: 'demiurge' });
     expect(solo.peerReview.enabled).toBe(false);
     expect(broadcasts).toBe(1);
 
     const restored = (await invoke('hub:set-architecture', { restorePrevious: true })) as any;
     expect(restored.success).toBe(true);
-    expect(restored.architecture.mode).toBe('auto');
+    expect(restored.architecture.mode).toBe('demiurge');
 
     const custom = (await invoke('hub:set-architecture', {
       mode: 'custom',

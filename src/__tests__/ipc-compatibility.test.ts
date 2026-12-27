@@ -216,6 +216,7 @@ describe('standalone custom model addon', () => {
       'deepseek:set-subagent-model',
       'hub:get-state',
       'hub:set-routing',
+      'hub:advisor-control',
       'hub:set-architecture',
       'hub:set-peer-review',
       'hub:set-workbuddy',
@@ -238,6 +239,8 @@ describe('standalone custom model addon', () => {
       'hub:set-provider-priority',
       'hub:update-provider-config',
       'hub:add-provider',
+      'hub:swarm-action',
+      'hub:trae-worker-action',
       'hub:delete-provider',
       'hub:discover-provider-models',
       'hub:refresh-provider-pricing',
@@ -248,6 +251,9 @@ describe('standalone custom model addon', () => {
       'hub:workbuddy-action',
       'hub:provider-checkin-action',
       'hub:set-local-model-idle',
+      'hub:auto-tune',
+      'hub:set-web-access',
+      'hub:open-browser-login',
       'hub:unload-local-model',
     ]);
     expect(fixture.exposed).toEqual({});

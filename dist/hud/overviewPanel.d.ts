@@ -235,8 +235,9 @@ export declare const CAPSULE_METRIC_OPTIONS: ReadonlyArray<{
     label: string;
 }>;
 export declare function normalizeCapsuleMetric(value: unknown): CapsuleMetricId;
-/** REQ-011 — compact provider idle auto-shutdown controls (local models, CLI and IDE workers). */
-export declare function renderLocalModelIdleCard(snapshot: HubPublicSnapshot | null, now?: number): string;
+/** REQ-011 — compact single-line provider idle shutdown controls (Local / CLI / IDE, OFF at bottom of select). */
+export declare function renderLocalModelIdleCard(snapshot: HubPublicSnapshot | null, _now?: number): string;
+export declare function renderTraeWorkerPanel(deps: ProviderCardDeps): string;
 /** REQ-059 — Swarm status & policy card placed right above the Task drawer. */
 export declare function renderSwarmCard(deps: ProviderCardDeps): string;
 /** REQ-059 — Scrollable Swarm List modal showing active/recent runs and what each subagent is doing. */

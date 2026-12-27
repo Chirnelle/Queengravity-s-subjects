@@ -52,6 +52,7 @@ exports.assertMainAgentPacketDispatchAllowed = assertMainAgentPacketDispatchAllo
 exports.buildMainAgentCompactReturn = buildMainAgentCompactReturn;
 exports.getWorkbuddySourceState = getWorkbuddySourceState;
 exports.cleanupProviderState = cleanupProviderState;
+exports.readRuntimeFile = readRuntimeFile;
 exports.writeRuntimeFile = writeRuntimeFile;
 exports.removeRuntimeFile = removeRuntimeFile;
 /**
@@ -61,10 +62,12 @@ exports.removeRuntimeFile = removeRuntimeFile;
 const fs = __importStar(require("node:fs"));
 const path = __importStar(require("node:path"));
 const node_crypto_1 = require("node:crypto");
+const autoTune_1 = require("./autoTune");
 const config_1 = require("./config");
 Object.defineProperty(exports, "createDefaultProvidersConfig", { enumerable: true, get: function () { return config_1.createDefaultProvidersConfig; } });
 Object.defineProperty(exports, "createDefaultTiersConfig", { enumerable: true, get: function () { return config_1.createDefaultTiersConfig; } });
 const localModelLifecycle_1 = require("./localModelLifecycle");
+const webTools_1 = require("./webTools");
 const types_1 = require("./types");
 const cliSubagent_1 = require("./drivers/cliSubagent");
 const workbuddyProfiles_1 = require("./workbuddyProfiles");
@@ -1696,6 +1699,12 @@ function migrateState(raw, now, targetCtx) {
     state.architecture = (0, types_1.normalizeArchitectureState)(raw.architecture);
     state.peerReview = (0, types_1.normalizePeerReviewPolicy)(raw.peerReview);
     state.localModelLifecycle = (0, localModelLifecycle_1.normalizeLocalModelIdleConfig)(raw.localModelLifecycle);
+    if (raw.webAccess !== undefined) {
+        state.webAccess = (0, webTools_1.normalizeWebAccessConfig)(raw.webAccess, webTools_1.DEFAULT_WEB_ACCESS_CONFIG);
+    }
+    if (raw.agentAutoTune !== undefined) {
+        state.agentAutoTune = (0, autoTune_1.normalizeAgentAutoTuneState)(raw.agentAutoTune);
+    }
     const migratedSessionSettings = sanitizeSessionSettings(raw.sessionSettings, now, targetCtx, state.routing);
     if (migratedSessionSettings)
         state.sessionSettings = migratedSessionSettings;
@@ -2613,6 +2622,243 @@ class HubStateStore {
             state.localModelLifecycle = (0, localModelLifecycle_1.normalizeLocalModelIdleConfig)(patch, (0, localModelLifecycle_1.normalizeLocalModelIdleConfig)(state.localModelLifecycle));
         });
     }
+    getWebAccessConfig() {
+        return (0, webTools_1.normalizeWebAccessConfig)(this.state.webAccess, webTools_1.DEFAULT_WEB_ACCESS_CONFIG);
+    }
+    setWebAccessConfig(patch) {
+        return this.commit((state) => {
+            state.webAccess = (0, webTools_1.normalizeWebAccessConfig)(patch, this.getWebAccessConfig());
+        });
+    }
+    getAgentAutoTuneState() {
+        return (0, autoTune_1.normalizeAgentAutoTuneState)(this.state.agentAutoTune);
+    }
+    /** Local HUD-only mode setter (never exposed to Agent MCP/HTTP). */
+    setAgentAutoTuneMode(mode) {
+        const cleanMode = mode === 'approve' || mode === 'auto_safe' ? mode : 'off';
+        this.commit((state) => {
+            const cur = (0, autoTune_1.normalizeAgentAutoTuneState)(state.agentAutoTune);
+            const nowIso = new Date(this.now()).toISOString();
+            cur.mode = cleanMode;
+            cur.auditLog = [
+                { at: nowIso, action: 'set_mode', summary: `Mode set to ${cleanMode}`, actor: 'user' },
+                ...cur.auditLog,
+            ].slice(0, 30);
+            state.agentAutoTune = cur;
+        });
+        return this.getAgentAutoTuneState();
+    }
+    applyValidatedAutoTune(changes, reason, actor, proposalId) {
+        const nowMs = this.now();
+        const nowIso = new Date(nowMs).toISOString();
+        const snapshotId = (0, autoTune_1.createAutoTuneId)('snap');
+        const summaryParts = [];
+        this.commit((state) => {
+            const cur = (0, autoTune_1.normalizeAgentAutoTuneState)(state.agentAutoTune);
+            const snap = {
+                snapshotId,
+                createdAt: nowIso,
+                reason: reason.slice(0, 200),
+                providerPriority: state.providerPriority ? JSON.parse(JSON.stringify(state.providerPriority)) : undefined,
+                disabledProviders: Array.isArray(state.disabledProviders) ? [...state.disabledProviders] : [],
+                cooldowns: state.cooldowns ? JSON.parse(JSON.stringify(state.cooldowns)) : {},
+                localModelLifecycle: state.localModelLifecycle ? JSON.parse(JSON.stringify(state.localModelLifecycle)) : undefined,
+            };
+            cur.snapshots = [snap, ...cur.snapshots].slice(0, 10);
+            if (changes.providerPriorityOrder && changes.providerPriorityOrder.length > 0) {
+                state.providerPriority = {
+                    enabled: true,
+                    order: [...changes.providerPriorityOrder],
+                };
+                summaryParts.push(`priority(${changes.providerPriorityOrder.slice(0, 3).join('>')})`);
+            }
+            if (changes.clearStaleCooldowns) {
+                const nextCd = {};
+                let cleared = 0;
+                for (const [k, v] of Object.entries(state.cooldowns || {})) {
+                    const untilMs = v?.until ? Date.parse(v.until) : 0;
+                    if (Number.isFinite(untilMs) && untilMs > nowMs)
+                        nextCd[k] = v;
+                    else
+                        cleared += 1;
+                }
+                state.cooldowns = nextCd;
+                summaryParts.push(`cleared_stale_cd(${cleared})`);
+            }
+            if (changes.quarantineModels && changes.quarantineModels.length > 0) {
+                if (!state.cooldowns)
+                    state.cooldowns = {};
+                for (const item of changes.quarantineModels) {
+                    const dur = item.durationSec ?? 3600;
+                    state.cooldowns[item.nodeKey] = {
+                        until: new Date(nowMs + dur * 1000).toISOString(),
+                        reason: item.reason || 'auto_tune_quarantine',
+                        retryAfterSec: dur,
+                        lastFailedAt: nowIso,
+                    };
+                }
+                summaryParts.push(`quarantined(${changes.quarantineModels.length})`);
+            }
+            if (changes.enableProviders && changes.enableProviders.length > 0) {
+                const enableSet = new Set(changes.enableProviders);
+                state.disabledProviders = (state.disabledProviders || []).filter((id) => !enableSet.has(id));
+                summaryParts.push(`enabled(${changes.enableProviders.join(',')})`);
+            }
+            if (changes.disableProviders && changes.disableProviders.length > 0) {
+                const curDisabled = new Set(state.disabledProviders || []);
+                for (const id of changes.disableProviders)
+                    curDisabled.add(id);
+                state.disabledProviders = [...curDisabled];
+                summaryParts.push(`disabled(${changes.disableProviders.join(',')})`);
+            }
+            if (changes.idleShutdownMinutes) {
+                const curIdle = (0, localModelLifecycle_1.normalizeLocalModelIdleConfig)(state.localModelLifecycle);
+                if (changes.idleShutdownMinutes.local !== undefined) {
+                    curIdle.idleTimeoutMs = changes.idleShutdownMinutes.local * 60000;
+                }
+                if (changes.idleShutdownMinutes.cli !== undefined) {
+                    curIdle.cliIdleTimeoutMs = changes.idleShutdownMinutes.cli * 60000;
+                }
+                if (changes.idleShutdownMinutes.ide !== undefined) {
+                    curIdle.ideIdleTimeoutMs = changes.idleShutdownMinutes.ide * 60000;
+                }
+                state.localModelLifecycle = curIdle;
+                summaryParts.push('idle_ttl');
+            }
+            if (proposalId) {
+                cur.proposals = cur.proposals.map((p) => p.proposalId === proposalId
+                    ? { ...p, status: 'applied', appliedAt: nowIso, snapshotId }
+                    : p);
+            }
+            const summary = summaryParts.join(', ') || 'no-op';
+            cur.auditLog = [
+                { at: nowIso, action: 'apply', summary: `${reason.slice(0, 80)} [${summary}]`, actor },
+                ...cur.auditLog,
+            ].slice(0, 30);
+            state.agentAutoTune = cur;
+        });
+        return { snapshotId, summary: summaryParts.join(', ') || 'no-op' };
+    }
+    proposeOrApplyAutoTune(input) {
+        const cur = this.getAgentAutoTuneState();
+        const validated = (0, autoTune_1.validateAutoTuneChanges)(input.changes);
+        if (validated.ok === false) {
+            return {
+                ok: false,
+                status: validated.status,
+                code: validated.code,
+                error: validated.error,
+                mode: cur.mode,
+            };
+        }
+        const reason = typeof input.reason === 'string' && input.reason.trim()
+            ? input.reason.trim().slice(0, 200)
+            : 'Agent optimization proposal';
+        if (input.dryRun === true) {
+            return {
+                ok: true,
+                status: 200,
+                mode: cur.mode,
+                outcome: 'dry_run',
+                changes: validated.changes,
+            };
+        }
+        if (cur.mode === 'off') {
+            return {
+                ok: false,
+                status: 403,
+                code: 'AUTO_TUNE_DISABLED',
+                error: 'Agent Auto-Tune is OFF. Enable APPROVE or AUTO_SAFE in the Subject Harness HUD first.',
+                mode: cur.mode,
+            };
+        }
+        if (cur.mode === 'approve') {
+            const proposalId = (0, autoTune_1.createAutoTuneId)('prop');
+            const nowIso = new Date(this.now()).toISOString();
+            const proposal = {
+                proposalId,
+                createdAt: nowIso,
+                reason,
+                changes: validated.changes,
+                status: 'pending',
+            };
+            this.commit((state) => {
+                const next = (0, autoTune_1.normalizeAgentAutoTuneState)(state.agentAutoTune);
+                next.proposals = [proposal, ...next.proposals].slice(0, 10);
+                next.auditLog = [
+                    { at: nowIso, action: 'propose', summary: reason.slice(0, 120), actor: 'agent' },
+                    ...next.auditLog,
+                ].slice(0, 30);
+                state.agentAutoTune = next;
+            });
+            return {
+                ok: true,
+                status: 200,
+                mode: cur.mode,
+                outcome: 'proposed',
+                proposalId,
+                changes: validated.changes,
+            };
+        }
+        const applied = this.applyValidatedAutoTune(validated.changes, reason, 'agent');
+        return {
+            ok: true,
+            status: 200,
+            mode: cur.mode,
+            outcome: 'applied',
+            snapshotId: applied.snapshotId,
+            summary: applied.summary,
+            changes: validated.changes,
+        };
+    }
+    reviewAutoTuneProposal(proposalId, action) {
+        const cur = this.getAgentAutoTuneState();
+        const target = cur.proposals.find((p) => p.proposalId === proposalId && p.status === 'pending');
+        if (!target)
+            return { ok: false, error: 'proposal_not_found' };
+        if (action === 'reject') {
+            const nowIso = new Date(this.now()).toISOString();
+            this.commit((state) => {
+                const next = (0, autoTune_1.normalizeAgentAutoTuneState)(state.agentAutoTune);
+                next.proposals = next.proposals.map((p) => p.proposalId === proposalId ? { ...p, status: 'rejected' } : p);
+                next.auditLog = [
+                    { at: nowIso, action: 'reject', summary: `Rejected ${proposalId}`, actor: 'user' },
+                    ...next.auditLog,
+                ].slice(0, 30);
+                state.agentAutoTune = next;
+            });
+            return { ok: true };
+        }
+        const res = this.applyValidatedAutoTune(target.changes, target.reason, 'user', proposalId);
+        return { ok: true, snapshotId: res.snapshotId, summary: res.summary };
+    }
+    rollbackAutoTune(snapshotId) {
+        const cur = this.getAgentAutoTuneState();
+        const target = snapshotId
+            ? cur.snapshots.find((s) => s.snapshotId === snapshotId)
+            : cur.snapshots[0];
+        if (!target)
+            return { ok: false, error: 'snapshot_not_found' };
+        const nowIso = new Date(this.now()).toISOString();
+        this.commit((state) => {
+            if (target.providerPriority)
+                state.providerPriority = JSON.parse(JSON.stringify(target.providerPriority));
+            if (Array.isArray(target.disabledProviders))
+                state.disabledProviders = [...target.disabledProviders];
+            if (target.cooldowns)
+                state.cooldowns = JSON.parse(JSON.stringify(target.cooldowns));
+            if (target.localModelLifecycle)
+                state.localModelLifecycle = JSON.parse(JSON.stringify(target.localModelLifecycle));
+            const next = (0, autoTune_1.normalizeAgentAutoTuneState)(state.agentAutoTune);
+            next.snapshots = next.snapshots.filter((s) => s.snapshotId !== target.snapshotId);
+            next.auditLog = [
+                { at: nowIso, action: 'rollback', summary: `Rolled back ${target.snapshotId}`, actor: 'user' },
+                ...next.auditLog,
+            ].slice(0, 30);
+            state.agentAutoTune = next;
+        });
+        return { ok: true, restoredSnapshotId: target.snapshotId };
+    }
     setLocalModelStatusProvider(provider) {
         this.localModelStatusProvider = provider;
     }
@@ -3219,6 +3465,27 @@ exports.HubStateStore = HubStateStore;
 function lstatOrNull(file) {
     try {
         return fs.lstatSync(file);
+    }
+    catch {
+        return null;
+    }
+}
+/** Read runtime.json safely (returns null if missing, symlink, or invalid). */
+function readRuntimeFile(hubDir) {
+    const file = path.join(hubDir, 'runtime.json');
+    const stat = lstatOrNull(file);
+    if (!stat || !stat.isFile() || stat.isSymbolicLink() || stat.size > 8192)
+        return null;
+    try {
+        const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+        if (parsed?.version !== 1 ||
+            typeof parsed.port !== 'number' ||
+            typeof parsed.pid !== 'number' ||
+            typeof parsed.instance !== 'string' ||
+            typeof parsed.token !== 'string') {
+            return null;
+        }
+        return parsed;
     }
     catch {
         return null;

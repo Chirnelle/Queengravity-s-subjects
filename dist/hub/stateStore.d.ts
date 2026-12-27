@@ -1,5 +1,7 @@
+import type { AgentAutoTuneMode, AgentAutoTuneState, AutoTuneChanges } from './types';
 import { createDefaultProvidersConfig, createDefaultTiersConfig, type AddProviderInput, type CustomModelLike, type DeleteProviderOptions, type ResolveDeps, type UpdateProviderConfigInput } from './config';
 import { type LocalModelIdleConfig, type LocalModelLifecyclePublicSnapshot } from './localModelLifecycle';
+import { type WebAccessConfig } from './webTools';
 import type { AgentArchitectureMode, ArchitectureState, CapsuleMetricId, CooldownEntry, CustomArchitectureRule, HubFlashEvent, HubPublicSnapshot, HubRuntimeInfo, HubState, MainAgentPublicSnapshot, MainAgentState, PeerReviewPolicy, ProviderPriorityConfig, ProviderQuotaSnapshot, ProvidersConfigFile, SessionOverrideSettings, SessionSettingsPatch, SubagentDefaultPolicy, SubagentOverridePolicy, TaskSnapshot, ThinkingLevel, TiersConfigFile, VisibleProviderSummary, WorkbuddySourceId, WorkbuddySourceState } from './types';
 import { type AutoLevelState } from './types';
 import { type ContextCompactionConfig } from './contextCompactor';
@@ -199,6 +201,39 @@ export declare class HubStateStore {
     setCapsuleMetric(metric: CapsuleMetricId | string): HubState;
     getLocalModelLifecycleConfig(): LocalModelIdleConfig;
     setLocalModelLifecycleConfig(patch: Partial<LocalModelIdleConfig> | Record<string, unknown>): HubState;
+    getWebAccessConfig(): WebAccessConfig;
+    setWebAccessConfig(patch: Partial<WebAccessConfig>): HubState;
+    getAgentAutoTuneState(): AgentAutoTuneState;
+    /** Local HUD-only mode setter (never exposed to Agent MCP/HTTP). */
+    setAgentAutoTuneMode(mode: AgentAutoTuneMode): AgentAutoTuneState;
+    private applyValidatedAutoTune;
+    proposeOrApplyAutoTune(input: {
+        reason?: unknown;
+        changes?: unknown;
+        dryRun?: unknown;
+    }): {
+        ok: boolean;
+        status: number;
+        code?: string;
+        error?: string;
+        mode: AgentAutoTuneMode;
+        outcome?: 'dry_run' | 'proposed' | 'applied';
+        proposalId?: string;
+        snapshotId?: string;
+        summary?: string;
+        changes?: AutoTuneChanges;
+    };
+    reviewAutoTuneProposal(proposalId: string, action: 'apply' | 'reject'): {
+        ok: boolean;
+        error?: string;
+        snapshotId?: string;
+        summary?: string;
+    };
+    rollbackAutoTune(snapshotId?: string): {
+        ok: boolean;
+        error?: string;
+        restoredSnapshotId?: string;
+    };
     setLocalModelStatusProvider(provider: (() => LocalModelLifecyclePublicSnapshot | undefined) | undefined): void;
     /** REQ-022 — switch main-agent architecture; Solo remembers the previous non-solo mode for one-click restore. */
     setArchitectureMode(modeInput?: AgentArchitectureMode | string | null, opts?: {
@@ -292,6 +327,8 @@ export declare class HubStateStore {
     onFlash(fn: (event: HubFlashEvent) => void): () => void;
     dispose(): void;
 }
+/** Read runtime.json safely (returns null if missing, symlink, or invalid). */
+export declare function readRuntimeFile(hubDir: string): HubRuntimeInfo | null;
 /** Atomically write runtime.json (mode 0o600). Rejects symlinked targets. */
 export declare function writeRuntimeFile(hubDir: string, info: HubRuntimeInfo): string;
 /** Remove runtime.json only when it belongs to `instance` (or when no instance is given). */

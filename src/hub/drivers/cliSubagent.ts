@@ -1498,10 +1498,19 @@ function runSingleCliSegment(seg: RunSingleCliSegmentOptions): Promise<CliSubage
       _retriedWithExecPath: true,
     });
 
+  let safeCwd: string | undefined = seg.cwd;
+  if (safeCwd) {
+    try {
+      const st = fs.statSync(safeCwd);
+      if (!st.isDirectory()) safeCwd = path.dirname(safeCwd);
+    } catch {
+      safeCwd = undefined;
+    }
+  }
   let child: cp.ChildProcess;
   try {
     child = spawnFn(spawnCmd, spawnArgs, {
-      cwd: seg.cwd,
+      ...(safeCwd ? { cwd: safeCwd } : {}),
       windowsHide: true,
       detached: process.platform !== 'win32',
       stdio: ['pipe', 'pipe', 'pipe'],

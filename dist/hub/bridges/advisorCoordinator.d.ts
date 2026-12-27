@@ -33,6 +33,7 @@ export interface AdvisorCoordinatorOptions {
     now?: () => number;
     allowWriteEdits?: boolean;
     allowUnattendedExecutor?: boolean;
+    allowDirectSimpleTasks?: boolean;
     runtimeFilePath?: string;
     lock?: WorkspaceLock;
     resolveDeps?: ResolveDeps;
@@ -49,6 +50,7 @@ export declare class AdvisorCoordinator {
     private allowWriteEdits;
     private allowWriteEditsExplicit;
     private readonly allowUnattendedExecutor;
+    private readonly allowDirectSimpleTasks;
     private readonly runtimeFilePath?;
     private readonly lock?;
     private readonly resolveDeps?;
@@ -63,6 +65,7 @@ export declare class AdvisorCoordinator {
     private lastFacts;
     private lastFactsPushAt;
     private lastFactsPushError;
+    private pendingConfirmationItems;
     private wakeInFlight;
     constructor(options: AdvisorCoordinatorOptions);
     private leadStateFilePath;
@@ -82,6 +85,7 @@ export declare class AdvisorCoordinator {
     private resolveSessionForFacts;
     private assertWorkspaceArgMatches;
     private getGlobalArchitectureMode;
+    /** Gemini Lead is orthogonal to execution architecture: never overwrite global architecture mode. */
     private ensureGlobalBossMode;
     private capturePreviousArchitecture;
     private previousPayload;
@@ -106,6 +110,22 @@ export declare class AdvisorCoordinator {
         status: string;
         code: string | null;
         factsPushed?: boolean;
+    }>;
+    /** REQ-047 — local HUD one-click user confirmation & release, followed by immediate pollOnce. */
+    confirmDirective(directiveId: string): Promise<{
+        ok: boolean;
+        directiveId: string;
+        status?: string;
+        code?: string;
+        error?: string;
+    }>;
+    /** REQ-047 — local HUD one-click user rejection of a pending directive proposal. */
+    rejectDirective(directiveId: string): Promise<{
+        ok: boolean;
+        directiveId: string;
+        status?: string;
+        code?: string;
+        error?: string;
     }>;
     wake(opts?: {
         directiveId?: string;

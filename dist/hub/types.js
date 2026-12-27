@@ -191,7 +191,7 @@ exports.AGENT_ARCHITECTURE_MODES = [
 /** Fallback for persisted state that has no usable mode. */
 exports.DEFAULT_ARCHITECTURE_MODE = 'demiurge';
 /** Mode written into a brand-new hub-state.json. */
-exports.FRESH_INSTALL_ARCHITECTURE_MODE = 'auto';
+exports.FRESH_INSTALL_ARCHITECTURE_MODE = 'demiurge';
 exports.AUTO_LEVEL_REASONS = ['files', 'verify', 'dag', 'request', 'panel'];
 exports.MAX_AUTO_LEVEL_FILES = 32;
 exports.PEER_REVIEW_STRATEGIES = [

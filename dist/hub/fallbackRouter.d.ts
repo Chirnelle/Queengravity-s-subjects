@@ -37,8 +37,15 @@ export declare function estimateRequestTokens(prompt: string, context?: string, 
  * strategy ranking all live in `resolveRoutingPlan`.
  */
 export declare function selectCandidates(options: SelectOptions): Candidate[];
+/** Long node-level quarantine (6h) for retired, 404, or tool-unsupported models. */
+export declare const MODEL_QUARANTINE_COOLDOWN_SEC: number;
+export declare function isModelUnavailableError(error: unknown): boolean;
 export declare function isTransientInFlightBudgetError(error: unknown): boolean;
 export declare function isProviderScopedFailure(error: unknown, kind: string): boolean;
+export declare function classifyError(error: unknown): {
+    kind: string;
+    retryAfterSec?: number;
+};
 export interface ExecuteOptions<T> {
     candidates: Candidate[];
     fallbackOn: string[];

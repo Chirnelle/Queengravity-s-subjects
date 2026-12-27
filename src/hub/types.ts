@@ -13,6 +13,7 @@ import type { LocalModelIdleConfig, LocalModelLifecyclePublicSnapshot } from './
 import type { FreeAuthPublicSession } from './freeProviderAuth';
 import type { TraeWorkerPublicStatus } from './ide/types';
 import type { VerificationResult } from './verify';
+import type { WebAccessConfig } from './webTools';
 export type {
   CapsuleVisualPhase,
   HudDegradedReason,
@@ -520,7 +521,7 @@ export const AGENT_ARCHITECTURE_MODES: readonly AgentArchitectureMode[] = [
 /** Fallback for persisted state that has no usable mode. */
 export const DEFAULT_ARCHITECTURE_MODE: AgentArchitectureMode = 'demiurge';
 /** Mode written into a brand-new hub-state.json. */
-export const FRESH_INSTALL_ARCHITECTURE_MODE: AgentArchitectureMode = 'auto';
+export const FRESH_INSTALL_ARCHITECTURE_MODE: AgentArchitectureMode = 'demiurge';
 
 /** Auto mode: `light` lets the main agent work directly, `project` applies the Demiurge gates. */
 export type AutoArchitectureLevel = 'light' | 'project';
@@ -945,6 +946,44 @@ export interface MainAgentPublicSnapshot {
   contractVersion: string; updatedAt: string;
 }
 
+export type AgentAutoTuneMode = 'off' | 'approve' | 'auto_safe';
+
+export interface AutoTuneChanges {
+  providerPriorityOrder?: string[];
+  clearStaleCooldowns?: boolean;
+  quarantineModels?: Array<{ nodeKey: string; reason?: string; durationSec?: number }>;
+  enableProviders?: string[];
+  disableProviders?: string[];
+  idleShutdownMinutes?: { local?: number; cli?: number; ide?: number };
+}
+
+export interface AutoTuneProposal {
+  proposalId: string;
+  createdAt: string;
+  reason: string;
+  changes: AutoTuneChanges;
+  status: 'pending' | 'applied' | 'rejected' | 'rolled_back';
+  appliedAt?: string;
+  snapshotId?: string;
+}
+
+export interface AutoTuneSnapshot {
+  snapshotId: string;
+  createdAt: string;
+  reason: string;
+  providerPriority?: ProviderPriorityConfig;
+  disabledProviders?: string[];
+  cooldowns?: Record<string, CooldownEntry>;
+  localModelLifecycle?: LocalModelIdleConfig;
+}
+
+export interface AgentAutoTuneState {
+  mode: AgentAutoTuneMode;
+  proposals: AutoTuneProposal[];
+  snapshots: AutoTuneSnapshot[];
+  auditLog: Array<{ at: string; action: string; summary: string; actor: 'user' | 'agent' }>;
+}
+
 export interface HubState {
   version: 1;
   updatedAt: string;
@@ -984,6 +1023,10 @@ export interface HubState {
   mainAgent?: MainAgentState;
   /** REQ-011 — local model idle auto-unload config (optional for legacy persisted state). */
   localModelLifecycle?: LocalModelIdleConfig;
+  /** Persisted web access configuration (optional for legacy persisted state). */
+  webAccess?: WebAccessConfig;
+  /** Authorized Agent Self-Tuning state (mode defaults to 'off'; HUD-only mode control). */
+  agentAutoTune?: AgentAutoTuneState;
   /** REQ-029 — per-session architecture/routing overrides; global values remain fallback. */
   sessionSettings?: Record<string, SessionOverrideSettings>;
   /** REQ-036 — AI-managed provider groups for free-quota concurrent dispatch (no raw keys). */
@@ -1138,6 +1181,14 @@ export interface AdvisorPublicManagerItem {
   instructions: string[];
 }
 
+export interface AdvisorPendingConfirmationItem {
+  directiveId: string;
+  status: string;
+  objective: string;
+  writeDomain?: string;
+  expiresAt?: string;
+}
+
 export interface AdvisorPublicSnapshot {
   initialized: boolean;
   enabled: boolean;
@@ -1162,6 +1213,8 @@ export interface AdvisorPublicSnapshot {
   manager: AdvisorPublicManagerCounts;
   pendingManagerItems: AdvisorPublicManagerItem[];
   pendingManagerCount: number;
+  /** REQ-047 — local proposals awaiting one-click user confirmation in HUD. */
+  pendingConfirmationItems?: AdvisorPendingConfirmationItem[];
 }
 
 /* REQ-054 — provider group eligibility & runtime snapshot (sanitized; no keys, tokens, or prompt text). */
@@ -1409,6 +1462,8 @@ export interface HubRuntimeInfo {
   pid: number;
   instance: string;
   token: string;
+  /** Single-authority owner: Antigravity desktop built-in Hub always takes precedence over standalone daemon. */
+  owner?: 'desktop' | 'daemon';
 }
 
 /* ------------------------------------------------------------------ *

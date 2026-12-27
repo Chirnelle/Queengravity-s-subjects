@@ -51,6 +51,8 @@ const index_1 = require("./quota/index");
 const providerPricing_1 = require("./providerPricing");
 const oauthCredits_1 = require("./quota/oauthCredits");
 const taskManager_1 = require("./taskManager");
+const cdpBrowser_1 = require("./browser/cdpBrowser");
+const authBrowserManager_1 = require("./browser/authBrowserManager");
 const workspaceLock_1 = require("./workspaceLock");
 const localModelLifecycle_1 = require("./localModelLifecycle");
 const httpRoutes_1 = require("./httpRoutes");
@@ -380,6 +382,7 @@ async function createHubRuntime(options) {
         ...(options.advisor?.now ? { now: options.advisor.now } : {}),
         ...(resolvedAllowWriteEdits !== undefined ? { allowWriteEdits: resolvedAllowWriteEdits } : {}),
         allowUnattendedExecutor: options.advisor?.allowUnattendedExecutor === true,
+        allowDirectSimpleTasks: true,
         ...(options.advisor?.runtimeFilePath ? { runtimeFilePath: options.advisor.runtimeFilePath } : {}),
         ...(options.advisor?.managerStoreFilePath
             ? { managerStoreFilePath: options.advisor.managerStoreFilePath }
@@ -1373,6 +1376,40 @@ async function createHubRuntime(options) {
         },
     });
     localModelLifecycle.registerManagedStopper('trae_local', () => traeWorker.stop(), 'ide');
+    const cdpBrowser = new cdpBrowser_1.CdpBrowserManager({
+        hubDir,
+        onActivity: (phase) => {
+            try {
+                if (phase === 'start') {
+                    localModelLifecycle.markStart('browser_cdp:active', 'browser_cdp', 'edge/chrome', undefined, 'ide');
+                }
+                else {
+                    localModelLifecycle.markEnd('browser_cdp:active');
+                }
+            }
+            catch {
+                /* browser lifecycle tracking must never break task execution */
+            }
+        },
+    });
+    localModelLifecycle.registerManagedStopper('browser_cdp', () => cdpBrowser.stop(), 'ide');
+    const authBrowser = new authBrowserManager_1.AuthBrowserManager({
+        hubDir,
+        onActivity: (phase) => {
+            try {
+                if (phase === 'start') {
+                    localModelLifecycle.markStart('browser_auth:active', 'browser_auth', 'edge/chrome (auth)', undefined, 'ide');
+                }
+                else {
+                    localModelLifecycle.markEnd('browser_auth:active');
+                }
+            }
+            catch {
+                /* browser lifecycle tracking must never break task execution */
+            }
+        },
+    });
+    localModelLifecycle.registerManagedStopper('browser_auth', () => authBrowser.stop(), 'ide');
     const tasks = new taskManager_1.TaskManager({
         store,
         quota,
@@ -1384,6 +1421,8 @@ async function createHubRuntime(options) {
         profileLock: workbuddyProfileLock,
         providerAccounts: providerAccountStore,
         traeWorker,
+        cdpBrowser,
+        authBrowser,
         ...(options.onDeepseekUsage ? { onDeepseekUsage: options.onDeepseekUsage } : {}),
         onLocalModelActivity: (activity) => {
             try {
@@ -1639,6 +1678,7 @@ async function createHubRuntime(options) {
         groupScheduler,
         traeWorker,
         swarm,
+        authBrowser,
         ...(options.openExternal ? { openExternal: options.openExternal } : {}),
         hubDir,
         cliReady,
@@ -1698,6 +1738,7 @@ async function createHubRuntime(options) {
         providerAccounts: providerAccountStore,
         freeProviderAuth,
         localModelLifecycle,
+        authBrowser,
         hubDir,
         workbuddyModelsBySource,
         server,
@@ -1707,7 +1748,35 @@ async function createHubRuntime(options) {
         handleHttpRequest,
         bindRuntimePort(port) {
             boundPort = port;
-            const info = { version: 1, port, pid: process.pid, instance, token };
+            const owner = attachToExternalServer ? 'desktop' : 'daemon';
+            const prev = (0, stateStore_1.readRuntimeFile)(hubDir);
+            if (owner === 'desktop') {
+                // Desktop built-in Hub is the single authority for HUD + MCP:
+                // gracefully retire any standalone background daemon that started first.
+                if (prev && prev.pid > 0 && prev.pid !== process.pid && prev.owner !== 'desktop') {
+                    try {
+                        process.kill(prev.pid, 'SIGTERM');
+                    }
+                    catch {
+                        /* already exited or EPERM */
+                    }
+                }
+            }
+            else if (prev && prev.owner === 'desktop' && prev.pid > 0 && prev.pid !== process.pid) {
+                let desktopAlive = false;
+                try {
+                    process.kill(prev.pid, 0);
+                    desktopAlive = true;
+                }
+                catch (err) {
+                    desktopAlive = err?.code === 'EPERM';
+                }
+                if (desktopAlive) {
+                    // Do not steal runtime.json from a live Desktop built-in Hub.
+                    return prev;
+                }
+            }
+            const info = { version: 1, port, pid: process.pid, instance, token, owner };
             (0, stateStore_1.writeRuntimeFile)(hubDir, info);
             return info;
         },
@@ -2240,6 +2309,8 @@ async function createHubRuntime(options) {
             catch {
                 /* TRAE worker bridge shutdown is best-effort */
             }
+            await cdpBrowser.stop().catch(() => undefined);
+            await authBrowser.stop().catch(() => undefined);
             freeProviderAuth.dispose();
             advisorCoordinator.stop();
             groupScheduler.dispose();

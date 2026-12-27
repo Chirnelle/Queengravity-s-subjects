@@ -91,7 +91,9 @@ export interface QoderTraeModelInfo {
     available: boolean;
     unavailableReason?: string;
 }
-export declare function parseQoderTraeModelList(stdout: string): QoderTraeModelInfo[];
+export declare function parseQoderTraeModelList(stdout: string, opts?: {
+    helpOutputOnly?: boolean;
+}): QoderTraeModelInfo[];
 export interface QoderTraeCliProbeResult {
     available: boolean;
     binaryPath: string;

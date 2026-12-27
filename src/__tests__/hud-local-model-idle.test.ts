@@ -181,32 +181,29 @@ function makeHub(overrides: Partial<Record<string, any>> = {}, snapshot: HubPubl
 }
 
 describe('REQ-011 — HUD local model idle shutdown controls', () => {
-  it('renders the compact card only when local providers/status exist and shows countdown + timeout', () => {
+  it('renders compact single-line selects with OFF at bottom and omits provider list/toggles', () => {
     const snapshot = makeSnapshot();
     const html = renderLocalModelIdleCard(snapshot, 1_000_000);
     expect(html).toContain('data-agy-local-idle-card="true"');
-    expect(html).toContain('Provider Idle Shutdown');
-    expect(html).toContain('data-agy-hub-control="local-model-idle-toggle"');
-    expect(html).toContain('data-agy-hub-value="0"');
-    expect(html).toContain('aria-pressed="true"');
+    expect(html).toContain('Idle Shutdown');
+    expect(html).not.toContain('data-agy-hub-control="local-model-idle-toggle"');
+    expect(html).not.toContain('data-agy-hub-control="cli-idle-toggle"');
+    expect(html).not.toContain('data-agy-hub-control="ide-idle-toggle"');
+    expect(html).not.toContain('agy-hub-local-idle-list');
     expect(html).toContain('data-agy-hub-control="local-model-idle-timeout"');
-    expect(html).toContain('<option value="10" selected>10 min</option>');
+    expect(html).toContain('<option value="10" selected>10m</option>');
+    expect(html).toContain('<option value="0">OFF</option></select>');
     expect(html).toContain('data-agy-hub-control="local-model-unload"');
-    expect(html).toContain('data-agy-hub-control="cli-idle-toggle"');
     expect(html).toContain('data-agy-hub-control="cli-idle-timeout"');
-    expect(html).toContain('data-agy-hub-control="ide-idle-toggle"');
     expect(html).toContain('data-agy-hub-control="ide-idle-timeout"');
-    expect(html).toContain('unloads in 8m00s');
-    expect(html).toContain('qwen4');
-    expect(html).toContain('Auto-unload idle providers — Local 10 min · CLI 30 min · IDE 10 min.');
-    expect(html).toContain('data-agy-idle-badge="local">LOCAL</span>');
 
-    // Included in the Overview panel body.
-    expect(renderHubPanel(makeDeps(snapshot, 'overview', 1_000_000))).toContain(
-      'data-agy-local-idle-card="true"',
-    );
+    // Included in Overview; Check-in, Subagent Overrides, and TRAE Worker are omitted from Overview.
+    const overviewHtml = renderHubPanel(makeDeps(snapshot, 'overview', 1_000_000));
+    expect(overviewHtml).toContain('data-agy-local-idle-card="true"');
+    expect(overviewHtml).not.toContain('data-agy-hub-control="subagent-override"');
+    expect(overviewHtml).not.toContain('TRAE IDE Worker');
 
-    // Hidden when no local providers or lifecycle status exist.
+    // Hidden when no local/CLI/IDE providers or lifecycle status exist.
     const officialOnly = makeSnapshot({
       providers: [makeProvider({ id: 'deepseek', label: 'DeepSeek', category: 'official' })],
       localModelsStatus: undefined,
@@ -221,70 +218,29 @@ describe('REQ-011 — HUD local model idle shutdown controls', () => {
     );
   });
 
-  it('shows disabled state, busy state and escapes labels', () => {
-    const busySnapshot = makeSnapshot({
-      providers: [
-        makeProvider({
-          id: 'ollama',
-          label: '<script>alert(1)</script>',
-          category: 'local',
-          models: [{ id: 'qwen4', context_window: 32768 }],
-        }),
-      ],
+  it('selects OFF option when category is disabled and shows selected minutes when enabled', () => {
+    const enabledSnapshot = makeSnapshot({
       localModelsStatus: {
-        config: { enabled: true, idleTimeoutMs: 1_800_000 },
-        providers: [
-          {
-            providerId: 'ollama',
-            models: ['qwen4'],
-            inFlight: 2,
-            lastActivityAt: 900_000,
-            lastUnloadAt: null,
-            hasManagedStopper: false,
-            nextUnloadAt: null,
-          },
-        ],
+        config: { enabled: true, idleTimeoutMs: 1_800_000, cliEnabled: true, cliIdleTimeoutMs: 1_800_000, ideEnabled: true, ideIdleTimeoutMs: 600_000 },
+        providers: [],
         updatedAt: 1_000_000,
       },
     });
-    const busyHtml = renderLocalModelIdleCard(busySnapshot, 1_000_000);
-    expect(busyHtml).toContain('busy · 2 in flight');
-    expect(busyHtml).toContain('<option value="30" selected>30 min</option>');
-    expect(busyHtml).not.toContain('<script>alert(1)</script>');
-    expect(busyHtml).toContain('&lt;script&gt;alert(1)&lt;/script&gt;');
+    const enabledHtml = renderLocalModelIdleCard(enabledSnapshot, 1_000_000);
+    expect(enabledHtml).toContain('<option value="30" selected>30m</option>');
 
     const disabledSnapshot = makeSnapshot({
-      providers: [
-        makeProvider({
-          id: 'ollama',
-          label: 'Ollama',
-          category: 'local',
-          models: [{ id: 'qwen4', context_window: 32768 }],
-        }),
-      ],
       localModelsStatus: {
-        config: { enabled: false, idleTimeoutMs: 600_000 },
-        providers: [
-          {
-            providerId: 'ollama',
-            models: ['qwen4'],
-            inFlight: 0,
-            lastActivityAt: 900_000,
-            lastUnloadAt: null,
-            hasManagedStopper: false,
-            nextUnloadAt: null,
-          },
-        ],
+        config: { enabled: false, idleTimeoutMs: 600_000, cliEnabled: false, cliIdleTimeoutMs: 1_800_000, ideEnabled: false, ideIdleTimeoutMs: 600_000 },
+        providers: [],
         updatedAt: 1_000_000,
       },
     });
     const disabledHtml = renderLocalModelIdleCard(disabledSnapshot, 1_000_000);
-    expect(disabledHtml).toContain('data-agy-hub-value="1"');
-    expect(disabledHtml).toContain('aria-pressed="false"');
-    expect(disabledHtml).toContain('auto-unload off');
+    expect(disabledHtml).toContain('<option value="0" selected>OFF</option>');
   });
 
-  it('dispatches toggle, timeout select and manual unload over hub IPC', async () => {
+  it('dispatches enabled+timeout on time select, disabled on OFF select, and manual unload over hub IPC', async () => {
     const snapshot = makeSnapshot();
     const { dom, hub, ipc, flush, openOverview } = makeHub(
       {
@@ -295,20 +251,25 @@ describe('REQ-011 — HUD local model idle shutdown controls', () => {
       snapshot,
     );
     await flush();
-    const popover = await openOverview();
-
-    popover.querySelector<HTMLElement>('[data-agy-hub-control="local-model-idle-toggle"]')!.click();
-    await flush();
-    expect(ipc.invoke).toHaveBeenCalledWith('hub:set-local-model-idle', { enabled: false });
+    await openOverview();
 
     const select = dom.window.document.querySelector<HTMLSelectElement>(
       'select[data-agy-hub-control="local-model-idle-timeout"]',
     )!;
     expect(select).toBeTruthy();
+
+    select.value = '0';
+    select.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+    await flush();
+    expect(ipc.invoke).toHaveBeenCalledWith('hub:set-local-model-idle', { enabled: false });
+
     select.value = '30';
     select.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
     await flush();
-    expect(ipc.invoke).toHaveBeenCalledWith('hub:set-local-model-idle', { idleTimeoutMinutes: 30 });
+    expect(ipc.invoke).toHaveBeenCalledWith('hub:set-local-model-idle', {
+      enabled: true,
+      idleTimeoutMinutes: 30,
+    });
 
     dom.window.document
       .querySelector<HTMLElement>('[data-agy-hub-control="local-model-unload"]')!

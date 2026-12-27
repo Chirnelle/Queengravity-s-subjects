@@ -39,6 +39,8 @@ export interface RoutingPlanRequest {
     disableInternalFailover?: boolean;
     /** Prefer file-capable CLI subagent workers when the request supplies local files. */
     requiresLocalFiles?: boolean;
+    /** Prefer API-agent providers so web_search/web_fetch tools are available. */
+    webAccess?: boolean;
 }
 export interface ScopeDecision {
     source: RoutingScopeSource;
@@ -108,6 +110,7 @@ export interface ProviderPriorityEffectiveStatus {
 export interface RankCandidatesOptions {
     preferExpiring?: boolean;
     requiresLocalFiles?: boolean;
+    webAccess?: boolean;
 }
 export interface BuildPlanCandidatesResult {
     scope: ScopeDecision;
@@ -128,9 +131,11 @@ export declare function getWorkbuddySourceOrder(state: HubState): WorkbuddySourc
  */
 export declare function computeContextBudget(model: ProviderModelSpec, driver: ProviderConfig['driver'], maxContextPct?: number): number;
 /**
- * Rank eligible nodes using the unified tuple comparator.
- * Key 0 is always `pinOrder ?? 2`; strategy tuple follows.
+ * Hard filter for models that must never be dispatched as text/tool subagents:
+ * - Paid models accidentally discovered inside `openrouter_free`
+ * - Non-text / non-tool-calling Google models (TTS, image, transcribe, robotics, preview)
  */
+export declare function isUnsupportedSubagentModel(providerId: string, model: Pick<ProviderModelSpec, 'id' | 'is_free' | 'price_per_1m_in' | 'price_per_1m_out'>): string | null;
 export declare function rankCandidates(nodes: EligibleNode[], strategy: RoutingStrategy, state: HubState, options?: RankCandidatesOptions): RankedCandidate[];
 /** Legacy-compatible free_then_cheap node ranking entry point. */
 export declare function rankFreeThenCheapNodes(nodes: EligibleNode[], state: HubState, options?: RankCandidatesOptions): RankedCandidate[];

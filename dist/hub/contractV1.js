@@ -442,7 +442,7 @@ function architecturePromptSuffix(snippet) {
     return clean ? `\n\nCustom architecture rule:\n${clean}` : '';
 }
 function assertDispatchAllowed(packet, ctx = {}) {
-    const dirs = [packet.writeDomain, ...(ctx.dirs ?? [])].filter((d) => typeof d === 'string' && !!d);
+    const dirs = [packet.cwd, packet.writeDomain, ...(ctx.dirs ?? [])].filter((d) => typeof d === 'string' && !!d);
     const architecturePolicy = ctx.architecturePolicy ??
         (ctx.architectureState ? resolveArchitecturePolicy(ctx.architectureState) : undefined);
     if (ctx.architectureMode === 'solo' ||
@@ -571,6 +571,7 @@ function parseTaskPacket(raw, options = {}) {
         }
     }
     const verify = optionalString(obj.verify, 'verify', add);
+    const cwd = optionalString(obj.cwd, 'cwd', add);
     const engine = optionalString(obj.engine, 'engine', add);
     const tier = optionalString(obj.tier, 'tier', add);
     for (const [field, value] of [['engine', engine], ['tier', tier]]) {
@@ -585,7 +586,7 @@ function parseTaskPacket(raw, options = {}) {
     return {
         ok: true,
         packet: {
-            packetId, title, objective, writeDomain, permissionMode, tool, allowedPaths,
+            packetId, title, objective, writeDomain, ...(cwd ? { cwd } : {}), permissionMode, tool, allowedPaths,
             readOnlyPaths, inputRefs, acceptanceCriteria, retry, tier, engine, sessionHint,
             maxTurns, ...(deadlineMs !== undefined ? { deadlineMs } : {}),
             ...(verify ? { verify } : {}), budgetHint, contractVersion: exports.CONTRACT_VERSION,
@@ -620,9 +621,13 @@ function buildDispatchEnvelope(packet, options = {}) {
     const suffix = policy?.customPromptSnippet ? architecturePromptSuffix(policy.customPromptSnippet) : '';
     const criteria = effectivePacket.acceptanceCriteria.map((c) => `- ${c}`).join('\n');
     const prompt = `${effectivePacket.objective}\n\nAcceptance criteria:\n${criteria}${suffix}\n\n${buildSubagentReportDirective(effectivePacket)}`;
+    const isAbsPath = (value) => value.startsWith('/') || /^[A-Za-z]:[\\/]/.test(value);
+    const resolvedCwd = effectivePacket.cwd && isAbsPath(effectivePacket.cwd) && !isAbsPath(effectivePacket.writeDomain)
+        ? effectivePacket.cwd
+        : effectivePacket.writeDomain;
     const request = {
         prompt,
-        cwd: effectivePacket.writeDomain,
+        cwd: resolvedCwd,
         permission_mode: effectivePacket.permissionMode,
     };
     const files = Array.from(new Set(effectivePacket.inputRefs.map((r) => r.path)));

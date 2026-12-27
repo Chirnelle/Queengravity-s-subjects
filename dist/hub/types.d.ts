@@ -9,6 +9,7 @@ import type { LocalModelIdleConfig, LocalModelLifecyclePublicSnapshot } from './
 import type { FreeAuthPublicSession } from './freeProviderAuth';
 import type { TraeWorkerPublicStatus } from './ide/types';
 import type { VerificationResult } from './verify';
+import type { WebAccessConfig } from './webTools';
 export type { CapsuleVisualPhase, HudDegradedReason, HudVisualSignals, HudVisualTelemetry, } from './hudVisualState';
 export type { ContextCompactionConfig } from './contextCompactor';
 export type ThinkingLevel = 'off' | 'low' | 'medium' | 'high';
@@ -549,6 +550,52 @@ export interface MainAgentPublicSnapshot {
     contractVersion: string;
     updatedAt: string;
 }
+export type AgentAutoTuneMode = 'off' | 'approve' | 'auto_safe';
+export interface AutoTuneChanges {
+    providerPriorityOrder?: string[];
+    clearStaleCooldowns?: boolean;
+    quarantineModels?: Array<{
+        nodeKey: string;
+        reason?: string;
+        durationSec?: number;
+    }>;
+    enableProviders?: string[];
+    disableProviders?: string[];
+    idleShutdownMinutes?: {
+        local?: number;
+        cli?: number;
+        ide?: number;
+    };
+}
+export interface AutoTuneProposal {
+    proposalId: string;
+    createdAt: string;
+    reason: string;
+    changes: AutoTuneChanges;
+    status: 'pending' | 'applied' | 'rejected' | 'rolled_back';
+    appliedAt?: string;
+    snapshotId?: string;
+}
+export interface AutoTuneSnapshot {
+    snapshotId: string;
+    createdAt: string;
+    reason: string;
+    providerPriority?: ProviderPriorityConfig;
+    disabledProviders?: string[];
+    cooldowns?: Record<string, CooldownEntry>;
+    localModelLifecycle?: LocalModelIdleConfig;
+}
+export interface AgentAutoTuneState {
+    mode: AgentAutoTuneMode;
+    proposals: AutoTuneProposal[];
+    snapshots: AutoTuneSnapshot[];
+    auditLog: Array<{
+        at: string;
+        action: string;
+        summary: string;
+        actor: 'user' | 'agent';
+    }>;
+}
 export interface HubState {
     version: 1;
     updatedAt: string;
@@ -596,6 +643,10 @@ export interface HubState {
     mainAgent?: MainAgentState;
     /** REQ-011 — local model idle auto-unload config (optional for legacy persisted state). */
     localModelLifecycle?: LocalModelIdleConfig;
+    /** Persisted web access configuration (optional for legacy persisted state). */
+    webAccess?: WebAccessConfig;
+    /** Authorized Agent Self-Tuning state (mode defaults to 'off'; HUD-only mode control). */
+    agentAutoTune?: AgentAutoTuneState;
     /** REQ-029 — per-session architecture/routing overrides; global values remain fallback. */
     sessionSettings?: Record<string, SessionOverrideSettings>;
     /** REQ-036 — AI-managed provider groups for free-quota concurrent dispatch (no raw keys). */
@@ -740,6 +791,13 @@ export interface AdvisorPublicManagerItem {
     } | null;
     instructions: string[];
 }
+export interface AdvisorPendingConfirmationItem {
+    directiveId: string;
+    status: string;
+    objective: string;
+    writeDomain?: string;
+    expiresAt?: string;
+}
 export interface AdvisorPublicSnapshot {
     initialized: boolean;
     enabled: boolean;
@@ -773,6 +831,8 @@ export interface AdvisorPublicSnapshot {
     manager: AdvisorPublicManagerCounts;
     pendingManagerItems: AdvisorPublicManagerItem[];
     pendingManagerCount: number;
+    /** REQ-047 — local proposals awaiting one-click user confirmation in HUD. */
+    pendingConfirmationItems?: AdvisorPendingConfirmationItem[];
 }
 export type ProviderEligibilityReason = 'READY' | 'DISABLED' | 'DEEPSEEK_FORBIDDEN' | 'AUTH_REQUIRED' | 'UNCONFIGURED' | 'QUOTA_EXHAUSTED' | 'COOLDOWN_ACTIVE' | 'PAUSED';
 export interface ProviderEligibility {
@@ -1004,6 +1064,8 @@ export interface HubRuntimeInfo {
     pid: number;
     instance: string;
     token: string;
+    /** Single-authority owner: Antigravity desktop built-in Hub always takes precedence over standalone daemon. */
+    owner?: 'desktop' | 'daemon';
 }
 export type ProviderCategory = 'official' | 'cli' | 'relay' | 'local' | 'ide';
 export type AnomalyKind = 'tool_loop' | 'retry_storm' | 'hanging' | 'awaiting_approval' | 'provider_auth_401' | 'provider_billing_402' | 'provider_rate_limit_429' | 'context_high' | 'fatal' | 'circuit_broken';

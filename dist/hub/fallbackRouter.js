@@ -1,9 +1,12 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
+exports.MODEL_QUARANTINE_COOLDOWN_SEC = void 0;
 exports.estimateRequestTokens = estimateRequestTokens;
 exports.selectCandidates = selectCandidates;
+exports.isModelUnavailableError = isModelUnavailableError;
 exports.isTransientInFlightBudgetError = isTransientInFlightBudgetError;
 exports.isProviderScopedFailure = isProviderScopedFailure;
+exports.classifyError = classifyError;
 exports.executeWithFallback = executeWithFallback;
 const routingPlan_1 = require("./routingPlan");
 /** Rough token estimate: ~3.5 chars/token plus prior history tokens. */
@@ -40,8 +43,72 @@ function selectCandidates(options) {
  * `kind` is always one of: '429' | '503' | 'timeout' | 'quota_exhausted' |
  * 'context' | 'error'.
  */
-const QUOTA_EXHAUSTED_MESSAGE_RE = /quota[_ ]?exhausted|credits?\s+exhausted|quota[_\s-]?balance[_\s-]?exhausted|insufficient[_ ]?(balance|quota|credits)|in_flight_budget_exhausted|openrouter_credits|requires more credits|exceed your available credits|can only afford|payment required|额度(?:已)?用尽|余额不足/i;
+const QUOTA_EXHAUSTED_MESSAGE_RE = /quota[_ ]?exhausted|credits?\s+exhausted|quota[_\s-]?balance[_\s-]?exhausted|insufficient[_ ]?(balance|quota|credits)|no resource package|\[1113\]|in_flight_budget_exhausted|openrouter_credits|requires more credits|exceed your available credits|can only afford|payment required|额度(?:已)?用尽|余额不足/i;
 const TRANSIENT_IN_FLIGHT_BUDGET_RE = /in_flight_budget_exhausted|openrouter_in_flight_budget|in-flight requests settle/i;
+/** Long node-level quarantine (6h) for retired, 404, or tool-unsupported models. */
+exports.MODEL_QUARANTINE_COOLDOWN_SEC = 6 * 60 * 60;
+const PERMANENT_MODEL_UNAVAILABLE_RE = /no longer available|unavailable for free|function calling is not enabled|function calling (?:is\s+)?not\s+supported|does not support (?:tools?|function calling|tool use|tool calls?)|(?:tools?|tool use|tool calls?|function calling)\s+(?:is|are)?\s*not\s+(?:supported|enabled|allowed)|model\s+[`'"]?[^`'"\s]+[`'"]?\s+(?:is\s+|was\s+)?(?:not\s+(?:found|supported|available)|unavailable)|model\s+(?:is\s+)?not\s+(?:found|supported|available)|model[_ ]?not[_ ]?found|invalid[_ ]?model|unknown[_ ]?model|unsupported[_ ]?model|metadata could not be resolved|models\/[^\s]+\s+(?:is|was)\s+not\s+found|(?:unsupported|invalid)\s+endpoint|endpoint\s+(?:not found|unavailable|does not exist)|(?:http\s*)?404\s+not\s+found|http\s*404\b/i;
+const NETWORK_ENDPOINT_UNREACHABLE_RE = /ECONNREFUSED|fetch failed|connect(?:ion)?\s+refused/i;
+const TIMEOUT_CAUSE_SIGNAL_RE = /ETIMEDOUT|UND_ERR_CONNECT_TIMEOUT|UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT|TIMEOUT/i;
+function collectErrorSignals(error, maxDepth = 4) {
+    const signals = [];
+    const seen = new Set();
+    const visit = (node, depth) => {
+        if (node === null || node === undefined || depth > maxDepth || seen.has(node))
+            return;
+        if (typeof node === 'string') {
+            if (node.trim())
+                signals.push({ message: node });
+            return;
+        }
+        if (typeof node !== 'object')
+            return;
+        seen.add(node);
+        const rec = node;
+        const status = typeof rec.status === 'number'
+            ? rec.status
+            : typeof rec.statusCode === 'number'
+                ? rec.statusCode
+                : undefined;
+        signals.push({
+            status,
+            code: typeof rec.code === 'string' ? rec.code : undefined,
+            name: typeof rec.name === 'string' ? rec.name : undefined,
+            message: typeof rec.message === 'string' ? rec.message : undefined,
+        });
+        if (Array.isArray(rec.errors)) {
+            for (const child of rec.errors.slice(0, 8))
+                visit(child, depth + 1);
+        }
+        if (rec.cause !== undefined)
+            visit(rec.cause, depth + 1);
+    };
+    visit(error, 0);
+    return signals;
+}
+function isModelUnavailableError(error) {
+    const signals = collectErrorSignals(error);
+    if (signals.length === 0)
+        return false;
+    const combinedMessage = signals
+        .map((s) => s.message)
+        .filter((m) => Boolean(m))
+        .join(' ');
+    const codes = signals.map((s) => s.code).filter((c) => Boolean(c));
+    const explicitRefused = codes.some((c) => /ECONNREFUSED/i.test(c)) ||
+        /ECONNREFUSED|connect(?:ion)?\s+refused/i.test(combinedMessage);
+    if (explicitRefused)
+        return true;
+    if (NETWORK_ENDPOINT_UNREACHABLE_RE.test(combinedMessage)) {
+        const timeoutWrapped = codes.some((c) => TIMEOUT_CAUSE_SIGNAL_RE.test(c)) ||
+            signals.some((s) => s.name === 'TimeoutError' || s.name === 'AbortError');
+        if (!timeoutWrapped)
+            return true;
+    }
+    if (signals.some((s) => s.status === 404))
+        return true;
+    return PERMANENT_MODEL_UNAVAILABLE_RE.test(combinedMessage);
+}
 function isTransientInFlightBudgetError(error) {
     const e = (error ?? {});
     const message = typeof e.message === 'string' ? e.message : '';
@@ -65,19 +132,29 @@ function isProviderScopedFailure(error, kind) {
 }
 function classifyError(error) {
     const e = (error ?? {});
-    const status = typeof e.status === 'number' ? e.status : undefined;
+    const status = typeof e.status === 'number'
+        ? e.status
+        : typeof e.statusCode === 'number'
+            ? e.statusCode
+            : undefined;
     const code = typeof e.code === 'string' ? e.code : '';
     const message = typeof e.message === 'string' ? e.message : '';
     const retryAfterSec = typeof e.retryAfterSec === 'number' ? e.retryAfterSec : undefined;
+    if (isModelUnavailableError(error)) {
+        return { kind: '503', retryAfterSec: exports.MODEL_QUARANTINE_COOLDOWN_SEC };
+    }
+    const hasTimeoutSignal = collectErrorSignals(error).some((s) => s.name === 'TimeoutError' ||
+        s.name === 'AbortError' ||
+        (s.code !== undefined && TIMEOUT_CAUSE_SIGNAL_RE.test(s.code)));
     if (status === 402 || code === 'quota_exhausted' || QUOTA_EXHAUSTED_MESSAGE_RE.test(message))
         return { kind: 'quota_exhausted', retryAfterSec };
     if (status === 429 || code === 'rate_limit' || /rate[_ ]?limit|too many requests/i.test(message))
         return { kind: '429', retryAfterSec };
     if (status === 503 || code === 'unavailable' || /service unavailable|overloaded/i.test(message))
         return { kind: '503', retryAfterSec };
-    if (status === 408 || code === 'timeout' || e.name === 'AbortError' || /timed? ?out/i.test(message))
+    if (status === 408 || code === 'timeout' || e.name === 'AbortError' || hasTimeoutSignal || /timed? ?out/i.test(message))
         return { kind: 'timeout', retryAfterSec };
-    if (code === 'context' || /context (window|length)|too many tokens/i.test(message))
+    if (status === 413 || code === 'context' || /context (window|length)|too many tokens|request too large|payload too large/i.test(message))
         return { kind: 'context', retryAfterSec };
     if (status !== undefined && status >= 500)
         return { kind: '503', retryAfterSec };

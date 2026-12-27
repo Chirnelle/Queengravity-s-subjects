@@ -153,7 +153,7 @@ afterEach(async () => {
 describe('hub MCP schema', () => {
   it('advertises static routing fields on both entry tools for an offline snapshot', () => {
     const tools = buildHubTools(null);
-    expect(tools.map((tool: any) => tool.name)).toEqual(['offload_fast_task', 'delegate_heavy_subagent', 'abort_subagent', 'get_task_status', 'offload_file_analysis']);
+    expect(tools.map((tool: any) => tool.name)).toEqual(['offload_fast_task', 'delegate_heavy_subagent', 'abort_subagent', 'get_task_status', 'offload_file_analysis', 'hub_inspect_health', 'hub_propose_or_apply_tuning']);
     for (const tool of tools.slice(0, 2)) {
       expect(tool.inputSchema.properties.engine).toBeDefined();
       expect(tool.inputSchema.properties.tier).toBeDefined();
@@ -272,7 +272,7 @@ describe('hub MCP gateway protocol', () => {
     const f = await fixture({ state: { routing: { allowAgentPickEngine: false, lockedTarget: 'workbuddy_cli' } } });
     const { client, transcript, errors, stderr } = await connect(f.dataDirectory);
     const tools = await client.listTools();
-    expect(tools.tools.map((tool) => tool.name)).toEqual(['offload_fast_task', 'delegate_heavy_subagent', 'abort_subagent', 'get_task_status', 'offload_file_analysis']);
+    expect(tools.tools.map((tool) => tool.name)).toEqual(['offload_fast_task', 'delegate_heavy_subagent', 'abort_subagent', 'get_task_status', 'offload_file_analysis', 'hub_inspect_health', 'hub_propose_or_apply_tuning']);
     const delegate = tools.tools[1];
     expect((delegate.inputSchema as any).properties.engine).toBeDefined();
     expect((delegate.inputSchema as any).properties.tier).toBeDefined();
@@ -289,7 +289,7 @@ describe('hub MCP gateway protocol', () => {
     const dataDirectory = directory();
     const { client } = await connect(dataDirectory);
     const tools = await client.listTools();
-    expect(tools.tools).toHaveLength(5);
+    expect(tools.tools).toHaveLength(7);
     expect((tools.tools[1].inputSchema as any).properties.engine).toBeDefined();
     expect((tools.tools[1].inputSchema as any).properties.workbuddy_model).toBeDefined();
   });
@@ -649,8 +649,8 @@ describe('hub MCP installer', () => {
     expect(installed).toContain('"other": [{"nested":true,}],\r\n');
     const server = JSON.parse(read(f.state)).server;
     expect(server.args).toEqual([expect.stringMatching(/scripts[\\/]hub-mcp-server\.mjs$/), '--data-dir', f.dataDir, '--profile', 'all']);
-    expect(server.enabledTools).toEqual(['offload_fast_task', 'delegate_heavy_subagent', 'abort_subagent', 'get_task_status', 'offload_file_analysis', 'submit_and_wait', 'get_worker_capabilities', 'read_manifest', 'swarm_control', 'boss_advisor_status', 'boss_advisor_facts', 'boss_advisor_poll_once', 'boss_advisor_emergency_stop', 'boss_manager_inbox', 'boss_manager_claim', 'boss_manager_report']);
-    expect(server.tools).toEqual({ offload_fast_task: { eager: true }, delegate_heavy_subagent: { eager: true }, abort_subagent: { eager: true }, get_task_status: { eager: true }, offload_file_analysis: { eager: true }, submit_and_wait: { eager: true }, get_worker_capabilities: { eager: true }, read_manifest: { eager: true }, swarm_control: { eager: true }, boss_advisor_status: { eager: true }, boss_advisor_facts: { eager: true }, boss_advisor_poll_once: { eager: true }, boss_advisor_emergency_stop: { eager: true }, boss_manager_inbox: { eager: true }, boss_manager_claim: { eager: true }, boss_manager_report: { eager: true } });
+    expect(server.enabledTools).toEqual(['offload_fast_task', 'delegate_heavy_subagent', 'abort_subagent', 'get_task_status', 'offload_file_analysis', 'hub_inspect_health', 'hub_propose_or_apply_tuning', 'submit_and_wait', 'get_worker_capabilities', 'read_manifest', 'swarm_control', 'boss_advisor_status', 'boss_advisor_facts', 'boss_advisor_poll_once', 'boss_advisor_emergency_stop', 'boss_manager_inbox', 'boss_manager_claim', 'boss_manager_report']);
+    expect(server.tools).toEqual({ offload_fast_task: { eager: true }, delegate_heavy_subagent: { eager: true }, abort_subagent: { eager: true }, get_task_status: { eager: true }, offload_file_analysis: { eager: true }, hub_inspect_health: { eager: true }, hub_propose_or_apply_tuning: { eager: true }, submit_and_wait: { eager: true }, get_worker_capabilities: { eager: true }, read_manifest: { eager: true }, swarm_control: { eager: true }, boss_advisor_status: { eager: true }, boss_advisor_facts: { eager: true }, boss_advisor_poll_once: { eager: true }, boss_advisor_emergency_stop: { eager: true }, boss_manager_inbox: { eager: true }, boss_manager_claim: { eager: true }, boss_manager_report: { eager: true } });
     expect(configureHubMcp({ ...f, action: 'apply' }).status).toBe('unchanged');
     expect(configureHubMcp({ ...f, action: 'status' })).toMatchObject({ status: 'configured', applied: true });
     expect(configureHubMcp({ ...f, action: 'restore' })).toMatchObject({ status: 'restored', applied: false });

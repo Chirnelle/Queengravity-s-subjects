@@ -2,6 +2,8 @@ import { runQoderTraeCliTask } from './drivers/qoderTraeCli';
 import { runCliSubagentTask, type ResolvedCliBinary } from './drivers/cliSubagent';
 import type { TraeWorkerManager } from './ide/traeWorkerManager';
 import { type ResolveDeps } from './config';
+import { type CdpBrowserManager } from './browser/cdpBrowser';
+import { type AuthBrowserManager } from './browser/authBrowserManager';
 import { type WorkbuddySourceId } from './types';
 import type { QuotaManager } from './quota';
 import type { WorkbuddyModelsManager } from './workbuddyModels';
@@ -43,6 +45,10 @@ export interface TaskManagerOptions {
     runQoderTraeTask?: typeof runQoderTraeCliTask;
     /** REQ-056 — TRAE desktop IDE worker (CDP dispatch + local MCP callback). */
     traeWorker?: TraeWorkerManager;
+    /** Shared CDP browser manager for interactive browser tools in web-enabled subagents. */
+    cdpBrowser?: CdpBrowserManager;
+    /** Authenticated browser manager used when webMode === 'auth_browser'. */
+    authBrowser?: AuthBrowserManager;
     fetch?: typeof fetch;
     now?: () => number;
     telemetry?: SubagentTelemetry;
@@ -89,6 +95,9 @@ export interface OffloadRequest {
     swarm?: import('./drivers/apiAgentTools').LocalToolSwarmBridge;
     /** REQ-059 — internal: exclude IDE-type providers from candidate routing. */
     excludeIdeProviders?: boolean;
+    /** Enable L1 web search/fetch tools for API-agent workers. */
+    webAccess?: boolean;
+    webMode?: 'fetch' | 'browser' | 'auth_browser';
     readOnly?: boolean;
     writeDomain?: string;
 }
@@ -123,6 +132,9 @@ export interface DelegateRequest {
     swarm?: import('./drivers/apiAgentTools').LocalToolSwarmBridge;
     /** REQ-059 — internal: exclude IDE-type providers from candidate routing. */
     excludeIdeProviders?: boolean;
+    /** Enable L1 web search/fetch tools for API-agent workers. */
+    webAccess?: boolean;
+    webMode?: 'fetch' | 'browser' | 'auth_browser';
     readOnly?: boolean;
     writeDomain?: string;
 }
@@ -247,6 +259,8 @@ export declare class TaskManager {
     private readonly runCliTask;
     private readonly runQoderTraeTask;
     private readonly traeWorker?;
+    private readonly cdpBrowser?;
+    private readonly authBrowser?;
     private readonly fetchImpl?;
     private readonly now;
     private readonly telemetry?;

@@ -50,6 +50,9 @@ const qoderTraeCli_1 = require("./drivers/qoderTraeCli");
 const cliSubagent_1 = require("./drivers/cliSubagent");
 const types_1 = require("./ide/types");
 const config_1 = require("./config");
+const cdpBrowser_1 = require("./browser/cdpBrowser");
+const authBrowserManager_1 = require("./browser/authBrowserManager");
+const webTools_1 = require("./webTools");
 const fallbackRouter_1 = require("./fallbackRouter");
 const routingPlan_1 = require("./routingPlan");
 const contractV1_1 = require("./contractV1");
@@ -568,6 +571,8 @@ class TaskManager {
         this.runCliTask = options.runCliTask ?? cliSubagent_1.runCliSubagentTask;
         this.runQoderTraeTask = options.runQoderTraeTask ?? qoderTraeCli_1.runQoderTraeCliTask;
         this.traeWorker = options.traeWorker;
+        this.cdpBrowser = options.cdpBrowser;
+        this.authBrowser = options.authBrowser;
         this.fetchImpl = options.fetch;
         this.now = options.now ?? Date.now;
         this.telemetry = options.telemetry;
@@ -1052,6 +1057,68 @@ class TaskManager {
         catch {
             visibleProviderIds = new Set(initialConfigs.providers.providers.map((p) => p.id));
         }
+        let webBridge;
+        if (request.webAccess === true) {
+            const webConfig = this.store.getWebAccessConfig();
+            if (!webConfig.enabled) {
+                throw new TaskManagerError('WEB_ACCESS_DISABLED', 'Web access for subagents is disabled in Subject Harness HUD.', { status: 403 });
+            }
+            let googleApiKey;
+            try {
+                const providers = this.store.getConfigs().providers.providers || [];
+                for (const id of ['google_ai_studio', 'google_gemini']) {
+                    const provider = providers.find((p) => p.id === id);
+                    if (!provider)
+                        continue;
+                    try {
+                        const key = (0, config_1.resolveProviderApiKey)(provider, this.resolveDeps);
+                        if (key) {
+                            googleApiKey = key;
+                            break;
+                        }
+                    }
+                    catch {
+                        /* provider unconfigured */
+                    }
+                }
+            }
+            catch {
+                googleApiKey = undefined;
+            }
+            const baseWebBridge = (0, webTools_1.createLocalWebBridge)({ config: webConfig, googleApiKey });
+            const webMode = request.webMode ?? 'browser';
+            let browserBridge;
+            if (webMode === 'auth_browser' && this.authBrowser) {
+                browserBridge = (0, authBrowserManager_1.createAuthBrowserBridge)(this.authBrowser, {
+                    allowLocalhost: webConfig.allowLocalhost,
+                });
+            }
+            else if (webMode !== 'fetch' && this.cdpBrowser) {
+                browserBridge = (0, cdpBrowser_1.createLocalBrowserBridge)(this.cdpBrowser, {
+                    allowLocalhost: webConfig.allowLocalhost,
+                });
+            }
+            if (browserBridge) {
+                const activeBridge = browserBridge;
+                webBridge = {
+                    ...baseWebBridge,
+                    ...activeBridge,
+                    browserAct: (input) => activeBridge.browserAct({
+                        action: input.action,
+                        ...(input.ref !== undefined ? { ref: input.ref } : {}),
+                        ...(input.value !== undefined ? { value: input.value } : {}),
+                    }),
+                    browserExtract: (selector, maxChars, format) => activeBridge.browserExtract({
+                        ...(selector ? { selector } : {}),
+                        ...(maxChars !== undefined ? { maxChars } : {}),
+                        ...(format !== undefined ? { format } : {}),
+                    }),
+                };
+            }
+            else {
+                webBridge = baseWebBridge;
+            }
+        }
         const plan = (0, routingPlan_1.resolveRoutingPlan)({
             channel: 'hub_mcp',
             tool,
@@ -1066,6 +1133,7 @@ class TaskManager {
             ...(routingSessionId ? { sessionId: routingSessionId } : {}),
             ...(pinnedProviderId ? { pinnedProviderId, disableInternalFailover: noInternalFailover } : {}),
             requiresLocalFiles: Boolean(request.files && request.files.length > 0),
+            ...(request.webAccess === true ? { webAccess: true } : {}),
         }, initialState, initialConfigs);
         const decision = plan.decisionMeta;
         for (const entry of plan.decisionMeta.skipped) {
@@ -2117,13 +2185,15 @@ class TaskManager {
                             const pinCode = qtErr?.code || error?.code;
                             throwPinnedNoFailover(error, nodeKey, kind, pinRetryAfterSec, typeof pinCode === 'string' && pinCode ? pinCode : undefined);
                         }
-                        if (explicitSingleTarget || !shouldFallback(kind, fallbackOn))
+                        const modelUnavailable = (0, fallbackRouter_1.isModelUnavailableError)(error);
+                        const effectiveKind = modelUnavailable ? '503' : kind;
+                        if (explicitSingleTarget || !shouldFallback(effectiveKind, fallbackOn))
                             throw error;
                         lastError = error;
                         fallbackFailuresInTask += 1;
                         lastFailedKey = nodeKey;
-                        const { cooldownSec, consecutiveFailures } = recordFailureCooldown(nodeKey, kind);
-                        this.log(task.taskId, `cooldown: ${nodeKey} (${kind}, ${cooldownSec}s, streak=${consecutiveFailures})`);
+                        const { cooldownSec, consecutiveFailures } = recordFailureCooldown(nodeKey, effectiveKind, modelUnavailable ? fallbackRouter_1.MODEL_QUARANTINE_COOLDOWN_SEC : undefined);
+                        this.log(task.taskId, `cooldown: ${nodeKey} (${effectiveKind}, ${cooldownSec}s, streak=${consecutiveFailures})`);
                         this.telemetry?.updateActivity(activityId, { retryIncrement: 1 });
                         if (candidates[index + 1] && !controller.signal.aborted)
                             continue;
@@ -2310,6 +2380,7 @@ class TaskManager {
                             : {}),
                         signal: controller.signal,
                         ...(timeoutMs ? { timeoutMs } : {}),
+                        ...(webBridge ? { web: webBridge, readOnly: true } : {}),
                         fetch: ((...args) => {
                             touchProgress();
                             return (this.fetchImpl ?? fetch)(...args);
@@ -2673,7 +2744,9 @@ class TaskManager {
             };
             if (error instanceof TaskManagerError) {
                 const errorCode = error.code;
-                const countsForCircuit = demiurgeMode && !(typeof errorCode === 'string' && DISPATCH_GUARD_CODES.has(errorCode));
+                const countsForCircuit = demiurgeMode &&
+                    !(0, fallbackRouter_1.isModelUnavailableError)(error) &&
+                    !(typeof errorCode === 'string' && DISPATCH_GUARD_CODES.has(errorCode));
                 if (countsForCircuit)
                     this.recordDemiurgeFailure(sessionKey);
                 const shouldMarkDirty = Boolean(pathLockLease && inflightKey && (aborted || watchdogReason));
@@ -2702,7 +2775,9 @@ class TaskManager {
                 });
             }
             const rawCodeForCircuit = error?.code;
-            if (demiurgeMode && !(typeof rawCodeForCircuit === 'string' && DISPATCH_GUARD_CODES.has(rawCodeForCircuit))) {
+            if (demiurgeMode &&
+                !(0, fallbackRouter_1.isModelUnavailableError)(error) &&
+                !(typeof rawCodeForCircuit === 'string' && DISPATCH_GUARD_CODES.has(rawCodeForCircuit))) {
                 this.recordDemiurgeFailure(sessionKey);
             }
             const shouldMarkGenericDirty = Boolean(pathLockLease && inflightKey && (aborted || watchdogReason));

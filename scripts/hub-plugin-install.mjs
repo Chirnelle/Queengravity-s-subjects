@@ -17,6 +17,7 @@ const STATIC_FILES = [
   'scripts/hub-daemon-guardian.mjs',
   'scripts/auto-mode-hook.mjs',
   'scripts/demiurge-guard-hook.mjs',
+  'scripts/subagent-reminder-hook.mjs',
 ];
 const REQUIRED_LEGACY_FILES = ['plugin.json', 'rules/AGENTS.md'];
 const HOOKS_TEMPLATE_FILE = 'hooks.template.json';
@@ -24,6 +25,7 @@ const HOOKS_FILE = 'hooks.json';
 const GUARDIAN_REL = 'scripts/hub-daemon-guardian.mjs';
 const AUTO_MODE_HOOK_REL = 'scripts/auto-mode-hook.mjs';
 const DEMIURGE_GUARD_HOOK_REL = 'scripts/demiurge-guard-hook.mjs';
+const REMINDER_HOOK_REL = 'scripts/subagent-reminder-hook.mjs';
 const FIXED_KNOWN_FILES = new Set([...STATIC_FILES, HOOKS_FILE]);
 const RUNTIME_PREFIX = 'runtime/';
 const DEFAULT_DATA_DIR = path.join(os.homedir(), '.gemini', 'antigravity');
@@ -116,18 +118,24 @@ export function autoModeHookCommand(options = {}) {
 export function demiurgeGuardHookCommand(options = {}) {
   return nodeHookCommand(options, options.demiurgeGuardScript || DEFAULT_DEMIURGE_GUARD_SCRIPT);
 }
+export function reminderHookCommand(options = {}) {
+  const defaultScript = path.join(options.pluginDir || path.dirname(DEFAULT_DEMIURGE_GUARD_SCRIPT), path.basename(REMINDER_HOOK_REL));
+  return nodeHookCommand(options, options.reminderScript || defaultScript);
+}
 export function renderHooks(template, options) {
   let parsed;
   try { parsed = JSON.parse(template.toString('utf8')); } catch { fail('INVALID_SOURCE', 'Bundled hooks template is not valid JSON.'); }
   const command = guardianHookCommand(options);
   const autoModeCommand = autoModeHookCommand(options);
   const demiurgeGuardCommand = demiurgeGuardHookCommand(options);
+  const reminderCommand = reminderHookCommand(options);
   let replaced = false;
   const substitute = (value) => {
     if (typeof value === 'string') {
       if (value === '__HUB_GUARDIAN_COMMAND__') { replaced = true; return command; }
       if (value === '__HUB_AUTO_MODE_COMMAND__') return autoModeCommand;
       if (value === '__HUB_DEMIURGE_GUARD_COMMAND__') return demiurgeGuardCommand;
+      if (value === '__HUB_REMINDER_COMMAND__') return reminderCommand;
       return value;
     }
     if (Array.isArray(value)) return value.map(substitute);

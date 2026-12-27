@@ -39,10 +39,10 @@ Reopen Antigravity. Click the floating capsule in the bottom-left corner to open
 Give the Hub a command that proves the project still works. Work done by subagents then counts as finished only when that command passes.
 
 ```bash
-node scripts/hub-verify.mjs set "C:\path\to\project" "npm run build && npm test" --timeout 600
-node scripts/hub-verify.mjs run "C:\path\to\project"
+node scripts/hub-verify.mjs set "<project-dir>" "npm run build && npm test" --timeout 600
+node scripts/hub-verify.mjs run "<project-dir>"
 node scripts/hub-verify.mjs list
-node scripts/hub-verify.mjs remove "C:\path\to\project"
+node scripts/hub-verify.mjs remove "<project-dir>"
 ```
 
 - **Multi-task runs (`submit_and_wait`)**: the command runs once after the last write task, because tasks share one folder and the state in between may not compile. If it fails, the tasks whose files appear in the output are sent back for repair (at most twice), then the run ends as `ESCALATION` with `VERIFY_FAILED`, `VERIFY_TIMEOUT` or `VERIFY_ERROR`. Resuming the run verifies it again.
@@ -110,10 +110,10 @@ node scripts/hash_check.mjs   # 首行输出 MATCH 即部署一致
 给 Hub 指定一条能证明项目正常的命令。设置后，子代理的工作要通过这条命令才算完成。
 
 ```bash
-node scripts/hub-verify.mjs set "C:\项目路径" "npm run build && npm test" --timeout 600
-node scripts/hub-verify.mjs run "C:\项目路径"
+node scripts/hub-verify.mjs set "<项目路径>" "npm run build && npm test" --timeout 600
+node scripts/hub-verify.mjs run "<项目路径>"
 node scripts/hub-verify.mjs list
-node scripts/hub-verify.mjs remove "C:\项目路径"
+node scripts/hub-verify.mjs remove "<项目路径>"
 ```
 
 - **多任务（`submit_and_wait`）**：全部写任务完成后运行一次，因为各任务共用一个目录，中途可能本来就编译不过。失败时，把输出里提到的文件所属的任务退回去修（最多 2 次）；仍不通过则以 `ESCALATION` 结束，代码为 `VERIFY_FAILED`、`VERIFY_TIMEOUT` 或 `VERIFY_ERROR`。续跑时会重新验收。

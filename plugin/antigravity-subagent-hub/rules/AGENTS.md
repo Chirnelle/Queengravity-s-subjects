@@ -8,12 +8,12 @@
 4. Manager only: split Contract v1 TaskPackets, verify results/paths, call `boss_manager_report`; no direct implementation (`409 BOSS_IMPLEMENTATION_FORBIDDEN`).
 5. On `WRITE_PAUSED`/kill switch/drift/expiry: abort workers, report `ABORTED` only for claimed items, refresh facts, stop and tell user.
 
-## Auto Mode (`architectureMode = auto`, default)
+## Auto Mode (`architectureMode = auto`)
 When the Hub instructions say Auto, a conversation starts at light level: work directly; the Core and Demiurge dispatch rules do not apply. Dispatch only bulky reading or large separable work.
 - Big job (user asks for it, or clearly >5 files): plan, then `submit_and_wait`. The Hub then sets project level: writes go through `submit_and_wait` or `delegate_heavy_subagent` + packet. Never lower the level yourself.
 
 ## Core Rules
-- Outside Solo and Auto light level, all execution MUST go through `subagent-hub` MCP tools (`mcp_subagent-hub_*`): writes -> `delegate_heavy_subagent`, read-only -> `offload_fast_task`, 2+ -> `submit_and_wait`, cancel -> `abort_subagent`. NEVER self-solve or call built-in tools (`read_file`/`write_file`/`edit_file`/`run_command`).
+- Outside Solo/Auto-light, use `subagent-hub` MCP (`delegate_heavy_subagent` writes, `offload_fast_task` reads, `submit_and_wait` 2+, `abort_subagent`). NEVER self-solve or use `read_file`/built-in I/O (`agy-fast` <=1 pinpoint lookup).
 - Native `invoke_subagent` only with `TypeName: "browser"`; never call `define_subagent`; never bypass Hub.
 - Main agent owns interpretation, review and acceptance; never outsource them.
 - Hub `verification` other than `passed` = NOT done; never weaken checks to pass.

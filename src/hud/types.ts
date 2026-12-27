@@ -25,6 +25,40 @@ export type AnomalyKind =
 
 export type AnomalySeverity = 'urgent_loop' | 'blocking' | 'hanging' | 'context' | 'fatal_transient';
 
+export type AgentAutoTuneMode = 'off' | 'approve' | 'auto_safe';
+
+export interface AutoTuneChanges {
+  providerPriorityOrder?: string[];
+  clearStaleCooldowns?: boolean;
+  quarantineModels?: Array<{ nodeKey: string; reason?: string; durationSec?: number }>;
+  enableProviders?: string[];
+  disableProviders?: string[];
+  idleShutdownMinutes?: { local?: number; cli?: number; ide?: number };
+}
+
+export interface AutoTuneProposal {
+  proposalId: string;
+  createdAt: string;
+  reason: string;
+  changes: AutoTuneChanges;
+  status: 'pending' | 'applied' | 'rejected' | 'rolled_back';
+  appliedAt?: string;
+  snapshotId?: string;
+}
+
+export interface AutoTuneSnapshot {
+  snapshotId: string;
+  createdAt: string;
+  reason: string;
+}
+
+export interface AgentAutoTuneState {
+  mode: AgentAutoTuneMode;
+  proposals: AutoTuneProposal[];
+  snapshots: AutoTuneSnapshot[];
+  auditLog: Array<{ at: string; action: string; summary: string; actor: 'user' | 'agent' }>;
+}
+
 export interface SubagentAnomaly {
   kind: AnomalyKind;
   severity: AnomalySeverity;
@@ -1045,6 +1079,10 @@ export interface HubState {
   peerReview?: PeerReviewPolicy;
   /** REQ-011 — local model idle auto-shutdown config (optional for legacy persisted state). */
   localModelLifecycle?: LocalModelIdleConfig;
+  /** Persisted web access configuration (optional for legacy persisted state). */
+  webAccess?: { enabled: boolean; allowLocalhost?: boolean; searchEngine?: 'auto' | 'google' | 'duckduckgo' };
+  /** Authorized Agent Self-Tuning state (HUD-only mode toggle + proposals + rollback snapshots). */
+  agentAutoTune?: AgentAutoTuneState;
 }
 
 export type CapsuleVisualPhase =
@@ -1262,6 +1300,14 @@ export interface AdvisorPublicManagerItem {
 }
 
 /** REQ-010 — sanitized public projection for Gemini-Advisor bridge / Gemini lead state. */
+export interface AdvisorPendingConfirmationItem {
+  directiveId: string;
+  status: string;
+  objective: string;
+  writeDomain?: string;
+  expiresAt?: string;
+}
+
 export interface AdvisorPublicSnapshot {
   initialized: boolean;
   enabled: boolean;
@@ -1286,6 +1332,8 @@ export interface AdvisorPublicSnapshot {
   manager: AdvisorPublicManagerCounts;
   pendingManagerItems: AdvisorPublicManagerItem[];
   pendingManagerCount: number;
+  /** REQ-047 — local proposals awaiting one-click user confirmation in HUD. */
+  pendingConfirmationItems?: AdvisorPendingConfirmationItem[];
 }
 
 /** REQ-052 — HUD mirror of free-provider auth flow (see src/hub/freeProviderAuth.ts). */
@@ -2197,6 +2245,9 @@ export const HUB_CHANNELS = {
   discoverProviderModels: 'hub:discover-provider-models',
   refreshProviderPricing: 'hub:refresh-provider-pricing',
   setLocalModelIdle: 'hub:set-local-model-idle',
+  setWebAccess: 'hub:set-web-access',
+  openBrowserLogin: 'hub:open-browser-login',
+  autoTune: 'hub:auto-tune',
   unloadLocalModel: 'hub:unload-local-model',
   traeWorkerAction: 'hub:trae-worker-action',
   advisorControl: 'hub:advisor-control',
@@ -2239,6 +2290,9 @@ export type HubIpcAction =
   | 'discover-provider-models'
   | 'refresh-provider-pricing'
   | 'set-local-model-idle'
+  | 'set-web-access'
+  | 'open-browser-login'
+  | 'auto-tune'
   | 'unload-local-model'
   | 'trae-worker-action'
   | 'swarm-action';

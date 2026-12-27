@@ -24,6 +24,7 @@ export interface TaskPacket {
     title: string;
     objective: string;
     writeDomain: string;
+    cwd?: string;
     permissionMode: WorkbuddyPermissionMode;
     tool: HubToolName;
     allowedPaths: string[];

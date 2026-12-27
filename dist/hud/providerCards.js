@@ -1773,19 +1773,21 @@ function renderCapabilityCard(deps, taskDrawerHtml) {
     const wbLoginStatusBanner = isWorkbuddy && wbLoginStatus
         ? `<div class="${wbLoginStatusClass}" role="status" aria-live="polite" data-agy-wb-login-status="${wbLoginStatusAttr}" data-agy-hub-source-id="${wbSourceId}">${(0, types_1.esc)(wbLoginStatus)}</div>`
         : '';
+    const isIdeWorker = provider.id === 'trae_local' || provider.driver === 'ide';
     return (renderProviderHeader(deps, provider) +
         `<div class="agy-hub-panel-body"${isWorkbuddy ? ' data-agy-cli-template="true"' : ''}>` +
         (isWorkbuddy && wbView ? renderWorkbuddySourceSwitch(wbView.sourceId) : '') +
         wbLoginStatusBanner +
         renderDisabledBanner(deps, provider.id) +
-        (isWorkbuddy ? '' : renderControlCard(deps, provider)) +
-        (isWorkbuddy ? '' : renderProviderPricingCard(deps, provider)) +
+        (isIdeWorker ? (0, overviewPanel_1.renderTraeWorkerPanel)(deps) : '') +
+        (isWorkbuddy || isIdeWorker ? '' : renderControlCard(deps, provider)) +
+        (isWorkbuddy || isIdeWorker ? '' : renderProviderPricingCard(deps, provider)) +
         wbExtras +
         (isWorkbuddy ? `<div class="agy-hub-wb-ui-row">${renderWorkbuddyUiLink()}</div>` : '') +
-        (isWorkbuddy ? '' : renderBalanceHero(deps, provider)) +
+        (isWorkbuddy || isIdeWorker ? '' : renderBalanceHero(deps, provider)) +
         renderProviderMetricsCard(deps, provider) +
         drawer +
-        renderConnectionCard(deps, provider) +
+        (isIdeWorker ? '' : renderConnectionCard(deps, provider)) +
         `</div>` +
         (isWorkbuddy ? renderWorkbuddyLoginModal(deps, wbView ?? undefined) : ''));
 }

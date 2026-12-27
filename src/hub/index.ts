@@ -5,12 +5,14 @@
 import * as http from 'node:http';
 import * as path from 'node:path';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { HubStateStore, removeRuntimeFile, writeRuntimeFile } from './stateStore';
+import { HubStateStore, readRuntimeFile, removeRuntimeFile, writeRuntimeFile } from './stateStore';
 import { AdvisorCoordinator } from './bridges/advisorCoordinator';
 import { QuotaManager } from './quota/index';
 import { autoRefreshProviderPricingForHub } from './providerPricing';
 import { projectPublicWorkbuddyQuad } from './quota/oauthCredits';
 import { TaskManager } from './taskManager';
+import { CdpBrowserManager } from './browser/cdpBrowser';
+import { AuthBrowserManager } from './browser/authBrowserManager';
 import { WorkbuddyProfileLock } from './workspaceLock';
 import {
   LocalModelLifecycleManager,
@@ -258,6 +260,7 @@ export interface HubRuntime {
   readonly providerAccounts?: ProviderAccountStore;
   freeProviderAuth?: FreeProviderAuthManager;
   readonly localModelLifecycle?: LocalModelLifecycleManager;
+  readonly authBrowser?: AuthBrowserManager;
   readonly hubDir: string;
   readonly pricingCatalog?: import('./pricingCatalog').PricingCatalog;
   readonly providerPricingDeps?: import('./providerPricing').ProviderPricingDeps;
@@ -586,6 +589,7 @@ export async function createHubRuntime(options: HubRuntimeOptions): Promise<HubR
     ...(options.advisor?.now ? { now: options.advisor.now } : {}),
     ...(resolvedAllowWriteEdits !== undefined ? { allowWriteEdits: resolvedAllowWriteEdits } : {}),
     allowUnattendedExecutor: options.advisor?.allowUnattendedExecutor === true,
+    allowDirectSimpleTasks: true,
     ...(options.advisor?.runtimeFilePath ? { runtimeFilePath: options.advisor.runtimeFilePath } : {}),
     ...(options.advisor?.managerStoreFilePath
       ? { managerStoreFilePath: options.advisor.managerStoreFilePath }
@@ -1543,6 +1547,36 @@ export async function createHubRuntime(options: HubRuntimeOptions): Promise<HubR
     },
   });
   localModelLifecycle.registerManagedStopper('trae_local', () => traeWorker.stop(), 'ide');
+  const cdpBrowser = new CdpBrowserManager({
+    hubDir,
+    onActivity: (phase) => {
+      try {
+        if (phase === 'start') {
+          localModelLifecycle.markStart('browser_cdp:active', 'browser_cdp', 'edge/chrome', undefined, 'ide');
+        } else {
+          localModelLifecycle.markEnd('browser_cdp:active');
+        }
+      } catch {
+        /* browser lifecycle tracking must never break task execution */
+      }
+    },
+  });
+  localModelLifecycle.registerManagedStopper('browser_cdp', () => cdpBrowser.stop(), 'ide');
+  const authBrowser = new AuthBrowserManager({
+    hubDir,
+    onActivity: (phase) => {
+      try {
+        if (phase === 'start') {
+          localModelLifecycle.markStart('browser_auth:active', 'browser_auth', 'edge/chrome (auth)', undefined, 'ide');
+        } else {
+          localModelLifecycle.markEnd('browser_auth:active');
+        }
+      } catch {
+        /* browser lifecycle tracking must never break task execution */
+      }
+    },
+  });
+  localModelLifecycle.registerManagedStopper('browser_auth', () => authBrowser.stop(), 'ide');
   const tasks = new TaskManager({
     store,
     quota,
@@ -1554,6 +1588,8 @@ export async function createHubRuntime(options: HubRuntimeOptions): Promise<HubR
     profileLock: workbuddyProfileLock,
     providerAccounts: providerAccountStore,
     traeWorker,
+    cdpBrowser,
+    authBrowser,
     ...(options.onDeepseekUsage ? { onDeepseekUsage: options.onDeepseekUsage } : {}),
     onLocalModelActivity: (activity) => {
       try {
@@ -1827,6 +1863,7 @@ export async function createHubRuntime(options: HubRuntimeOptions): Promise<HubR
       groupScheduler,
       traeWorker,
       swarm,
+      authBrowser,
       ...(options.openExternal ? { openExternal: options.openExternal } : {}),
       hubDir,
       cliReady,
@@ -1890,6 +1927,7 @@ export async function createHubRuntime(options: HubRuntimeOptions): Promise<HubR
     providerAccounts: providerAccountStore,
     freeProviderAuth,
     localModelLifecycle,
+    authBrowser,
     hubDir,
     workbuddyModelsBySource,
     server,
@@ -1899,7 +1937,32 @@ export async function createHubRuntime(options: HubRuntimeOptions): Promise<HubR
     handleHttpRequest,
     bindRuntimePort(port: number): HubRuntimeInfo {
       boundPort = port;
-      const info: HubRuntimeInfo = { version: 1, port, pid: process.pid, instance, token };
+      const owner: 'desktop' | 'daemon' = attachToExternalServer ? 'desktop' : 'daemon';
+      const prev = readRuntimeFile(hubDir);
+      if (owner === 'desktop') {
+        // Desktop built-in Hub is the single authority for HUD + MCP:
+        // gracefully retire any standalone background daemon that started first.
+        if (prev && prev.pid > 0 && prev.pid !== process.pid && prev.owner !== 'desktop') {
+          try {
+            process.kill(prev.pid, 'SIGTERM');
+          } catch {
+            /* already exited or EPERM */
+          }
+        }
+      } else if (prev && prev.owner === 'desktop' && prev.pid > 0 && prev.pid !== process.pid) {
+        let desktopAlive = false;
+        try {
+          process.kill(prev.pid, 0);
+          desktopAlive = true;
+        } catch (err: any) {
+          desktopAlive = err?.code === 'EPERM';
+        }
+        if (desktopAlive) {
+          // Do not steal runtime.json from a live Desktop built-in Hub.
+          return prev;
+        }
+      }
+      const info: HubRuntimeInfo = { version: 1, port, pid: process.pid, instance, token, owner };
       writeRuntimeFile(hubDir, info);
       return info;
     },
@@ -2449,6 +2512,8 @@ export async function createHubRuntime(options: HubRuntimeOptions): Promise<HubR
       } catch {
         /* TRAE worker bridge shutdown is best-effort */
       }
+      await cdpBrowser.stop().catch(() => undefined);
+      await authBrowser.stop().catch(() => undefined);
       freeProviderAuth.dispose();
       advisorCoordinator.stop();
       groupScheduler.dispose();

@@ -146,7 +146,7 @@ export interface AdvisorDirectiveBridgeOptions {
   /** Allowed directive kinds (default: ['task_packet']; order_release deferred to phase 2). */
   allowedKinds?: ReadonlyArray<AdvisorDirectiveV1['kind']>;
   /** When true (and queueDirective is provided), claimed directives are queued for the main agent instead of executed directly. */
-  shouldQueueDirective?: () => boolean;
+  shouldQueueDirective?: (directive?: AdvisorDirectiveV1) => boolean;
   queueDirective?: (input: DirectiveQueueInput) => Promise<DirectiveQueueResult>;
 }
 
@@ -298,7 +298,7 @@ export class AdvisorDirectiveBridge {
   private readonly processedFilePath?: string;
   private readonly allowedSessionIds?: () => string[] | null;
   private readonly allowedKinds: ReadonlyArray<AdvisorDirectiveV1['kind']>;
-  private readonly shouldQueueDirective?: () => boolean;
+  private readonly shouldQueueDirective?: (directive?: AdvisorDirectiveV1) => boolean;
   private readonly queueDirective?: (input: DirectiveQueueInput) => Promise<DirectiveQueueResult>;
 
   private enabled = false;
@@ -754,7 +754,7 @@ export class AdvisorDirectiveBridge {
       this.state = 'running';
 
       try {
-        if (this.shouldQueueDirective?.() === true && this.queueDirective) {
+        if (this.shouldQueueDirective?.(directive) === true && this.queueDirective) {
           try {
             const wrappedPrompt = wrapUntrustedDirectivePrompt(directive);
             const queued = await this.queueDirective({
@@ -961,6 +961,129 @@ export class AdvisorDirectiveBridge {
     } catch {
       // Best-effort report delivery; never throws sensitive tokens.
       return false;
+    }
+  }
+
+  /** REQ-047 — list local PENDING_LOCAL_CONFIRMATION proposals from Ask-Neon daemon. */
+  async listPendingConfirmationDirectives(): Promise<{
+    ok: boolean;
+    connected: boolean;
+    items: Array<{ directiveId: string; status: string; objective: string; writeDomain?: string; expiresAt?: string }>;
+  }> {
+    const runtime = discoverAdvisorRuntime(this.runtimeFilePath);
+    if (!runtime) {
+      this.connected = false;
+      return { ok: false, connected: false, items: [] };
+    }
+    try {
+      const resp = await this.doFetch(`${runtime.baseUrl}/api/v1/directives/inbox`, {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${runtime.localToken}` },
+      });
+      if (!resp.ok) return { ok: false, connected: true, items: [] };
+      const body = (await resp.json()) as { directives?: unknown[]; items?: unknown[] } | unknown[];
+      const rawList = Array.isArray(body)
+        ? body
+        : Array.isArray(body?.directives)
+          ? body.directives
+          : Array.isArray(body?.items)
+            ? body.items
+            : [];
+      const items: Array<{ directiveId: string; status: string; objective: string; writeDomain?: string; expiresAt?: string }> = [];
+      for (const entry of rawList) {
+        if (!entry || typeof entry !== 'object') continue;
+        const rec = entry as Record<string, unknown>;
+        const status = String(rec.status ?? '');
+        if (status !== 'PENDING_LOCAL_CONFIRMATION') continue;
+        const directiveId = String(rec.directiveId ?? rec.directive_id ?? '').trim();
+        if (!directiveId) continue;
+        const objective = sanitizeContractText(String(rec.objective ?? '')).slice(0, 240);
+        const writeDomain = typeof rec.writeDomain === 'string' ? rec.writeDomain : typeof rec.write_domain === 'string' ? rec.write_domain : undefined;
+        const expiresAt = typeof rec.expiresAt === 'string' ? rec.expiresAt : typeof rec.expires_at === 'string' ? rec.expires_at : undefined;
+        items.push({
+          directiveId,
+          status,
+          objective: objective || '(no objective)',
+          ...(writeDomain ? { writeDomain } : {}),
+          ...(expiresAt ? { expiresAt } : {}),
+        });
+      }
+      this.connected = true;
+      return { ok: true, connected: true, items: items.slice(0, 10) };
+    } catch {
+      this.connected = false;
+      return { ok: false, connected: false, items: [] };
+    }
+  }
+
+  /** REQ-047 — local user-only one-click confirmation & release via Ask-Neon loopback daemon. */
+  async confirmDirective(directiveId: string): Promise<{ ok: boolean; status?: string; code?: string; error?: string }> {
+    const cleanId = String(directiveId || '').trim();
+    if (!cleanId) return { ok: false, code: 'INVALID_DIRECTIVE_ID', error: 'Directive ID is required.' };
+    const runtime = discoverAdvisorRuntime(this.runtimeFilePath);
+    if (!runtime) {
+      this.connected = false;
+      return { ok: false, code: 'DAEMON_OFFLINE', error: 'Advisor daemon runtime not found.' };
+    }
+    try {
+      const resp = await this.doFetch(
+        `${runtime.baseUrl}/api/v1/directives/${encodeURIComponent(cleanId)}/confirm`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${runtime.localToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ confirmedAt: new Date(this.now()).toISOString() }),
+        },
+      );
+      if (!resp.ok) {
+        let errText = `HTTP ${resp.status}`;
+        try {
+          const parsed = (await resp.json()) as { error?: string; detail?: string; code?: string };
+          errText = parsed.error || parsed.detail || errText;
+          return { ok: false, code: parsed.code || `HTTP_${resp.status}`, error: errText };
+        } catch {
+          return { ok: false, code: `HTTP_${resp.status}`, error: errText };
+        }
+      }
+      this.connected = true;
+      return { ok: true, status: 'RELEASED' };
+    } catch {
+      this.connected = false;
+      return { ok: false, code: 'DAEMON_UNREACHABLE', error: 'Advisor daemon unreachable during confirm.' };
+    }
+  }
+
+  /** REQ-047 — local user-only rejection of a pending directive proposal. */
+  async rejectDirective(directiveId: string): Promise<{ ok: boolean; status?: string; code?: string; error?: string }> {
+    const cleanId = String(directiveId || '').trim();
+    if (!cleanId) return { ok: false, code: 'INVALID_DIRECTIVE_ID', error: 'Directive ID is required.' };
+    const runtime = discoverAdvisorRuntime(this.runtimeFilePath);
+    if (!runtime) {
+      this.connected = false;
+      return { ok: false, code: 'DAEMON_OFFLINE', error: 'Advisor daemon runtime not found.' };
+    }
+    try {
+      const resp = await this.doFetch(
+        `${runtime.baseUrl}/api/v1/directives/${encodeURIComponent(cleanId)}/reject`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${runtime.localToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ rejectedAt: new Date(this.now()).toISOString() }),
+        },
+      );
+      if (!resp.ok) {
+        return { ok: false, code: `HTTP_${resp.status}`, error: `Reject failed with HTTP ${resp.status}` };
+      }
+      this.connected = true;
+      return { ok: true, status: 'REJECTED' };
+    } catch {
+      this.connected = false;
+      return { ok: false, code: 'DAEMON_UNREACHABLE', error: 'Advisor daemon unreachable during reject.' };
     }
   }
 }

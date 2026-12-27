@@ -531,6 +531,20 @@ export function registerCustomModelHandlers(hubOrGetter?: any): void {
         if (typeof hub.broadcastState === 'function') hub.broadcastState(true);
         return { success: true, ...res };
       }
+      if (action === 'confirm-directive') {
+        const directiveId = typeof obj.directiveId === 'string' ? obj.directiveId.trim() : '';
+        if (!directiveId) return { success: false, error: 'missing_directive_id' };
+        const res = await hub.advisorCoordinator.confirmDirective(directiveId);
+        if (typeof hub.broadcastState === 'function') hub.broadcastState(true);
+        return { success: res.ok, ...res };
+      }
+      if (action === 'reject-directive') {
+        const directiveId = typeof obj.directiveId === 'string' ? obj.directiveId.trim() : '';
+        if (!directiveId) return { success: false, error: 'missing_directive_id' };
+        const res = await hub.advisorCoordinator.rejectDirective(directiveId);
+        if (typeof hub.broadcastState === 'function') hub.broadcastState(true);
+        return { success: res.ok, ...res };
+      }
       return { success: false, error: 'invalid_advisor_action' };
     } catch (error) {
       return { success: false, error: error instanceof Error ? error.message : String(error) };
@@ -2928,6 +2942,131 @@ export function registerCustomModelHandlers(hubOrGetter?: any): void {
         error: routeError.code ?? 'invalid_local_model_config',
         ...(routeError.hint ? { hint: routeError.hint } : {}),
         ...(routeError.message ? { message: routeError.message } : {}),
+      };
+    }
+  });
+  handle('hub:auto-tune', (payload: unknown) => {
+    const hub = getHub();
+    if (!hub) return hubUnavailable;
+    const obj = payload && typeof payload === 'object' && !Array.isArray(payload) ? (payload as Record<string, unknown>) : {};
+    const action = typeof obj.action === 'string' ? obj.action.trim().toLowerCase() : '';
+    try {
+      if (action === 'set-mode') {
+        const mode = obj.mode === 'approve' || obj.mode === 'auto_safe' ? obj.mode : 'off';
+        const state = hub.store.setAgentAutoTuneMode(mode);
+        if (typeof hub.broadcastState === 'function') hub.broadcastState(true);
+        return { success: true, ok: true, agentAutoTune: state };
+      }
+      if (action === 'apply-proposal' || action === 'reject-proposal') {
+        const proposalId = typeof obj.proposalId === 'string' ? obj.proposalId.trim() : '';
+        if (!proposalId) return { success: false, ok: false, error: 'missing_proposal_id' };
+        const res = hub.store.reviewAutoTuneProposal(proposalId, action === 'apply-proposal' ? 'apply' : 'reject');
+        if (typeof hub.broadcastState === 'function') hub.broadcastState(true);
+        return { success: res.ok, ...res };
+      }
+      if (action === 'rollback') {
+        const snapshotId = typeof obj.snapshotId === 'string' && obj.snapshotId.trim() ? obj.snapshotId.trim() : undefined;
+        const res = hub.store.rollbackAutoTune(snapshotId);
+        if (typeof hub.broadcastState === 'function') hub.broadcastState(true);
+        return { success: res.ok, ...res };
+      }
+      return { success: false, ok: false, error: 'invalid_auto_tune_action' };
+    } catch (error) {
+      return { success: false, ok: false, error: error instanceof Error ? error.message : String(error) };
+    }
+  });
+  handle('hub:set-web-access', (payload: unknown) => {
+    const hub = getHub();
+    if (!hub) return hubUnavailable;
+    try {
+      let patch: { enabled?: boolean; allowLocalhost?: boolean; searchEngine?: 'auto' | 'google' | 'duckduckgo' } = {};
+      if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
+        const obj = payload as Record<string, unknown>;
+        if (obj.enabled !== undefined) {
+          if (typeof obj.enabled !== 'boolean') {
+            return {
+              success: false,
+              ok: false,
+              error: 'invalid_enabled',
+              hint: 'enabled must be a boolean.',
+            };
+          }
+          patch.enabled = obj.enabled;
+        }
+        if (obj.allowLocalhost !== undefined) {
+          if (typeof obj.allowLocalhost !== 'boolean') {
+            return {
+              success: false,
+              ok: false,
+              error: 'invalid_allow_localhost',
+              hint: 'allowLocalhost must be a boolean.',
+            };
+          }
+          patch.allowLocalhost = obj.allowLocalhost;
+        }
+        if (obj.searchEngine !== undefined) {
+          if (obj.searchEngine !== 'auto' && obj.searchEngine !== 'google' && obj.searchEngine !== 'duckduckgo') {
+            return {
+              success: false,
+              ok: false,
+              error: 'invalid_search_engine',
+              hint: "searchEngine must be 'auto', 'google' or 'duckduckgo'.",
+            };
+          }
+          patch.searchEngine = obj.searchEngine;
+        }
+      } else if (payload !== undefined) {
+        return {
+          success: false,
+          ok: false,
+          error: 'invalid_web_access',
+          hint: 'Provide { enabled?, allowLocalhost?, searchEngine? }.',
+        };
+      }
+      hub.store.setWebAccessConfig(patch);
+      try {
+        if (typeof hub.broadcastState === 'function') hub.broadcastState(true);
+      } catch {
+        /* best-effort broadcast */
+      }
+      return {
+        success: true,
+        webAccess: hub.store.getWebAccessConfig(),
+      };
+    } catch (error) {
+      const routeError = error as { code?: string; hint?: string; message?: string };
+      return {
+        success: false,
+        ok: false,
+        error: routeError.code ?? 'invalid_web_access',
+        ...(routeError.hint ? { hint: routeError.hint } : {}),
+        ...(routeError.message ? { message: routeError.message } : {}),
+      };
+    }
+  });
+  handle('hub:open-browser-login', async (payload: unknown) => {
+    const hub = getHub();
+    if (!hub) return hubUnavailable;
+    if (!hub.authBrowser || typeof hub.authBrowser.openLoginWindow !== 'function') {
+      return {
+        success: false,
+        error: 'auth_browser_unavailable',
+        hint: 'Authenticated browser is not available in this runtime.',
+      };
+    }
+    const url =
+      typeof payload === 'string'
+        ? payload
+        : payload && typeof payload === 'object' && !Array.isArray(payload) && typeof (payload as { url?: unknown }).url === 'string'
+          ? (payload as { url: string }).url
+          : undefined;
+    try {
+      const result = await hub.authBrowser.openLoginWindow(url);
+      return { success: true, ...result };
+    } catch (error) {
+      return {
+        success: false,
+        error: error instanceof Error ? error.message : String(error),
       };
     }
   });

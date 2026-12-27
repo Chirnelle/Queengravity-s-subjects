@@ -1413,6 +1413,7 @@ const capsuleView_1 = __agyRequire("capsuleView");
 const providerCards_1 = __agyRequire("providerCards");
 const iconHydrator_1 = __agyRequire("iconHydrator");
 const taskDrawer_1 = __agyRequire("taskDrawer");
+const inlineSubagentView_1 = __agyRequire("inlineSubagentView");
 const themeSampler_1 = __agyRequire("themeSampler");
 const sourceDock_1 = __agyRequire("sourceDock");
 const liveMotion_1 = __agyRequire("liveMotion");
@@ -1444,7 +1445,7 @@ function createFloatingHub(deps) {
     let analyticsPopover = null;
     let stopped = false;
     let activeSessionId = null;
-    let hudScopeMode = 'session';
+    let hudScopeMode = 'global';
     let sessionBinder = null;
     let providerSearchQuery = '';
     let connectionCheckBusy = false;
@@ -1517,6 +1518,7 @@ function createFloatingHub(deps) {
     let liveMotion = null;
     let capsuleFrameRev = 0;
     let capsuleLiveDriver = null;
+    let inlineSubagentView = null;
     let lastAnimationFrames = 0;
     let lastLiveMotionPausedReason = 'idle';
     let liveMotionAttachDirty = false;
@@ -1659,13 +1661,53 @@ function createFloatingHub(deps) {
         return out;
     };
     /* ------------------------------ geometry ------------------------------ */
+    const COMPOSER_HOST_SELECTOR = '[data-testid="agent-input-box"], .no-focus-agent-input';
+    const COMPOSER_EDITOR_SELECTOR = 'textarea, [contenteditable="true"], [role="textbox"]';
+    const IGNORED_COMPOSER_ANCESTOR = '.agy-hub-root, #agy-deepseek-hud, #agy-deepseek-popover, [data-agy-inline-subagent], [role="dialog"]';
+    const isUsableComposerRect = (rect, vh) => rect.width >= 160 && rect.height >= 20 && rect.bottom >= vh * 0.25;
     const findComposer = () => {
         const vh = win.innerHeight;
+        // Priority 1: real Antigravity chat composer input inside `[data-testid="agent-input-box"]` / `.no-focus-agent-input`.
+        try {
+            const shells = doc.querySelectorAll(COMPOSER_HOST_SELECTOR);
+            let bestPrimary = null;
+            let bestPrimaryBottom = -1;
+            for (let i = 0; i < shells.length; i++) {
+                const shell = shells[i];
+                if (shell.closest?.(IGNORED_COMPOSER_ANCESTOR))
+                    continue;
+                const inner = shell.matches?.(COMPOSER_EDITOR_SELECTOR)
+                    ? shell
+                    : shell.querySelector(COMPOSER_EDITOR_SELECTOR);
+                if (!inner)
+                    continue;
+                const rect = inner.getBoundingClientRect();
+                if (!isUsableComposerRect(rect, vh))
+                    continue;
+                const cs = getComputedStyleFn(inner);
+                if (cs.display === 'none' || cs.visibility === 'hidden')
+                    continue;
+                if (rect.bottom > bestPrimaryBottom) {
+                    bestPrimaryBottom = rect.bottom;
+                    bestPrimary = inner;
+                }
+            }
+            if (bestPrimary)
+                return bestPrimary;
+        }
+        catch {
+            /* fall through to generic scan */
+        }
+        // Priority 2: fallback for minimal DOM fixtures — prefer bottom-most visible input, excluding HUD/dialogs/editors.
         let best = null;
         let bestScore = -1;
         const candidates = doc.querySelectorAll('textarea, [contenteditable="true"], [role="textbox"]');
         for (let i = 0; i < candidates.length; i++) {
             const el = candidates[i];
+            if (el.closest?.(IGNORED_COMPOSER_ANCESTOR))
+                continue;
+            if (el.closest?.('.monaco-editor, .xterm, [data-testid="conversation-view"] [role="article"]'))
+                continue;
             const rect = el.getBoundingClientRect();
             if (rect.width < 200 || rect.height < 24)
                 continue;
@@ -1674,7 +1716,7 @@ function createFloatingHub(deps) {
             const cs = getComputedStyleFn(el);
             if (cs.display === 'none' || cs.visibility === 'hidden')
                 continue;
-            const score = rect.width * rect.height + rect.bottom;
+            const score = rect.bottom * 1000 + Math.min(rect.width, 800);
             if (score > bestScore) {
                 bestScore = score;
                 best = el;
@@ -1691,16 +1733,24 @@ function createFloatingHub(deps) {
         if (cachedComposer && !cachedComposer.isConnected)
             cachedComposer = null;
         if (!cachedComposer) {
-            // Fast discovery cadence; avoids re-querying the DOM on every rect change.
             if (now - lastComposerScanAt >= 500) {
                 cachedComposer = findComposer();
                 lastComposerScanAt = now;
             }
             return cachedComposer;
         }
-        // Low-frequency validation of the cached composer reference.
+        // Keep locked onto a connected, visible composer inside the real input shell so
+        // fast thinking DOM churn never causes the capsule to jump to another node.
         if (now - lastComposerScanAt >= 500) {
-            cachedComposer = findComposer();
+            const vh = win.innerHeight;
+            const curRect = cachedComposer.getBoundingClientRect();
+            const lockedInShell = Boolean(cachedComposer.matches?.(COMPOSER_EDITOR_SELECTOR) &&
+                cachedComposer.closest?.(COMPOSER_HOST_SELECTOR));
+            if (!lockedInShell || !isUsableComposerRect(curRect, vh)) {
+                const next = findComposer();
+                if (next)
+                    cachedComposer = next;
+            }
             lastComposerScanAt = now;
         }
         return cachedComposer;
@@ -1821,6 +1871,10 @@ function createFloatingHub(deps) {
             const w = Math.max(0, badge.offsetWidth || Math.round(120 * scale));
             const h = Math.max(0, badge.offsetHeight || Math.round(26 * scale));
             const rect = composer.getBoundingClientRect();
+            // Guard against transient 0x0 / collapsed rects while fast thinking streams DOM updates.
+            if (rect.width < 100 || rect.height < 16) {
+                return badge.style.left ? 'left' : 'right';
+            }
             const maxRight = Math.max(margin, vw - w - margin);
             const right = hudClamp(vw - rect.right + (3.75 + 1 / 3) * h, margin, maxRight);
             const maxTop = Math.max(margin, vh - h - margin);
@@ -2872,6 +2926,11 @@ function createFloatingHub(deps) {
         sig += `|rt:${routing?.allowAgentPickEngine ? 1 : 0},${routing?.lockedTarget ?? ''}`;
         const architecture = snap.state?.architecture;
         sig += `|arch:${architecture?.mode ?? ''},${architecture?.previousNonSoloMode ?? ''},${hashUnknown(architecture?.customRule)},${architecture?.strictRestrictions ? '1' : '0'}`;
+        sig += `|web:${snap.state?.webAccess?.enabled !== false ? 1 : 0}`;
+        sig += `|at:${hashUnknown(snap.state?.agentAutoTune)}`;
+        if (snap.advisor?.pendingConfirmationItems?.length) {
+            sig += `|advp:${hashUnknown(snap.advisor.pendingConfirmationItems)}`;
+        }
         const sessionArchitecture = hudScopeMode !== 'global' && activeSessionId
             ? snap.state?.sessionSettings?.[activeSessionId]?.architecture
             : undefined;
@@ -6370,10 +6429,63 @@ function createFloatingHub(deps) {
                     await ipc.invoke((0, types_1.hubIpcChannel)('advisor-control'), { action: 'enable' });
                     break;
                 }
+                case 'advisor-confirm-directive': {
+                    if (!value)
+                        break;
+                    await ipc.invoke((0, types_1.hubIpcChannel)('advisor-control'), {
+                        action: 'confirm-directive',
+                        directiveId: value,
+                    });
+                    break;
+                }
+                case 'advisor-reject-directive': {
+                    if (!value)
+                        break;
+                    await ipc.invoke((0, types_1.hubIpcChannel)('advisor-control'), {
+                        action: 'reject-directive',
+                        directiveId: value,
+                    });
+                    break;
+                }
                 case 'toggle-strict-restrictions': {
                     if (value !== 'true' && value !== 'false')
                         break;
                     await ipc.invoke((0, types_1.hubIpcChannel)('set-architecture'), withSessionScope({ strictRestrictions: value === 'true' }));
+                    break;
+                }
+                case 'toggle-web-access': {
+                    if (value !== 'true' && value !== 'false')
+                        break;
+                    await ipc.invoke((0, types_1.hubIpcChannel)('set-web-access'), { enabled: value === 'true' });
+                    break;
+                }
+                case 'auto-tune-mode': {
+                    if (value !== 'off' && value !== 'approve' && value !== 'auto_safe')
+                        break;
+                    await ipc.invoke((0, types_1.hubIpcChannel)('auto-tune'), { action: 'set-mode', mode: value });
+                    break;
+                }
+                case 'auto-tune-apply': {
+                    if (!value)
+                        break;
+                    await ipc.invoke((0, types_1.hubIpcChannel)('auto-tune'), { action: 'apply-proposal', proposalId: value });
+                    break;
+                }
+                case 'auto-tune-reject': {
+                    if (!value)
+                        break;
+                    await ipc.invoke((0, types_1.hubIpcChannel)('auto-tune'), { action: 'reject-proposal', proposalId: value });
+                    break;
+                }
+                case 'auto-tune-rollback': {
+                    await ipc.invoke((0, types_1.hubIpcChannel)('auto-tune'), {
+                        action: 'rollback',
+                        ...(value ? { snapshotId: value } : {}),
+                    });
+                    break;
+                }
+                case 'open-browser-login': {
+                    await ipc.invoke((0, types_1.hubIpcChannel)('open-browser-login'), {});
                     break;
                 }
                 case 'auto-level': {
@@ -6485,9 +6597,14 @@ function createFloatingHub(deps) {
                 }
                 case 'local-model-idle-timeout': {
                     const minutes = Number(value);
-                    if (!Number.isFinite(minutes) || minutes <= 0)
+                    if (!Number.isFinite(minutes) || minutes < 0)
                         break;
-                    await ipc.invoke((0, types_1.hubIpcChannel)('set-local-model-idle'), { idleTimeoutMinutes: minutes });
+                    if (minutes === 0) {
+                        await ipc.invoke((0, types_1.hubIpcChannel)('set-local-model-idle'), { enabled: false });
+                    }
+                    else {
+                        await ipc.invoke((0, types_1.hubIpcChannel)('set-local-model-idle'), { enabled: true, idleTimeoutMinutes: minutes });
+                    }
                     break;
                 }
                 case 'local-model-unload': {
@@ -6502,9 +6619,14 @@ function createFloatingHub(deps) {
                 }
                 case 'cli-idle-timeout': {
                     const minutes = Number(value);
-                    if (!Number.isFinite(minutes) || minutes <= 0)
+                    if (!Number.isFinite(minutes) || minutes < 0)
                         break;
-                    await ipc.invoke((0, types_1.hubIpcChannel)('set-local-model-idle'), { cliIdleTimeoutMinutes: minutes });
+                    if (minutes === 0) {
+                        await ipc.invoke((0, types_1.hubIpcChannel)('set-local-model-idle'), { cliEnabled: false });
+                    }
+                    else {
+                        await ipc.invoke((0, types_1.hubIpcChannel)('set-local-model-idle'), { cliEnabled: true, cliIdleTimeoutMinutes: minutes });
+                    }
                     break;
                 }
                 case 'ide-idle-toggle': {
@@ -6515,9 +6637,14 @@ function createFloatingHub(deps) {
                 }
                 case 'ide-idle-timeout': {
                     const minutes = Number(value);
-                    if (!Number.isFinite(minutes) || minutes <= 0)
+                    if (!Number.isFinite(minutes) || minutes < 0)
                         break;
-                    await ipc.invoke((0, types_1.hubIpcChannel)('set-local-model-idle'), { ideIdleTimeoutMinutes: minutes });
+                    if (minutes === 0) {
+                        await ipc.invoke((0, types_1.hubIpcChannel)('set-local-model-idle'), { ideEnabled: false });
+                    }
+                    else {
+                        await ipc.invoke((0, types_1.hubIpcChannel)('set-local-model-idle'), { ideEnabled: true, ideIdleTimeoutMinutes: minutes });
+                    }
                     break;
                 }
                 case 'toggle-add-provider': {
@@ -8041,6 +8168,32 @@ function createFloatingHub(deps) {
         }
         snapshot = resolvedNext && resolvedNext.state ? resolvedNext : null;
         invalidateSnapshotDerivedCaches();
+        if (!inlineSubagentView && snapshot) {
+            inlineSubagentView = (0, inlineSubagentView_1.createInlineSubagentView)({
+                doc,
+                win,
+                ipc,
+                now: nowFn,
+                onOpenTaskDetail: (taskId) => {
+                    const clean = String(taskId || '').trim();
+                    if (!clean)
+                        return;
+                    openPopoverImpl?.();
+                    taskDetailState = { taskId: clean, loading: true, draft: '' };
+                    renderPopover({ force: true });
+                    void fetchTaskDetail(clean);
+                },
+                onAbortTask: async (taskId) => {
+                    try {
+                        await ipc.invoke((0, types_1.hubIpcChannel)('abort-task'), taskId);
+                    }
+                    catch {
+                        /* ignore abort errors */
+                    }
+                },
+            });
+        }
+        inlineSubagentView?.updateSnapshot(snapshot);
         if (snapshot) {
             lastHubStateAt = nowFn();
             subscribeLiveDelta();
@@ -8516,6 +8669,8 @@ function createFloatingHub(deps) {
         openPopoverImpl = null;
         capsuleLiveDriver?.destroy();
         capsuleLiveDriver = null;
+        inlineSubagentView?.destroy();
+        inlineSubagentView = null;
         sessionBinder?.stop();
         sessionBinder = null;
         unsubscribeLiveDelta();
@@ -9246,6 +9401,520 @@ else {
     boot();
 }
 //# sourceMappingURL=index.js.map
+  },
+  "inlineSubagentView": function (module, exports, __agyRequire) {
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.createInlineSubagentView = createInlineSubagentView;
+/**
+ * Inline Thinking-Stream Subagent View (Scheme B).
+ *
+ * Non-destructively augments Antigravity's conversation / thinking timeline
+ * whenever a `subagent-hub` MCP tool step (`offload_fast_task`,
+ * `delegate_heavy_subagent`, `submit_and_wait`, `swarm_control`) appears,
+ * rendering a native-style collapsible subagent card right alongside the step.
+ *
+ * React-safe: never mutates children or attributes of React-managed host nodes.
+ * Bindings are tracked in a WeakMap and mounted as sibling elements that are
+ * automatically cleaned up when the host step unmounts or on `destroy()`.
+ */
+const types_1 = __agyRequire("types");
+const taskDrawer_1 = __agyRequire("taskDrawer");
+const CONVERSATION_ROOT_SELECTOR = '[data-testid="conversation-view"], [data-testid="autoscroll-viewport"], [role="log"]';
+const IGNORED_ANCESTOR_SELECTOR = '.agy-hub-root, #agy-deepseek-hud, #agy-deepseek-popover, [data-agy-inline-subagent]';
+const SUBAGENT_TOOL_RE = /\b(?:mcp_subagent-hub_)?(offload_fast_task|delegate_heavy_subagent|submit_and_wait|swarm_control)\b/i;
+const SUBAGENT_META_TASK_RE = /\[subagent_meta:[^\]]*task_id=["']([^"']+)["']/i;
+const TASK_ID_INLINE_RE = /\btask_id["'\s:=]+([a-z0-9_-]{6,64})/i;
+const RUN_ID_INLINE_RE = /\brun_id["'\s:=]+([a-z0-9_-]{6,64})/i;
+const MAX_STEP_TEXT_LEN = 2400;
+const DEFAULT_DEBOUNCE_MS = 150;
+function extractFiberHint(el) {
+    try {
+        const rec = el;
+        const key = Object.keys(rec).find((k) => k.startsWith('__reactFiber') || k.startsWith('__reactProps') || k.startsWith('__reactInternalInstance'));
+        if (!key)
+            return null;
+        let node = rec[key];
+        for (let depth = 0; depth < 4 && node && typeof node === 'object'; depth += 1) {
+            const props = (node.memoizedProps ?? node);
+            if (props && typeof props === 'object') {
+                const rawTool = (typeof props.toolName === 'string' && props.toolName) ||
+                    (typeof props.name === 'string' && props.name) ||
+                    (typeof props.tool === 'string' && props.tool) ||
+                    '';
+                const m = rawTool.match(SUBAGENT_TOOL_RE);
+                if (m) {
+                    const tool = m[1].toLowerCase();
+                    const summaryHint = (typeof props.toolSummary === 'string' && props.toolSummary.trim()) ||
+                        (typeof props.summary === 'string' && props.summary.trim()) ||
+                        undefined;
+                    const taskId = typeof props.taskId === 'string' && props.taskId.trim() ? props.taskId.trim() : undefined;
+                    const runId = typeof props.runId === 'string' && props.runId.trim() ? props.runId.trim() : undefined;
+                    return { tool, taskId, runId, summaryHint };
+                }
+            }
+            node = node.return;
+        }
+    }
+    catch {
+        /* ignore restricted fiber access */
+    }
+    return null;
+}
+function extractTextHint(text) {
+    const m = text.match(SUBAGENT_TOOL_RE);
+    if (!m)
+        return null;
+    const tool = m[1].toLowerCase();
+    const metaMatch = text.match(SUBAGENT_META_TASK_RE) ?? text.match(TASK_ID_INLINE_RE);
+    const runMatch = text.match(RUN_ID_INLINE_RE);
+    return {
+        tool,
+        taskId: metaMatch?.[1],
+        runId: runMatch?.[1],
+    };
+}
+function findStepCandidates(root) {
+    const out = [];
+    const seen = new Set();
+    const all = root.querySelectorAll('div, section, article, li, details');
+    for (let i = 0; i < all.length; i += 1) {
+        const el = all[i];
+        if (el.closest?.(IGNORED_ANCESTOR_SELECTOR))
+            continue;
+        const text = (el.textContent || '').trim();
+        if (!text || text.length > MAX_STEP_TEXT_LEN)
+            continue;
+        const hint = extractFiberHint(el) ?? extractTextHint(text);
+        if (!hint)
+            continue;
+        // Prefer the innermost matching step container so we never attach to an outer wrapper.
+        let hasMatchingChild = false;
+        for (let j = i + 1; j < all.length; j += 1) {
+            const candidate = all[j];
+            if (!el.contains(candidate))
+                break;
+            if (candidate.closest?.(IGNORED_ANCESTOR_SELECTOR))
+                continue;
+            const cText = (candidate.textContent || '').trim();
+            if (cText && cText.length <= MAX_STEP_TEXT_LEN && (extractFiberHint(candidate) || extractTextHint(cText))) {
+                hasMatchingChild = true;
+                break;
+            }
+        }
+        if (hasMatchingChild)
+            continue;
+        if (!seen.has(el)) {
+            seen.add(el);
+            out.push({ el, hint });
+        }
+    }
+    return out;
+}
+function formatElapsed(startedAt, endedAt, nowMs) {
+    const startMs = typeof startedAt === 'number' ? startedAt : startedAt ? Date.parse(startedAt) : NaN;
+    if (!Number.isFinite(startMs))
+        return '';
+    const endMs = typeof endedAt === 'number'
+        ? endedAt
+        : endedAt
+            ? Date.parse(endedAt)
+            : nowMs;
+    const sec = Math.max(0, Math.floor(((Number.isFinite(endMs) ? endMs : nowMs) - startMs) / 1000));
+    if (sec < 60)
+        return `${sec}s`;
+    const min = Math.floor(sec / 60);
+    const rem = sec % 60;
+    return `${min}m ${String(rem).padStart(2, '0')}s`;
+}
+function lastThinkingSnippet(thinking) {
+    if (!thinking)
+        return '';
+    const lines = thinking
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean);
+    if (lines.length === 0)
+        return '';
+    const last = lines[lines.length - 1];
+    return last.length > 96 ? `${last.slice(0, 95)}…` : last;
+}
+function isTaskActive(status) {
+    return status === 'running' || status === 'queued';
+}
+function statusDotClass(status) {
+    switch (status) {
+        case 'running':
+        case 'queued':
+            return 'agy-inline-dot--running';
+        case 'completed':
+        case 'done':
+        case 'ALL_DONE':
+            return 'agy-inline-dot--done';
+        case 'failed':
+        case 'FAILED':
+        case 'ESCALATED':
+            return 'agy-inline-dot--failed';
+        default:
+            return 'agy-inline-dot--muted';
+    }
+}
+function toolBadgeLabel(tool) {
+    if (tool === 'submit_and_wait')
+        return 'DAG';
+    if (tool === 'swarm_control')
+        return 'Swarm';
+    return 'Subagent';
+}
+function createInlineSubagentView(deps) {
+    const { doc, win, ipc, onOpenTaskDetail, onAbortTask } = deps;
+    const nowFn = deps.now ?? (() => Date.now());
+    const debounceMs = Math.max(20, deps.debounceMs ?? DEFAULT_DEBOUNCE_MS);
+    let snapshot = null;
+    let stopped = false;
+    let observer = null;
+    let debounceTimer;
+    const mountedByHost = new WeakMap();
+    const mountedEntries = new Set();
+    const expandedKeys = new Set();
+    const detailCache = new Map();
+    const detailLoading = new Set();
+    function collectTasks(snap) {
+        if (!snap)
+            return [];
+        const list = [];
+        const seen = new Set();
+        const push = (t) => {
+            if (!t || !t.taskId || seen.has(t.taskId))
+                return;
+            seen.add(t.taskId);
+            list.push(t);
+        };
+        const rawTasks = snap.tasks;
+        if (Array.isArray(rawTasks)) {
+            for (const t of rawTasks)
+                push(t);
+        }
+        const recentTasks = snap.recentTasks;
+        if (Array.isArray(recentTasks)) {
+            for (const t of recentTasks)
+                push(t);
+        }
+        return list;
+    }
+    function resolveBinding(hostEl, hint, tasks, runs, claimedTaskIds, claimedRunIds) {
+        if (hint.tool === 'submit_and_wait') {
+            const exactRun = hint.runId ? runs.find((r) => r.runId === hint.runId) : undefined;
+            const fallbackRun = exactRun ??
+                runs.find((r) => !r.done && !claimedRunIds.has(r.runId)) ??
+                runs.find((r) => !claimedRunIds.has(r.runId));
+            if (!fallbackRun)
+                return null;
+            claimedRunIds.add(fallbackRun.runId);
+            return {
+                key: `run:${fallbackRun.runId}`,
+                kind: 'orchestrator',
+                tool: hint.tool,
+                run: fallbackRun,
+            };
+        }
+        if (hint.taskId) {
+            const exact = tasks.find((t) => t.taskId === hint.taskId);
+            if (exact) {
+                claimedTaskIds.add(exact.taskId);
+                return { key: `task:${exact.taskId}`, kind: 'task', tool: hint.tool, task: exact };
+            }
+        }
+        const hostText = (hostEl.textContent || '').toLowerCase();
+        const summaryLower = (hint.summaryHint || '').toLowerCase();
+        for (const task of tasks) {
+            if (claimedTaskIds.has(task.taskId))
+                continue;
+            const titleLower = (0, taskDrawer_1.taskTitle)(task).toLowerCase();
+            if (titleLower && titleLower !== 'untitled task') {
+                if ((summaryLower && (summaryLower.includes(titleLower) || titleLower.includes(summaryLower))) || hostText.includes(titleLower)) {
+                    claimedTaskIds.add(task.taskId);
+                    return { key: `task:${task.taskId}`, kind: 'task', tool: hint.tool, task };
+                }
+            }
+        }
+        // Fallback: match active/most-recent task of the same MCP tool.
+        const sameToolActive = tasks.find((t) => !claimedTaskIds.has(t.taskId) && t.tool === hint.tool && isTaskActive(t.status));
+        if (sameToolActive) {
+            claimedTaskIds.add(sameToolActive.taskId);
+            return { key: `task:${sameToolActive.taskId}`, kind: 'task', tool: hint.tool, task: sameToolActive };
+        }
+        const sameToolAny = tasks.find((t) => !claimedTaskIds.has(t.taskId) && t.tool === hint.tool);
+        if (sameToolAny) {
+            claimedTaskIds.add(sameToolAny.taskId);
+            return { key: `task:${sameToolAny.taskId}`, kind: 'task', tool: hint.tool, task: sameToolAny };
+        }
+        return null;
+    }
+    async function ensureTaskDetail(taskId) {
+        if (stopped || !ipc?.invoke || detailLoading.has(taskId))
+            return;
+        detailLoading.add(taskId);
+        try {
+            const res = (await ipc.invoke('hub:get-task', taskId));
+            if (res && typeof res === 'object' && res.task) {
+                detailCache.set(taskId, res);
+            }
+        }
+        catch {
+            /* best-effort detail hydration */
+        }
+        finally {
+            detailLoading.delete(taskId);
+            if (!stopped)
+                scanNow();
+        }
+    }
+    function renderCardHtml(binding, expanded) {
+        const nowMs = nowFn();
+        if (binding.kind === 'orchestrator' && binding.run) {
+            const run = binding.run;
+            const elapsed = formatElapsed(run.createdAt, run.done ? run.updatedAt : undefined, nowMs);
+            const pct = run.tasks.total > 0 ? Math.round((run.tasks.done / run.tasks.total) * 100) : 0;
+            const statusCls = statusDotClass(run.done ? (run.tasks.failed > 0 ? 'failed' : 'done') : 'running');
+            const header = `<button type="button" class="agy-inline-head" data-agy-inline-action="toggle" aria-expanded="${expanded ? 'true' : 'false'}">` +
+                `<span class="agy-inline-dot ${statusCls}"></span>` +
+                `<span class="agy-inline-badge">${(0, types_1.esc)(toolBadgeLabel(binding.tool))}</span>` +
+                `<span class="agy-inline-title">Orchestrator Run · ${run.tasks.done}/${run.tasks.total} done</span>` +
+                (run.tasks.running > 0 ? `<span class="agy-inline-pill">${run.tasks.running} running</span>` : '') +
+                (elapsed ? `<span class="agy-inline-elapsed">${(0, types_1.esc)(elapsed)}</span>` : '') +
+                `<span class="agy-inline-chevron">${expanded ? '▾' : '▸'}</span>` +
+                `</button>`;
+            if (!expanded)
+                return header;
+            const body = `<div class="agy-inline-body">` +
+                `<div class="agy-inline-progress"><div class="agy-inline-progress-bar" style="width:${pct}%"></div></div>` +
+                `<div class="agy-inline-meta-row">` +
+                `<span>Status: <b>${(0, types_1.esc)(run.status)}</b></span>` +
+                `<span>Done: ${run.tasks.done}/${run.tasks.total}</span>` +
+                (run.tasks.failed > 0 ? `<span>Failed: ${run.tasks.failed}</span>` : '') +
+                (run.tasks.escalated > 0 ? `<span>Escalated: ${run.tasks.escalated}</span>` : '') +
+                `</div>` +
+                `</div>`;
+            return header + body;
+        }
+        const baseTask = binding.task;
+        const detail = detailCache.get(baseTask.taskId);
+        const task = detail?.task ?? baseTask;
+        const title = (0, taskDrawer_1.taskTitle)(task);
+        const providerLabel = task.provider ? (0, types_1.providerDisplayLabel)(task.provider) : '';
+        const modelLabel = task.model ? (0, types_1.shortName)(task.model, 24) : '';
+        const routePill = [providerLabel, modelLabel].filter(Boolean).join(' · ');
+        const thinking = typeof task.thinking === 'string' ? task.thinking.trim() : '';
+        const snippet = lastThinkingSnippet(thinking) || (0, taskDrawer_1.taskStatusLabel)(task.status);
+        const elapsed = formatElapsed(task.startedAt, task.endedAt, nowMs);
+        const active = isTaskActive(task.status);
+        const statusCls = statusDotClass(task.status);
+        const header = `<button type="button" class="agy-inline-head" data-agy-inline-action="toggle" aria-expanded="${expanded ? 'true' : 'false'}">` +
+            `<span class="agy-inline-dot ${statusCls}"></span>` +
+            `<span class="agy-inline-badge">${(0, types_1.esc)(toolBadgeLabel(binding.tool))}</span>` +
+            `<span class="agy-inline-title">${(0, types_1.esc)(title)}</span>` +
+            (routePill ? `<span class="agy-inline-pill">${(0, types_1.esc)(routePill)}</span>` : '') +
+            `<span class="agy-inline-snippet">${(0, types_1.esc)(snippet)}</span>` +
+            (elapsed ? `<span class="agy-inline-elapsed">${(0, types_1.esc)(elapsed)}</span>` : '') +
+            `<span class="agy-inline-chevron">${expanded ? '▾' : '▸'}</span>` +
+            `</button>`;
+        if (!expanded)
+            return header;
+        const isLoading = detailLoading.has(baseTask.taskId);
+        const thinkingBlock = thinking
+            ? `<pre class="agy-inline-thinking">${(0, types_1.esc)(thinking.length > 2000 ? `…${thinking.slice(-2000)}` : thinking)}</pre>`
+            : `<div class="agy-inline-empty">${isLoading ? 'Loading subagent thinking…' : 'Thinking process not returned by this provider'}</div>`;
+        const rawMessages = Array.isArray(task.messages) ? task.messages : [];
+        const recentMessages = rawMessages.slice(-6);
+        const messagesBlock = recentMessages.length > 0
+            ? `<div class="agy-inline-messages">` +
+                recentMessages
+                    .map((m) => {
+                    const role = typeof m.role === 'string' ? m.role : 'assistant';
+                    const text = typeof m.text === 'string' ? m.text.trim() : '';
+                    const clipped = text.length > 240 ? `${text.slice(0, 239)}…` : text;
+                    return (`<div class="agy-inline-msg">` +
+                        `<span class="agy-inline-msg-role">${(0, types_1.esc)(role)}</span>` +
+                        `<span class="agy-inline-msg-text">${(0, types_1.esc)(clipped)}</span>` +
+                        `</div>`);
+                })
+                    .join('') +
+                `</div>`
+            : '';
+        const actions = `<div class="agy-inline-actions">` +
+            (onOpenTaskDetail
+                ? `<button type="button" class="agy-inline-btn" data-agy-inline-action="details" data-agy-task-id="${(0, types_1.esc)(baseTask.taskId)}">Details</button>`
+                : '') +
+            (active && onAbortTask
+                ? `<button type="button" class="agy-inline-btn agy-inline-btn--danger" data-agy-inline-action="abort" data-agy-task-id="${(0, types_1.esc)(baseTask.taskId)}">Stop</button>`
+                : '') +
+            `</div>`;
+        return header + `<div class="agy-inline-body">${thinkingBlock}${messagesBlock}${actions}</div>`;
+    }
+    function computeSig(binding, expanded) {
+        if (binding.kind === 'orchestrator' && binding.run) {
+            const r = binding.run;
+            return `run|${r.runId}|${r.status}|${r.done ? 1 : 0}|${r.tasks.done}/${r.tasks.total}|${r.tasks.running}|${r.tasks.failed}|${expanded ? 1 : 0}`;
+        }
+        const t = binding.task;
+        const detail = detailCache.get(t.taskId);
+        const thinkingLen = (detail?.task?.thinking ?? t.thinking ?? '').length;
+        const msgCount = (detail?.task?.messages ?? t.messages ?? []).length;
+        const loading = detailLoading.has(t.taskId) ? 1 : 0;
+        return `task|${t.taskId}|${t.status}|${t.updatedAt}|${t.provider ?? ''}|${t.model ?? ''}|${thinkingLen}|${msgCount}|${loading}|${expanded ? 1 : 0}`;
+    }
+    function bindCardEvents(card, binding) {
+        card.onclick = (ev) => {
+            const target = ev.target;
+            const btn = target?.closest?.('[data-agy-inline-action]');
+            if (!btn)
+                return;
+            ev.stopPropagation();
+            const action = btn.getAttribute('data-agy-inline-action');
+            if (action === 'toggle') {
+                if (expandedKeys.has(binding.key)) {
+                    expandedKeys.delete(binding.key);
+                }
+                else {
+                    expandedKeys.add(binding.key);
+                    if (binding.kind === 'task' && binding.task && !binding.task.thinking && !detailCache.has(binding.task.taskId)) {
+                        void ensureTaskDetail(binding.task.taskId);
+                    }
+                }
+                scanNow();
+            }
+            else if (action === 'details' && binding.task && onOpenTaskDetail) {
+                onOpenTaskDetail(binding.task.taskId);
+            }
+            else if (action === 'abort' && binding.task && onAbortTask) {
+                void onAbortTask(binding.task.taskId);
+            }
+        };
+    }
+    function cleanupOrphans() {
+        for (const entry of [...mountedEntries]) {
+            if (!entry.host.isConnected) {
+                entry.card.remove();
+                mountedByHost.delete(entry.host);
+                mountedEntries.delete(entry);
+            }
+        }
+    }
+    function scanNow() {
+        if (stopped)
+            return;
+        cleanupOrphans();
+        const tasks = collectTasks(snapshot);
+        const runs = snapshot?.orchestrator?.runs ?? [];
+        if (tasks.length === 0 && runs.length === 0)
+            return;
+        const roots = Array.from(doc.querySelectorAll(CONVERSATION_ROOT_SELECTOR));
+        if (roots.length === 0)
+            return;
+        ensureObserver(roots[0]);
+        const claimedTaskIds = new Set();
+        const claimedRunIds = new Set();
+        for (const root of roots) {
+            if (root.closest?.(IGNORED_ANCESTOR_SELECTOR))
+                continue;
+            const candidates = findStepCandidates(root);
+            for (const { el, hint } of candidates) {
+                const binding = resolveBinding(el, hint, tasks, runs, claimedTaskIds, claimedRunIds);
+                if (!binding)
+                    continue;
+                const expanded = expandedKeys.has(binding.key);
+                const sig = computeSig(binding, expanded);
+                let entry = mountedByHost.get(el);
+                if (!entry) {
+                    const card = doc.createElement('div');
+                    card.className = 'agy-inline-subagent';
+                    card.setAttribute('data-agy-inline-subagent', '1');
+                    card.setAttribute('data-agy-inline-key', binding.key);
+                    if (binding.task)
+                        card.setAttribute('data-agy-task-id', binding.task.taskId);
+                    el.after(card);
+                    entry = { host: el, card, key: binding.key, lastSig: '' };
+                    mountedByHost.set(el, entry);
+                    mountedEntries.add(entry);
+                }
+                if (entry.lastSig !== sig) {
+                    entry.key = binding.key;
+                    entry.lastSig = sig;
+                    entry.card.setAttribute('data-agy-inline-key', binding.key);
+                    entry.card.innerHTML = renderCardHtml(binding, expanded);
+                }
+                bindCardEvents(entry.card, binding);
+            }
+        }
+    }
+    function scheduleScan() {
+        if (stopped)
+            return;
+        if (debounceTimer)
+            clearTimeout(debounceTimer);
+        debounceTimer = setTimeout(() => {
+            debounceTimer = undefined;
+            scanNow();
+        }, debounceMs);
+    }
+    let observedRoot = null;
+    function ensureObserver(root) {
+        if (stopped || observedRoot === root)
+            return;
+        const MO = win.MutationObserver;
+        if (typeof MO !== 'function')
+            return;
+        try {
+            observer?.disconnect();
+        }
+        catch {
+            /* ignore */
+        }
+        observer = new MO((records) => {
+            for (const rec of records) {
+                const target = rec.target;
+                if (target?.closest?.(IGNORED_ANCESTOR_SELECTOR))
+                    continue;
+                scheduleScan();
+                return;
+            }
+        });
+        observer.observe(root, { childList: true, subtree: true });
+        observedRoot = root;
+    }
+    return {
+        updateSnapshot(next) {
+            snapshot = next;
+            if (!stopped)
+                scanNow();
+        },
+        scanNow,
+        destroy() {
+            stopped = true;
+            if (debounceTimer)
+                clearTimeout(debounceTimer);
+            debounceTimer = undefined;
+            try {
+                observer?.disconnect();
+            }
+            catch {
+                /* ignore disconnect error */
+            }
+            observer = null;
+            observedRoot = null;
+            for (const entry of [...mountedEntries]) {
+                entry.card.remove();
+                mountedByHost.delete(entry.host);
+                mountedEntries.delete(entry);
+            }
+            expandedKeys.clear();
+            detailCache.clear();
+            detailLoading.clear();
+        },
+    };
+}
+//# sourceMappingURL=inlineSubagentView.js.map
   },
   "liveMotion": function (module, exports, __agyRequire) {
 "use strict";
@@ -10576,6 +11245,7 @@ exports.computeAllGroupProviderIds = computeAllGroupProviderIds;
 exports.mergeProviderPriorityOrder = mergeProviderPriorityOrder;
 exports.normalizeCapsuleMetric = normalizeCapsuleMetric;
 exports.renderLocalModelIdleCard = renderLocalModelIdleCard;
+exports.renderTraeWorkerPanel = renderTraeWorkerPanel;
 exports.renderSwarmCard = renderSwarmCard;
 exports.renderSwarmModal = renderSwarmModal;
 exports.renderOverviewPanel = renderOverviewPanel;
@@ -10585,7 +11255,6 @@ const types_1 = __agyRequire("types");
 const sourceDock_1 = __agyRequire("sourceDock");
 const taskDrawer_1 = __agyRequire("taskDrawer");
 const pricingFormat_1 = __agyRequire("pricingFormat");
-const providerCheckinCards_1 = __agyRequire("providerCheckinCards");
 const sessionBinding_1 = __agyRequire("sessionBinding");
 function parseHudFreeBatchKeys(rawText) {
     const items = [];
@@ -10624,7 +11293,7 @@ function parseHudFreeBatchKeys(rawText) {
 }
 /** REQ-035 / REQ-055 — 19 built-in free API provider blueprints (self-contained for HUD bundle). */
 exports.HUD_FREE_BLUEPRINTS = [
-    { id: 'google_gemini', label: 'Google AI Studio', apiFormat: 'google', baseUrl: 'https://generativelanguage.googleapis.com/v1beta', defaultModel: 'gemini-2.5-flash' },
+    { id: 'google_gemini', label: 'Google AI Studio', apiFormat: 'google', baseUrl: 'https://generativelanguage.googleapis.com/v1beta', defaultModel: 'gemini-3.5-flash-lite' },
     { id: 'nvidia_nim', label: 'NVIDIA NIM', apiFormat: 'openai', baseUrl: 'https://integrate.api.nvidia.com/v1', defaultModel: 'deepseek-ai/deepseek-r1' },
     { id: 'cloudflare_workers_ai', label: 'Cloudflare Workers AI', apiFormat: 'openai', baseUrl: 'https://api.cloudflare.com/client/v4/accounts/{accountId}/ai/v1', defaultModel: '@cf/meta/llama-3.3-70b-instruct-fp8-fast' },
     { id: 'groq_free', label: 'Groq (Free)', apiFormat: 'openai', baseUrl: 'https://api.groq.com/openai/v1', defaultModel: 'llama-3.3-70b-versatile' },
@@ -10967,12 +11636,11 @@ function renderAutoLevelRow(snapshot, opts) {
         `title="Keeps this conversation at the level you choose">` +
         `${level === 'project' ? 'Switch to Light' : 'Switch to Project'}</button></div>`);
 }
-/** Primary non-solo architecture buttons shown alongside Solo above the stats card. */
+/** Primary non-solo execution architecture buttons (Gemini Lead is initiated only from Gemini-Advisor). */
 const PRIMARY_ARCHITECTURE_MODES = [
-    'auto',
     'demiurge',
     'orchestrator',
-    'boss',
+    'auto',
 ];
 /** REQ-005 / REQ-022 / REQ-023 — compact architecture bar rendered directly above the metrics/stats card. */
 function renderArchitectureBar(snapshotOrDeps) {
@@ -10983,8 +11651,8 @@ function renderArchitectureBar(snapshotOrDeps) {
         ? snapshotOrDeps.activeSessionId ?? null
         : null;
     const hudScopeMode = snapshotOrDeps && typeof snapshotOrDeps === 'object' && 'hudScopeMode' in snapshotOrDeps
-        ? (snapshotOrDeps.hudScopeMode ?? 'session')
-        : 'session';
+        ? (snapshotOrDeps.hudScopeMode ?? 'global')
+        : 'global';
     const lowPrivacyStatus = snapshotOrDeps && typeof snapshotOrDeps === 'object' && 'lowPrivacyStatus' in snapshotOrDeps
         ? String(snapshotOrDeps.lowPrivacyStatus ?? '').trim()
         : '';
@@ -10992,10 +11660,12 @@ function renderArchitectureBar(snapshotOrDeps) {
     const effectiveScope = shortSid && hudScopeMode === 'session' ? 'session' : 'global';
     const sessionScopeHtml = shortSid
         ? `<div class="agy-hub-session-scope" data-agy-session-scope="${(0, types_1.esc)(effectiveScope)}" data-agy-session-id="${(0, types_1.esc)(activeSessionId ?? '')}">` +
+            `<button type="button" class="agy-hub-arch-mode-btn${effectiveScope === 'global' ? ' agy-hub-active' : ''}" ` +
+            `data-agy-hub-control="toggle-session-scope" data-agy-hub-value="global" ` +
+            `title="Edit Hub global default architecture &amp; routing">Global</button>` +
             `<button type="button" class="agy-hub-arch-mode-btn${effectiveScope === 'session' ? ' agy-hub-active' : ''}" ` +
-            `data-agy-hub-control="toggle-session-scope" data-agy-hub-value="${effectiveScope === 'session' ? 'global' : 'session'}" ` +
-            `title="Toggle between per-session override and global default">` +
-            `${effectiveScope === 'session' ? `Session: ${(0, types_1.esc)(shortSid)}` : 'Global'}</button>` +
+            `data-agy-hub-control="toggle-session-scope" data-agy-hub-value="session" ` +
+            `title="Override architecture &amp; routing for this session only">Session: ${(0, types_1.esc)(shortSid)}</button>` +
             (effectiveScope === 'session'
                 ? `<button type="button" class="agy-hub-arch-mode-btn" data-agy-hub-control="reset-session-scope" ` +
                     `title="Clear current session override and inherit global defaults">Reset</button>`
@@ -11052,6 +11722,82 @@ function renderArchitectureBar(snapshotOrDeps) {
         `aria-pressed="${strictActive ? 'true' : 'false'}"${strictDisabled ? ' disabled aria-disabled="true"' : ''} ` +
         `title="${(0, types_1.esc)(STRICT_RESTRICTIONS_TITLES[arch.mode])}">${strictActive ? 'Strict ON' : 'Strict'}</button>` +
         `</div>`;
+    const webEnabled = snapshot?.state?.webAccess?.enabled !== false;
+    const webButton = `<button type="button" class="agy-hub-arch-mode-btn agy-hub-web-btn${webEnabled ? ' agy-hub-active' : ''}" ` +
+        `data-agy-hub-control="toggle-web-access" data-agy-hub-value="${webEnabled ? 'false' : 'true'}" ` +
+        `aria-pressed="${webEnabled ? 'true' : 'false'}" ` +
+        `title="Web: allow L1 web_search (Google Search Grounding + DuckDuckGo) &amp; web_fetch + L2 interactive Edge/Chrome CDP browser (read-only local isolation)">` +
+        `Web: ${webEnabled ? 'ON' : 'OFF'}</button>` +
+        `<button type="button" class="agy-hub-arch-mode-btn agy-hub-web-login-btn" data-agy-hub-control="open-browser-login" title="Open real Edge/Chrome window with persistent login profile — sign in once, reused by auth_browser subagents without re-login">Login Browser</button>`;
+    const autoTune = snapshot?.state?.agentAutoTune;
+    const autoTuneMode = autoTune?.mode === 'approve' || autoTune?.mode === 'auto_safe' ? autoTune.mode : 'off';
+    const pendingTuneProposals = Array.isArray(autoTune?.proposals)
+        ? autoTune.proposals.filter((p) => p && p.status === 'pending').slice(0, 3)
+        : [];
+    const tuneSnapCount = Array.isArray(autoTune?.snapshots) ? autoTune.snapshots.length : 0;
+    const tuneAuditLog = Array.isArray(autoTune?.auditLog) ? autoTune.auditLog.slice(0, 8) : [];
+    const formatTuneChanges = (ch) => {
+        if (!ch || typeof ch !== 'object')
+            return '';
+        const parts = [];
+        if (Array.isArray(ch.providerPriorityOrder) && ch.providerPriorityOrder.length > 0) {
+            parts.push(`Priority: ${ch.providerPriorityOrder.slice(0, 4).join(' → ')}${ch.providerPriorityOrder.length > 4 ? '…' : ''}`);
+        }
+        if (ch.clearStaleCooldowns === true)
+            parts.push('Clear stale cooldowns');
+        if (Array.isArray(ch.quarantineModels) && ch.quarantineModels.length > 0) {
+            parts.push(`Quarantine ${ch.quarantineModels.length} model(s)`);
+        }
+        if (Array.isArray(ch.enableProviders) && ch.enableProviders.length > 0) {
+            parts.push(`Enable: ${ch.enableProviders.join(', ')}`);
+        }
+        if (Array.isArray(ch.disableProviders) && ch.disableProviders.length > 0) {
+            parts.push(`Disable: ${ch.disableProviders.join(', ')}`);
+        }
+        if (ch.idleShutdownMinutes && typeof ch.idleShutdownMinutes === 'object') {
+            parts.push(`Idle TTL: ${JSON.stringify(ch.idleShutdownMinutes)}`);
+        }
+        return parts.join(' · ');
+    };
+    const autoTuneRow = `<div class="agy-hub-privacy-row" data-agy-auto-tune-bar="true" data-agy-auto-tune-mode="${(0, types_1.esc)(autoTuneMode)}">` +
+        `<span class="agy-hub-low-privacy-status">Auto-Tune:</span>` +
+        ['off', 'approve', 'auto_safe']
+            .map((m) => {
+            const label = m === 'off' ? 'OFF' : m === 'approve' ? 'Approve' : 'Auto-Safe';
+            const active = autoTuneMode === m;
+            return (`<button type="button" class="agy-hub-arch-mode-btn${active ? ' agy-hub-active' : ''}" ` +
+                `data-agy-hub-control="auto-tune-mode" data-agy-hub-value="${m}" aria-pressed="${active ? 'true' : 'false'}" ` +
+                `title="Agent Auto-Tune (${label}): HUD-only authorization for Antigravity to optimize routing/cooldowns">${label}</button>`);
+        })
+            .join('') +
+        (tuneSnapCount > 0
+            ? `<button type="button" class="agy-hub-arch-mode-btn" data-agy-hub-control="auto-tune-rollback" data-agy-hub-value="" title="Rollback last Agent Auto-Tune change (${tuneSnapCount} snapshot(s) saved)">Rollback (${tuneSnapCount})</button>`
+            : '') +
+        `</div>` +
+        (pendingTuneProposals.length > 0
+            ? `<div class="agy-hub-auto-tune-proposals" data-agy-auto-tune-proposals="true">` +
+                pendingTuneProposals
+                    .map((p) => {
+                    const detail = formatTuneChanges(p.changes);
+                    return (`<div class="agy-hub-boss-item" data-agy-auto-tune-proposal="${(0, types_1.esc)(p.proposalId)}">` +
+                        `<div class="agy-hub-boss-item-head"><span class="agy-hub-boss-item-objective">${(0, types_1.esc)(p.reason)}</span><span class="agy-hub-boss-item-status">Proposal</span></div>` +
+                        (detail ? `<div class="agy-hub-boss-item-meta">${(0, types_1.esc)(detail)}</div>` : '') +
+                        `<div style="display:flex;gap:6px;margin-top:4px">` +
+                        `<button type="button" class="agy-hub-chip-btn" data-agy-hub-control="auto-tune-apply" data-agy-hub-value="${(0, types_1.esc)(p.proposalId)}">Apply</button>` +
+                        `<button type="button" class="agy-hub-chip-btn agy-hub-chip-btn--danger" data-agy-hub-control="auto-tune-reject" data-agy-hub-value="${(0, types_1.esc)(p.proposalId)}">Reject</button>` +
+                        `</div></div>`);
+                })
+                    .join('') +
+                `</div>`
+            : '') +
+        (tuneAuditLog.length > 0
+            ? `<details class="agy-hub-arch-custom" data-agy-auto-tune-log="true"><summary>Auto-Tune Log (${tuneAuditLog.length})</summary>` +
+                `<div class="agy-hub-arch-custom-body">` +
+                tuneAuditLog
+                    .map((e) => `<div class="agy-hub-boss-item-meta">${(0, types_1.esc)(String(e.at || '').slice(11, 19))} · ${(0, types_1.esc)(e.actor)} · ${(0, types_1.esc)(e.action)}: ${(0, types_1.esc)(e.summary)}</div>`)
+                    .join('') +
+                `</div></details>`
+            : '');
     return (`<section class="agy-hub-card agy-hub-arch-bar" data-agy-arch-bar="true" data-agy-arch-mode="${(0, types_1.esc)(arch.mode)}">` +
         `<div class="agy-hub-arch-primary agy-hub-arch-modes" role="group" aria-label="Main Agent Architecture">` +
         renderSoloShortcut(snapshot, archOpts) +
@@ -11061,6 +11807,8 @@ function renderArchitectureBar(snapshotOrDeps) {
         sessionScopeHtml +
         lowPrivacyRow +
         strictButton +
+        webButton +
+        autoTuneRow +
         `<details class="agy-hub-arch-dropdown" data-agy-arch-dropdown="true"${customActive ? ' open' : ''}>` +
         `<summary class="agy-hub-arch-dropdown-summary">` +
         `<span>Architecture &amp; Rules</span>` +
@@ -11090,7 +11838,9 @@ function renderBossAdvisorBadge(snapshotOrDeps, opts) {
             ...(deps?.activeSessionId !== undefined ? { activeSessionId: deps.activeSessionId } : {}),
             ...(deps?.hudScopeMode !== undefined ? { hudScopeMode: deps.hudScopeMode } : {}),
         };
-    if (activeArchitectureState(snapshot, scopeOpts).mode !== 'boss')
+    const isBossOrLead = advisor.leadActive ||
+        activeArchitectureState(snapshot, scopeOpts).mode === 'boss';
+    if (!isBossOrLead)
         return '';
     if (!advisor.initialized && !advisor.leadActive && !advisor.enabled)
         return '';
@@ -11133,10 +11883,15 @@ function renderBossManagerCard(snapshotOrDeps, opts) {
             ...(deps?.activeSessionId !== undefined ? { activeSessionId: deps.activeSessionId } : {}),
             ...(deps?.hudScopeMode !== undefined ? { hudScopeMode: deps.hudScopeMode } : {}),
         };
-    if (activeArchitectureState(snapshot, scopeOpts).mode !== 'boss')
-        return '';
     const pending = advisor.manager?.pending ?? Math.max(0, Number(advisor.pendingManagerCount || 0));
     const claimed = advisor.manager?.claimed ?? 0;
+    const hasProposals = Array.isArray(advisor.pendingConfirmationItems) && advisor.pendingConfirmationItems.length > 0;
+    const isBossOrLead = advisor.leadActive ||
+        hasProposals ||
+        pending + claimed > 0 ||
+        activeArchitectureState(snapshot, scopeOpts).mode === 'boss';
+    if (!isBossOrLead)
+        return '';
     const items = Array.isArray(advisor.pendingManagerItems) ? advisor.pendingManagerItems.slice(0, 5) : [];
     if (!advisor.initialized && !advisor.leadActive && !advisor.enabled && pending + claimed === 0 && items.length === 0) {
         return '';
@@ -11190,15 +11945,47 @@ function renderBossManagerCard(snapshotOrDeps, opts) {
             ? `<button type="button" class="agy-hub-chip-btn" data-agy-hub-action="advisor-enable" data-agy-boss-resume-btn="true">Resume Bridge</button>`
             : `<button type="button" class="agy-hub-chip-btn agy-hub-chip-btn--danger" data-agy-hub-action="advisor-emergency-stop" data-agy-boss-stop-btn="true">Emergency Stop</button>`) +
         `</div>`;
+    const pendingConfirmItems = Array.isArray(advisor.pendingConfirmationItems)
+        ? advisor.pendingConfirmationItems.slice(0, 5)
+        : [];
+    const confirmRows = pendingConfirmItems
+        .map((item) => {
+        const scopeLine = [
+            `Proposal ${bossAdvisorShortId(item.directiveId)}`,
+            item.writeDomain ? `Domain ${item.writeDomain}` : '',
+        ]
+            .filter(Boolean)
+            .join(' · ');
+        return (`<div class="agy-hub-boss-item" data-agy-boss-proposal="true" data-agy-boss-directive-id="${(0, types_1.esc)(item.directiveId)}">` +
+            `<div class="agy-hub-boss-item-head">` +
+            `<span class="agy-hub-boss-item-objective">${(0, types_1.esc)(item.objective || '(no objective)')}</span>` +
+            `<span class="agy-hub-boss-item-status">Awaiting Auth</span>` +
+            `</div>` +
+            `<div class="agy-hub-boss-item-meta">${(0, types_1.esc)(scopeLine)}</div>` +
+            `<div style="display:flex;gap:6px;margin-top:4px">` +
+            `<button type="button" class="agy-hub-chip-btn" data-agy-hub-action="advisor-confirm-directive" data-agy-hub-value="${(0, types_1.esc)(item.directiveId)}" data-agy-boss-confirm-btn="true">Authorize &amp; Release</button>` +
+            `<button type="button" class="agy-hub-chip-btn agy-hub-chip-btn--danger" data-agy-hub-action="advisor-reject-directive" data-agy-hub-value="${(0, types_1.esc)(item.directiveId)}" data-agy-boss-reject-btn="true">Reject</button>` +
+            `</div>` +
+            `</div>`);
+    })
+        .join('');
+    const emptyDiagnostic = !advisor.connected
+        ? 'Advisor daemon offline — start Ask-Neon daemon to receive Gemini proposals.'
+        : paused
+            ? `Bridge paused (${advisor.state}) — click Resume Bridge to accept directives.`
+            : !advisor.leadActive
+                ? 'Gemini Lead not active for this session — enable Gemini Lead in Advisor panel.'
+                : 'No pending directives or proposals. Ask Gemini to propose a task, then click Poll Once.';
     return (`<section class="agy-hub-card agy-hub-boss-card" data-agy-boss-manager-card="true" ` +
         `data-agy-boss-card-lead="${advisor.leadActive ? 'true' : 'false'}">` +
         `<div class="agy-hub-boss-card-head">` +
         `<span class="agy-hub-boss-card-title">Gemini Lead · Manager Queue</span>` +
-        `<span class="agy-hub-boss-card-counts" data-agy-boss-manager-counts="true">Pending ${pending} · Claimed ${claimed}</span>` +
+        `<span class="agy-hub-boss-card-counts" data-agy-boss-manager-counts="true">Pending ${pending} · Claimed ${claimed}${pendingConfirmItems.length > 0 ? ` · Auth ${pendingConfirmItems.length}` : ''}</span>` +
         `</div>` +
         `<div class="agy-hub-boss-card-meta">${metaParts.map((part) => `<span>${(0, types_1.esc)(part)}</span>`).join('')}</div>` +
         controls +
-        (rows || `<div class="agy-hub-boss-card-empty">No pending directives. New directives arrive via Hub push.</div>`) +
+        confirmRows +
+        (rows || (confirmRows ? '' : `<div class="agy-hub-boss-card-empty">${(0, types_1.esc)(emptyDiagnostic)}</div>`)) +
         `</section>`);
 }
 /** REQ-015 MVP2+ — read-only MainAgent status strip (mode, owner, context budget, takeover candidates). */
@@ -12335,47 +13122,13 @@ function buildTimeoutOptions(timeoutMinutes) {
         .map((m) => `<option value="${m}"${m === timeoutMinutes ? ' selected' : ''}>${m} min</option>`)
         .join('');
 }
-/** REQ-011 — compact provider idle auto-shutdown controls (local models, CLI and IDE workers). */
-function renderLocalModelIdleCard(snapshot, now = Date.now()) {
+/** REQ-011 — compact single-line provider idle shutdown controls (Local / CLI / IDE, OFF at bottom of select). */
+function renderLocalModelIdleCard(snapshot, _now = Date.now()) {
     const providers = snapshot?.providers || [];
     const status = snapshot?.localModelsStatus;
     const statusProviders = status?.providers || [];
-    const providerById = new Map(providers.map((p) => [p.id, p]));
-    const statusById = new Map(statusProviders.map((entry) => [entry.providerId, entry]));
-    const statusCategoryOf = (id, entry) => {
-        if (entry?.category)
-            return entry.category;
-        const provider = providerById.get(id);
-        if (provider) {
-            const cat = idleCategoryOfProvider(provider);
-            if (cat)
-                return cat;
-        }
-        if (CLI_IDLE_PROVIDER_IDS.has(id))
-            return 'cli';
-        if (IDE_IDLE_PROVIDER_IDS.has(id))
-            return 'ide';
-        return 'local';
-    };
-    const orderedProviders = [];
-    const seenIds = new Set();
-    const addEntry = (id, category) => {
-        if (seenIds.has(id))
-            return;
-        seenIds.add(id);
-        orderedProviders.push({ id, category });
-    };
-    for (const category of ['local', 'cli', 'ide']) {
-        for (const p of providers) {
-            if (idleCategoryOfProvider(p) === category)
-                addEntry(p.id, category);
-        }
-        for (const entry of statusProviders) {
-            if (statusCategoryOf(entry.providerId, entry) === category)
-                addEntry(entry.providerId, category);
-        }
-    }
-    if (orderedProviders.length === 0)
+    const hasAnyIdleCandidate = statusProviders.length > 0 || providers.some((p) => idleCategoryOfProvider(p) !== null);
+    if (!hasAnyIdleCandidate)
         return '';
     const config = status?.config ??
         snapshot?.state?.localModelLifecycle ?? { enabled: true, idleTimeoutMs: 600000 };
@@ -12385,88 +13138,38 @@ function renderLocalModelIdleCard(snapshot, now = Date.now()) {
     const cliTimeoutMinutes = Math.max(1, Math.round(positiveDurationMs(config.cliIdleTimeoutMs, 1800000) / 60000));
     const ideEnabled = config.ideEnabled !== false;
     const ideTimeoutMinutes = Math.max(1, Math.round(positiveDurationMs(config.ideIdleTimeoutMs, 600000) / 60000));
-    const timeoutOptions = buildTimeoutOptions(timeoutMinutes);
-    const cliTimeoutOptions = buildTimeoutOptions(cliTimeoutMinutes);
-    const ideTimeoutOptions = buildTimeoutOptions(ideTimeoutMinutes);
-    const rows = orderedProviders
-        .map(({ id, category }) => {
-        const provider = providerById.get(id);
-        const entry = statusById.get(id);
-        const label = provider?.label || id;
-        const models = entry?.models?.length
-            ? entry.models
-            : (provider?.models || []).map((m) => m.id).filter(Boolean);
-        const modelText = models.slice(0, 3).join(', ') + (models.length > 3 ? ` +${models.length - 3}` : '');
-        const categoryEnabled = enabled &&
-            (category === 'cli' ? cliEnabled : category === 'ide' ? ideEnabled : true);
-        let stateText;
-        if (entry && entry.inFlight > 0) {
-            stateText = `busy · ${entry.inFlight} in flight`;
-        }
-        else if (!categoryEnabled) {
-            stateText = 'auto-unload off';
-        }
-        else if (entry && entry.nextUnloadAt !== null && entry.nextUnloadAt > now) {
-            stateText = `unloads in ${formatLocalIdleRemaining(entry.nextUnloadAt - now)}`;
-        }
-        else if (entry?.lastUnloadError) {
-            stateText = `error: ${entry.lastUnloadError.slice(0, 80)}`;
-        }
-        else if (entry?.lastUnloadAt) {
-            stateText = 'unloaded';
-        }
-        else if (!entry || entry.lastActivityAt === null) {
-            stateText = 'no recent activity';
-        }
-        else {
-            stateText = 'idle';
-        }
-        const dotClass = !categoryEnabled
-            ? 'agy-hub-dot agy-hub-dot--idle'
-            : entry && entry.inFlight > 0
-                ? 'agy-hub-dot agy-hub-dot--ok'
-                : 'agy-hub-dot agy-hub-dot--idle';
-        return (`<div class="agy-hub-prov-row agy-hub-local-idle-row" data-agy-local-model-provider="${(0, types_1.esc)(id)}" data-agy-idle-category="${category}">` +
-            `<span class="${dotClass}" aria-hidden="true"></span>` +
-            `<span class="agy-hub-local-idle-badge agy-hub-local-idle-badge--${category}" data-agy-idle-badge="${category}">${category.toUpperCase()}</span>` +
-            `<span class="agy-hub-prov-name">${(0, types_1.esc)(label)}</span>` +
-            (modelText ? `<span class="agy-hub-prov-cat">${(0, types_1.esc)(modelText)}</span>` : '') +
-            `<span class="agy-hub-prov-status">${(0, types_1.esc)(stateText)}</span>` +
-            `</div>`);
-    })
-        .join('');
+    const buildCompactTimeoutOptions = (selectedMinutes, isEnabled) => {
+        const presets = Array.from(new Set([5, 10, 15, 30, 60, selectedMinutes])).sort((a, b) => a - b);
+        const timeOpts = presets
+            .map((m) => `<option value="${m}"${isEnabled && m === selectedMinutes ? ' selected' : ''}>${m}m</option>`)
+            .join('');
+        return `${timeOpts}<option value="0"${!isEnabled ? ' selected' : ''}>OFF</option>`;
+    };
     return (`<div class="agy-hub-card agy-hub-local-idle-card" data-agy-local-idle-card="true">` +
         `<div class="agy-hub-local-idle-head">` +
-        `<div class="agy-hub-local-idle-title">Provider Idle Shutdown ` +
-        `<span class="agy-hub-local-idle-state">${enabled ? 'ON' : 'OFF'}</span></div>` +
-        `<div class="agy-hub-local-idle-actions">` +
-        `<button type="button" class="agy-hub-btn agy-hub-btn--sm${enabled ? ' agy-hub-active' : ''}" ` +
-        `data-agy-hub-control="local-model-idle-toggle" data-agy-hub-value="${enabled ? '0' : '1'}" ` +
-        `aria-pressed="${enabled ? 'true' : 'false'}">${enabled ? 'ON' : 'OFF'}</button>` +
-        `<select class="agy-hub-select" data-agy-hub-control="local-model-idle-timeout" aria-label="Local model idle timeout">` +
-        timeoutOptions +
-        `</select>` +
+        `<div class="agy-hub-local-idle-title">Idle Shutdown</div>` +
         `<button type="button" class="agy-hub-btn agy-hub-btn--sm" data-agy-hub-control="local-model-unload">Unload Now</button>` +
         `</div>` +
-        `</div>` +
-        `<div class="agy-hub-local-idle-actions agy-hub-local-idle-category-controls">` +
-        `<span class="agy-hub-local-idle-cat-label">CLI</span>` +
-        `<button type="button" class="agy-hub-btn agy-hub-btn--sm${cliEnabled ? ' agy-hub-active' : ''}" ` +
-        `data-agy-hub-control="cli-idle-toggle" data-agy-hub-value="${cliEnabled ? '0' : '1'}" ` +
-        `aria-pressed="${cliEnabled ? 'true' : 'false'}">${cliEnabled ? 'ON' : 'OFF'}</button>` +
-        `<select class="agy-hub-select" data-agy-hub-control="cli-idle-timeout" aria-label="CLI provider idle timeout">` +
-        cliTimeoutOptions +
-        `</select>` +
-        `<span class="agy-hub-local-idle-cat-label">IDE</span>` +
-        `<button type="button" class="agy-hub-btn agy-hub-btn--sm${ideEnabled ? ' agy-hub-active' : ''}" ` +
-        `data-agy-hub-control="ide-idle-toggle" data-agy-hub-value="${ideEnabled ? '0' : '1'}" ` +
-        `aria-pressed="${ideEnabled ? 'true' : 'false'}">${ideEnabled ? 'ON' : 'OFF'}</button>` +
-        `<select class="agy-hub-select" data-agy-hub-control="ide-idle-timeout" aria-label="IDE provider idle timeout">` +
-        ideTimeoutOptions +
+        `<div class="agy-hub-idle-rows">` +
+        `<div class="agy-hub-idle-row">` +
+        `<span class="agy-hub-idle-label">Local</span>` +
+        `<select class="agy-hub-select agy-hub-idle-select" data-agy-hub-control="local-model-idle-timeout" aria-label="Local model idle timeout">` +
+        buildCompactTimeoutOptions(timeoutMinutes, enabled) +
         `</select>` +
         `</div>` +
-        `<div class="agy-hub-local-idle-hint">Auto-unload idle providers — Local ${timeoutMinutes} min · CLI ${cliTimeoutMinutes} min · IDE ${ideTimeoutMinutes} min.</div>` +
-        `<div class="agy-hub-local-idle-list">${rows}</div>` +
+        `<div class="agy-hub-idle-row">` +
+        `<span class="agy-hub-idle-label">CLI</span>` +
+        `<select class="agy-hub-select agy-hub-idle-select" data-agy-hub-control="cli-idle-timeout" aria-label="CLI provider idle timeout">` +
+        buildCompactTimeoutOptions(cliTimeoutMinutes, cliEnabled) +
+        `</select>` +
+        `</div>` +
+        `<div class="agy-hub-idle-row">` +
+        `<span class="agy-hub-idle-label">IDE</span>` +
+        `<select class="agy-hub-select agy-hub-idle-select" data-agy-hub-control="ide-idle-timeout" aria-label="IDE provider idle timeout">` +
+        buildCompactTimeoutOptions(ideTimeoutMinutes, ideEnabled) +
+        `</select>` +
+        `</div>` +
+        `</div>` +
         `</div>`);
 }
 function renderTraeWorkerPanel(deps) {
@@ -12694,13 +13397,7 @@ function renderOverviewPanel(deps) {
         renderOrchestratorCard(deps) +
         renderCapsuleDisplayCard(deps) +
         renderProviderRows(deps) +
-        renderTraeWorkerPanel(deps) +
-        (0, providerCheckinCards_1.renderProviderCheckinSection)(deps.snapshot, deps.now, {
-            ...(deps.providerAuthStatus ? { authStatus: deps.providerAuthStatus } : {}),
-            ...(deps.providerAuthBusy ? { authBusy: deps.providerAuthBusy } : {}),
-        }) +
         renderLocalModelIdleCard(deps.snapshot, deps.now) +
-        renderOverrides(deps) +
         renderSwarmCard(deps) +
         drawer +
         (deps.swarmModalOpen === true ? renderSwarmModal(deps) : '') +
@@ -14701,19 +15398,21 @@ function renderCapabilityCard(deps, taskDrawerHtml) {
     const wbLoginStatusBanner = isWorkbuddy && wbLoginStatus
         ? `<div class="${wbLoginStatusClass}" role="status" aria-live="polite" data-agy-wb-login-status="${wbLoginStatusAttr}" data-agy-hub-source-id="${wbSourceId}">${(0, types_1.esc)(wbLoginStatus)}</div>`
         : '';
+    const isIdeWorker = provider.id === 'trae_local' || provider.driver === 'ide';
     return (renderProviderHeader(deps, provider) +
         `<div class="agy-hub-panel-body"${isWorkbuddy ? ' data-agy-cli-template="true"' : ''}>` +
         (isWorkbuddy && wbView ? renderWorkbuddySourceSwitch(wbView.sourceId) : '') +
         wbLoginStatusBanner +
         renderDisabledBanner(deps, provider.id) +
-        (isWorkbuddy ? '' : renderControlCard(deps, provider)) +
-        (isWorkbuddy ? '' : renderProviderPricingCard(deps, provider)) +
+        (isIdeWorker ? (0, overviewPanel_1.renderTraeWorkerPanel)(deps) : '') +
+        (isWorkbuddy || isIdeWorker ? '' : renderControlCard(deps, provider)) +
+        (isWorkbuddy || isIdeWorker ? '' : renderProviderPricingCard(deps, provider)) +
         wbExtras +
         (isWorkbuddy ? `<div class="agy-hub-wb-ui-row">${renderWorkbuddyUiLink()}</div>` : '') +
-        (isWorkbuddy ? '' : renderBalanceHero(deps, provider)) +
+        (isWorkbuddy || isIdeWorker ? '' : renderBalanceHero(deps, provider)) +
         renderProviderMetricsCard(deps, provider) +
         drawer +
-        renderConnectionCard(deps, provider) +
+        (isIdeWorker ? '' : renderConnectionCard(deps, provider)) +
         `</div>` +
         (isWorkbuddy ? renderWorkbuddyLoginModal(deps, wbView ?? undefined) : ''));
 }
@@ -16172,6 +16871,39 @@ const HUD_COMPONENT_CSS = [
     '.agy-hub-group-hover-tip--visible{opacity:1;visibility:visible;}',
     '.agy-hub-group-modal-footer{display:flex;flex-wrap:wrap;align-items:center;gap:4px;}',
     '.agy-hub-group-modal-status{font-size:10px;color:var(--agy-muted);min-height:0;}',
+    '.agy-hub-idle-rows{display:flex;flex-direction:column;gap:4px;margin-top:4px;}',
+    '.agy-hub-idle-row{display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:24px;}',
+    '.agy-hub-idle-label{font-size:11px;font-weight:600;color:var(--agy-text);}',
+    '.agy-hub-idle-select{width:74px;min-width:64px;max-width:84px;padding:2px 6px;font-size:11px;}',
+    '.agy-inline-subagent{margin:4px 0 6px 14px;border-left:2px solid var(--agy-border);border-radius:0 8px 8px 0;background:var(--agy-surface);color:var(--agy-text);font:500 11px/1.35 system-ui,sans-serif;overflow:hidden;}',
+    '.agy-inline-head{display:flex;align-items:center;gap:6px;width:100%;padding:5px 8px;border:none;background:transparent;color:var(--agy-text);text-align:left;cursor:pointer;font:inherit;}',
+    '.agy-inline-head:hover{background:var(--agy-surface-hover);}',
+    '.agy-inline-dot{flex:none;width:7px;height:7px;border-radius:999px;background:var(--agy-muted);}',
+    '.agy-inline-dot--running{background:var(--agy-accent);box-shadow:0 0 0 3px rgba(59,130,246,.22);}',
+    '.agy-inline-dot--done{background:#10b981;}',
+    '.agy-inline-dot--failed{background:#dc2626;}',
+    '.agy-inline-dot--muted{background:var(--agy-muted);}',
+    '.agy-inline-badge{flex:none;padding:1px 5px;border-radius:5px;border:1px solid var(--agy-hairline);font-size:9.5px;font-weight:700;letter-spacing:.02em;color:var(--agy-muted);text-transform:uppercase;}',
+    '.agy-inline-title{flex:0 1 auto;min-width:0;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:220px;}',
+    '.agy-inline-pill{flex:none;padding:1px 6px;border-radius:999px;background:var(--agy-surface-hover);border:1px solid var(--agy-hairline);font-size:9.5px;color:var(--agy-muted);white-space:nowrap;}',
+    '.agy-inline-snippet{flex:1 1 auto;min-width:0;color:var(--agy-muted);font-size:10.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}',
+    '.agy-inline-elapsed{flex:none;font-size:10px;color:var(--agy-muted);font-variant-numeric:tabular-nums;}',
+    '.agy-inline-chevron{flex:none;font-size:10px;color:var(--agy-muted);}',
+    '.agy-inline-body{border-top:1px solid var(--agy-hairline);padding:6px 8px;display:flex;flex-direction:column;gap:6px;}',
+    '.agy-inline-thinking{margin:0;padding:6px 8px;border-radius:6px;background:rgba(0,0,0,.06);color:var(--agy-muted);font:400 10.5px/1.45 ui-monospace,SFMono-Regular,Consolas,monospace;white-space:pre-wrap;word-break:break-word;max-height:180px;overflow:auto;}',
+    '.agy-inline-messages{display:flex;flex-direction:column;gap:4px;max-height:160px;overflow:auto;}',
+    '.agy-inline-msg{display:flex;align-items:flex-start;gap:6px;padding:4px 6px;border-radius:6px;background:rgba(0,0,0,.04);font-size:10.5px;line-height:1.35;}',
+    '.agy-inline-msg-role{flex:none;font-size:9.5px;font-weight:700;text-transform:uppercase;color:var(--agy-accent);}',
+    '.agy-inline-msg-text{flex:1 1 auto;min-width:0;color:var(--agy-text);white-space:pre-wrap;word-break:break-word;}',
+    '.agy-inline-empty{font-size:10.5px;color:var(--agy-muted);font-style:italic;}',
+    '.agy-inline-progress{height:4px;border-radius:999px;background:var(--agy-hairline);overflow:hidden;}',
+    '.agy-inline-progress-bar{height:100%;background:var(--agy-accent);transition:width .2s ease;}',
+    '.agy-inline-meta-row{display:flex;flex-wrap:wrap;gap:8px;font-size:10.5px;color:var(--agy-muted);}',
+    '.agy-inline-actions{display:flex;align-items:center;gap:6px;justify-content:flex-end;}',
+    '.agy-inline-btn{padding:3px 8px;border-radius:6px;border:1px solid var(--agy-border);background:transparent;color:var(--agy-text);font:600 10px/1.2 system-ui,sans-serif;cursor:pointer;}',
+    '.agy-inline-btn:hover{background:var(--agy-surface-hover);border-color:var(--agy-accent);}',
+    '.agy-inline-btn--danger{color:#dc2626;border-color:rgba(220,38,38,.4);}',
+    '.agy-inline-btn--danger:hover{background:rgba(220,38,38,.12);border-color:#dc2626;}',
 ].join('');
 exports.HUD_CSS = stylesBase_1.HUD_BASE_CSS + HUD_COMPONENT_CSS;
 const STYLE_ID = 'agy-deepseek-hud-style';
@@ -18181,6 +18913,9 @@ exports.HUB_CHANNELS = {
     discoverProviderModels: 'hub:discover-provider-models',
     refreshProviderPricing: 'hub:refresh-provider-pricing',
     setLocalModelIdle: 'hub:set-local-model-idle',
+    setWebAccess: 'hub:set-web-access',
+    openBrowserLogin: 'hub:open-browser-login',
+    autoTune: 'hub:auto-tune',
     unloadLocalModel: 'hub:unload-local-model',
     traeWorkerAction: 'hub:trae-worker-action',
     advisorControl: 'hub:advisor-control',

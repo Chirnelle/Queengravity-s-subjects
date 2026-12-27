@@ -6,6 +6,18 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import {
+  createAutoTuneId,
+  normalizeAgentAutoTuneState,
+  validateAutoTuneChanges,
+} from './autoTune';
+import type {
+  AgentAutoTuneMode,
+  AgentAutoTuneState,
+  AutoTuneChanges,
+  AutoTuneProposal,
+  AutoTuneSnapshot,
+} from './types';
+import {
   addProviderToConfigFile,
   createDefaultProvidersConfig,
   createDefaultTiersConfig,
@@ -28,6 +40,11 @@ import {
   type LocalModelIdleConfig,
   type LocalModelLifecyclePublicSnapshot,
 } from './localModelLifecycle';
+import {
+  DEFAULT_WEB_ACCESS_CONFIG,
+  normalizeWebAccessConfig,
+  type WebAccessConfig,
+} from './webTools';
 import type {
   AgentArchitectureMode,
   ArchitectureState,
@@ -1793,6 +1810,12 @@ function migrateState(
   state.architecture = normalizeArchitectureState(raw.architecture);
   state.peerReview = normalizePeerReviewPolicy(raw.peerReview);
   state.localModelLifecycle = normalizeLocalModelIdleConfig(raw.localModelLifecycle);
+  if (raw.webAccess !== undefined) {
+    state.webAccess = normalizeWebAccessConfig(raw.webAccess, DEFAULT_WEB_ACCESS_CONFIG);
+  }
+  if (raw.agentAutoTune !== undefined) {
+    state.agentAutoTune = normalizeAgentAutoTuneState(raw.agentAutoTune);
+  }
   const migratedSessionSettings = sanitizeSessionSettings(
     raw.sessionSettings,
     now,
@@ -2837,6 +2860,281 @@ export class HubStateStore {
     });
   }
 
+  getWebAccessConfig(): WebAccessConfig {
+    return normalizeWebAccessConfig(this.state.webAccess, DEFAULT_WEB_ACCESS_CONFIG);
+  }
+
+  setWebAccessConfig(patch: Partial<WebAccessConfig>): HubState {
+    return this.commit((state) => {
+      state.webAccess = normalizeWebAccessConfig(patch, this.getWebAccessConfig());
+    });
+  }
+
+  getAgentAutoTuneState(): AgentAutoTuneState {
+    return normalizeAgentAutoTuneState(this.state.agentAutoTune);
+  }
+
+  /** Local HUD-only mode setter (never exposed to Agent MCP/HTTP). */
+  setAgentAutoTuneMode(mode: AgentAutoTuneMode): AgentAutoTuneState {
+    const cleanMode: AgentAutoTuneMode = mode === 'approve' || mode === 'auto_safe' ? mode : 'off';
+    this.commit((state) => {
+      const cur = normalizeAgentAutoTuneState(state.agentAutoTune);
+      const nowIso = new Date(this.now()).toISOString();
+      cur.mode = cleanMode;
+      cur.auditLog = [
+        { at: nowIso, action: 'set_mode', summary: `Mode set to ${cleanMode}`, actor: 'user' as const },
+        ...cur.auditLog,
+      ].slice(0, 30);
+      state.agentAutoTune = cur;
+    });
+    return this.getAgentAutoTuneState();
+  }
+
+  private applyValidatedAutoTune(
+    changes: AutoTuneChanges,
+    reason: string,
+    actor: 'user' | 'agent',
+    proposalId?: string,
+  ): { snapshotId: string; summary: string } {
+    const nowMs = this.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const snapshotId = createAutoTuneId('snap');
+    const summaryParts: string[] = [];
+
+    this.commit((state) => {
+      const cur = normalizeAgentAutoTuneState(state.agentAutoTune);
+      const snap: AutoTuneSnapshot = {
+        snapshotId,
+        createdAt: nowIso,
+        reason: reason.slice(0, 200),
+        providerPriority: state.providerPriority ? JSON.parse(JSON.stringify(state.providerPriority)) : undefined,
+        disabledProviders: Array.isArray(state.disabledProviders) ? [...state.disabledProviders] : [],
+        cooldowns: state.cooldowns ? JSON.parse(JSON.stringify(state.cooldowns)) : {},
+        localModelLifecycle: state.localModelLifecycle ? JSON.parse(JSON.stringify(state.localModelLifecycle)) : undefined,
+      };
+      cur.snapshots = [snap, ...cur.snapshots].slice(0, 10);
+
+      if (changes.providerPriorityOrder && changes.providerPriorityOrder.length > 0) {
+        state.providerPriority = {
+          enabled: true,
+          order: [...changes.providerPriorityOrder],
+        };
+        summaryParts.push(`priority(${changes.providerPriorityOrder.slice(0, 3).join('>')})`);
+      }
+
+      if (changes.clearStaleCooldowns) {
+        const nextCd: Record<string, CooldownEntry> = {};
+        let cleared = 0;
+        for (const [k, v] of Object.entries(state.cooldowns || {})) {
+          const untilMs = v?.until ? Date.parse(v.until) : 0;
+          if (Number.isFinite(untilMs) && untilMs > nowMs) nextCd[k] = v;
+          else cleared += 1;
+        }
+        state.cooldowns = nextCd;
+        summaryParts.push(`cleared_stale_cd(${cleared})`);
+      }
+
+      if (changes.quarantineModels && changes.quarantineModels.length > 0) {
+        if (!state.cooldowns) state.cooldowns = {};
+        for (const item of changes.quarantineModels) {
+          const dur = item.durationSec ?? 3600;
+          state.cooldowns[item.nodeKey] = {
+            until: new Date(nowMs + dur * 1000).toISOString(),
+            reason: item.reason || 'auto_tune_quarantine',
+            retryAfterSec: dur,
+            lastFailedAt: nowIso,
+          };
+        }
+        summaryParts.push(`quarantined(${changes.quarantineModels.length})`);
+      }
+
+      if (changes.enableProviders && changes.enableProviders.length > 0) {
+        const enableSet = new Set(changes.enableProviders);
+        state.disabledProviders = (state.disabledProviders || []).filter((id) => !enableSet.has(id));
+        summaryParts.push(`enabled(${changes.enableProviders.join(',')})`);
+      }
+
+      if (changes.disableProviders && changes.disableProviders.length > 0) {
+        const curDisabled = new Set(state.disabledProviders || []);
+        for (const id of changes.disableProviders) curDisabled.add(id);
+        state.disabledProviders = [...curDisabled];
+        summaryParts.push(`disabled(${changes.disableProviders.join(',')})`);
+      }
+
+      if (changes.idleShutdownMinutes) {
+        const curIdle = normalizeLocalModelIdleConfig(state.localModelLifecycle);
+        if (changes.idleShutdownMinutes.local !== undefined) {
+          curIdle.idleTimeoutMs = changes.idleShutdownMinutes.local * 60_000;
+        }
+        if (changes.idleShutdownMinutes.cli !== undefined) {
+          curIdle.cliIdleTimeoutMs = changes.idleShutdownMinutes.cli * 60_000;
+        }
+        if (changes.idleShutdownMinutes.ide !== undefined) {
+          curIdle.ideIdleTimeoutMs = changes.idleShutdownMinutes.ide * 60_000;
+        }
+        state.localModelLifecycle = curIdle;
+        summaryParts.push('idle_ttl');
+      }
+
+      if (proposalId) {
+        cur.proposals = cur.proposals.map((p) =>
+          p.proposalId === proposalId
+            ? { ...p, status: 'applied' as const, appliedAt: nowIso, snapshotId }
+            : p,
+        );
+      }
+
+      const summary = summaryParts.join(', ') || 'no-op';
+      cur.auditLog = [
+        { at: nowIso, action: 'apply', summary: `${reason.slice(0, 80)} [${summary}]`, actor },
+        ...cur.auditLog,
+      ].slice(0, 30);
+      state.agentAutoTune = cur;
+    });
+
+    return { snapshotId, summary: summaryParts.join(', ') || 'no-op' };
+  }
+
+  proposeOrApplyAutoTune(input: { reason?: unknown; changes?: unknown; dryRun?: unknown }): {
+    ok: boolean;
+    status: number;
+    code?: string;
+    error?: string;
+    mode: AgentAutoTuneMode;
+    outcome?: 'dry_run' | 'proposed' | 'applied';
+    proposalId?: string;
+    snapshotId?: string;
+    summary?: string;
+    changes?: AutoTuneChanges;
+  } {
+    const cur = this.getAgentAutoTuneState();
+    const validated = validateAutoTuneChanges(input.changes);
+    if (validated.ok === false) {
+      return {
+        ok: false,
+        status: validated.status,
+        code: validated.code,
+        error: validated.error,
+        mode: cur.mode,
+      };
+    }
+    const reason =
+      typeof input.reason === 'string' && input.reason.trim()
+        ? input.reason.trim().slice(0, 200)
+        : 'Agent optimization proposal';
+
+    if (input.dryRun === true) {
+      return {
+        ok: true,
+        status: 200,
+        mode: cur.mode,
+        outcome: 'dry_run',
+        changes: validated.changes,
+      };
+    }
+
+    if (cur.mode === 'off') {
+      return {
+        ok: false,
+        status: 403,
+        code: 'AUTO_TUNE_DISABLED',
+        error: 'Agent Auto-Tune is OFF. Enable APPROVE or AUTO_SAFE in the Subject Harness HUD first.',
+        mode: cur.mode,
+      };
+    }
+
+    if (cur.mode === 'approve') {
+      const proposalId = createAutoTuneId('prop');
+      const nowIso = new Date(this.now()).toISOString();
+      const proposal: AutoTuneProposal = {
+        proposalId,
+        createdAt: nowIso,
+        reason,
+        changes: validated.changes,
+        status: 'pending',
+      };
+      this.commit((state) => {
+        const next = normalizeAgentAutoTuneState(state.agentAutoTune);
+        next.proposals = [proposal, ...next.proposals].slice(0, 10);
+        next.auditLog = [
+          { at: nowIso, action: 'propose', summary: reason.slice(0, 120), actor: 'agent' as const },
+          ...next.auditLog,
+        ].slice(0, 30);
+        state.agentAutoTune = next;
+      });
+      return {
+        ok: true,
+        status: 200,
+        mode: cur.mode,
+        outcome: 'proposed',
+        proposalId,
+        changes: validated.changes,
+      };
+    }
+
+    const applied = this.applyValidatedAutoTune(validated.changes, reason, 'agent');
+    return {
+      ok: true,
+      status: 200,
+      mode: cur.mode,
+      outcome: 'applied',
+      snapshotId: applied.snapshotId,
+      summary: applied.summary,
+      changes: validated.changes,
+    };
+  }
+
+  reviewAutoTuneProposal(proposalId: string, action: 'apply' | 'reject'): {
+    ok: boolean;
+    error?: string;
+    snapshotId?: string;
+    summary?: string;
+  } {
+    const cur = this.getAgentAutoTuneState();
+    const target = cur.proposals.find((p) => p.proposalId === proposalId && p.status === 'pending');
+    if (!target) return { ok: false, error: 'proposal_not_found' };
+    if (action === 'reject') {
+      const nowIso = new Date(this.now()).toISOString();
+      this.commit((state) => {
+        const next = normalizeAgentAutoTuneState(state.agentAutoTune);
+        next.proposals = next.proposals.map((p) =>
+          p.proposalId === proposalId ? { ...p, status: 'rejected' as const } : p,
+        );
+        next.auditLog = [
+          { at: nowIso, action: 'reject', summary: `Rejected ${proposalId}`, actor: 'user' as const },
+          ...next.auditLog,
+        ].slice(0, 30);
+        state.agentAutoTune = next;
+      });
+      return { ok: true };
+    }
+    const res = this.applyValidatedAutoTune(target.changes, target.reason, 'user', proposalId);
+    return { ok: true, snapshotId: res.snapshotId, summary: res.summary };
+  }
+
+  rollbackAutoTune(snapshotId?: string): { ok: boolean; error?: string; restoredSnapshotId?: string } {
+    const cur = this.getAgentAutoTuneState();
+    const target = snapshotId
+      ? cur.snapshots.find((s) => s.snapshotId === snapshotId)
+      : cur.snapshots[0];
+    if (!target) return { ok: false, error: 'snapshot_not_found' };
+    const nowIso = new Date(this.now()).toISOString();
+    this.commit((state) => {
+      if (target.providerPriority) state.providerPriority = JSON.parse(JSON.stringify(target.providerPriority));
+      if (Array.isArray(target.disabledProviders)) state.disabledProviders = [...target.disabledProviders];
+      if (target.cooldowns) state.cooldowns = JSON.parse(JSON.stringify(target.cooldowns));
+      if (target.localModelLifecycle) state.localModelLifecycle = JSON.parse(JSON.stringify(target.localModelLifecycle));
+      const next = normalizeAgentAutoTuneState(state.agentAutoTune);
+      next.snapshots = next.snapshots.filter((s) => s.snapshotId !== target.snapshotId);
+      next.auditLog = [
+        { at: nowIso, action: 'rollback', summary: `Rolled back ${target.snapshotId}`, actor: 'user' as const },
+        ...next.auditLog,
+      ].slice(0, 30);
+      state.agentAutoTune = next;
+    });
+    return { ok: true, restoredSnapshotId: target.snapshotId };
+  }
+
   setLocalModelStatusProvider(
     provider: (() => LocalModelLifecyclePublicSnapshot | undefined) | undefined,
   ): void {
@@ -3479,6 +3777,28 @@ export class HubStateStore {
 function lstatOrNull(file: string): fs.Stats | null {
   try {
     return fs.lstatSync(file);
+  } catch {
+    return null;
+  }
+}
+
+/** Read runtime.json safely (returns null if missing, symlink, or invalid). */
+export function readRuntimeFile(hubDir: string): HubRuntimeInfo | null {
+  const file = path.join(hubDir, 'runtime.json');
+  const stat = lstatOrNull(file);
+  if (!stat || !stat.isFile() || stat.isSymbolicLink() || stat.size > 8192) return null;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8')) as Partial<HubRuntimeInfo>;
+    if (
+      parsed?.version !== 1 ||
+      typeof parsed.port !== 'number' ||
+      typeof parsed.pid !== 'number' ||
+      typeof parsed.instance !== 'string' ||
+      typeof parsed.token !== 'string'
+    ) {
+      return null;
+    }
+    return parsed as HubRuntimeInfo;
   } catch {
     return null;
   }
