@@ -32,6 +32,7 @@ import { createAuthBrowserBridge, type AuthBrowserManager } from './browser/auth
 import type { LocalToolWebBridge } from './drivers/apiAgentTools';
 import { createLocalWebBridge, type LocalWebBridge } from './webTools';
 import {
+  classifyError,
   estimateRequestTokens,
   MODEL_QUARANTINE_COOLDOWN_SEC,
   isModelUnavailableError,
@@ -486,32 +487,23 @@ function classifyFallbackError(error: unknown): FallbackClassification {
     return { kind: 'error', ...(retryAfterSec !== undefined ? { retryAfterSec } : {}) };
   }
 
-  if (
-    status === 402 ||
-    code === 'quota_exhausted' ||
-    /quota[_ ]?exhausted|credits?\s+exhausted|quota[_\s-]?balance[_\s-]?exhausted|insufficient[_ ]?(balance|quota|credits)|in_flight_budget_exhausted|openrouter_credits|requires more credits|exceed your available credits|can only afford|payment required|额度(?:已)?用尽|余额不足/i.test(
-      message,
-    )
-  ) {
-    return { kind: 'quota_exhausted', ...(retryAfterSec !== undefined ? { retryAfterSec } : {}) };
+  // A2b: API/generic provider errors reuse fallbackRouter's canonical classifier so
+  // ECONNREFUSED/fetch failed/404/tool-unsupported 400 get the 6h model quarantine,
+  // while timeouts and generic 400 context errors stay non-quarantined.
+  if (isModelUnavailableError(error)) {
+    return { kind: '503', retryAfterSec: MODEL_QUARANTINE_COOLDOWN_SEC };
   }
-  if (status === 429 || code === 'rate_limit' || /rate[_ ]?limit|too many requests/i.test(message)) {
-    return { kind: '429', ...(retryAfterSec !== undefined ? { retryAfterSec } : {}) };
+  const routed = classifyError(error);
+  if (routed.kind !== 'error') {
+    const effectiveRetryAfterSec =
+      routed.retryAfterSec !== undefined ? routed.retryAfterSec : retryAfterSec;
+    return {
+      kind: routed.kind,
+      ...(effectiveRetryAfterSec !== undefined ? { retryAfterSec: effectiveRetryAfterSec } : {}),
+    };
   }
-  if (status === 503 || code === 'unavailable' || /service unavailable|overloaded/i.test(message)) {
-    return { kind: '503', ...(retryAfterSec !== undefined ? { retryAfterSec } : {}) };
-  }
-  if (status === 408 || code === 'timeout' || e.name === 'AbortError' || /timed? ?out/i.test(message)) {
-    return { kind: 'timeout', ...(retryAfterSec !== undefined ? { retryAfterSec } : {}) };
-  }
-  if (code === 'context' || /context (window|length)|too many tokens/i.test(message)) {
-    return { kind: 'context', ...(retryAfterSec !== undefined ? { retryAfterSec } : {}) };
-  }
-  if (/econnreset|econnrefused|etimedout|enotfound|eai_again|socket\s+hang\s+up|network\s+error|fetch\s+failed|connection\s+(?:reset|closed|refused)/i.test(message)) {
+  if (/econnreset|etimedout|enotfound|eai_again|socket\s+hang\s+up|network\s+error|connection\s+(?:reset|closed)/i.test(message)) {
     return { kind: 'network', ...(retryAfterSec !== undefined ? { retryAfterSec } : {}) };
-  }
-  if (status !== undefined && status >= 500) {
-    return { kind: '503', ...(retryAfterSec !== undefined ? { retryAfterSec } : {}) };
   }
   return { kind: 'error', ...(retryAfterSec !== undefined ? { retryAfterSec } : {}) };
 }
@@ -3373,9 +3365,9 @@ export class TaskManager {
             trackedAllowedPaths,
             allowedPathsBaseline,
           );
-          const dirtyPaths =
-            actualChangedPaths.length > 0 ? actualChangedPaths : [...trackedAllowedPaths];
-          if (markDirty && inflightKey) {
+          const hasActualChanges = actualChangedPaths.length > 0;
+          const dirtyPaths = hasActualChanges ? actualChangedPaths : [];
+          if (markDirty && inflightKey && hasActualChanges) {
             this.dirtyTargets.set(inflightKey, {
               taskId: task.taskId,
               dirtyPaths,
@@ -3385,24 +3377,18 @@ export class TaskManager {
           return {
             actualChangedPaths,
             actualDiffHash,
-            partialWriteState: actualChangedPaths.length > 0 ? 'dirty_modified' : 'clean',
+            partialWriteState: hasActualChanges ? 'dirty_modified' : 'clean',
             dirtyPaths,
           };
         }
         if (markDirty) {
-          const dirtyPaths = [...(request.allowedPaths ?? [])];
-          if (inflightKey) {
-            this.dirtyTargets.set(inflightKey, {
-              taskId: task.taskId,
-              dirtyPaths,
-              at: this.now(),
-            });
-          }
+          // Without an allowed-paths baseline there is no verified on-disk change;
+          // do not lock dirtyTargets when a failed task changed 0 files.
           return {
             actualChangedPaths: [],
             actualDiffHash: '',
             partialWriteState: 'clean',
-            dirtyPaths,
+            dirtyPaths: [],
           };
         }
         return {};

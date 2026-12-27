@@ -55,13 +55,26 @@ export class ApiAgentError extends Error {
   readonly code: ApiAgentErrorCode;
   readonly status?: number;
   readonly retryAfterSec?: number;
+  readonly cause?: unknown;
 
-  constructor(code: ApiAgentErrorCode, message: string, options: { status?: number; retryAfterSec?: number } = {}) {
+  constructor(
+    code: ApiAgentErrorCode,
+    message: string,
+    options: { status?: number; retryAfterSec?: number; cause?: unknown } = {},
+  ) {
     super(message);
     this.name = 'ApiAgentError';
     this.code = code;
     if (options.status !== undefined) this.status = options.status;
     if (options.retryAfterSec !== undefined) this.retryAfterSec = options.retryAfterSec;
+    if (options.cause !== undefined) {
+      Object.defineProperty(this, 'cause', {
+        value: options.cause,
+        enumerable: false,
+        writable: true,
+        configurable: true,
+      });
+    }
   }
 }
 
@@ -691,10 +704,12 @@ export async function runApiAgentTask(options: RunApiAgentOptions): Promise<ApiA
         signal: controller.signal,
       });
     } catch (error) {
-      if (signal?.aborted) throw new ApiAgentError('aborted', 'Request aborted.');
-      if (controller.signal.aborted) throw new ApiAgentError('timeout', 'Request timed out.');
+      if (signal?.aborted) throw new ApiAgentError('aborted', 'Request aborted.', { cause: error });
+      if (controller.signal.aborted) {
+        throw new ApiAgentError('timeout', 'Request timed out.', { cause: error });
+      }
       const message = error instanceof Error ? error.message : 'Network error';
-      throw new ApiAgentError('network', message);
+      throw new ApiAgentError('network', message, { cause: error });
     } finally {
       if (timer) clearTimeout(timer);
       if (signal) signal.removeEventListener('abort', onAbort);

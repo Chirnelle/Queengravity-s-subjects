@@ -6,9 +6,11 @@ export declare class ApiAgentError extends Error {
     readonly code: ApiAgentErrorCode;
     readonly status?: number;
     readonly retryAfterSec?: number;
+    readonly cause?: unknown;
     constructor(code: ApiAgentErrorCode, message: string, options?: {
         status?: number;
         retryAfterSec?: number;
+        cause?: unknown;
     });
 }
 /**

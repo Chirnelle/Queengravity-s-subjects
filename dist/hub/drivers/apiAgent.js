@@ -56,6 +56,14 @@ class ApiAgentError extends Error {
             this.status = options.status;
         if (options.retryAfterSec !== undefined)
             this.retryAfterSec = options.retryAfterSec;
+        if (options.cause !== undefined) {
+            Object.defineProperty(this, 'cause', {
+                value: options.cause,
+                enumerable: false,
+                writable: true,
+                configurable: true,
+            });
+        }
     }
 }
 exports.ApiAgentError = ApiAgentError;
@@ -623,11 +631,12 @@ async function runApiAgentTask(options) {
         }
         catch (error) {
             if (signal?.aborted)
-                throw new ApiAgentError('aborted', 'Request aborted.');
-            if (controller.signal.aborted)
-                throw new ApiAgentError('timeout', 'Request timed out.');
+                throw new ApiAgentError('aborted', 'Request aborted.', { cause: error });
+            if (controller.signal.aborted) {
+                throw new ApiAgentError('timeout', 'Request timed out.', { cause: error });
+            }
             const message = error instanceof Error ? error.message : 'Network error';
-            throw new ApiAgentError('network', message);
+            throw new ApiAgentError('network', message, { cause: error });
         }
         finally {
             if (timer)

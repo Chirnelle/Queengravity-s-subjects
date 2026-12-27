@@ -381,11 +381,30 @@ export class AdvisorCoordinator {
 
   private ensureBridge(workspacePathInput: unknown): string {
     const canonical = this.normalizeWorkspaceInput(workspacePathInput);
+    let wasEnabled = false;
     if (this.workspacePath) {
-      if (comparePaths(this.workspacePath, canonical) !== 0) {
-        throw makeErr('WORKSPACE_CONFLICT', 'Advisor coordinator is already bound to a different workspace.', 409);
+      if (comparePaths(this.workspacePath, canonical) === 0) {
+        return this.workspacePath;
       }
-      return this.workspacePath;
+      const bridgeActive = Boolean(this.bridge?.getStatus().activeDirectiveId);
+      const pendingOrClaimed = this.managerQueue
+        ? this.managerQueue.list().filter((i) => i.status === 'pending' || i.status === 'claimed').length
+        : 0;
+      if (bridgeActive || pendingOrClaimed > 0) {
+        throw makeErr(
+          'WORKSPACE_CONFLICT',
+          'Advisor coordinator has an active or pending directive in another workspace.',
+          409,
+        );
+      }
+      wasEnabled = Boolean(this.bridge?.getStatus().enabled);
+      this.bridge?.disable();
+      this.bridge = null;
+      this.managerQueue = null;
+      this.workspacePath = null;
+      for (const scope of this.leadScopes.values()) {
+        scope.workspacePath = canonical;
+      }
     }
     const wsPath = canonical;
     const executor = createAdvisorDirectiveExecutor({
@@ -475,6 +494,10 @@ export class AdvisorCoordinator {
       },
     });
     this.workspacePath = wsPath;
+    if (wasEnabled && this.bridge) {
+      this.bridge.enable();
+      this.persistLeadState();
+    }
     return wsPath;
   }
 
