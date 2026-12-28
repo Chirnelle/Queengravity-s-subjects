@@ -1796,6 +1796,7 @@ export function createFloatingHub(deps: FloatingHubDeps): FloatingHub {
     sig += `|arch:${architecture?.mode ?? ''},${architecture?.previousNonSoloMode ?? ''},${hashUnknown(architecture?.customRule)},${architecture?.strictRestrictions ? '1' : '0'}`;
     sig += `|web:${snap.state?.webAccess?.enabled !== false ? 1 : 0}`;
     sig += `|at:${hashUnknown(snap.state?.agentAutoTune)}`;
+    sig += `|pa:${hashUnknown(snap.state?.providerAvailability)}`;
     if (snap.advisor?.pendingConfirmationItems?.length) {
       sig += `|advp:${hashUnknown(snap.advisor.pendingConfirmationItems)}`;
     }
@@ -5686,6 +5687,28 @@ export function createFloatingHub(deps: FloatingHubDeps): FloatingHub {
           }
           renderPopover();
           renderAnalyticsWindow();
+          return;
+        }
+        case 'ack-provider-alerts': {
+          const res = (await ipc.invoke(hubIpcChannel('ack-provider-alerts'))) as { snapshot?: HubPublicSnapshot } | null;
+          if (res?.snapshot) snapshot = res.snapshot;
+          renderBadge();
+          renderPopover();
+          return;
+        }
+        case 'open-unavail-provider': {
+          const res = (await ipc.invoke(hubIpcChannel('ack-provider-alerts'), [id])) as { snapshot?: HubPublicSnapshot } | null;
+          if (res?.snapshot) snapshot = res.snapshot;
+          selectedProviderId = id;
+          renderBadge();
+          renderPopover();
+          return;
+        }
+        case 'recheck-provider': {
+          const res = (await ipc.invoke(hubIpcChannel('recheck-provider'), id)) as { snapshot?: HubPublicSnapshot } | null;
+          if (res?.snapshot) snapshot = res.snapshot;
+          renderBadge();
+          renderPopover();
           return;
         }
         case 'refresh-hub': {

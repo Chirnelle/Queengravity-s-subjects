@@ -744,20 +744,35 @@ export function buildCapsuleModel(state: CapsuleRenderState): CapsuleDomModel | 
   let badgeText = '';
   let badgeExtraClass = '';
   let badgeAriaLabel = '';
+  const availMap = snapshot?.state?.providerAvailability;
+  const unackedUnavailable = availMap && typeof availMap === 'object'
+    ? Object.values(availMap).filter((rec) => {
+        if (!rec || rec.status !== 'unavailable' || rec.acknowledgedByUserAt) return false;
+        if (rec.recoverAt) {
+          const ms = Date.parse(rec.recoverAt);
+          if (Number.isFinite(ms) && ms <= now) return false;
+        }
+        return true;
+      })
+    : [];
   if (errorCount > 0) {
     badgeText = errorCount > 99 ? '99+' : String(errorCount);
     badgeExtraClass = ' agy-hub-err-badge';
     badgeAriaLabel = `${errorCount} ${errorCount === 1 ? 'error' : 'errors'}`;
+  } else if (unackedUnavailable.length > 0) {
+    badgeText = unackedUnavailable.length > 99 ? '99+' : String(unackedUnavailable.length);
+    badgeExtraClass = ' agy-hub-err-badge agy-hub-unavail-badge';
+    badgeAriaLabel = `${unackedUnavailable.length} unavailable provider(s): ${unackedUnavailable.map((r) => r.providerId).join(', ')}`;
   } else if (phase === 'anomaly_low' || phase === 'anomaly_high') {
     badgeText = anomalyLabel(focus.activity) || (visual.anomalyCount > 0 ? String(visual.anomalyCount) : '!');
   } else if (phase === 'degraded') {
     badgeText = degradedBadgeText(visual.degradedReason);
   }
   const badgeClass = `ag-cap-badge${badgeExtraClass}`;
-  const badgeAria = badgeAriaLabel ? ` aria-label="${esc(badgeAriaLabel)}"` : '';
+  const badgeAria = badgeAriaLabel ? ` aria-label="${esc(badgeAriaLabel)}" title="${esc(badgeAriaLabel)}"` : '';
   const badgeHtml = `<span class="${badgeClass}"${badgeAria}>${esc(badgeText)}</span>`;
 
-  const alert = phase === 'anomaly_low' || phase === 'anomaly_high';
+  const alert = phase === 'anomaly_low' || phase === 'anomaly_high' || unackedUnavailable.length > 0;
   const alertClass = alert ? ' agy-hub-alert-red' : '';
   const rate = resolveCapsuleRate(snapshot, focus, primary, now);
   const rateText = formatTokenSpeed(rate);

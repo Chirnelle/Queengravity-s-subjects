@@ -267,6 +267,26 @@ export declare class HubStateStore {
     };
     /** Atomically update a provider's credential/endpoint, reload configs, and return the public snapshot. */
     updateProviderConfig(providerId: string, patch: UpdateProviderConfigInput): HubPublicSnapshot;
+    /** Record a classified provider failure into the auto-recovering availability ledger. */
+    recordProviderFailure(providerId: string, error: unknown, opts?: {
+        fallbackKind?: string;
+        retryAfterSec?: number;
+        taskId?: string;
+    }): import('./types').ProviderAvailabilityRecord | null;
+    /** Mark a provider available again (called on task success, login recovery, or recheck). */
+    markProviderAvailable(providerId: string): boolean;
+    /** Acknowledge unavailable-provider HUD alerts (clears capsule badge + yellow banner, keeps provider detail notice). */
+    acknowledgeProviderAlerts(providerIds?: string[]): {
+        ok: true;
+        acknowledged: number;
+    };
+    /** Re-evaluate a provider's local login/credit preflight and restore it if clear. */
+    recheckProviderAvailability(providerId: string): {
+        ok: true;
+        providerId: string;
+        available: boolean;
+        record: import('./types').ProviderAvailabilityRecord | null;
+    };
     /** Atomically append a new custom provider, reload configs, and return the public snapshot. */
     addProvider(input: AddProviderInput): HubPublicSnapshot;
     /**

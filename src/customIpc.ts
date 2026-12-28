@@ -966,6 +966,21 @@ export function registerCustomModelHandlers(hubOrGetter?: any): void {
     const state = hub.store.setSubagentOverride(subagentKey, policy);
     return { success: true, state };
   });
+  handle('hub:ack-provider-alerts', (providerIds?: string[]) => {
+    const hub = getHub();
+    if (!hub) return { success: false, error: 'Hub runtime not initialized' };
+    const result = hub.store.acknowledgeProviderAlerts(Array.isArray(providerIds) ? providerIds : undefined);
+    return { success: true, ...result, snapshot: hub.store.getPublicSnapshot() };
+  });
+  handle('hub:recheck-provider', (providerId: string) => {
+    const hub = getHub();
+    if (!hub) return { success: false, error: 'Hub runtime not initialized' };
+    if (typeof providerId !== 'string' || !providerId.trim()) {
+      return { success: false, error: 'providerId is required' };
+    }
+    const result = hub.store.recheckProviderAvailability(providerId.trim());
+    return { success: true, ...result, snapshot: hub.store.getPublicSnapshot() };
+  });
 
   // --- Hub channels (Contract UI v1 §1.4, UI v3 §1.3): online brand icons & provider controls ---
   const getNativeAppIconDataUrl = async (): Promise<string | null> => {

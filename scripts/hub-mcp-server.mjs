@@ -628,6 +628,17 @@ function validateArguments(name, args) {
     if (Object.keys(args).length > 0) throw fail('Unsupported tool argument.');
     return;
   }
+  if (name === 'hub_diagnose_failures') {
+    const allowed = ['provider', 'task_id', 'limit'];
+    if (Object.keys(args).some((key) => !allowed.includes(key))) throw fail('Unsupported tool argument.');
+    if (args.provider !== undefined && (typeof args.provider !== 'string' || !args.provider.trim()))
+      throw fail('provider must be a non-empty string.');
+    if (args.task_id !== undefined && (typeof args.task_id !== 'string' || !args.task_id.trim()))
+      throw fail('task_id must be a non-empty string.');
+    if (args.limit !== undefined && (!Number.isInteger(args.limit) || args.limit < 1 || args.limit > 30))
+      throw fail('limit must be an integer between 1 and 30.');
+    return;
+  }
   if (name === 'hub_propose_or_apply_tuning') {
     const allowed = ['reason', 'changes', 'dry_run'];
     if (Object.keys(args).some((key) => !allowed.includes(key))) throw fail('Unsupported tool argument.');
@@ -945,7 +956,9 @@ async function handleOrchestratorTool(name, args, extra, options, timeoutMs) {
   const sessionOpt = configuredSessionId ? { sessionId: configuredSessionId } : {};
   if (name === 'get_worker_capabilities') {
     const signal = orchestratorSignal(Math.min(timeoutMs, REQUEST_TIMEOUT_MS), extra?.signal);
-    const resolvedSessionId = configuredSessionId ?? argSid ?? (await resolveFallbackSessionId(runtime, signal));
+    // Do NOT borrow an unrelated old Gemini-lead (boss) session via resolveFallbackSessionId;
+    // when no session_id is passed, return global architecture (e.g. demiurge).
+    const resolvedSessionId = configuredSessionId ?? argSid ?? null;
     const capsSessionOpt = resolvedSessionId ? { sessionId: resolvedSessionId } : {};
     const result = await requestJson(runtime, '/_hub/orchestrator/capabilities', { signal, limit: 65536, ...capsSessionOpt });
     return textResult(capOrchestratorText(JSON.stringify(sanitizeHubValue(result, runtime.token))));
@@ -1229,16 +1242,12 @@ async function handleAdvisorTool(name, args, extra, options, timeoutMs) {
     });
     return textResult(JSON.stringify(sanitizeHubValue(result, runtime.token)));
   }
-  let sessionId = configured ?? argSid;
+  const sessionId = configured ?? argSid;
   if (!sessionId) {
-    const { runtime: bootstrapRuntime } = await ensureHubRuntime(options, signal, { allowAutoStart: true });
-    sessionId = await resolveFallbackSessionId(bootstrapRuntime, signal, { includeSwarm: false });
-    if (!sessionId) {
-      throw fail(
-        'session_id is required for Gemini-Advisor tools. Pass session_id explicitly, or start the Hub MCP server with --session-id/AGY_SESSION_ID; no unique active Gemini-lead scope could be inferred.',
-        { status: 400, code: 'SESSION_REQUIRED' },
-      );
-    }
+    throw fail(
+      'session_id is required for Gemini-Advisor tools. Pass your current conversation session_id explicitly (never borrow another session); if your conversation is not in Gemini lead (boss) mode, continue in the global/session architecture mode.',
+      { status: 400, code: 'SESSION_REQUIRED' },
+    );
   }
   const fetched = await fetchSnapshot({ ...options, sessionId }, signal);
   const { runtime, snapshot } = fetched;
@@ -1578,6 +1587,15 @@ export function createHubServer(
         const report = await requestJson(runtime, '/_hub/health/report', { signal, limit: 65536 });
         return textResult(JSON.stringify(sanitizeHubValue(report, runtime.token)));
       }
+      if (params.name === 'hub_diagnose_failures') {
+        const q = new URLSearchParams();
+        if (typeof args.provider === 'string' && args.provider.trim()) q.set('provider', args.provider.trim());
+        if (typeof args.task_id === 'string' && args.task_id.trim()) q.set('task_id', args.task_id.trim());
+        if (typeof args.limit === 'number') q.set('limit', String(args.limit));
+        const qs = q.toString();
+        const report = await requestJson(runtime, `/_hub/diagnostics/failures${qs ? `?${qs}` : ''}`, { signal, limit: 65536 });
+        return textResult(JSON.stringify(sanitizeHubValue(report, runtime.token)));
+      }
       if (params.name === 'hub_propose_or_apply_tuning') {
         const result = await requestJson(runtime, '/_hub/auto-tune', {
           signal,
@@ -1696,16 +1714,64 @@ export function createHubServer(
           ? { webMode: args.web_mode ?? args.webMode }
           : {}),
       };
+      const hasProgressToken = extra?._meta?.progressToken !== undefined && extra?._meta?.progressToken !== null;
+      let progressSeq = 0;
+      let progressTimer = null;
+      let lastProgressMsg = '';
+      if (hasProgressToken) {
+        const label = typeof args.toolSummary === 'string' && args.toolSummary.trim()
+          ? `${params.name}: ${args.toolSummary.trim()}`
+          : `${params.name}: dispatched`;
+        lastProgressMsg = label;
+        void sendProgress(extra, ++progressSeq, label);
+        const targetCwdKey = normalizeCwdKey(cwd);
+        const dispatchStartedAt = Date.now();
+        progressTimer = setInterval(async () => {
+          if (signal.aborted || !runtime) return;
+          try {
+            const st = await requestJson(runtime, '/_hub/state', {
+              signal: AbortSignal.timeout(1500),
+              limit: MAX_STATE_BYTES,
+              ...(argSessionId ? { sessionId: argSessionId } : {}),
+            });
+            const tasks = st?.state?.tasks ?? st?.tasks ?? [];
+            const active = tasks.find((item) => {
+              if (!item || (item.status !== 'running' && item.status !== 'queued')) return false;
+              if (item.tool && item.tool !== params.name) return false;
+              const startedMs = Date.parse(item.startedAt || '') || 0;
+              if (startedMs && startedMs < dispatchStartedAt - 10_000) return false;
+              if (targetCwdKey && item.cwd && normalizeCwdKey(item.cwd) !== targetCwdKey) return false;
+              return true;
+            });
+            if (!active) return;
+            const routeLabel = [active.provider, active.model].filter(Boolean).join('/');
+            const thinkingRaw = typeof active.thinking === 'string' ? active.thinking.trim() : '';
+            const lastLine = thinkingRaw
+              ? thinkingRaw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean).slice(-1)[0] || ''
+              : '';
+            const snippet = lastLine ? capHubText(lastLine, 96) : (active.status || 'running');
+            const msg = routeLabel ? `${routeLabel}: ${snippet}` : `${params.name}: ${snippet}`;
+            if (msg !== lastProgressMsg) {
+              lastProgressMsg = msg;
+              void sendProgress(extra, ++progressSeq, msg);
+            }
+          } catch {
+            /* best-effort progress polling */
+          }
+        }, 2500);
+      }
       try {
-        return toolText(
-          await requestJson(runtime, route, {
-            signal,
-            body,
-            ...(argSessionId ? { sessionId: argSessionId } : {}),
-          }),
-          snapshot,
-        );
+        const res = await requestJson(runtime, route, {
+          signal,
+          body,
+          ...(argSessionId ? { sessionId: argSessionId } : {}),
+        });
+        if (hasProgressToken) {
+          void sendProgress(extra, ++progressSeq, `${params.name}: completed`);
+        }
+        return toolText(res, snapshot);
       } finally {
+        if (progressTimer) clearInterval(progressTimer);
         if (writeCwdKey) activeWriteCwds.delete(writeCwdKey);
         if (softTimer) clearTimeout(softTimer);
       }

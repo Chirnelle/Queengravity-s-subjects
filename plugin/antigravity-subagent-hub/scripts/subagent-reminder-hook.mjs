@@ -146,6 +146,16 @@ export function evaluatePreInvocation(input = {}, options = {}) {
   }
 
   const disabled = new Set(Array.isArray(state.disabledProviders) ? state.disabledProviders : []);
+  const availability = state.providerAvailability && typeof state.providerAvailability === 'object' ? state.providerAvailability : {};
+  const isUnavailable = (pid) => {
+    const rec = availability[String(pid || '').toLowerCase()] || availability[pid];
+    if (!rec || rec.status !== 'unavailable') return false;
+    if (rec.recoverAt) {
+      const recoverMs = Date.parse(rec.recoverAt);
+      if (Number.isFinite(recoverMs) && recoverMs <= now) return false;
+    }
+    return true;
+  };
   const providersDoc = readJson(path.join(hubDir, 'providers.json'));
   const providers = Array.isArray(providersDoc)
     ? providersDoc
@@ -158,7 +168,7 @@ export function evaluatePreInvocation(input = {}, options = {}) {
 
   const freeReady = providers
     .filter((p) => {
-      if (!p || !p.id || disabled.has(p.id)) return false;
+      if (!p || !p.id || disabled.has(p.id) || isUnavailable(p.id)) return false;
       const models = Array.isArray(p.models) ? p.models : [];
       if (models.length === 0) return false;
       const isFreePool =

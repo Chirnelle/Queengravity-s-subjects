@@ -1758,6 +1758,14 @@ export class TaskManager {
             : defaultCooldownSec(kind);
         const until = iso(this.now() + retryAfterSec * 1000);
         this.store.setCooldown(nodeKey, { until, reason: kind, retryAfterSec });
+        const failedProviderId = nodeKey.split(':')[0];
+        if (failedProviderId) {
+          this.store.recordProviderFailure(failedProviderId, error, {
+            fallbackKind: kind,
+            retryAfterSec,
+            taskId: task.taskId,
+          });
+        }
         this.log(task.taskId, `cooldown: ${nodeKey} (${kind})`);
         this.telemetry?.updateActivity(activityId, { retryIncrement: 1 });
         const rawCode =
@@ -1893,6 +1901,14 @@ export class TaskManager {
         this.store.setCooldown(key, payload);
         if (providerScopeId) {
           this.store.setCooldown(`${providerScopeId}:*`, payload);
+        }
+        const availProviderId = providerScopeId || key.split(':')[0];
+        if (availProviderId) {
+          this.store.recordProviderFailure(availProviderId, lastError ?? kind, {
+            fallbackKind: kind,
+            retryAfterSec: overrideRetryAfterSec,
+            taskId: task.taskId,
+          });
         }
         return { cooldownSec, consecutiveFailures: count, until };
       };
@@ -3298,6 +3314,7 @@ export class TaskManager {
           this.failureStreaks.delete(`${chosenProviderId}:${chosenModelId}`);
         }
         this.failureStreaks.delete(`${chosenProviderId}:*`);
+        this.store.markProviderAvailable(chosenProviderId);
         this.analytics?.record({
           providerId: chosenProviderId,
           timestamp: endedAt,

@@ -72,6 +72,7 @@ export declare function resolveWorkbuddySourceView(deps: WorkbuddyCardDeps, prov
 export declare function renderWorkbuddySourceSwitch(activeSourceId: WorkbuddySourceId): string;
 /** Contract UI v3.10 §3 — In-HUD 5-Option WorkBuddy CLI Login Modal (isolated source modal for dual sources). */
 export declare function renderWorkbuddyLoginModal(deps: WorkbuddyCardDeps, view?: WorkbuddySourceView): string;
+export declare function renderProviderAvailabilityNotice(providerId: string, snapshot: HubPublicSnapshot | null, nowMs?: number): string;
 /** DeepSeek single-provider card (legacy controls preserved). */
 export declare function renderDeepseekCard(deps: ProviderCardDeps): string;
 /**

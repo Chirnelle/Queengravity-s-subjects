@@ -72,10 +72,40 @@ export interface EligibleNode extends Candidate {
     autoSwitched?: boolean;
     overwriteDefault?: boolean;
 }
+export interface WeightProfile {
+    preferApi: number;
+    preferCli: number;
+    isFree: number;
+    isExpiring: number;
+    providerPriority: number;
+    costScore: number;
+    paidFamilyPenalty: number;
+}
+export type WeightProfileKey = 'free_first' | 'free_then_cheap' | 'cheap_workhorse' | 'single_target' | 'geminiTeam';
+export declare const DEFAULT_COST_REF = 1;
+export declare const DEFAULT_WEIGHT_PROFILES: Record<WeightProfileKey, WeightProfile>;
+export interface RankingFeatureBreakdown {
+    raw: number;
+    weight: number;
+    contribution: number;
+}
+export interface RankingBreakdown {
+    profileKey: WeightProfileKey;
+    totalScore: number;
+    features: Record<string, RankingFeatureBreakdown>;
+    pinOrder: number;
+    chainIndex: number;
+    nodeKey: string;
+}
+export interface ScoredCandidate {
+    candidate: RankedCandidate;
+    breakdown: RankingBreakdown;
+}
 export interface RankedCandidate extends EligibleNode {
     costTier: 'free' | 'cheap';
     blendedCost: number;
     expiringSoon?: boolean;
+    scoreBreakdown?: RankingBreakdown;
 }
 export interface RoutingDecisionMeta extends PolicyDecision {
     scopeSource: RoutingScopeSource;
@@ -111,6 +141,8 @@ export interface RankCandidatesOptions {
     preferExpiring?: boolean;
     requiresLocalFiles?: boolean;
     webAccess?: boolean;
+    weights?: Partial<WeightProfile>;
+    costRef?: number;
 }
 export interface BuildPlanCandidatesResult {
     scope: ScopeDecision;
@@ -133,9 +165,10 @@ export declare function computeContextBudget(model: ProviderModelSpec, driver: P
 /**
  * Hard filter for models that must never be dispatched as text/tool subagents:
  * - Paid models accidentally discovered inside `openrouter_free`
- * - Non-text / non-tool-calling Google models (TTS, image, transcribe, robotics, preview)
+ * - Non-text / non-tool-calling models (TTS, image, transcribe, robotics, audio/non-tool, preview)
  */
 export declare function isUnsupportedSubagentModel(providerId: string, model: Pick<ProviderModelSpec, 'id' | 'is_free' | 'price_per_1m_in' | 'price_per_1m_out'>): string | null;
+export declare function rankCandidatesWithBreakdown(nodes: EligibleNode[], strategy: RoutingStrategy | 'geminiTeam', state: HubState, options?: RankCandidatesOptions): ScoredCandidate[];
 export declare function rankCandidates(nodes: EligibleNode[], strategy: RoutingStrategy, state: HubState, options?: RankCandidatesOptions): RankedCandidate[];
 /** Legacy-compatible free_then_cheap node ranking entry point. */
 export declare function rankFreeThenCheapNodes(nodes: EligibleNode[], state: HubState, options?: RankCandidatesOptions): RankedCandidate[];

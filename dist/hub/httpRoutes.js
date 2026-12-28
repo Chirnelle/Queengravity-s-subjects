@@ -56,6 +56,7 @@ const providerCheckinSnapshot_1 = require("./providers/providerCheckinSnapshot")
 const types_2 = require("./providers/types");
 const providerDelete_1 = require("./providerDelete");
 const autoTune_1 = require("./autoTune");
+const providerAvailability_1 = require("./providerAvailability");
 const providerDiscovery_1 = require("./providerDiscovery");
 const providerPricing_1 = require("./providerPricing");
 const workbuddyProfiles_1 = require("./workbuddyProfiles");
@@ -951,6 +952,16 @@ function handleHubRequest(req, res, options) {
         sendJson(res, 200, { ok: true, ...report });
         return true;
     }
+    if (method === 'GET' && pathname === '/_hub/diagnostics/failures') {
+        const state = options.store.getState();
+        const provider = url.searchParams.get('provider') || undefined;
+        const taskId = url.searchParams.get('taskId') || url.searchParams.get('task_id') || undefined;
+        const rawLimit = Number(url.searchParams.get('limit'));
+        const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? rawLimit : 10;
+        const report = (0, providerAvailability_1.buildFailureDiagnosticsReport)(state, state.tasks || [], { provider, taskId, limit });
+        sendJson(res, 200, report);
+        return true;
+    }
     if (method === 'GET' && pathname === '/_hub/harness/status') {
         const cfg = (0, harnessConfig_1.readHarnessConfig)(options.env ?? process.env);
         const ledger = getHarnessLedger(options);
@@ -1393,6 +1404,19 @@ function handleHubRequest(req, res, options) {
         }
         try {
             const caps = getOrchestratorService(options).getCapabilities(sessionLookup.sessionId ?? undefined);
+            const liveState = options.store.getState();
+            const nowMs = Date.now();
+            const normalizeWorkerProvider = (pid) => {
+                const lower = String(pid || '').toLowerCase();
+                if (lower.startsWith('wb-cn'))
+                    return 'workbuddy-cn';
+                if (lower.startsWith('wb-intl'))
+                    return 'workbuddy-intl';
+                return lower.split(':')[0] || lower;
+            };
+            const filteredWorkers = Array.isArray(caps.workers)
+                ? caps.workers.filter((w) => !(0, providerAvailability_1.evaluateProviderPreflight)(normalizeWorkerProvider(w.providerId), liveState, nowMs).unavailable)
+                : caps.workers;
             const effectiveArch = options.store.getEffectiveState(sessionLookup.sessionId).architecture;
             const busyChannels = typeof options.tasks.getBusyChannels === 'function'
                 ? options.tasks.getBusyChannels()
@@ -1407,6 +1431,8 @@ function handleHubRequest(req, res, options) {
                 (swarmEnabledSessions.length === 1 ? swarmEnabledSessions[0] : 'default');
             sendJson(res, 200, {
                 ...caps,
+                workers: filteredWorkers,
+                workerCount: Array.isArray(filteredWorkers) ? filteredWorkers.length : caps.workerCount,
                 architecture: {
                     ...caps.architecture,
                     strictRestrictions: Boolean(effectiveArch?.strictRestrictions),
@@ -3883,6 +3909,19 @@ function handleHubRequest(req, res, options) {
                         dryRun: body.dryRun,
                     });
                     return sendJson(res, result.status, result);
+                }
+                if (pathname === '/_hub/provider-availability/ack') {
+                    const ids = Array.isArray(body?.providerIds) ? body.providerIds.filter((x) => typeof x === 'string') : undefined;
+                    const result = options.store.acknowledgeProviderAlerts(ids);
+                    return sendJson(res, 200, result);
+                }
+                if (pathname === '/_hub/provider-availability/recheck') {
+                    const pid = typeof body?.providerId === 'string' ? body.providerId.trim() : '';
+                    if (!pid) {
+                        return sendJson(res, 400, { ok: false, code: 'INVALID_PROVIDER', error: 'providerId is required.' });
+                    }
+                    const result = options.store.recheckProviderAvailability(pid);
+                    return sendJson(res, 200, result);
                 }
                 if (pathname === '/_hub/web-access') {
                     if (!body || typeof body !== 'object' || Array.isArray(body)) {

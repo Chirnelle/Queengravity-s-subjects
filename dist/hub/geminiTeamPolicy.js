@@ -5,6 +5,8 @@ exports.defaultThinkingLevelForTier = defaultThinkingLevelForTier;
 exports.classifyGeminiTaskProfile = classifyGeminiTaskProfile;
 exports.resolveGeminiTeamCandidate = resolveGeminiTeamCandidate;
 const types_1 = require("./types");
+const routingPlan_1 = require("./routingPlan");
+const costRouter_1 = require("./costRouter");
 const PRO_ROLE_RE = /\b(plan|architect|review|audit|security|debug|rca|arbitrat|escalat|orchestrat|peer[_-]?review)/i;
 const LITE_ROLE_RE = /\b(explor|search|scan|research|summariz|extract|translat|format|compact|classif|manifest|index|triage)/i;
 const LOGIC_FAILURE_KINDS = new Set(['app-logic', 'test-logic']);
@@ -133,14 +135,10 @@ function isCoolingDown(state, providerId, nowMs) {
 function resolveGeminiTeamCandidate(tier, ctx) {
     const nowMs = ctx.nowMs ?? Date.now();
     const effectiveState = (0, types_1.resolveEffectiveStateForSession)(ctx.state, ctx.sessionId, nowMs);
-    if (effectiveState.architecture?.mode === 'solo') {
+    if (effectiveState.architecture?.mode === 'solo')
         return null;
-    }
-    const preferFree = ctx.preferFree !== false;
-    const priorityOrder = Array.isArray(effectiveState.providerPriority)
-        ? effectiveState.providerPriority
-        : [];
-    const scored = [];
+    const eligibleNodes = [];
+    let chainIndex = 0;
     for (const provider of ctx.providers) {
         if (!provider || provider.driver === 'cli_subagent' || provider.driver === 'ide')
             continue;
@@ -148,44 +146,31 @@ function resolveGeminiTeamCandidate(tier, ctx) {
             continue;
         if (isCoolingDown(effectiveState, provider.id, nowMs))
             continue;
-        const models = Array.isArray(provider.models) ? provider.models : [];
-        for (const model of models) {
+        for (const model of (provider.models ?? [])) {
             if (!model?.id || !modelMatchesGeminiTier(model.id, tier))
                 continue;
-            const isFree = model.is_free === true ||
-                model.id.toLowerCase().includes(':free') ||
-                ((model.price_per_1m_in ?? 0) === 0 && (model.price_per_1m_out ?? 0) === 0 && provider.id.toLowerCase().includes('free'));
-            const source = classifyProviderSource(provider, model.id);
-            const sourceRank = source === 'google_native_pool'
-                ? 0
-                : source === 'google_api'
-                    ? 1
-                    : source === 'openrouter_free'
-                        ? 2
-                        : 3;
-            const pIdx = priorityOrder.indexOf(provider.id);
-            const priorityRank = pIdx >= 0 ? pIdx : 999;
-            const cost = (model.price_per_1m_in ?? 0) + (model.price_per_1m_out ?? 0);
-            scored.push({
-                candidate: {
-                    providerId: provider.id,
-                    modelId: model.id,
-                    isFree,
-                    source,
-                },
-                freeBucket: preferFree ? (isFree ? 0 : 1) : 0,
-                sourceRank,
-                priorityRank,
-                cost,
+            const isFree = (0, costRouter_1.isModelFree)(provider, model);
+            eligibleNodes.push({
+                provider,
+                model,
+                canonicalProviderId: (0, routingPlan_1.canonicalProviderId)(provider.id),
+                bucket: isFree ? 0 : 2,
+                costFamily: 'api',
+                nativeCost: (model.price_per_1m_in ?? 0) + (model.price_per_1m_out ?? 0),
+                chainIndex: chainIndex++,
+                nodeKey: provider.id + ':' + model.id,
             });
         }
     }
-    scored.sort((a, b) => a.freeBucket - b.freeBucket ||
-        a.sourceRank - b.sourceRank ||
-        a.priorityRank - b.priorityRank ||
-        a.cost - b.cost);
+    const scored = (0, routingPlan_1.rankCandidatesWithBreakdown)(eligibleNodes, 'geminiTeam', effectiveState, ctx.preferFree === false ? { weights: { isFree: 0 } } : {});
     if (scored.length > 0) {
-        return scored[0].candidate;
+        const top = scored[0].candidate;
+        return {
+            providerId: top.provider.id,
+            modelId: top.model.id,
+            isFree: top.bucket === 0,
+            source: classifyProviderSource(top.provider, top.model.id),
+        };
     }
     return {
         providerId: 'native',

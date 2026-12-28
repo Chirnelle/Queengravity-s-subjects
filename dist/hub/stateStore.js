@@ -63,6 +63,7 @@ const fs = __importStar(require("node:fs"));
 const path = __importStar(require("node:path"));
 const node_crypto_1 = require("node:crypto");
 const autoTune_1 = require("./autoTune");
+const providerAvailability_1 = require("./providerAvailability");
 const config_1 = require("./config");
 Object.defineProperty(exports, "createDefaultProvidersConfig", { enumerable: true, get: function () { return config_1.createDefaultProvidersConfig; } });
 Object.defineProperty(exports, "createDefaultTiersConfig", { enumerable: true, get: function () { return config_1.createDefaultTiersConfig; } });
@@ -1705,6 +1706,33 @@ function migrateState(raw, now, targetCtx) {
     if (raw.agentAutoTune !== undefined) {
         state.agentAutoTune = (0, autoTune_1.normalizeAgentAutoTuneState)(raw.agentAutoTune);
     }
+    if (raw.providerAvailability && typeof raw.providerAvailability === 'object' && !Array.isArray(raw.providerAvailability)) {
+        const cleanAvail = {};
+        for (const [k, v] of Object.entries(raw.providerAvailability)) {
+            if (!v || typeof v !== 'object' || Array.isArray(v))
+                continue;
+            const rec = v;
+            const pid = (0, providerAvailability_1.normalizeProviderKey)(typeof rec.providerId === 'string' ? rec.providerId : k);
+            if (!pid || rec.status !== 'unavailable')
+                continue;
+            cleanAvail[pid] = {
+                providerId: pid,
+                status: 'unavailable',
+                reason: (typeof rec.reason === 'string' ? rec.reason : 'transient_failure'),
+                detail: typeof rec.detail === 'string' ? rec.detail : '',
+                actionHint: typeof rec.actionHint === 'string' ? rec.actionHint : '',
+                since: typeof rec.since === 'string' ? rec.since : iso(now),
+                recoverAt: typeof rec.recoverAt === 'string' ? rec.recoverAt : null,
+                nextProbeAt: typeof rec.nextProbeAt === 'string' ? rec.nextProbeAt : iso(now + 1800000),
+                failureCount: typeof rec.failureCount === 'number' && Number.isFinite(rec.failureCount) ? Math.max(1, Math.floor(rec.failureCount)) : 1,
+                ...(typeof rec.lastErrorCode === 'string' ? { lastErrorCode: rec.lastErrorCode } : {}),
+                ...(typeof rec.lastTaskId === 'string' ? { lastTaskId: rec.lastTaskId } : {}),
+                acknowledgedByUserAt: typeof rec.acknowledgedByUserAt === 'string' ? rec.acknowledgedByUserAt : null,
+            };
+        }
+        if (Object.keys(cleanAvail).length > 0)
+            state.providerAvailability = cleanAvail;
+    }
     const migratedSessionSettings = sanitizeSessionSettings(raw.sessionSettings, now, targetCtx, state.routing);
     if (migratedSessionSettings)
         state.sessionSettings = migratedSessionSettings;
@@ -2991,7 +3019,88 @@ class HubStateStore {
     updateProviderConfig(providerId, patch) {
         (0, config_1.updateProviderConfigInFile)(this.hubDir, providerId, patch);
         this.reloadConfigs();
+        this.markProviderAvailable(providerId);
         return this.getPublicSnapshot();
+    }
+    /** Record a classified provider failure into the auto-recovering availability ledger. */
+    recordProviderFailure(providerId, error, opts) {
+        const key = (0, providerAvailability_1.normalizeProviderKey)(providerId);
+        if (!key)
+            return null;
+        // Concurrent busy/occupancy errors must never trigger long-term unavailability.
+        if ((0, providerAvailability_1.isBusyOccupancyError)(error, opts?.fallbackKind))
+            return null;
+        const nowMs = this.now();
+        const prior = this.state.providerAvailability?.[key];
+        const recentlyHealthy = (0, providerAvailability_1.wasProviderRecentlyHealthy)(key, this.state.tasks || [], nowMs);
+        const classified = (0, providerAvailability_1.classifyProviderFailure)(error, {
+            fallbackKind: opts?.fallbackKind,
+            retryAfterSec: opts?.retryAfterSec,
+            priorFailureCount: prior?.failureCount ?? 0,
+            recentlyHealthy,
+        });
+        let saved = null;
+        this.commit((draft) => {
+            if (!draft.providerAvailability)
+                draft.providerAvailability = {};
+            saved = (0, providerAvailability_1.markProviderUnavailable)(draft.providerAvailability, {
+                providerId: key,
+                reason: classified.reason,
+                detail: classified.detail,
+                actionHint: classified.actionHint,
+                recoverAfterSec: classified.recoverAfterSec,
+                errorCode: classified.errorCode,
+                taskId: opts?.taskId,
+            }, nowMs);
+        });
+        return saved;
+    }
+    /** Mark a provider available again (called on task success, login recovery, or recheck). */
+    markProviderAvailable(providerId) {
+        const key = (0, providerAvailability_1.normalizeProviderKey)(providerId);
+        if (!key || !this.state.providerAvailability?.[key])
+            return false;
+        let cleared = false;
+        this.commit((draft) => {
+            cleared = (0, providerAvailability_1.markProviderAvailable)(draft.providerAvailability, key);
+            if (draft.providerAvailability && Object.keys(draft.providerAvailability).length === 0) {
+                delete draft.providerAvailability;
+            }
+        });
+        return cleared;
+    }
+    /** Acknowledge unavailable-provider HUD alerts (clears capsule badge + yellow banner, keeps provider detail notice). */
+    acknowledgeProviderAlerts(providerIds) {
+        const nowMs = this.now();
+        let acknowledged = 0;
+        this.commit((draft) => {
+            acknowledged = (0, providerAvailability_1.acknowledgeProviderAlerts)(draft.providerAvailability, providerIds, nowMs);
+        });
+        return { ok: true, acknowledged };
+    }
+    /** Re-evaluate a provider's local login/credit preflight and restore it if clear. */
+    recheckProviderAvailability(providerId) {
+        const key = (0, providerAvailability_1.normalizeProviderKey)(providerId);
+        const nowMs = this.now();
+        const stateWithoutPersisted = { ...this.state, providerAvailability: undefined };
+        const preflight = (0, providerAvailability_1.evaluateProviderPreflight)(key, stateWithoutPersisted, nowMs);
+        if (!preflight.unavailable) {
+            this.markProviderAvailable(key);
+            return { ok: true, providerId: key, available: true, record: null };
+        }
+        let rec = null;
+        this.commit((draft) => {
+            if (!draft.providerAvailability)
+                draft.providerAvailability = {};
+            rec = (0, providerAvailability_1.markProviderUnavailable)(draft.providerAvailability, {
+                providerId: key,
+                reason: preflight.reason ?? 'transient_failure',
+                detail: preflight.detail,
+                actionHint: preflight.actionHint,
+                recoverAt: preflight.recoverAt ?? null,
+            }, nowMs);
+        });
+        return { ok: true, providerId: key, available: false, record: rec };
     }
     /** Atomically append a new custom provider, reload configs, and return the public snapshot. */
     addProvider(input) {
@@ -3304,8 +3413,15 @@ class HubStateStore {
         });
     }
     setCooldown(nodeKey, entry) {
+        const nowMs = this.now();
         return this.commit((state) => {
             state.cooldowns[nodeKey] = entry;
+            if (nodeKey.endsWith(':*')) {
+                const untilMs = Date.parse(entry.until);
+                if (Number.isFinite(untilMs) && untilMs <= nowMs) {
+                    (0, providerAvailability_1.markProviderAvailable)(state.providerAvailability, nodeKey.slice(0, -2));
+                }
+            }
         });
     }
     /** REQ-056 — clear all active cooldowns for a provider / IDE worker node keys. */

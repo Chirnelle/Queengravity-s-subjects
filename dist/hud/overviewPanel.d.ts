@@ -192,7 +192,7 @@ export declare function renderCustomArchitectureEditor(snapshot: HubPublicSnapsh
 export declare function renderPeerReviewRow(snapshot: HubPublicSnapshot | null, opts?: ArchitectureScopeOpts): string;
 /** Auto mode only: this conversation's level and a switch to pin the other one. */
 export declare function renderAutoLevelRow(snapshot: HubPublicSnapshot | null, opts?: ArchitectureScopeOpts): string;
-/** REQ-005 / REQ-022 / REQ-023 — compact architecture bar rendered directly above the metrics/stats card. */
+export declare function renderUnavailableProvidersBanner(snapshot: HubPublicSnapshot | null, nowMs?: number): string;
 export declare function renderArchitectureBar(snapshotOrDeps: {
     snapshot: HubPublicSnapshot | null;
     activeSessionId?: string | null;

@@ -984,6 +984,29 @@ export interface AgentAutoTuneState {
   auditLog: Array<{ at: string; action: string; summary: string; actor: 'user' | 'agent' }>;
 }
 
+export type ProviderUnavailableReason =
+  | 'not_logged_in'
+  | 'membership_required'
+  | 'no_credits'
+  | 'quota_exhausted'
+  | 'rate_limited'
+  | 'transient_failure';
+
+export interface ProviderAvailabilityRecord {
+  providerId: string;
+  status: 'available' | 'unavailable' | 'probing';
+  reason: ProviderUnavailableReason;
+  detail: string;
+  actionHint: string;
+  since: string;
+  recoverAt: string | null;
+  nextProbeAt: string;
+  failureCount: number;
+  lastErrorCode?: string;
+  lastTaskId?: string;
+  acknowledgedByUserAt?: string | null;
+}
+
 export interface HubState {
   version: 1;
   updatedAt: string;
@@ -1027,6 +1050,8 @@ export interface HubState {
   webAccess?: WebAccessConfig;
   /** Authorized Agent Self-Tuning state (mode defaults to 'off'; HUD-only mode control). */
   agentAutoTune?: AgentAutoTuneState;
+  /** Temporary provider unavailability ledger (auto-recovers on expiry, events, or passive probe). */
+  providerAvailability?: Record<string, ProviderAvailabilityRecord>;
   /** REQ-029 — per-session architecture/routing overrides; global values remain fallback. */
   sessionSettings?: Record<string, SessionOverrideSettings>;
   /** REQ-036 — AI-managed provider groups for free-quota concurrent dispatch (no raw keys). */

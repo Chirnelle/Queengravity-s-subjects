@@ -27,6 +27,29 @@ export type AnomalySeverity = 'urgent_loop' | 'blocking' | 'hanging' | 'context'
 
 export type AgentAutoTuneMode = 'off' | 'approve' | 'auto_safe';
 
+export type ProviderUnavailableReason =
+  | 'not_logged_in'
+  | 'membership_required'
+  | 'no_credits'
+  | 'quota_exhausted'
+  | 'rate_limited'
+  | 'transient_failure';
+
+export interface ProviderAvailabilityRecord {
+  providerId: string;
+  status: 'available' | 'unavailable' | 'probing';
+  reason: ProviderUnavailableReason;
+  detail: string;
+  actionHint: string;
+  since: string;
+  recoverAt: string | null;
+  nextProbeAt: string;
+  failureCount: number;
+  lastErrorCode?: string;
+  lastTaskId?: string;
+  acknowledgedByUserAt?: string | null;
+}
+
 export interface AutoTuneChanges {
   providerPriorityOrder?: string[];
   clearStaleCooldowns?: boolean;
@@ -1083,6 +1106,7 @@ export interface HubState {
   webAccess?: { enabled: boolean; allowLocalhost?: boolean; searchEngine?: 'auto' | 'google' | 'duckduckgo' };
   /** Authorized Agent Self-Tuning state (HUD-only mode toggle + proposals + rollback snapshots). */
   agentAutoTune?: AgentAutoTuneState;
+  providerAvailability?: Record<string, ProviderAvailabilityRecord>;
 }
 
 export type CapsuleVisualPhase =
@@ -2263,6 +2287,8 @@ export type HubIpcAction =
   | 'set-workbuddy'
   | 'set-provider-setting'
   | 'set-pinned-slots'
+  | 'ack-provider-alerts'
+  | 'recheck-provider'
   | 'set-capsule-metric'
   | 'refresh-quota'
   | 'reload-config'

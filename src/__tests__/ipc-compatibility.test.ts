@@ -233,6 +233,8 @@ describe('standalone custom model addon', () => {
       'hub:recover-activity',
       'hub:set-active-subagent',
       'hub:set-subagent-override',
+      'hub:ack-provider-alerts',
+      'hub:recheck-provider',
       'hub:get-icon',
       'hub:set-provider-disabled',
       'hub:set-low-privacy',

@@ -198,6 +198,22 @@ function autoTuneTool() {
   };
 }
 
+function diagnoseFailuresTool() {
+  return {
+    name: 'hub_diagnose_failures',
+    description: 'Investigate why providers are unavailable or why recent subagent tasks failed. Automatically returns structured reasons (not_logged_in, membership_required, no_credits, quota_exhausted, rate_limited, transient_failure), remaining recovery time, action hints, and sanitized recent failure evidence.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        provider: stringProperty('Optional provider id to filter diagnostics (e.g. qoder-cn, trae-cn, workbuddy-cn).', { minLength: 1, maxLength: 64 }),
+        task_id: stringProperty('Optional failed task_id to inspect.', { minLength: 1, maxLength: 128 }),
+        limit: { type: 'integer', minimum: 1, maximum: 30, description: 'Maximum recent failure entries to return (default 10).' },
+      },
+      additionalProperties: false,
+    },
+  };
+}
+
 function getTaskStatusTool() {
   return {
     name: 'get_task_status',
@@ -340,7 +356,7 @@ export function formatHubRoutingStatus(snapshot, result = null) {
 
 /** Fresh, unshared static tool descriptors (snapshot intentionally ignored). */
 export function buildHubTools(_snapshot) {
-  return [offloadTool(), delegateTool(), abortTool(), getTaskStatusTool(), fileAnalysisTool(), inspectHealthTool(), autoTuneTool()];
+  return [offloadTool(), delegateTool(), abortTool(), getTaskStatusTool(), fileAnalysisTool(), inspectHealthTool(), diagnoseFailuresTool(), autoTuneTool()];
 }
 
 function submitAndWaitTool() {

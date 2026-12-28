@@ -249,4 +249,175 @@ describe('hud inlineSubagentView (Scheme B)', () => {
 
     view.destroy();
   });
+
+  it('matches collapsed toolSummary rows (Tier 2) even without [data-testid="conversation-view"] via composer fallback', () => {
+    dom = new JSDOM(`
+      <div class="chat-shell">
+        <div class="messages-scroll">
+          <div class="thinking-step" id="collapsed-step">Executed Audit routingPlan and guard hook</div>
+        </div>
+        <div data-testid="agent-input-box"><textarea></textarea></div>
+      </div>
+    `);
+    const doc = dom.window.document;
+    const win = dom.window as unknown as Window;
+
+    const view = createInlineSubagentView({
+      doc,
+      win,
+      now: () => Date.parse('2026-12-27T13:00:20Z'),
+    });
+
+    view.updateSnapshot(
+      makeSnapshot({
+        tasks: [
+          {
+            taskId: 'task-tier2-1',
+            title: 'Audit routingPlan and guard hook',
+            tool: 'offload_fast_task',
+            status: 'completed',
+            provider: 'qoder-cn',
+            model: 'DeepSeek-Flash',
+            startedAt: '2026-12-27T13:00:00Z',
+            endedAt: '2026-12-27T13:00:15Z',
+            updatedAt: '2026-12-27T13:00:15Z',
+          },
+        ],
+      }),
+    );
+
+    const step = doc.getElementById('collapsed-step')!;
+    const card = step.nextElementSibling as HTMLElement | null;
+    expect(card?.getAttribute('data-agy-inline-subagent')).toBe('1');
+    expect(card?.getAttribute('data-agy-inline-tier')).toBe('2');
+    expect(card?.getAttribute('data-agy-task-id')).toBe('task-tier2-1');
+    expect(card?.textContent).toContain('Audit routingPlan and guard hook');
+
+    view.destroy();
+  });
+
+  it('anchors running tasks to latest thinking block (Tier 3), lingers on completion, and deduplicates once Tier 2 matches', () => {
+    dom = new JSDOM(`
+      <div class="chat-shell">
+        <div class="messages-scroll" id="scroll">
+          <div class="worked-header" id="worked-1">Worked for 12s</div>
+        </div>
+        <div data-testid="agent-input-box"><textarea></textarea></div>
+      </div>
+    `);
+    const doc = dom.window.document;
+    const win = dom.window as unknown as Window;
+    let nowMs = Date.parse('2026-12-27T13:05:10Z');
+
+    const view = createInlineSubagentView({
+      doc,
+      win,
+      now: () => nowMs,
+    });
+
+    view.updateSnapshot(
+      makeSnapshot({
+        tasks: [
+          {
+            taskId: 'task-live-7',
+            title: 'Analyze inline thinking DOM',
+            tool: 'delegate_heavy_subagent',
+            status: 'running',
+            provider: 'workbuddy-cn',
+            model: 'Hy4 flash',
+            startedAt: '2026-12-27T13:05:00Z',
+            updatedAt: '2026-12-27T13:05:09Z',
+            thinking: 'Inspecting composer-relative root',
+          },
+        ],
+      }),
+    );
+
+    const worked = doc.getElementById('worked-1')!;
+    const liveCard = worked.nextElementSibling as HTMLElement | null;
+    expect(liveCard?.getAttribute('data-agy-inline-live')).toBe('1');
+    expect(liveCard?.getAttribute('data-agy-inline-tier')).toBe('3');
+    expect(liveCard?.textContent).toContain('Inspecting composer-relative root');
+
+    // Completes -> still lingers on Tier 3 within 3 minutes
+    nowMs = Date.parse('2026-12-27T13:05:25Z');
+    view.updateSnapshot(
+      makeSnapshot({
+        tasks: [
+          {
+            taskId: 'task-live-7',
+            title: 'Analyze inline thinking DOM',
+            tool: 'delegate_heavy_subagent',
+            status: 'completed',
+            provider: 'workbuddy-cn',
+            model: 'Hy4 flash',
+            startedAt: '2026-12-27T13:05:00Z',
+            endedAt: '2026-12-27T13:05:20Z',
+            updatedAt: '2026-12-27T13:05:20Z',
+          },
+        ],
+      }),
+    );
+    expect(doc.querySelectorAll('[data-agy-task-id="task-live-7"]').length).toBe(1);
+
+    // Once exact step row appears, Tier 2 binds and removes the Tier 3 live duplicate
+    const stepRow = doc.createElement('div');
+    stepRow.textContent = 'Executed Analyze inline thinking DOM';
+    doc.getElementById('scroll')!.appendChild(stepRow);
+    view.scanNow();
+    const cards = doc.querySelectorAll<HTMLElement>('[data-agy-task-id="task-live-7"]');
+    expect(cards.length).toBe(1);
+    expect(cards[0].getAttribute('data-agy-inline-tier')).toBe('2');
+
+    view.destroy();
+  });
+
+  it('matches nested React Fiber step.mcpTool props up to depth 10', () => {
+    dom = new JSDOM(`
+      <main data-testid="conversation-view">
+        <div class="opaque-step" id="fiber-step">Running helper step</div>
+      </main>
+    `);
+    const doc = dom.window.document;
+    const win = dom.window as unknown as Window;
+    const stepEl = doc.getElementById('fiber-step')! as unknown as Record<string, unknown>;
+    stepEl.__reactFiber$test = {
+      memoizedProps: {},
+      return: {
+        memoizedProps: {
+          step: {
+            mcpTool: {
+              toolName: 'mcp_subagent-hub_offload_fast_task',
+              taskId: 'task-fiber-88',
+            },
+          },
+        },
+      },
+    };
+
+    const view = createInlineSubagentView({ doc, win, now: () => 50_000 });
+    view.updateSnapshot(
+      makeSnapshot({
+        tasks: [
+          {
+            taskId: 'task-fiber-88',
+            title: 'Fiber matched task',
+            tool: 'offload_fast_task',
+            status: 'completed',
+            provider: 'google_ai_studio',
+            model: 'gemini-3.1-flash-lite',
+            startedAt: 40_000,
+            endedAt: 45_000,
+            updatedAt: 45_000,
+          },
+        ],
+      }),
+    );
+
+    const card = doc.getElementById('fiber-step')!.nextElementSibling as HTMLElement | null;
+    expect(card?.getAttribute('data-agy-inline-tier')).toBe('1');
+    expect(card?.getAttribute('data-agy-task-id')).toBe('task-fiber-88');
+
+    view.destroy();
+  });
 });

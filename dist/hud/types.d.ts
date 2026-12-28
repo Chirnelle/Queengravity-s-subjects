@@ -11,6 +11,21 @@ export type ProviderCategory = 'official' | 'cli' | 'relay' | 'local' | 'ide';
 export type AnomalyKind = 'tool_loop' | 'retry_storm' | 'hanging' | 'awaiting_approval' | 'provider_auth_401' | 'provider_billing_402' | 'provider_rate_limit_429' | 'context_high' | 'fatal' | 'circuit_broken';
 export type AnomalySeverity = 'urgent_loop' | 'blocking' | 'hanging' | 'context' | 'fatal_transient';
 export type AgentAutoTuneMode = 'off' | 'approve' | 'auto_safe';
+export type ProviderUnavailableReason = 'not_logged_in' | 'membership_required' | 'no_credits' | 'quota_exhausted' | 'rate_limited' | 'transient_failure';
+export interface ProviderAvailabilityRecord {
+    providerId: string;
+    status: 'available' | 'unavailable' | 'probing';
+    reason: ProviderUnavailableReason;
+    detail: string;
+    actionHint: string;
+    since: string;
+    recoverAt: string | null;
+    nextProbeAt: string;
+    failureCount: number;
+    lastErrorCode?: string;
+    lastTaskId?: string;
+    acknowledgedByUserAt?: string | null;
+}
 export interface AutoTuneChanges {
     providerPriorityOrder?: string[];
     clearStaleCooldowns?: boolean;
@@ -702,6 +717,7 @@ export interface HubState {
     };
     /** Authorized Agent Self-Tuning state (HUD-only mode toggle + proposals + rollback snapshots). */
     agentAutoTune?: AgentAutoTuneState;
+    providerAvailability?: Record<string, ProviderAvailabilityRecord>;
 }
 export type CapsuleVisualPhase = 'idle' | 'running' | 'parallel' | 'waiting' | 'degraded' | 'anomaly_low' | 'anomaly_high' | 'settled';
 export interface HudVisualTelemetry {
@@ -1341,7 +1357,7 @@ export declare const HUB_CHANNELS: {
     readonly advisorControl: "hub:advisor-control";
 };
 /** Every `hub:*` invoke action understood by the HUD. */
-export type HubIpcAction = 'get-state' | 'set-routing' | 'set-architecture' | 'advisor-control' | 'set-peer-review' | 'set-workbuddy' | 'set-provider-setting' | 'set-pinned-slots' | 'set-capsule-metric' | 'refresh-quota' | 'reload-config' | 'abort-task' | 'get-task' | 'send-task-message' | 'get-analytics' | 'abort-activity' | 'recover-activity' | 'set-active-subagent' | 'set-subagent-override' | 'set-provider-priority' | 'get-icon' | 'reconcile-workbuddy-credits' | 'set-provider-disabled' | 'set-low-privacy' | 'open-provider-login' | 'install-workbuddy-cli' | 'workbuddy-snapshot' | 'workbuddy-action' | 'provider-checkin-action' | 'update-provider-config' | 'add-provider' | 'delete-provider' | 'discover-provider-models' | 'refresh-provider-pricing' | 'set-local-model-idle' | 'set-web-access' | 'open-browser-login' | 'auto-tune' | 'unload-local-model' | 'trae-worker-action' | 'swarm-action';
+export type HubIpcAction = 'get-state' | 'set-routing' | 'set-architecture' | 'advisor-control' | 'set-peer-review' | 'set-workbuddy' | 'set-provider-setting' | 'set-pinned-slots' | 'ack-provider-alerts' | 'recheck-provider' | 'set-capsule-metric' | 'refresh-quota' | 'reload-config' | 'abort-task' | 'get-task' | 'send-task-message' | 'get-analytics' | 'abort-activity' | 'recover-activity' | 'set-active-subagent' | 'set-subagent-override' | 'set-provider-priority' | 'get-icon' | 'reconcile-workbuddy-credits' | 'set-provider-disabled' | 'set-low-privacy' | 'open-provider-login' | 'install-workbuddy-cli' | 'workbuddy-snapshot' | 'workbuddy-action' | 'provider-checkin-action' | 'update-provider-config' | 'add-provider' | 'delete-provider' | 'discover-provider-models' | 'refresh-provider-pricing' | 'set-local-model-idle' | 'set-web-access' | 'open-browser-login' | 'auto-tune' | 'unload-local-model' | 'trae-worker-action' | 'swarm-action';
 export declare function hubIpcChannel(name: HubIpcAction): string;
 export declare function esc(value: unknown): string;
 export declare function formatTokens(value: number): string;

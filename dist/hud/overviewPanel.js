@@ -21,6 +21,7 @@ exports.renderSoloShortcut = renderSoloShortcut;
 exports.renderCustomArchitectureEditor = renderCustomArchitectureEditor;
 exports.renderPeerReviewRow = renderPeerReviewRow;
 exports.renderAutoLevelRow = renderAutoLevelRow;
+exports.renderUnavailableProvidersBanner = renderUnavailableProvidersBanner;
 exports.renderArchitectureBar = renderArchitectureBar;
 exports.renderBossAdvisorBadge = renderBossAdvisorBadge;
 exports.renderBossManagerCard = renderBossManagerCard;
@@ -430,6 +431,52 @@ const PRIMARY_ARCHITECTURE_MODES = [
     'auto',
 ];
 /** REQ-005 / REQ-022 / REQ-023 — compact architecture bar rendered directly above the metrics/stats card. */
+function hudProviderReasonZh(reason) {
+    switch (reason) {
+        case 'not_logged_in':
+            return '未登录';
+        case 'membership_required':
+            return '需会员';
+        case 'no_credits':
+            return '积分不足';
+        case 'quota_exhausted':
+            return '等待额度刷新';
+        case 'rate_limited':
+            return '限流中';
+        default:
+            return '调用失败暂避';
+    }
+}
+function renderUnavailableProvidersBanner(snapshot, nowMs = Date.now()) {
+    const availMap = snapshot?.state?.providerAvailability;
+    if (!availMap || typeof availMap !== 'object')
+        return '';
+    const items = Object.values(availMap).filter((rec) => {
+        if (!rec || rec.status !== 'unavailable' || rec.acknowledgedByUserAt)
+            return false;
+        if (rec.recoverAt) {
+            const ms = Date.parse(rec.recoverAt);
+            if (Number.isFinite(ms) && ms <= nowMs)
+                return false;
+        }
+        return true;
+    });
+    if (items.length === 0)
+        return '';
+    const chips = items
+        .map((rec) => `<button type="button" class="agy-hub-unavail-chip" data-agy-hub-control="open-unavail-provider" ` +
+        `data-agy-hub-value="${(0, types_1.esc)(rec.providerId)}" title="${(0, types_1.esc)(rec.detail || rec.actionHint)}">` +
+        `${(0, types_1.esc)((0, types_1.providerDisplayLabel)(rec.providerId))}（${(0, types_1.esc)(hudProviderReasonZh(rec.reason))}）</button>`)
+        .join('');
+    return (`<div class="agy-hub-unavail-banner" data-agy-unavail-banner="1" role="status">` +
+        `<div class="agy-hub-unavail-banner-main">` +
+        `<span class="agy-hub-unavail-banner-title">⚠ ${items.length} 个供应商暂时不可用（已移出自动派发池）：</span>` +
+        `<div class="agy-hub-unavail-chips">${chips}</div>` +
+        `</div>` +
+        `<button type="button" class="agy-hub-unavail-ack-btn" data-agy-hub-control="ack-provider-alerts" ` +
+        `title="确认已知晓并清除胶囊红圈与横幅">已查看</button>` +
+        `</div>`);
+}
 function renderArchitectureBar(snapshotOrDeps) {
     const snapshot = snapshotOrDeps && typeof snapshotOrDeps === 'object' && 'snapshot' in snapshotOrDeps
         ? snapshotOrDeps.snapshot
@@ -585,7 +632,9 @@ function renderArchitectureBar(snapshotOrDeps) {
                     .join('') +
                 `</div></details>`
             : '');
-    return (`<section class="agy-hub-card agy-hub-arch-bar" data-agy-arch-bar="true" data-agy-arch-mode="${(0, types_1.esc)(arch.mode)}">` +
+    const unavailableBannerHtml = renderUnavailableProvidersBanner(snapshot);
+    return (unavailableBannerHtml +
+        `<section class="agy-hub-card agy-hub-arch-bar" data-agy-arch-bar="true" data-agy-arch-mode="${(0, types_1.esc)(arch.mode)}">` +
         `<div class="agy-hub-arch-primary agy-hub-arch-modes" role="group" aria-label="Main Agent Architecture">` +
         renderSoloShortcut(snapshot, archOpts) +
         primaryModeButtons +

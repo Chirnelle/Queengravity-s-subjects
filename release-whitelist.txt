@@ -811,3 +811,5 @@ dist/hud/inlineSubagentView.js
 src/hub/autoTune.ts
 dist/hub/autoTune.js
 plugin/antigravity-subagent-hub/scripts/subagent-reminder-hook.mjs
+src/hub/providerAvailability.ts
+dist/hub/providerAvailability.js

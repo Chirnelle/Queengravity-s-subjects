@@ -68,16 +68,53 @@ interface MountedEntry {
 }
 
 const CONVERSATION_ROOT_SELECTOR =
-  '[data-testid="conversation-view"], [data-testid="autoscroll-viewport"], [role="log"]';
+  '[data-testid="conversation-view"], [data-testid="cascade-view"], [data-testid="autoscroll-viewport"], [role="log"], main';
+const COMPOSER_ANCHOR_SELECTOR =
+  '[data-testid="agent-input-box"], .no-focus-agent-input, [role="combobox"][contenteditable="true"][aria-label="Message input"]';
 const IGNORED_ANCESTOR_SELECTOR =
   '.agy-hub-root, #agy-deepseek-hud, #agy-deepseek-popover, [data-agy-inline-subagent]';
 const SUBAGENT_TOOL_RE =
   /\b(?:mcp_subagent-hub_)?(offload_fast_task|delegate_heavy_subagent|submit_and_wait|swarm_control)\b/i;
+const THINKING_ANCHOR_RE = /\b(Worked for|Working|Thought for|Thinking|Explored|Executed|Ran)\b/i;
 const SUBAGENT_META_TASK_RE = /\[subagent_meta:[^\]]*task_id=["']([^"']+)["']/i;
 const TASK_ID_INLINE_RE = /\btask_id["'\s:=]+([a-z0-9_-]{6,64})/i;
 const RUN_ID_INLINE_RE = /\brun_id["'\s:=]+([a-z0-9_-]{6,64})/i;
 const MAX_STEP_TEXT_LEN = 2400;
+const TITLE_MATCH_MIN_LEN = 10;
+const TITLE_MATCH_MAX_LEN = 260;
+const LIVE_LINGER_MS = 180_000;
 const DEFAULT_DEBOUNCE_MS = 150;
+
+const FIBER_NESTED_KEYS = ['step', 'toolCall', 'mcpTool', 'invocation', 'item', 'data', 'node'] as const;
+
+function extractHintFromPropsObject(obj: Record<string, unknown> | null | undefined): StepMatchHint | null {
+  if (!obj || typeof obj !== 'object') return null;
+  const rawTool =
+    (typeof obj.toolName === 'string' && obj.toolName) ||
+    (typeof obj.tool_name === 'string' && obj.tool_name) ||
+    (typeof obj.name === 'string' && obj.name) ||
+    (typeof obj.tool === 'string' && obj.tool) ||
+    '';
+  const m = rawTool.match(SUBAGENT_TOOL_RE);
+  if (m) {
+    const tool = m[1].toLowerCase() as MatchedToolKind;
+    const summaryHint =
+      (typeof obj.toolSummary === 'string' && obj.toolSummary.trim()) ||
+      (typeof obj.summary === 'string' && obj.summary.trim()) ||
+      (typeof obj.title === 'string' && obj.title.trim()) ||
+      undefined;
+    const taskId =
+      (typeof obj.taskId === 'string' && obj.taskId.trim()) ||
+      (typeof obj.task_id === 'string' && obj.task_id.trim()) ||
+      undefined;
+    const runId =
+      (typeof obj.runId === 'string' && obj.runId.trim()) ||
+      (typeof obj.run_id === 'string' && obj.run_id.trim()) ||
+      undefined;
+    return { tool, taskId, runId, summaryHint };
+  }
+  return null;
+}
 
 function extractFiberHint(el: Element): StepMatchHint | null {
   try {
@@ -87,24 +124,21 @@ function extractFiberHint(el: Element): StepMatchHint | null {
     );
     if (!key) return null;
     let node = rec[key] as Record<string, unknown> | null | undefined;
-    for (let depth = 0; depth < 4 && node && typeof node === 'object'; depth += 1) {
+    for (let depth = 0; depth < 10 && node && typeof node === 'object'; depth += 1) {
       const props = (node.memoizedProps ?? node) as Record<string, unknown> | undefined;
       if (props && typeof props === 'object') {
-        const rawTool =
-          (typeof props.toolName === 'string' && props.toolName) ||
-          (typeof props.name === 'string' && props.name) ||
-          (typeof props.tool === 'string' && props.tool) ||
-          '';
-        const m = rawTool.match(SUBAGENT_TOOL_RE);
-        if (m) {
-          const tool = m[1].toLowerCase() as MatchedToolKind;
-          const summaryHint =
-            (typeof props.toolSummary === 'string' && props.toolSummary.trim()) ||
-            (typeof props.summary === 'string' && props.summary.trim()) ||
-            undefined;
-          const taskId = typeof props.taskId === 'string' && props.taskId.trim() ? props.taskId.trim() : undefined;
-          const runId = typeof props.runId === 'string' && props.runId.trim() ? props.runId.trim() : undefined;
-          return { tool, taskId, runId, summaryHint };
+        const direct = extractHintFromPropsObject(props);
+        if (direct) return direct;
+        for (const nestedKey of FIBER_NESTED_KEYS) {
+          const nested = props[nestedKey] as Record<string, unknown> | undefined;
+          if (!nested || typeof nested !== 'object') continue;
+          const hit = extractHintFromPropsObject(nested);
+          if (hit) return hit;
+          for (const subKey of ['toolCall', 'mcpTool', 'metadata'] as const) {
+            const sub = nested[subKey] as Record<string, unknown> | undefined;
+            const subHit = extractHintFromPropsObject(sub);
+            if (subHit) return subHit;
+          }
         }
       }
       node = node.return as Record<string, unknown> | null | undefined;
@@ -113,6 +147,99 @@ function extractFiberHint(el: Element): StepMatchHint | null {
     /* ignore restricted fiber access */
   }
   return null;
+}
+
+function normalizeMatchText(text: string): string {
+  return text.toLowerCase().replace(/[^a-z0-9\u4e00-\u9fff]+/g, ' ').trim();
+}
+
+function titlesMatchText(stepText: string, candidateTitle: string): boolean {
+  const normTitle = normalizeMatchText(candidateTitle);
+  if (normTitle.length < TITLE_MATCH_MIN_LEN || normTitle === 'untitled task') return false;
+  const normStep = normalizeMatchText(stepText);
+  if (!normStep) return false;
+  if (normStep.includes(normTitle)) return true;
+  const titleTokens = normTitle.split(' ').filter((t) => t.length >= 3);
+  if (titleTokens.length < 2) return false;
+  const stepTokens = new Set(normStep.split(' ').filter((t) => t.length >= 3));
+  let matched = 0;
+  for (const tok of titleTokens) {
+    if (stepTokens.has(tok)) matched += 1;
+  }
+  return matched >= 2 && matched / titleTokens.length >= 0.6;
+}
+
+function findConversationRoots(doc: Document): Element[] {
+  const explicit = Array.from(doc.querySelectorAll(CONVERSATION_ROOT_SELECTOR)).filter(
+    (el) => !el.closest?.(IGNORED_ANCESTOR_SELECTOR),
+  );
+  if (explicit.length > 0) return explicit;
+  const composer = doc.querySelector(COMPOSER_ANCHOR_SELECTOR);
+  if (composer && !composer.closest?.(IGNORED_ANCESTOR_SELECTOR)) {
+    let cur: Element | null = composer.parentElement;
+    for (let depth = 0; depth < 8 && cur && cur !== doc.body; depth += 1) {
+      if (!cur.closest?.(IGNORED_ANCESTOR_SELECTOR) && cur.children.length >= 2) {
+        return [cur];
+      }
+      cur = cur.parentElement;
+    }
+  }
+  return doc.body ? [doc.body] : [];
+}
+
+function findTitleMatchedStepCandidates(
+  root: Element,
+  tasks: TaskSnapshot[],
+  claimedTaskIds: Set<string>,
+  claimedHosts: Set<Element>,
+): Array<{ el: Element; task: TaskSnapshot }> {
+  const unclaimed = tasks.filter(
+    (t) => !claimedTaskIds.has(t.taskId) && normalizeMatchText(taskTitle(t)).length >= TITLE_MATCH_MIN_LEN,
+  );
+  if (unclaimed.length === 0) return [];
+  const out: Array<{ el: Element; task: TaskSnapshot }> = [];
+  const all = root.querySelectorAll('div, section, article, li, details, button, summary');
+  for (let i = 0; i < all.length; i += 1) {
+    const el = all[i];
+    if (claimedHosts.has(el) || el.closest?.(IGNORED_ANCESTOR_SELECTOR) || el.closest?.(COMPOSER_ANCHOR_SELECTOR)) {
+      continue;
+    }
+    const text = (el.textContent || '').trim();
+    if (text.length < TITLE_MATCH_MIN_LEN || text.length > TITLE_MATCH_MAX_LEN) continue;
+    const matchedTask = unclaimed.find((t) => !claimedTaskIds.has(t.taskId) && titlesMatchText(text, taskTitle(t)));
+    if (!matchedTask) continue;
+    let hasMatchingChild = false;
+    for (let j = i + 1; j < all.length; j += 1) {
+      const child = all[j];
+      if (!el.contains(child)) break;
+      const cText = (child.textContent || '').trim();
+      if (cText.length >= TITLE_MATCH_MIN_LEN && cText.length <= TITLE_MATCH_MAX_LEN && titlesMatchText(cText, taskTitle(matchedTask))) {
+        hasMatchingChild = true;
+        break;
+      }
+    }
+    if (hasMatchingChild) continue;
+    claimedTaskIds.add(matchedTask.taskId);
+    claimedHosts.add(el);
+    out.push({ el, task: matchedTask });
+  }
+  return out;
+}
+
+function findLatestThinkingAnchor(root: Element): Element | null {
+  const all = root.querySelectorAll('div, section, article, li, details, summary, button');
+  let best: Element | null = null;
+  for (let i = all.length - 1; i >= 0; i -= 1) {
+    const el = all[i];
+    if (el.closest?.(IGNORED_ANCESTOR_SELECTOR) || el.closest?.(COMPOSER_ANCHOR_SELECTOR)) continue;
+    const text = (el.textContent || '').trim();
+    if (!text || text.length > 360) continue;
+    if (THINKING_ANCHOR_RE.test(text)) {
+      best = el;
+      break;
+    }
+  }
+  return best;
 }
 
 function extractTextHint(text: string): StepMatchHint | null {
@@ -227,9 +354,12 @@ export function createInlineSubagentView(deps: InlineSubagentViewDeps): InlineSu
 
   const mountedByHost = new WeakMap<Element, MountedEntry>();
   const mountedEntries = new Set<MountedEntry>();
+  const liveMountedByTaskId = new Map<string, MountedEntry>();
+  const liveSeenAtByTaskId = new Map<string, number>();
   const expandedKeys = new Set<string>();
   const detailCache = new Map<string, TaskDetailPayload>();
   const detailLoading = new Set<string>();
+  let tickTimer: ReturnType<typeof setInterval> | undefined;
 
   function collectTasks(snap: HubPublicSnapshot | null): TaskSnapshot[] {
     if (!snap) return [];
@@ -470,6 +600,57 @@ export function createInlineSubagentView(deps: InlineSubagentViewDeps): InlineSu
         mountedEntries.delete(entry);
       }
     }
+    for (const [taskId, entry] of [...liveMountedByTaskId.entries()]) {
+      if (!entry.host.isConnected || !entry.card.isConnected) {
+        entry.card.remove();
+        liveMountedByTaskId.delete(taskId);
+      }
+    }
+  }
+
+  function mountOrUpdateHostCard(el: Element, binding: ResolvedBinding, tier: 1 | 2): void {
+    const expanded = expandedKeys.has(binding.key);
+    const sig = computeSig(binding, expanded);
+    let entry = mountedByHost.get(el);
+    if (!entry) {
+      const card = doc.createElement('div');
+      card.className = 'agy-inline-subagent';
+      card.setAttribute('data-agy-inline-subagent', '1');
+      card.setAttribute('data-agy-inline-tier', String(tier));
+      card.setAttribute('data-agy-inline-key', binding.key);
+      if (binding.task) card.setAttribute('data-agy-task-id', binding.task.taskId);
+      el.after(card);
+      entry = { host: el, card, key: binding.key, lastSig: '' };
+      mountedByHost.set(el, entry);
+      mountedEntries.add(entry);
+    }
+    if (entry.lastSig !== sig) {
+      entry.key = binding.key;
+      entry.lastSig = sig;
+      entry.card.setAttribute('data-agy-inline-key', binding.key);
+      entry.card.setAttribute('data-agy-inline-tier', String(tier));
+      entry.card.innerHTML = renderCardHtml(binding, expanded);
+    }
+    bindCardEvents(entry.card, binding);
+    // If this task was previously mounted on the Tier 3 live anchor, remove the duplicate live card.
+    if (binding.task) {
+      const liveEntry = liveMountedByTaskId.get(binding.task.taskId);
+      if (liveEntry) {
+        liveEntry.card.remove();
+        liveMountedByTaskId.delete(binding.task.taskId);
+      }
+    }
+  }
+
+  function syncActiveTicker(hasActive: boolean): void {
+    if (hasActive && !tickTimer && !stopped) {
+      tickTimer = setInterval(() => {
+        if (!stopped) scanNow();
+      }, 1000);
+    } else if ((!hasActive || stopped) && tickTimer) {
+      clearInterval(tickTimer);
+      tickTimer = undefined;
+    }
   }
 
   function scanNow(): void {
@@ -478,44 +659,116 @@ export function createInlineSubagentView(deps: InlineSubagentViewDeps): InlineSu
     const tasks = collectTasks(snapshot);
     const runs =
       (snapshot as unknown as { orchestrator?: { runs?: OrchestratorRunSummary[] } } | null)?.orchestrator?.runs ?? [];
-    if (tasks.length === 0 && runs.length === 0) return;
+    if (tasks.length === 0 && runs.length === 0) {
+      syncActiveTicker(false);
+      return;
+    }
 
-    const roots = Array.from(doc.querySelectorAll(CONVERSATION_ROOT_SELECTOR));
-    if (roots.length === 0) return;
+    const roots = findConversationRoots(doc);
+    if (roots.length === 0) {
+      syncActiveTicker(false);
+      return;
+    }
     ensureObserver(roots[0]);
 
     const claimedTaskIds = new Set<string>();
     const claimedRunIds = new Set<string>();
+    const claimedHosts = new Set<Element>();
 
+    // Tier 1: Fiber + explicit MCP tool name / task_id matching
     for (const root of roots) {
       if (root.closest?.(IGNORED_ANCESTOR_SELECTOR)) continue;
       const candidates = findStepCandidates(root);
       for (const { el, hint } of candidates) {
         const binding = resolveBinding(el, hint, tasks, runs, claimedTaskIds, claimedRunIds);
         if (!binding) continue;
-        const expanded = expandedKeys.has(binding.key);
-        const sig = computeSig(binding, expanded);
-        let entry = mountedByHost.get(el);
-        if (!entry) {
-          const card = doc.createElement('div');
-          card.className = 'agy-inline-subagent';
-          card.setAttribute('data-agy-inline-subagent', '1');
-          card.setAttribute('data-agy-inline-key', binding.key);
-          if (binding.task) card.setAttribute('data-agy-task-id', binding.task.taskId);
-          el.after(card);
-          entry = { host: el, card, key: binding.key, lastSig: '' };
-          mountedByHost.set(el, entry);
-          mountedEntries.add(entry);
-        }
-        if (entry.lastSig !== sig) {
-          entry.key = binding.key;
-          entry.lastSig = sig;
-          entry.card.setAttribute('data-agy-inline-key', binding.key);
-          entry.card.innerHTML = renderCardHtml(binding, expanded);
-        }
-        bindCardEvents(entry.card, binding);
+        claimedHosts.add(el);
+        mountOrUpdateHostCard(el, binding, 1);
       }
     }
+
+    // Tier 2: Collapsed Antigravity step rows showing toolSummary/title without raw tool name
+    for (const root of roots) {
+      if (root.closest?.(IGNORED_ANCESTOR_SELECTOR)) continue;
+      const titleHits = findTitleMatchedStepCandidates(root, tasks, claimedTaskIds, claimedHosts);
+      for (const { el, task } of titleHits) {
+        const toolKind = (SUBAGENT_TOOL_RE.exec(task.tool || '')?.[1]?.toLowerCase() ??
+          'offload_fast_task') as MatchedToolKind;
+        const binding: ResolvedBinding = {
+          key: `task:${task.taskId}`,
+          kind: 'task',
+          tool: toolKind,
+          task,
+        };
+        mountOrUpdateHostCard(el, binding, 2);
+      }
+    }
+
+    // Tier 3: Live thinking-block anchor for running/queued tasks (and recently completed tasks that were shown live)
+    const nowMs = nowFn();
+    const liveCandidates = tasks.filter((t) => {
+      if (claimedTaskIds.has(t.taskId)) return false;
+      if (isTaskActive(t.status)) {
+        liveSeenAtByTaskId.set(t.taskId, nowMs);
+        return true;
+      }
+      const seenAt = liveSeenAtByTaskId.get(t.taskId);
+      if (seenAt !== undefined) {
+        const endMs = t.endedAt ? Date.parse(String(t.endedAt)) : seenAt;
+        if (Number.isFinite(endMs) && nowMs - endMs <= LIVE_LINGER_MS) {
+          return true;
+        }
+        liveSeenAtByTaskId.delete(t.taskId);
+      }
+      return false;
+    });
+
+    const liveIds = new Set(liveCandidates.map((t) => t.taskId));
+    for (const [tid, entry] of [...liveMountedByTaskId.entries()]) {
+      if (!liveIds.has(tid)) {
+        entry.card.remove();
+        liveMountedByTaskId.delete(tid);
+      }
+    }
+
+    if (liveCandidates.length > 0) {
+      const anchor = findLatestThinkingAnchor(roots[0]);
+      if (anchor) {
+        for (const task of liveCandidates.slice(0, 4)) {
+          const toolKind = (SUBAGENT_TOOL_RE.exec(task.tool || '')?.[1]?.toLowerCase() ??
+            'offload_fast_task') as MatchedToolKind;
+          const binding: ResolvedBinding = {
+            key: `live:${task.taskId}`,
+            kind: 'task',
+            tool: toolKind,
+            task,
+          };
+          const expanded = expandedKeys.has(binding.key);
+          const sig = `${computeSig(binding, expanded)}|${isTaskActive(task.status) ? Math.floor(nowMs / 1000) : 0}`;
+          let entry = liveMountedByTaskId.get(task.taskId);
+          if (!entry || entry.host !== anchor) {
+            entry?.card.remove();
+            const card = doc.createElement('div');
+            card.className = 'agy-inline-subagent agy-inline-subagent--live';
+            card.setAttribute('data-agy-inline-subagent', '1');
+            card.setAttribute('data-agy-inline-live', '1');
+            card.setAttribute('data-agy-inline-tier', '3');
+            card.setAttribute('data-agy-inline-key', binding.key);
+            card.setAttribute('data-agy-task-id', task.taskId);
+            anchor.after(card);
+            entry = { host: anchor, card, key: binding.key, lastSig: '' };
+            liveMountedByTaskId.set(task.taskId, entry);
+          }
+          if (entry.lastSig !== sig) {
+            entry.lastSig = sig;
+            entry.card.innerHTML = renderCardHtml(binding, expanded);
+          }
+          bindCardEvents(entry.card, binding);
+        }
+      }
+    }
+
+    syncActiveTicker(tasks.some((t) => isTaskActive(t.status)) || runs.some((r) => !r.done));
   }
 
   function scheduleScan(): void {
@@ -560,6 +813,8 @@ export function createInlineSubagentView(deps: InlineSubagentViewDeps): InlineSu
       stopped = true;
       if (debounceTimer) clearTimeout(debounceTimer);
       debounceTimer = undefined;
+      if (tickTimer) clearInterval(tickTimer);
+      tickTimer = undefined;
       try {
         observer?.disconnect();
       } catch {
@@ -572,6 +827,11 @@ export function createInlineSubagentView(deps: InlineSubagentViewDeps): InlineSu
         mountedByHost.delete(entry.host);
         mountedEntries.delete(entry);
       }
+      for (const entry of [...liveMountedByTaskId.values()]) {
+        entry.card.remove();
+      }
+      liveMountedByTaskId.clear();
+      liveSeenAtByTaskId.clear();
       expandedKeys.clear();
       detailCache.clear();
       detailLoading.clear();

@@ -153,7 +153,7 @@ afterEach(async () => {
 describe('hub MCP schema', () => {
   it('advertises static routing fields on both entry tools for an offline snapshot', () => {
     const tools = buildHubTools(null);
-    expect(tools.map((tool: any) => tool.name)).toEqual(['offload_fast_task', 'delegate_heavy_subagent', 'abort_subagent', 'get_task_status', 'offload_file_analysis', 'hub_inspect_health', 'hub_propose_or_apply_tuning']);
+    expect(tools.map((tool: any) => tool.name)).toEqual(['offload_fast_task', 'delegate_heavy_subagent', 'abort_subagent', 'get_task_status', 'offload_file_analysis', 'hub_inspect_health', 'hub_diagnose_failures', 'hub_propose_or_apply_tuning']);
     for (const tool of tools.slice(0, 2)) {
       expect(tool.inputSchema.properties.engine).toBeDefined();
       expect(tool.inputSchema.properties.tier).toBeDefined();
@@ -272,7 +272,7 @@ describe('hub MCP gateway protocol', () => {
     const f = await fixture({ state: { routing: { allowAgentPickEngine: false, lockedTarget: 'workbuddy_cli' } } });
     const { client, transcript, errors, stderr } = await connect(f.dataDirectory);
     const tools = await client.listTools();
-    expect(tools.tools.map((tool) => tool.name)).toEqual(['offload_fast_task', 'delegate_heavy_subagent', 'abort_subagent', 'get_task_status', 'offload_file_analysis', 'hub_inspect_health', 'hub_propose_or_apply_tuning']);
+    expect(tools.tools.map((tool) => tool.name)).toEqual(['offload_fast_task', 'delegate_heavy_subagent', 'abort_subagent', 'get_task_status', 'offload_file_analysis', 'hub_inspect_health', 'hub_diagnose_failures', 'hub_propose_or_apply_tuning']);
     const delegate = tools.tools[1];
     expect((delegate.inputSchema as any).properties.engine).toBeDefined();
     expect((delegate.inputSchema as any).properties.tier).toBeDefined();
@@ -289,7 +289,7 @@ describe('hub MCP gateway protocol', () => {
     const dataDirectory = directory();
     const { client } = await connect(dataDirectory);
     const tools = await client.listTools();
-    expect(tools.tools).toHaveLength(7);
+    expect(tools.tools).toHaveLength(8);
     expect((tools.tools[1].inputSchema as any).properties.engine).toBeDefined();
     expect((tools.tools[1].inputSchema as any).properties.workbuddy_model).toBeDefined();
   });

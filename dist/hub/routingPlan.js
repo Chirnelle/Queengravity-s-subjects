@@ -1,9 +1,11 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
+exports.DEFAULT_WEIGHT_PROFILES = exports.DEFAULT_COST_REF = void 0;
 exports.canonicalProviderId = canonicalProviderId;
 exports.getWorkbuddySourceOrder = getWorkbuddySourceOrder;
 exports.computeContextBudget = computeContextBudget;
 exports.isUnsupportedSubagentModel = isUnsupportedSubagentModel;
+exports.rankCandidatesWithBreakdown = rankCandidatesWithBreakdown;
 exports.rankCandidates = rankCandidates;
 exports.rankFreeThenCheapNodes = rankFreeThenCheapNodes;
 exports.diagnoseProviderPriority = diagnoseProviderPriority;
@@ -15,6 +17,15 @@ const costRouter_1 = require("./costRouter");
 const workbuddyProfiles_1 = require("./workbuddyProfiles");
 const contractV1_1 = require("./contractV1");
 const qoderTraeCli_1 = require("./drivers/qoderTraeCli");
+const providerAvailability_1 = require("./providerAvailability");
+exports.DEFAULT_COST_REF = 1;
+exports.DEFAULT_WEIGHT_PROFILES = {
+    free_first: { preferApi: 120, preferCli: 80, isFree: 100, isExpiring: 35, providerPriority: 20, costScore: 10, paidFamilyPenalty: 8 },
+    free_then_cheap: { preferApi: 120, preferCli: 80, isFree: 65, isExpiring: 30, providerPriority: 30, costScore: 35, paidFamilyPenalty: 10 },
+    cheap_workhorse: { preferApi: 120, preferCli: 80, isFree: 20, isExpiring: 60, providerPriority: 15, costScore: 30, paidFamilyPenalty: 8 },
+    geminiTeam: { preferApi: 0, preferCli: 0, isFree: 50, isExpiring: 0, providerPriority: 30, costScore: 20, paidFamilyPenalty: 0 },
+    single_target: { preferApi: 0, preferCli: 0, isFree: 0, isExpiring: 0, providerPriority: 100, costScore: 0, paidFamilyPenalty: 0 },
+};
 const DEFAULT_CONFIGS = {
     providers: { version: 1, providers: [] },
     tiers: { version: 1, tiers: {} },
@@ -111,40 +122,11 @@ function buildPriorityRankMap(state) {
     });
     return map;
 }
-function effectiveProviderRank(node, rankMap) {
-    if (!rankMap)
-        return 0;
-    const rank = rankMap.get(canonicalProviderId(node.provider.id));
-    return rank === undefined ? Number.MAX_SAFE_INTEGER : rank;
-}
-function costFamilyRank(node, state) {
-    if (node.bucket !== 2)
-        return 0;
-    const paidOrder = state.routing?.paidFamilyOrder ?? 'workbuddy_first';
-    if (paidOrder === 'api_first') {
-        return node.costFamily === 'api' ? 0 : 1;
-    }
-    return node.costFamily === 'workbuddy' ? 0 : 1;
-}
-function cmpNumber(a, b) {
-    if (a === b)
-        return 0;
-    return a < b ? -1 : 1;
-}
-function cmpString(a, b) {
-    if (a === b)
-        return 0;
-    return a < b ? -1 : 1;
-}
-/**
- * Rank eligible nodes using the unified tuple comparator.
- * Key 0 is always `pinOrder ?? 2`; strategy tuple follows.
- */
-const NON_TOOL_TEXT_MODEL_RE = /(?:^|[-_/])(tts|image|imagen|transcribe|embedding|embed|robotics|computer-use|nano-banana|veo|lyria|aqa)(?:[-_/]|$)|^antigravity-preview/i;
+const NON_TOOL_TEXT_MODEL_RE = /(?:^|[-_/])(tts|image|imagen|transcribe|embedding|embed|robotics|computer-use|nano-banana|veo|lyria|aqa|allam|orpheus|whisper|llama-guard|prompt-guard|safeguard)(?:[-_/]|$)|^antigravity-preview/i;
 /**
  * Hard filter for models that must never be dispatched as text/tool subagents:
  * - Paid models accidentally discovered inside `openrouter_free`
- * - Non-text / non-tool-calling Google models (TTS, image, transcribe, robotics, preview)
+ * - Non-text / non-tool-calling models (TTS, image, transcribe, robotics, audio/non-tool, preview)
  */
 function isUnsupportedSubagentModel(providerId, model) {
     const pid = canonicalProviderId(providerId);
@@ -157,109 +139,103 @@ function isUnsupportedSubagentModel(providerId, model) {
         if (!isFreeModel)
             return 'paid_model_in_free_provider';
     }
-    if (pid === 'google_gemini' || pid === 'google_ai_studio') {
-        if (NON_TOOL_TEXT_MODEL_RE.test(id))
-            return 'non_tool_calling_model';
+    if (NON_TOOL_TEXT_MODEL_RE.test(id)) {
+        return 'non_tool_calling_model';
     }
     return null;
 }
-function rankCandidates(nodes, strategy, state, options = {}) {
-    const preferExpiring = options.preferExpiring !== false;
-    const preferCliForLocalFiles = options.requiresLocalFiles === true;
-    const preferApiForWebAccess = options.webAccess === true;
-    const isWebCapableApiAgent = (node) => {
-        const driver = String(node.provider.driver);
-        return driver !== 'cli_subagent' && driver !== 'ide_cdp' && driver !== 'ide';
+const SCORE_TIE_EPSILON = 1e-6;
+const RANKING_FEATURE_KEYS = [
+    'preferApi',
+    'preferCli',
+    'isFree',
+    'isExpiring',
+    'providerPriority',
+    'costScore',
+    'paidFamilyPenalty',
+];
+function resolveWeightProfileKey(strategy) {
+    if (strategy === 'geminiTeam')
+        return 'geminiTeam';
+    if (strategy === 'free_first')
+        return 'free_first';
+    if (strategy === 'free_then_cheap')
+        return 'free_then_cheap';
+    if (strategy === 'single_target')
+        return 'single_target';
+    return 'cheap_workhorse';
+}
+function isWebCapableApiDriver(driver) {
+    return driver !== 'cli_subagent' && driver !== 'ide_cdp' && driver !== 'ide';
+}
+function rankCandidatesWithBreakdown(nodes, strategy, state, options = {}) {
+    const profileKey = resolveWeightProfileKey(strategy);
+    const profile = {
+        ...exports.DEFAULT_WEIGHT_PROFILES[profileKey],
+        ...(options.weights ?? {}),
     };
+    const costRef = options.costRef !== undefined && Number.isFinite(options.costRef) && options.costRef > 0
+        ? options.costRef
+        : exports.DEFAULT_COST_REF;
     const rankMap = buildPriorityRankMap(state);
-    const enriched = (nodes || []).map((node) => ({
-        ...node,
-        costTier: node.bucket === 0 ? 'free' : 'cheap',
-        blendedCost: node.bucket === 0 ? 0 : node.nativeCost,
-        expiringSoon: node.bucket === 1,
-    }));
-    const compare = (a, b) => {
-        const pinCmp = cmpNumber(a.pinOrder ?? 2, b.pinOrder ?? 2);
-        if (pinCmp !== 0)
-            return pinCmp;
-        if (strategy === 'single_target') {
-            const chainCmp = cmpNumber(a.chainIndex, b.chainIndex);
-            if (chainCmp !== 0)
-                return chainCmp;
-            return cmpString(a.nodeKey, b.nodeKey);
+    const paidFamilyOrder = state.routing?.paidFamilyOrder ?? 'workbuddy_first';
+    const scored = (nodes || []).map((node) => {
+        const driver = String(node.provider.driver ?? '');
+        const canonical = canonicalProviderId(node.provider.id);
+        const priorityRank = rankMap ? rankMap.get(canonical) : undefined;
+        const familyMatches = paidFamilyOrder === 'api_first'
+            ? node.costFamily === 'api'
+            : node.costFamily === 'workbuddy';
+        const rawCost = node.nativeCost > 0 ? node.nativeCost : 0;
+        const raw = {
+            preferApi: options.webAccess === true && isWebCapableApiDriver(driver) ? 1 : 0,
+            preferCli: options.requiresLocalFiles === true && driver === 'cli_subagent' ? 1 : 0,
+            isFree: node.bucket === 0 ? 1 : 0,
+            isExpiring: node.bucket === 1 ? 1 : 0,
+            providerPriority: priorityRank === undefined ? 0 : 1 / (1 + 0.5 * priorityRank),
+            costScore: 1 / (1 + Math.log1p(rawCost / costRef)),
+            paidFamilyPenalty: node.bucket === 2 && !familyMatches ? -1 : 0,
+        };
+        const features = {};
+        let totalScore = 0;
+        for (const key of RANKING_FEATURE_KEYS) {
+            const weight = key === 'isExpiring' && options.preferExpiring === false ? 0 : profile[key];
+            const contribution = raw[key] * weight;
+            features[key] = { raw: raw[key], weight, contribution };
+            totalScore += contribution;
         }
-        if (preferApiForWebAccess) {
-            const apiCmp = cmpNumber(isWebCapableApiAgent(a) ? 0 : 1, isWebCapableApiAgent(b) ? 0 : 1);
-            if (apiCmp !== 0)
-                return apiCmp;
+        const breakdown = {
+            profileKey,
+            totalScore,
+            features,
+            pinOrder: node.pinOrder ?? 2,
+            chainIndex: node.chainIndex,
+            nodeKey: node.nodeKey,
+        };
+        const candidate = {
+            ...node,
+            costTier: node.bucket === 0 ? 'free' : 'cheap',
+            blendedCost: node.bucket === 0 ? 0 : node.nativeCost,
+            expiringSoon: node.bucket === 1,
+            scoreBreakdown: breakdown,
+        };
+        return { candidate, breakdown };
+    });
+    return scored.sort((a, b) => {
+        if (a.breakdown.pinOrder !== b.breakdown.pinOrder) {
+            return a.breakdown.pinOrder - b.breakdown.pinOrder;
         }
-        if (preferCliForLocalFiles && strategy !== 'free_first' && strategy !== 'free_then_cheap') {
-            const cliCmp = cmpNumber(a.provider.driver === 'cli_subagent' ? 0 : 1, b.provider.driver === 'cli_subagent' ? 0 : 1);
-            if (cliCmp !== 0)
-                return cliCmp;
+        const scoreDelta = b.breakdown.totalScore - a.breakdown.totalScore;
+        if (Math.abs(scoreDelta) > SCORE_TIE_EPSILON)
+            return scoreDelta;
+        if (a.candidate.chainIndex !== b.candidate.chainIndex) {
+            return a.candidate.chainIndex - b.candidate.chainIndex;
         }
-        if (strategy === 'free_first') {
-            let cmp = cmpNumber(a.bucket, b.bucket);
-            if (cmp !== 0)
-                return cmp;
-            if (preferCliForLocalFiles) {
-                cmp = cmpNumber(a.provider.driver === 'cli_subagent' ? 0 : 1, b.provider.driver === 'cli_subagent' ? 0 : 1);
-                if (cmp !== 0)
-                    return cmp;
-            }
-            cmp = cmpNumber(effectiveProviderRank(a, rankMap), effectiveProviderRank(b, rankMap));
-            if (cmp !== 0)
-                return cmp;
-            cmp = cmpNumber(a.bucket === 2 ? costFamilyRank(a, state) : 0, b.bucket === 2 ? costFamilyRank(b, state) : 0);
-            if (cmp !== 0)
-                return cmp;
-            cmp = cmpNumber(a.nativeCost, b.nativeCost);
-            if (cmp !== 0)
-                return cmp;
-            cmp = cmpNumber(a.chainIndex, b.chainIndex);
-            if (cmp !== 0)
-                return cmp;
-            return cmpString(a.nodeKey, b.nodeKey);
-        }
-        if (strategy === 'free_then_cheap') {
-            let cmp = cmpNumber(a.bucket, b.bucket);
-            if (cmp !== 0)
-                return cmp;
-            cmp = cmpNumber(effectiveProviderRank(a, rankMap), effectiveProviderRank(b, rankMap));
-            if (cmp !== 0)
-                return cmp;
-            cmp = cmpNumber(a.bucket === 2 ? costFamilyRank(a, state) : 0, b.bucket === 2 ? costFamilyRank(b, state) : 0);
-            if (cmp !== 0)
-                return cmp;
-            cmp = cmpNumber(a.bucket === 0 ? 0 : a.nativeCost, b.bucket === 0 ? 0 : b.nativeCost);
-            if (cmp !== 0)
-                return cmp;
-            cmp = cmpNumber(a.chainIndex, b.chainIndex);
-            if (cmp !== 0)
-                return cmp;
-            return cmpString(a.nodeKey, b.nodeKey);
-        }
-        // cheap_workhorse | custom_tier | workbuddy_or_workhorse
-        const aExpiringRank = preferExpiring && a.bucket === 1 ? 0 : 1;
-        const bExpiringRank = preferExpiring && b.bucket === 1 ? 0 : 1;
-        let cmp = cmpNumber(aExpiringRank, bExpiringRank);
-        if (cmp !== 0)
-            return cmp;
-        cmp = cmpNumber(effectiveProviderRank(a, rankMap), effectiveProviderRank(b, rankMap));
-        if (cmp !== 0)
-            return cmp;
-        cmp = cmpNumber(a.bucket === 2 ? costFamilyRank(a, state) : 0, b.bucket === 2 ? costFamilyRank(b, state) : 0);
-        if (cmp !== 0)
-            return cmp;
-        cmp = cmpNumber(a.nativeCost, b.nativeCost);
-        if (cmp !== 0)
-            return cmp;
-        cmp = cmpNumber(a.chainIndex, b.chainIndex);
-        if (cmp !== 0)
-            return cmp;
-        return cmpString(a.nodeKey, b.nodeKey);
-    };
-    return [...enriched].sort(compare);
+        return a.candidate.nodeKey.localeCompare(b.candidate.nodeKey);
+    });
+}
+function rankCandidates(nodes, strategy, state, options = {}) {
+    return rankCandidatesWithBreakdown(nodes, strategy, state, options).map((entry) => entry.candidate);
 }
 /** Legacy-compatible free_then_cheap node ranking entry point. */
 function rankFreeThenCheapNodes(nodes, state, options) {
@@ -1739,7 +1715,14 @@ function gateNode(raw, scope, request, state, now, maxContextPct, skipped, skipp
             return addSkipped('free_quota_exhausted');
         }
     }
-    // 6. Cooldown
+    // 6. Cooldown, exclusive busy-occupancy lock & unified provider availability gate
+    if ((0, providerAvailability_1.isExclusiveProvider)(provider.id, provider.driver) && (0, providerAvailability_1.isProviderBusyInTasks)(provider.id, state.tasks)) {
+        return addSkipped('cooldown');
+    }
+    const providerAvail = (0, providerAvailability_1.evaluateProviderPreflight)(provider.id, state, now);
+    if (providerAvail.unavailable) {
+        return addSkipped('cooldown');
+    }
     if (wbSource) {
         if ((0, costRouter_1.isWorkbuddyNodeCoolingDown)(state, provider.id, wbSource, key, now)) {
             return addSkipped('cooldown');

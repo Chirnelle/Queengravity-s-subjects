@@ -16,6 +16,7 @@ exports.getWorkbuddyEditionLabel = getWorkbuddyEditionLabel;
 exports.resolveWorkbuddySourceView = resolveWorkbuddySourceView;
 exports.renderWorkbuddySourceSwitch = renderWorkbuddySourceSwitch;
 exports.renderWorkbuddyLoginModal = renderWorkbuddyLoginModal;
+exports.renderProviderAvailabilityNotice = renderProviderAvailabilityNotice;
 exports.renderDeepseekCard = renderDeepseekCard;
 exports.renderCliRegionSwitch = renderCliRegionSwitch;
 exports.renderCapabilityCard = renderCapabilityCard;
@@ -582,7 +583,69 @@ function renderProviderHeader(deps, provider) {
         disableBtn +
         activeBtn +
         `</div>` +
-        `</header>`);
+        `</header>` +
+        renderProviderAvailabilityNotice(provider.id, deps.snapshot));
+}
+function providerUnavailableLabelZh(reason) {
+    switch (reason) {
+        case 'not_logged_in':
+            return '未登录（已暂停调用）';
+        case 'membership_required':
+            return '仅限会员使用（已暂停调用）';
+        case 'no_credits':
+            return '需要补充积分/余额（已暂停调用）';
+        case 'quota_exhausted':
+            return '等待额度刷新（已暂停调用）';
+        case 'rate_limited':
+            return '触发限流（冷却中）';
+        default:
+            return '近期调用失败（退避冷却中）';
+    }
+}
+function formatProviderRemaining(recoverAt, nowMs) {
+    if (!recoverAt)
+        return '';
+    const target = Date.parse(recoverAt);
+    if (!Number.isFinite(target))
+        return '';
+    const sec = Math.max(0, Math.ceil((target - nowMs) / 1000));
+    if (sec <= 0)
+        return '即将自动恢复';
+    if (sec < 60)
+        return `预计 ${sec} 秒后自动恢复`;
+    const min = Math.ceil(sec / 60);
+    if (min < 60)
+        return `预计 ${min} 分钟后自动恢复`;
+    const hours = Math.floor(min / 60);
+    const remMin = min % 60;
+    if (hours < 24)
+        return remMin > 0 ? `预计 ${hours} 小时 ${remMin} 分后自动恢复` : `预计 ${hours} 小时后自动恢复`;
+    const days = Math.floor(hours / 24);
+    return `预计 ${days} 天后自动恢复`;
+}
+function renderProviderAvailabilityNotice(providerId, snapshot, nowMs = Date.now()) {
+    const availMap = snapshot?.state?.providerAvailability;
+    if (!availMap || typeof availMap !== 'object')
+        return '';
+    const key = String(providerId || '').trim().toLowerCase();
+    const rec = availMap[key] ?? availMap[providerId];
+    if (!rec || rec.status !== 'unavailable')
+        return '';
+    if (rec.recoverAt) {
+        const ms = Date.parse(rec.recoverAt);
+        if (Number.isFinite(ms) && ms <= nowMs)
+            return '';
+    }
+    const rem = formatProviderRemaining(rec.recoverAt, nowMs);
+    return (`<div class="agy-hub-provider-unavail-box" data-agy-provider-status-notice="1" data-agy-provider-reason="${(0, types_1.esc)(rec.reason)}">` +
+        `<div class="agy-hub-provider-unavail-head">` +
+        `<span class="agy-hub-provider-unavail-title">⚠ 不可用 · ${(0, types_1.esc)(providerUnavailableLabelZh(rec.reason))}</span>` +
+        `<button type="button" class="agy-hub-btn agy-hub-btn--sm" data-agy-hub-control="recheck-provider" ` +
+        `data-agy-hub-value="${(0, types_1.esc)(providerId)}" title="重新检测登录态/余额并尝试恢复">立即重检</button>` +
+        `</div>` +
+        `<div class="agy-hub-provider-unavail-desc">${(0, types_1.esc)(rec.actionHint || rec.detail)}</div>` +
+        (rem ? `<div class="agy-hub-provider-unavail-eta">${(0, types_1.esc)(rem)}</div>` : '') +
+        `</div>`);
 }
 function renderModelSelect(provider, selectedModel, control) {
     const models = provider.models || [];

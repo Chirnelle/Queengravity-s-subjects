@@ -55,6 +55,10 @@ import { buildProviderCheckinSnapshot } from './providers/providerCheckinSnapsho
 import { parseProviderId, type ProviderRegistry } from './providers/types';
 import { deleteProviderForHub } from './providerDelete';
 import { buildHubHealthReport } from './autoTune';
+import {
+  buildFailureDiagnosticsReport,
+  evaluateProviderPreflight,
+} from './providerAvailability';
 import { discoverProviderModelsForHub } from './providerDiscovery';
 import type { FreeProviderAuthManager } from './freeProviderAuth';
 import { autoRefreshProviderPricingForHub, refreshProviderPricingForHub } from './providerPricing';
@@ -1099,6 +1103,16 @@ export function handleHubRequest(
     sendJson(res, 200, { ok: true, ...report });
     return true;
   }
+  if (method === 'GET' && pathname === '/_hub/diagnostics/failures') {
+    const state = options.store.getState();
+    const provider = url.searchParams.get('provider') || undefined;
+    const taskId = url.searchParams.get('taskId') || url.searchParams.get('task_id') || undefined;
+    const rawLimit = Number(url.searchParams.get('limit'));
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? rawLimit : 10;
+    const report = buildFailureDiagnosticsReport(state, state.tasks || [], { provider, taskId, limit });
+    sendJson(res, 200, report);
+    return true;
+  }
   if (method === 'GET' && pathname === '/_hub/harness/status') {
     const cfg = readHarnessConfig(options.env ?? process.env);
     const ledger = getHarnessLedger(options);
@@ -1538,6 +1552,17 @@ export function handleHubRequest(
     }
     try {
       const caps = getOrchestratorService(options).getCapabilities(sessionLookup.sessionId ?? undefined);
+      const liveState = options.store.getState();
+      const nowMs = Date.now();
+      const normalizeWorkerProvider = (pid: string): string => {
+        const lower = String(pid || '').toLowerCase();
+        if (lower.startsWith('wb-cn')) return 'workbuddy-cn';
+        if (lower.startsWith('wb-intl')) return 'workbuddy-intl';
+        return lower.split(':')[0] || lower;
+      };
+      const filteredWorkers = Array.isArray(caps.workers)
+        ? caps.workers.filter((w) => !evaluateProviderPreflight(normalizeWorkerProvider(w.providerId), liveState, nowMs).unavailable)
+        : caps.workers;
       const effectiveArch = options.store.getEffectiveState(sessionLookup.sessionId).architecture;
       const busyChannels = typeof options.tasks.getBusyChannels === 'function'
         ? options.tasks.getBusyChannels()
@@ -1554,6 +1579,8 @@ export function handleHubRequest(
         (swarmEnabledSessions.length === 1 ? swarmEnabledSessions[0] : 'default');
       sendJson(res, 200, {
         ...caps,
+        workers: filteredWorkers,
+        workerCount: Array.isArray(filteredWorkers) ? filteredWorkers.length : caps.workerCount,
         architecture: {
           ...caps.architecture,
           strictRestrictions: Boolean(effectiveArch?.strictRestrictions),
@@ -4018,6 +4045,19 @@ export function handleHubRequest(
             dryRun: body.dryRun,
           });
           return sendJson(res, result.status, result);
+        }
+        if (pathname === '/_hub/provider-availability/ack') {
+          const ids = Array.isArray(body?.providerIds) ? body.providerIds.filter((x: unknown) => typeof x === 'string') : undefined;
+          const result = options.store.acknowledgeProviderAlerts(ids);
+          return sendJson(res, 200, result);
+        }
+        if (pathname === '/_hub/provider-availability/recheck') {
+          const pid = typeof body?.providerId === 'string' ? body.providerId.trim() : '';
+          if (!pid) {
+            return sendJson(res, 400, { ok: false, code: 'INVALID_PROVIDER', error: 'providerId is required.' });
+          }
+          const result = options.store.recheckProviderAvailability(pid);
+          return sendJson(res, 200, result);
         }
         if (pathname === '/_hub/web-access') {
           if (!body || typeof body !== 'object' || Array.isArray(body)) {

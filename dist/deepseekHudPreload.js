@@ -1073,10 +1073,28 @@ function buildCapsuleModel(state) {
     let badgeText = '';
     let badgeExtraClass = '';
     let badgeAriaLabel = '';
+    const availMap = snapshot?.state?.providerAvailability;
+    const unackedUnavailable = availMap && typeof availMap === 'object'
+        ? Object.values(availMap).filter((rec) => {
+            if (!rec || rec.status !== 'unavailable' || rec.acknowledgedByUserAt)
+                return false;
+            if (rec.recoverAt) {
+                const ms = Date.parse(rec.recoverAt);
+                if (Number.isFinite(ms) && ms <= now)
+                    return false;
+            }
+            return true;
+        })
+        : [];
     if (errorCount > 0) {
         badgeText = errorCount > 99 ? '99+' : String(errorCount);
         badgeExtraClass = ' agy-hub-err-badge';
         badgeAriaLabel = `${errorCount} ${errorCount === 1 ? 'error' : 'errors'}`;
+    }
+    else if (unackedUnavailable.length > 0) {
+        badgeText = unackedUnavailable.length > 99 ? '99+' : String(unackedUnavailable.length);
+        badgeExtraClass = ' agy-hub-err-badge agy-hub-unavail-badge';
+        badgeAriaLabel = `${unackedUnavailable.length} unavailable provider(s): ${unackedUnavailable.map((r) => r.providerId).join(', ')}`;
     }
     else if (phase === 'anomaly_low' || phase === 'anomaly_high') {
         badgeText = anomalyLabel(focus.activity) || (visual.anomalyCount > 0 ? String(visual.anomalyCount) : '!');
@@ -1085,9 +1103,9 @@ function buildCapsuleModel(state) {
         badgeText = degradedBadgeText(visual.degradedReason);
     }
     const badgeClass = `ag-cap-badge${badgeExtraClass}`;
-    const badgeAria = badgeAriaLabel ? ` aria-label="${(0, types_1.esc)(badgeAriaLabel)}"` : '';
+    const badgeAria = badgeAriaLabel ? ` aria-label="${(0, types_1.esc)(badgeAriaLabel)}" title="${(0, types_1.esc)(badgeAriaLabel)}"` : '';
     const badgeHtml = `<span class="${badgeClass}"${badgeAria}>${(0, types_1.esc)(badgeText)}</span>`;
-    const alert = phase === 'anomaly_low' || phase === 'anomaly_high';
+    const alert = phase === 'anomaly_low' || phase === 'anomaly_high' || unackedUnavailable.length > 0;
     const alertClass = alert ? ' agy-hub-alert-red' : '';
     const rate = resolveCapsuleRate(snapshot, focus, primary, now);
     const rateText = (0, overviewPanel_1.formatTokenSpeed)(rate);
@@ -2928,6 +2946,7 @@ function createFloatingHub(deps) {
         sig += `|arch:${architecture?.mode ?? ''},${architecture?.previousNonSoloMode ?? ''},${hashUnknown(architecture?.customRule)},${architecture?.strictRestrictions ? '1' : '0'}`;
         sig += `|web:${snap.state?.webAccess?.enabled !== false ? 1 : 0}`;
         sig += `|at:${hashUnknown(snap.state?.agentAutoTune)}`;
+        sig += `|pa:${hashUnknown(snap.state?.providerAvailability)}`;
         if (snap.advisor?.pendingConfirmationItems?.length) {
             sig += `|advp:${hashUnknown(snap.advisor.pendingConfirmationItems)}`;
         }
@@ -6920,6 +6939,31 @@ function createFloatingHub(deps) {
                     renderAnalyticsWindow();
                     return;
                 }
+                case 'ack-provider-alerts': {
+                    const res = (await ipc.invoke((0, types_1.hubIpcChannel)('ack-provider-alerts')));
+                    if (res?.snapshot)
+                        snapshot = res.snapshot;
+                    renderBadge();
+                    renderPopover();
+                    return;
+                }
+                case 'open-unavail-provider': {
+                    const res = (await ipc.invoke((0, types_1.hubIpcChannel)('ack-provider-alerts'), [id]));
+                    if (res?.snapshot)
+                        snapshot = res.snapshot;
+                    selectedProviderId = id;
+                    renderBadge();
+                    renderPopover();
+                    return;
+                }
+                case 'recheck-provider': {
+                    const res = (await ipc.invoke((0, types_1.hubIpcChannel)('recheck-provider'), id));
+                    if (res?.snapshot)
+                        snapshot = res.snapshot;
+                    renderBadge();
+                    renderPopover();
+                    return;
+                }
                 case 'refresh-hub': {
                     await Promise.allSettled([ipc.invoke((0, types_1.hubIpcChannel)('refresh-quota')), ipc.invoke('deepseek:refresh-balance')]);
                     break;
@@ -9420,14 +9464,45 @@ exports.createInlineSubagentView = createInlineSubagentView;
  */
 const types_1 = __agyRequire("types");
 const taskDrawer_1 = __agyRequire("taskDrawer");
-const CONVERSATION_ROOT_SELECTOR = '[data-testid="conversation-view"], [data-testid="autoscroll-viewport"], [role="log"]';
+const CONVERSATION_ROOT_SELECTOR = '[data-testid="conversation-view"], [data-testid="cascade-view"], [data-testid="autoscroll-viewport"], [role="log"], main';
+const COMPOSER_ANCHOR_SELECTOR = '[data-testid="agent-input-box"], .no-focus-agent-input, [role="combobox"][contenteditable="true"][aria-label="Message input"]';
 const IGNORED_ANCESTOR_SELECTOR = '.agy-hub-root, #agy-deepseek-hud, #agy-deepseek-popover, [data-agy-inline-subagent]';
 const SUBAGENT_TOOL_RE = /\b(?:mcp_subagent-hub_)?(offload_fast_task|delegate_heavy_subagent|submit_and_wait|swarm_control)\b/i;
+const THINKING_ANCHOR_RE = /\b(Worked for|Working|Thought for|Thinking|Explored|Executed|Ran)\b/i;
 const SUBAGENT_META_TASK_RE = /\[subagent_meta:[^\]]*task_id=["']([^"']+)["']/i;
 const TASK_ID_INLINE_RE = /\btask_id["'\s:=]+([a-z0-9_-]{6,64})/i;
 const RUN_ID_INLINE_RE = /\brun_id["'\s:=]+([a-z0-9_-]{6,64})/i;
 const MAX_STEP_TEXT_LEN = 2400;
+const TITLE_MATCH_MIN_LEN = 10;
+const TITLE_MATCH_MAX_LEN = 260;
+const LIVE_LINGER_MS = 180000;
 const DEFAULT_DEBOUNCE_MS = 150;
+const FIBER_NESTED_KEYS = ['step', 'toolCall', 'mcpTool', 'invocation', 'item', 'data', 'node'];
+function extractHintFromPropsObject(obj) {
+    if (!obj || typeof obj !== 'object')
+        return null;
+    const rawTool = (typeof obj.toolName === 'string' && obj.toolName) ||
+        (typeof obj.tool_name === 'string' && obj.tool_name) ||
+        (typeof obj.name === 'string' && obj.name) ||
+        (typeof obj.tool === 'string' && obj.tool) ||
+        '';
+    const m = rawTool.match(SUBAGENT_TOOL_RE);
+    if (m) {
+        const tool = m[1].toLowerCase();
+        const summaryHint = (typeof obj.toolSummary === 'string' && obj.toolSummary.trim()) ||
+            (typeof obj.summary === 'string' && obj.summary.trim()) ||
+            (typeof obj.title === 'string' && obj.title.trim()) ||
+            undefined;
+        const taskId = (typeof obj.taskId === 'string' && obj.taskId.trim()) ||
+            (typeof obj.task_id === 'string' && obj.task_id.trim()) ||
+            undefined;
+        const runId = (typeof obj.runId === 'string' && obj.runId.trim()) ||
+            (typeof obj.run_id === 'string' && obj.run_id.trim()) ||
+            undefined;
+        return { tool, taskId, runId, summaryHint };
+    }
+    return null;
+}
 function extractFiberHint(el) {
     try {
         const rec = el;
@@ -9435,22 +9510,25 @@ function extractFiberHint(el) {
         if (!key)
             return null;
         let node = rec[key];
-        for (let depth = 0; depth < 4 && node && typeof node === 'object'; depth += 1) {
+        for (let depth = 0; depth < 10 && node && typeof node === 'object'; depth += 1) {
             const props = (node.memoizedProps ?? node);
             if (props && typeof props === 'object') {
-                const rawTool = (typeof props.toolName === 'string' && props.toolName) ||
-                    (typeof props.name === 'string' && props.name) ||
-                    (typeof props.tool === 'string' && props.tool) ||
-                    '';
-                const m = rawTool.match(SUBAGENT_TOOL_RE);
-                if (m) {
-                    const tool = m[1].toLowerCase();
-                    const summaryHint = (typeof props.toolSummary === 'string' && props.toolSummary.trim()) ||
-                        (typeof props.summary === 'string' && props.summary.trim()) ||
-                        undefined;
-                    const taskId = typeof props.taskId === 'string' && props.taskId.trim() ? props.taskId.trim() : undefined;
-                    const runId = typeof props.runId === 'string' && props.runId.trim() ? props.runId.trim() : undefined;
-                    return { tool, taskId, runId, summaryHint };
+                const direct = extractHintFromPropsObject(props);
+                if (direct)
+                    return direct;
+                for (const nestedKey of FIBER_NESTED_KEYS) {
+                    const nested = props[nestedKey];
+                    if (!nested || typeof nested !== 'object')
+                        continue;
+                    const hit = extractHintFromPropsObject(nested);
+                    if (hit)
+                        return hit;
+                    for (const subKey of ['toolCall', 'mcpTool', 'metadata']) {
+                        const sub = nested[subKey];
+                        const subHit = extractHintFromPropsObject(sub);
+                        if (subHit)
+                            return subHit;
+                    }
                 }
             }
             node = node.return;
@@ -9460,6 +9538,98 @@ function extractFiberHint(el) {
         /* ignore restricted fiber access */
     }
     return null;
+}
+function normalizeMatchText(text) {
+    return text.toLowerCase().replace(/[^a-z0-9\u4e00-\u9fff]+/g, ' ').trim();
+}
+function titlesMatchText(stepText, candidateTitle) {
+    const normTitle = normalizeMatchText(candidateTitle);
+    if (normTitle.length < TITLE_MATCH_MIN_LEN || normTitle === 'untitled task')
+        return false;
+    const normStep = normalizeMatchText(stepText);
+    if (!normStep)
+        return false;
+    if (normStep.includes(normTitle))
+        return true;
+    const titleTokens = normTitle.split(' ').filter((t) => t.length >= 3);
+    if (titleTokens.length < 2)
+        return false;
+    const stepTokens = new Set(normStep.split(' ').filter((t) => t.length >= 3));
+    let matched = 0;
+    for (const tok of titleTokens) {
+        if (stepTokens.has(tok))
+            matched += 1;
+    }
+    return matched >= 2 && matched / titleTokens.length >= 0.6;
+}
+function findConversationRoots(doc) {
+    const explicit = Array.from(doc.querySelectorAll(CONVERSATION_ROOT_SELECTOR)).filter((el) => !el.closest?.(IGNORED_ANCESTOR_SELECTOR));
+    if (explicit.length > 0)
+        return explicit;
+    const composer = doc.querySelector(COMPOSER_ANCHOR_SELECTOR);
+    if (composer && !composer.closest?.(IGNORED_ANCESTOR_SELECTOR)) {
+        let cur = composer.parentElement;
+        for (let depth = 0; depth < 8 && cur && cur !== doc.body; depth += 1) {
+            if (!cur.closest?.(IGNORED_ANCESTOR_SELECTOR) && cur.children.length >= 2) {
+                return [cur];
+            }
+            cur = cur.parentElement;
+        }
+    }
+    return doc.body ? [doc.body] : [];
+}
+function findTitleMatchedStepCandidates(root, tasks, claimedTaskIds, claimedHosts) {
+    const unclaimed = tasks.filter((t) => !claimedTaskIds.has(t.taskId) && normalizeMatchText((0, taskDrawer_1.taskTitle)(t)).length >= TITLE_MATCH_MIN_LEN);
+    if (unclaimed.length === 0)
+        return [];
+    const out = [];
+    const all = root.querySelectorAll('div, section, article, li, details, button, summary');
+    for (let i = 0; i < all.length; i += 1) {
+        const el = all[i];
+        if (claimedHosts.has(el) || el.closest?.(IGNORED_ANCESTOR_SELECTOR) || el.closest?.(COMPOSER_ANCHOR_SELECTOR)) {
+            continue;
+        }
+        const text = (el.textContent || '').trim();
+        if (text.length < TITLE_MATCH_MIN_LEN || text.length > TITLE_MATCH_MAX_LEN)
+            continue;
+        const matchedTask = unclaimed.find((t) => !claimedTaskIds.has(t.taskId) && titlesMatchText(text, (0, taskDrawer_1.taskTitle)(t)));
+        if (!matchedTask)
+            continue;
+        let hasMatchingChild = false;
+        for (let j = i + 1; j < all.length; j += 1) {
+            const child = all[j];
+            if (!el.contains(child))
+                break;
+            const cText = (child.textContent || '').trim();
+            if (cText.length >= TITLE_MATCH_MIN_LEN && cText.length <= TITLE_MATCH_MAX_LEN && titlesMatchText(cText, (0, taskDrawer_1.taskTitle)(matchedTask))) {
+                hasMatchingChild = true;
+                break;
+            }
+        }
+        if (hasMatchingChild)
+            continue;
+        claimedTaskIds.add(matchedTask.taskId);
+        claimedHosts.add(el);
+        out.push({ el, task: matchedTask });
+    }
+    return out;
+}
+function findLatestThinkingAnchor(root) {
+    const all = root.querySelectorAll('div, section, article, li, details, summary, button');
+    let best = null;
+    for (let i = all.length - 1; i >= 0; i -= 1) {
+        const el = all[i];
+        if (el.closest?.(IGNORED_ANCESTOR_SELECTOR) || el.closest?.(COMPOSER_ANCHOR_SELECTOR))
+            continue;
+        const text = (el.textContent || '').trim();
+        if (!text || text.length > 360)
+            continue;
+        if (THINKING_ANCHOR_RE.test(text)) {
+            best = el;
+            break;
+        }
+    }
+    return best;
 }
 function extractTextHint(text) {
     const m = text.match(SUBAGENT_TOOL_RE);
@@ -9576,9 +9746,12 @@ function createInlineSubagentView(deps) {
     let debounceTimer;
     const mountedByHost = new WeakMap();
     const mountedEntries = new Set();
+    const liveMountedByTaskId = new Map();
+    const liveSeenAtByTaskId = new Map();
     const expandedKeys = new Set();
     const detailCache = new Map();
     const detailLoading = new Set();
+    let tickTimer;
     function collectTasks(snap) {
         if (!snap)
             return [];
@@ -9800,6 +9973,58 @@ function createInlineSubagentView(deps) {
                 mountedEntries.delete(entry);
             }
         }
+        for (const [taskId, entry] of [...liveMountedByTaskId.entries()]) {
+            if (!entry.host.isConnected || !entry.card.isConnected) {
+                entry.card.remove();
+                liveMountedByTaskId.delete(taskId);
+            }
+        }
+    }
+    function mountOrUpdateHostCard(el, binding, tier) {
+        const expanded = expandedKeys.has(binding.key);
+        const sig = computeSig(binding, expanded);
+        let entry = mountedByHost.get(el);
+        if (!entry) {
+            const card = doc.createElement('div');
+            card.className = 'agy-inline-subagent';
+            card.setAttribute('data-agy-inline-subagent', '1');
+            card.setAttribute('data-agy-inline-tier', String(tier));
+            card.setAttribute('data-agy-inline-key', binding.key);
+            if (binding.task)
+                card.setAttribute('data-agy-task-id', binding.task.taskId);
+            el.after(card);
+            entry = { host: el, card, key: binding.key, lastSig: '' };
+            mountedByHost.set(el, entry);
+            mountedEntries.add(entry);
+        }
+        if (entry.lastSig !== sig) {
+            entry.key = binding.key;
+            entry.lastSig = sig;
+            entry.card.setAttribute('data-agy-inline-key', binding.key);
+            entry.card.setAttribute('data-agy-inline-tier', String(tier));
+            entry.card.innerHTML = renderCardHtml(binding, expanded);
+        }
+        bindCardEvents(entry.card, binding);
+        // If this task was previously mounted on the Tier 3 live anchor, remove the duplicate live card.
+        if (binding.task) {
+            const liveEntry = liveMountedByTaskId.get(binding.task.taskId);
+            if (liveEntry) {
+                liveEntry.card.remove();
+                liveMountedByTaskId.delete(binding.task.taskId);
+            }
+        }
+    }
+    function syncActiveTicker(hasActive) {
+        if (hasActive && !tickTimer && !stopped) {
+            tickTimer = setInterval(() => {
+                if (!stopped)
+                    scanNow();
+            }, 1000);
+        }
+        else if ((!hasActive || stopped) && tickTimer) {
+            clearInterval(tickTimer);
+            tickTimer = undefined;
+        }
     }
     function scanNow() {
         if (stopped)
@@ -9807,14 +10032,20 @@ function createInlineSubagentView(deps) {
         cleanupOrphans();
         const tasks = collectTasks(snapshot);
         const runs = snapshot?.orchestrator?.runs ?? [];
-        if (tasks.length === 0 && runs.length === 0)
+        if (tasks.length === 0 && runs.length === 0) {
+            syncActiveTicker(false);
             return;
-        const roots = Array.from(doc.querySelectorAll(CONVERSATION_ROOT_SELECTOR));
-        if (roots.length === 0)
+        }
+        const roots = findConversationRoots(doc);
+        if (roots.length === 0) {
+            syncActiveTicker(false);
             return;
+        }
         ensureObserver(roots[0]);
         const claimedTaskIds = new Set();
         const claimedRunIds = new Set();
+        const claimedHosts = new Set();
+        // Tier 1: Fiber + explicit MCP tool name / task_id matching
         for (const root of roots) {
             if (root.closest?.(IGNORED_ANCESTOR_SELECTOR))
                 continue;
@@ -9823,30 +10054,90 @@ function createInlineSubagentView(deps) {
                 const binding = resolveBinding(el, hint, tasks, runs, claimedTaskIds, claimedRunIds);
                 if (!binding)
                     continue;
-                const expanded = expandedKeys.has(binding.key);
-                const sig = computeSig(binding, expanded);
-                let entry = mountedByHost.get(el);
-                if (!entry) {
-                    const card = doc.createElement('div');
-                    card.className = 'agy-inline-subagent';
-                    card.setAttribute('data-agy-inline-subagent', '1');
-                    card.setAttribute('data-agy-inline-key', binding.key);
-                    if (binding.task)
-                        card.setAttribute('data-agy-task-id', binding.task.taskId);
-                    el.after(card);
-                    entry = { host: el, card, key: binding.key, lastSig: '' };
-                    mountedByHost.set(el, entry);
-                    mountedEntries.add(entry);
-                }
-                if (entry.lastSig !== sig) {
-                    entry.key = binding.key;
-                    entry.lastSig = sig;
-                    entry.card.setAttribute('data-agy-inline-key', binding.key);
-                    entry.card.innerHTML = renderCardHtml(binding, expanded);
-                }
-                bindCardEvents(entry.card, binding);
+                claimedHosts.add(el);
+                mountOrUpdateHostCard(el, binding, 1);
             }
         }
+        // Tier 2: Collapsed Antigravity step rows showing toolSummary/title without raw tool name
+        for (const root of roots) {
+            if (root.closest?.(IGNORED_ANCESTOR_SELECTOR))
+                continue;
+            const titleHits = findTitleMatchedStepCandidates(root, tasks, claimedTaskIds, claimedHosts);
+            for (const { el, task } of titleHits) {
+                const toolKind = (SUBAGENT_TOOL_RE.exec(task.tool || '')?.[1]?.toLowerCase() ??
+                    'offload_fast_task');
+                const binding = {
+                    key: `task:${task.taskId}`,
+                    kind: 'task',
+                    tool: toolKind,
+                    task,
+                };
+                mountOrUpdateHostCard(el, binding, 2);
+            }
+        }
+        // Tier 3: Live thinking-block anchor for running/queued tasks (and recently completed tasks that were shown live)
+        const nowMs = nowFn();
+        const liveCandidates = tasks.filter((t) => {
+            if (claimedTaskIds.has(t.taskId))
+                return false;
+            if (isTaskActive(t.status)) {
+                liveSeenAtByTaskId.set(t.taskId, nowMs);
+                return true;
+            }
+            const seenAt = liveSeenAtByTaskId.get(t.taskId);
+            if (seenAt !== undefined) {
+                const endMs = t.endedAt ? Date.parse(String(t.endedAt)) : seenAt;
+                if (Number.isFinite(endMs) && nowMs - endMs <= LIVE_LINGER_MS) {
+                    return true;
+                }
+                liveSeenAtByTaskId.delete(t.taskId);
+            }
+            return false;
+        });
+        const liveIds = new Set(liveCandidates.map((t) => t.taskId));
+        for (const [tid, entry] of [...liveMountedByTaskId.entries()]) {
+            if (!liveIds.has(tid)) {
+                entry.card.remove();
+                liveMountedByTaskId.delete(tid);
+            }
+        }
+        if (liveCandidates.length > 0) {
+            const anchor = findLatestThinkingAnchor(roots[0]);
+            if (anchor) {
+                for (const task of liveCandidates.slice(0, 4)) {
+                    const toolKind = (SUBAGENT_TOOL_RE.exec(task.tool || '')?.[1]?.toLowerCase() ??
+                        'offload_fast_task');
+                    const binding = {
+                        key: `live:${task.taskId}`,
+                        kind: 'task',
+                        tool: toolKind,
+                        task,
+                    };
+                    const expanded = expandedKeys.has(binding.key);
+                    const sig = `${computeSig(binding, expanded)}|${isTaskActive(task.status) ? Math.floor(nowMs / 1000) : 0}`;
+                    let entry = liveMountedByTaskId.get(task.taskId);
+                    if (!entry || entry.host !== anchor) {
+                        entry?.card.remove();
+                        const card = doc.createElement('div');
+                        card.className = 'agy-inline-subagent agy-inline-subagent--live';
+                        card.setAttribute('data-agy-inline-subagent', '1');
+                        card.setAttribute('data-agy-inline-live', '1');
+                        card.setAttribute('data-agy-inline-tier', '3');
+                        card.setAttribute('data-agy-inline-key', binding.key);
+                        card.setAttribute('data-agy-task-id', task.taskId);
+                        anchor.after(card);
+                        entry = { host: anchor, card, key: binding.key, lastSig: '' };
+                        liveMountedByTaskId.set(task.taskId, entry);
+                    }
+                    if (entry.lastSig !== sig) {
+                        entry.lastSig = sig;
+                        entry.card.innerHTML = renderCardHtml(binding, expanded);
+                    }
+                    bindCardEvents(entry.card, binding);
+                }
+            }
+        }
+        syncActiveTicker(tasks.some((t) => isTaskActive(t.status)) || runs.some((r) => !r.done));
     }
     function scheduleScan() {
         if (stopped)
@@ -9895,6 +10186,9 @@ function createInlineSubagentView(deps) {
             if (debounceTimer)
                 clearTimeout(debounceTimer);
             debounceTimer = undefined;
+            if (tickTimer)
+                clearInterval(tickTimer);
+            tickTimer = undefined;
             try {
                 observer?.disconnect();
             }
@@ -9908,6 +10202,11 @@ function createInlineSubagentView(deps) {
                 mountedByHost.delete(entry.host);
                 mountedEntries.delete(entry);
             }
+            for (const entry of [...liveMountedByTaskId.values()]) {
+                entry.card.remove();
+            }
+            liveMountedByTaskId.clear();
+            liveSeenAtByTaskId.clear();
             expandedKeys.clear();
             detailCache.clear();
             detailLoading.clear();
@@ -11234,6 +11533,7 @@ exports.renderSoloShortcut = renderSoloShortcut;
 exports.renderCustomArchitectureEditor = renderCustomArchitectureEditor;
 exports.renderPeerReviewRow = renderPeerReviewRow;
 exports.renderAutoLevelRow = renderAutoLevelRow;
+exports.renderUnavailableProvidersBanner = renderUnavailableProvidersBanner;
 exports.renderArchitectureBar = renderArchitectureBar;
 exports.renderBossAdvisorBadge = renderBossAdvisorBadge;
 exports.renderBossManagerCard = renderBossManagerCard;
@@ -11643,6 +11943,52 @@ const PRIMARY_ARCHITECTURE_MODES = [
     'auto',
 ];
 /** REQ-005 / REQ-022 / REQ-023 — compact architecture bar rendered directly above the metrics/stats card. */
+function hudProviderReasonZh(reason) {
+    switch (reason) {
+        case 'not_logged_in':
+            return '未登录';
+        case 'membership_required':
+            return '需会员';
+        case 'no_credits':
+            return '积分不足';
+        case 'quota_exhausted':
+            return '等待额度刷新';
+        case 'rate_limited':
+            return '限流中';
+        default:
+            return '调用失败暂避';
+    }
+}
+function renderUnavailableProvidersBanner(snapshot, nowMs = Date.now()) {
+    const availMap = snapshot?.state?.providerAvailability;
+    if (!availMap || typeof availMap !== 'object')
+        return '';
+    const items = Object.values(availMap).filter((rec) => {
+        if (!rec || rec.status !== 'unavailable' || rec.acknowledgedByUserAt)
+            return false;
+        if (rec.recoverAt) {
+            const ms = Date.parse(rec.recoverAt);
+            if (Number.isFinite(ms) && ms <= nowMs)
+                return false;
+        }
+        return true;
+    });
+    if (items.length === 0)
+        return '';
+    const chips = items
+        .map((rec) => `<button type="button" class="agy-hub-unavail-chip" data-agy-hub-control="open-unavail-provider" ` +
+        `data-agy-hub-value="${(0, types_1.esc)(rec.providerId)}" title="${(0, types_1.esc)(rec.detail || rec.actionHint)}">` +
+        `${(0, types_1.esc)((0, types_1.providerDisplayLabel)(rec.providerId))}（${(0, types_1.esc)(hudProviderReasonZh(rec.reason))}）</button>`)
+        .join('');
+    return (`<div class="agy-hub-unavail-banner" data-agy-unavail-banner="1" role="status">` +
+        `<div class="agy-hub-unavail-banner-main">` +
+        `<span class="agy-hub-unavail-banner-title">⚠ ${items.length} 个供应商暂时不可用（已移出自动派发池）：</span>` +
+        `<div class="agy-hub-unavail-chips">${chips}</div>` +
+        `</div>` +
+        `<button type="button" class="agy-hub-unavail-ack-btn" data-agy-hub-control="ack-provider-alerts" ` +
+        `title="确认已知晓并清除胶囊红圈与横幅">已查看</button>` +
+        `</div>`);
+}
 function renderArchitectureBar(snapshotOrDeps) {
     const snapshot = snapshotOrDeps && typeof snapshotOrDeps === 'object' && 'snapshot' in snapshotOrDeps
         ? snapshotOrDeps.snapshot
@@ -11798,7 +12144,9 @@ function renderArchitectureBar(snapshotOrDeps) {
                     .join('') +
                 `</div></details>`
             : '');
-    return (`<section class="agy-hub-card agy-hub-arch-bar" data-agy-arch-bar="true" data-agy-arch-mode="${(0, types_1.esc)(arch.mode)}">` +
+    const unavailableBannerHtml = renderUnavailableProvidersBanner(snapshot);
+    return (unavailableBannerHtml +
+        `<section class="agy-hub-card agy-hub-arch-bar" data-agy-arch-bar="true" data-agy-arch-mode="${(0, types_1.esc)(arch.mode)}">` +
         `<div class="agy-hub-arch-primary agy-hub-arch-modes" role="group" aria-label="Main Agent Architecture">` +
         renderSoloShortcut(snapshot, archOpts) +
         primaryModeButtons +
@@ -13641,6 +13989,7 @@ exports.getWorkbuddyEditionLabel = getWorkbuddyEditionLabel;
 exports.resolveWorkbuddySourceView = resolveWorkbuddySourceView;
 exports.renderWorkbuddySourceSwitch = renderWorkbuddySourceSwitch;
 exports.renderWorkbuddyLoginModal = renderWorkbuddyLoginModal;
+exports.renderProviderAvailabilityNotice = renderProviderAvailabilityNotice;
 exports.renderDeepseekCard = renderDeepseekCard;
 exports.renderCliRegionSwitch = renderCliRegionSwitch;
 exports.renderCapabilityCard = renderCapabilityCard;
@@ -14207,7 +14556,69 @@ function renderProviderHeader(deps, provider) {
         disableBtn +
         activeBtn +
         `</div>` +
-        `</header>`);
+        `</header>` +
+        renderProviderAvailabilityNotice(provider.id, deps.snapshot));
+}
+function providerUnavailableLabelZh(reason) {
+    switch (reason) {
+        case 'not_logged_in':
+            return '未登录（已暂停调用）';
+        case 'membership_required':
+            return '仅限会员使用（已暂停调用）';
+        case 'no_credits':
+            return '需要补充积分/余额（已暂停调用）';
+        case 'quota_exhausted':
+            return '等待额度刷新（已暂停调用）';
+        case 'rate_limited':
+            return '触发限流（冷却中）';
+        default:
+            return '近期调用失败（退避冷却中）';
+    }
+}
+function formatProviderRemaining(recoverAt, nowMs) {
+    if (!recoverAt)
+        return '';
+    const target = Date.parse(recoverAt);
+    if (!Number.isFinite(target))
+        return '';
+    const sec = Math.max(0, Math.ceil((target - nowMs) / 1000));
+    if (sec <= 0)
+        return '即将自动恢复';
+    if (sec < 60)
+        return `预计 ${sec} 秒后自动恢复`;
+    const min = Math.ceil(sec / 60);
+    if (min < 60)
+        return `预计 ${min} 分钟后自动恢复`;
+    const hours = Math.floor(min / 60);
+    const remMin = min % 60;
+    if (hours < 24)
+        return remMin > 0 ? `预计 ${hours} 小时 ${remMin} 分后自动恢复` : `预计 ${hours} 小时后自动恢复`;
+    const days = Math.floor(hours / 24);
+    return `预计 ${days} 天后自动恢复`;
+}
+function renderProviderAvailabilityNotice(providerId, snapshot, nowMs = Date.now()) {
+    const availMap = snapshot?.state?.providerAvailability;
+    if (!availMap || typeof availMap !== 'object')
+        return '';
+    const key = String(providerId || '').trim().toLowerCase();
+    const rec = availMap[key] ?? availMap[providerId];
+    if (!rec || rec.status !== 'unavailable')
+        return '';
+    if (rec.recoverAt) {
+        const ms = Date.parse(rec.recoverAt);
+        if (Number.isFinite(ms) && ms <= nowMs)
+            return '';
+    }
+    const rem = formatProviderRemaining(rec.recoverAt, nowMs);
+    return (`<div class="agy-hub-provider-unavail-box" data-agy-provider-status-notice="1" data-agy-provider-reason="${(0, types_1.esc)(rec.reason)}">` +
+        `<div class="agy-hub-provider-unavail-head">` +
+        `<span class="agy-hub-provider-unavail-title">⚠ 不可用 · ${(0, types_1.esc)(providerUnavailableLabelZh(rec.reason))}</span>` +
+        `<button type="button" class="agy-hub-btn agy-hub-btn--sm" data-agy-hub-control="recheck-provider" ` +
+        `data-agy-hub-value="${(0, types_1.esc)(providerId)}" title="重新检测登录态/余额并尝试恢复">立即重检</button>` +
+        `</div>` +
+        `<div class="agy-hub-provider-unavail-desc">${(0, types_1.esc)(rec.actionHint || rec.detail)}</div>` +
+        (rem ? `<div class="agy-hub-provider-unavail-eta">${(0, types_1.esc)(rem)}</div>` : '') +
+        `</div>`);
 }
 function renderModelSelect(provider, selectedModel, control) {
     const models = provider.models || [];
@@ -16875,11 +17286,27 @@ const HUD_COMPONENT_CSS = [
     '.agy-hub-idle-row{display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:24px;}',
     '.agy-hub-idle-label{font-size:11px;font-weight:600;color:var(--agy-text);}',
     '.agy-hub-idle-select{width:74px;min-width:64px;max-width:84px;padding:2px 6px;font-size:11px;}',
-    '.agy-inline-subagent{margin:4px 0 6px 14px;border-left:2px solid var(--agy-border);border-radius:0 8px 8px 0;background:var(--agy-surface);color:var(--agy-text);font:500 11px/1.35 system-ui,sans-serif;overflow:hidden;}',
-    '.agy-inline-head{display:flex;align-items:center;gap:6px;width:100%;padding:5px 8px;border:none;background:transparent;color:var(--agy-text);text-align:left;cursor:pointer;font:inherit;}',
+    '.agy-hub-unavail-badge{background:#ef4444!important;color:#fff!important;border-radius:999px;min-width:16px;height:16px;padding:0 4px;font-weight:700;box-shadow:0 0 0 2px rgba(239,68,68,.28);}',
+    '.agy-hub-unavail-banner{display:flex;align-items:flex-start;justify-content:space-between;gap:8px;padding:8px 10px;margin-bottom:8px;border-radius:8px;border:1px solid rgba(245,158,11,.55);background:rgba(245,158,11,.14);color:var(--agy-text);font-size:11px;line-height:1.4;}',
+    '.agy-hub-unavail-banner-main{display:flex;flex-direction:column;gap:5px;min-width:0;flex:1;}',
+    '.agy-hub-unavail-banner-title{font-weight:600;color:#b45309;}',
+    '.agy-hub-unavail-chips{display:flex;flex-wrap:wrap;gap:4px;}',
+    '.agy-hub-unavail-chip{border:1px solid rgba(245,158,11,.5);background:rgba(245,158,11,.18);color:var(--agy-text);border-radius:999px;padding:2px 8px;font-size:10.5px;cursor:pointer;}',
+    '.agy-hub-unavail-chip:hover{background:rgba(245,158,11,.3);}',
+    '.agy-hub-unavail-ack-btn{flex:none;border:1px solid rgba(245,158,11,.55);background:transparent;color:var(--agy-text);border-radius:6px;padding:3px 8px;font-size:10.5px;font-weight:600;cursor:pointer;}',
+    '.agy-hub-unavail-ack-btn:hover{background:rgba(245,158,11,.22);}',
+    '.agy-hub-provider-unavail-box{margin:8px 0;padding:8px 10px;border-radius:8px;border:1px solid rgba(239,68,68,.42);background:rgba(239,68,68,.1);color:var(--agy-text);font-size:11px;line-height:1.45;}',
+    '.agy-hub-provider-unavail-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px;}',
+    '.agy-hub-provider-unavail-title{font-weight:600;color:#dc2626;}',
+    '.agy-hub-provider-unavail-desc{color:var(--agy-muted);font-size:10.5px;}',
+    '.agy-hub-provider-unavail-eta{margin-top:3px;font-size:10.5px;font-weight:600;color:#b45309;}',
+    '.agy-inline-subagent{margin:3px 0 5px 14px;border-left:2px solid var(--agy-border);border-radius:0 6px 6px 0;background:var(--agy-surface);color:var(--agy-text);font:500 11px/1.35 system-ui,sans-serif;overflow:hidden;}',
+    '.agy-inline-subagent--live{border-left-color:var(--agy-accent);}',
+    '.agy-inline-head{display:flex;align-items:center;gap:6px;width:100%;padding:4px 8px;border:none;background:transparent;color:var(--agy-text);text-align:left;cursor:pointer;font:inherit;}',
     '.agy-inline-head:hover{background:var(--agy-surface-hover);}',
     '.agy-inline-dot{flex:none;width:7px;height:7px;border-radius:999px;background:var(--agy-muted);}',
-    '.agy-inline-dot--running{background:var(--agy-accent);box-shadow:0 0 0 3px rgba(59,130,246,.22);}',
+    '.agy-inline-dot--running{background:var(--agy-accent);box-shadow:0 0 0 3px rgba(59,130,246,.22);animation:agy-inline-pulse 1.6s ease-in-out infinite;}',
+    '@keyframes agy-inline-pulse{0%,100%{opacity:1;transform:scale(1);}50%{opacity:.55;transform:scale(.85);}}',
     '.agy-inline-dot--done{background:#10b981;}',
     '.agy-inline-dot--failed{background:#dc2626;}',
     '.agy-inline-dot--muted{background:var(--agy-muted);}',
