@@ -10,6 +10,7 @@ import { promisify } from 'node:util';
 import * as asar from '@electron/asar';
 import { Script } from 'node:vm';
 import { planRuntimePatch, RUNTIME_PATCH_MARKER } from './runtime-patch.mjs';
+import { resolveLanguageServerBinary } from './app-process.mjs';
 import {
   readModRegistry,
   registrySummary,
@@ -293,7 +294,7 @@ function locations(resources) {
   return {
     archive: path.join(resources, 'app.asar'),
     unpacked: path.join(resources, 'app.asar.unpacked'),
-    binary: path.join(resources, 'bin', 'language_server.exe'),
+    binary: resolveLanguageServerBinary(resources),
   };
 }
 export function fingerprint(resources) {
@@ -359,6 +360,7 @@ export function resolveResources(input, platform = process.platform, env = proce
           ]
         : [
             path.join(os.homedir(), '.local/share/Programs/antigravity/resources'),
+            '/opt/Antigravity/resources',
             '/opt/antigravity/resources',
             '/usr/lib/antigravity/resources',
             '/usr/local/lib/antigravity/resources',

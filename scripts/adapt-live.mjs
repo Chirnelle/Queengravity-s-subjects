@@ -19,6 +19,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { getAutoAdaptStatus, CONFIG_NAME } from './auto-adapt.mjs';
+import { resolveLanguageServerBinary } from './app-process.mjs';
 import { deploy, readDeployState, resolveResources, stateDirectory } from './deploy.mjs';
 import { detectHostCapabilitiesFromAsar } from './host-capabilities.mjs';
 import { ORIGINAL_LANGUAGE_SERVER_URL, PATCHED_LANGUAGE_SERVER_URL } from './language-server-binary-patch.mjs';
@@ -239,8 +240,8 @@ export async function analyzeLiveAntigravity(options = {}, deps = {}) {
       : null;
   const oldAsar = backupDir ? path.join(backupDir, 'app.asar') : null;
   const newAsar = path.join(resources, 'app.asar');
-  const oldBin = backupDir ? path.join(backupDir, 'bin', 'language_server.exe') : null;
-  const newBin = path.join(resources, 'bin', 'language_server.exe');
+  const oldBin = backupDir ? resolveLanguageServerBinary(backupDir) : null;
+  const newBin = resolveLanguageServerBinary(resources);
 
   const asarDiff = diffAsarArchives(oldAsar, newAsar);
   const binaryDiff = inspectLanguageServerBinary(oldBin, newBin);
