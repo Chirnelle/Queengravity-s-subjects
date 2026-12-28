@@ -11,6 +11,7 @@ import * as asar from '@electron/asar';
 import fs from 'node:fs';
 import path from 'node:path';
 import { ORIGINAL_LANGUAGE_SERVER_URL, PATCHED_LANGUAGE_SERVER_URL } from './language-server-binary-patch.mjs';
+import { resolveLanguageServerBinary } from './app-process.mjs';
 
 export const CAPABILITY_SCHEMA_VERSION = 1;
 
@@ -155,7 +156,7 @@ export function detectHostCapabilities({
  */
 export function detectHostCapabilitiesFromAsar(resourcesDir) {
   const archive = path.join(resourcesDir, 'app.asar');
-  const binary = path.join(resourcesDir, 'bin', 'language_server.exe');
+  const binary = resolveLanguageServerBinary(resourcesDir);
   if (!fs.existsSync(archive)) {
     return detectHostCapabilities({
       readVendorFile: () => '',

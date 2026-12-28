@@ -166,11 +166,16 @@ describe('generated daemon guardian hook', () => {
     expect(command).toContain('--hook');
     expect(command).toContain('--data-dir');
     expect(command).toContain(guardianScript);
-    expect(command).toContain(dataDir);
     if (process.platform === 'win32') {
+      expect(command).toContain(dataDir);
       expect(command).toContain(`"${nodePath}"`);
       expect(command).toContain(`"${guardianScript}"`);
       expect(command).toContain(`"${dataDir}"`);
+    } else {
+      const posixDataDir = `'${dataDir.replace(/'/g, `'\\''`)}'`;
+      expect(command).toContain(`'${nodePath}'`);
+      expect(command).toContain(`'${guardianScript}'`);
+      expect(command).toContain(posixDataDir);
     }
     expect(configureHubPlugin({ action: 'status', ...options }).status).toBe('configured');
     expect(configureHubPlugin({ action: 'status', pluginsDir, dataDir: path.join(tmp, 'other-data') }).status).toBe('outdated');

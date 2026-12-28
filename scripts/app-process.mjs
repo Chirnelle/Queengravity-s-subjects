@@ -2,6 +2,20 @@
 // Shared by auto-adapt.mjs and the deploy.mjs CLI, which must not replace app.asar
 // or the language server binary under a running app.
 import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+
+export function resolveLanguageServerBinary(resourcesDir, platform = process.platform) {
+  const candidates =
+    platform === 'win32'
+      ? ['language_server.exe', 'language_server']
+      : ['language_server', 'language_server.exe'];
+  for (const name of candidates) {
+    const candidate = path.join(resourcesDir, 'bin', name);
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return path.join(resourcesDir, 'bin', candidates[0]);
+}
 
 function errorMessage(error) {
   return error && error.message ? String(error.message) : String(error);
@@ -90,7 +104,9 @@ export function detectRunningProcesses(options = {}) {
           .map((line) => line.trim())
           .filter(Boolean);
         result.antigravity = names.some(
-          (name) => /(?:^|[\\/])antigravity(?:\.app)?$/i.test(name) || /(?:^|[\\/])antigravity(?:\s|$)/i.test(name),
+          (name) =>
+            /(?:^|[\\/])antigravity(?:-app|\.app)?$/i.test(name) ||
+            /(?:^|[\\/])antigravity(?:\s|$)/i.test(name),
         );
         result.languageServer = names.some((name) => /(?:^|[\\/])language_server(?:\.exe)?$/i.test(name));
         result.checked = true;

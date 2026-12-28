@@ -7,7 +7,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { detectRunningProcesses } from './app-process.mjs';
+import { detectRunningProcesses, resolveLanguageServerBinary } from './app-process.mjs';
 import { readModRegistry, EMPTY_REGISTRY_DIGEST } from './mod-registry.mjs';
 import {
   resolveResources,
@@ -322,7 +322,7 @@ function digestUnpacked(root) {
 
 export function computeQuickSignature(resources) {
   const archive = path.join(resources, 'app.asar');
-  const binary = path.join(resources, 'bin', 'language_server.exe');
+  const binary = resolveLanguageServerBinary(resources);
   const unpacked = path.join(resources, 'app.asar.unpacked');
   return {
     archive: statSignature(archive),

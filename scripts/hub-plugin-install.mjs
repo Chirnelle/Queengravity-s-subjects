@@ -119,7 +119,9 @@ export function demiurgeGuardHookCommand(options = {}) {
   return nodeHookCommand(options, options.demiurgeGuardScript || DEFAULT_DEMIURGE_GUARD_SCRIPT);
 }
 export function reminderHookCommand(options = {}) {
-  const defaultScript = path.join(options.pluginDir || path.dirname(DEFAULT_DEMIURGE_GUARD_SCRIPT), path.basename(REMINDER_HOOK_REL));
+  const defaultScript = options.pluginDir
+    ? path.join(options.pluginDir, ...REMINDER_HOOK_REL.split('/'))
+    : path.join(path.dirname(DEFAULT_DEMIURGE_GUARD_SCRIPT), path.basename(REMINDER_HOOK_REL));
   return nodeHookCommand(options, options.reminderScript || defaultScript);
 }
 export function renderHooks(template, options) {
@@ -241,7 +243,8 @@ function sourceFiles(sourceDir, options = {}, targetDir) {
     : path.join(path.resolve(targetDir), ...GUARDIAN_REL.split('/'));
   const autoModeScript = path.join(path.resolve(targetDir), ...AUTO_MODE_HOOK_REL.split('/'));
   const demiurgeGuardScript = path.join(path.resolve(targetDir), ...DEMIURGE_GUARD_HOOK_REL.split('/'));
-  files[HOOKS_FILE] = renderHooks(template, { ...options, guardianScript, autoModeScript, demiurgeGuardScript });
+  const reminderScript = path.join(path.resolve(targetDir), ...REMINDER_HOOK_REL.split('/'));
+  files[HOOKS_FILE] = renderHooks(template, { ...options, guardianScript, autoModeScript, demiurgeGuardScript, reminderScript });
   const runtimeRoot = path.resolve(options.runtimeDir || options.runtimeRoot || RUNTIME_SOURCE_DIR);
   for (const [rel, bytes] of runtimeFiles(runtimeRoot)) files[rel] = bytes;
   return files;
