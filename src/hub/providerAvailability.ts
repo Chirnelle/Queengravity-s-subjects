@@ -26,6 +26,8 @@ export const DEFAULT_RATE_LIMIT_SEC = 10 * 60;
 export const DEFAULT_DAILY_QUOTA_SEC = 24 * 60 * 60;
 export const DEFAULT_WEEKLY_QUOTA_SEC = 7 * 24 * 60 * 60;
 export const PASSIVE_PROBE_INTERVAL_SEC = 30 * 60;
+/** Long cooldown (6h) for models that were delisted or are no longer offered for free. */
+export const MODEL_UNAVAILABLE_COOLDOWN_SEC = 6 * 60 * 60;
 
 export interface ClassifiedProviderFailure {
   reason: ProviderUnavailableReason;
@@ -62,6 +64,25 @@ const BUSY_OCCUPANCY_RE =
   /\b(channel[_\s-]?busy|already[_\s-]?(?:running|in[_\s-]?use|occupied)|profile[_\s-]?lock|concurrent[_\s-]?(?:limit|conflict|busy)|resource[_\s-]?busy|single[_\s-]?flight)\b|正在运行|已被占用|被占用/i;
 
 const WEEKLY_HINT_RE = /\b(week|weekly|7\s*days?)\b|本周|周额度|每周/i;
+
+const HTTP_404_RE = /\bhttp[\s:/]*404\b|\bstatus[\s:=]*404\b/i;
+
+const MODEL_DELISTED_STRONG_RE =
+  /unavailable for free|paid version is available|no endpoints found|model[\s_-]*not[\s_-]*found|models\/[^\s]+\s+(?:is|was)\s+not\s+found/i;
+
+const MODEL_DELISTED_GENERIC_RE =
+  /not\s+found|retired|removed|deprecated|discontinued|does not exist|gone|no longer available/i;
+
+/**
+ * Classify HTTP 404 / delisted-free-model failures. Requires either an explicit
+ * delisted/no-longer-free phrase or a 404 (or generic not-found phrase) that is
+ * clearly about a model, so generic endpoint 404s stay transient.
+ */
+function isDelistedModelError(hay: string, status: number | undefined): boolean {
+  if (MODEL_DELISTED_STRONG_RE.test(hay)) return true;
+  const has404 = status === 404 || HTTP_404_RE.test(hay);
+  return /model/i.test(hay) && (has404 || MODEL_DELISTED_GENERIC_RE.test(hay));
+}
 
 export function isBusyOccupancyError(error: unknown, fallbackKind?: string): boolean {
   const kind = String(fallbackKind || '').toLowerCase();
@@ -134,6 +155,8 @@ export function reasonLabelZh(reason: ProviderUnavailableReason): string {
       return '等待额度刷新';
     case 'rate_limited':
       return '触发限流';
+    case 'model_unavailable':
+      return '模型已下架/不再免费';
     case 'transient_failure':
       return '调用失败暂避';
   }
@@ -151,6 +174,8 @@ export function defaultActionHint(reason: ProviderUnavailableReason): string {
       return '周期额度已用尽，到达刷新时间后将自动恢复。';
     case 'rate_limited':
       return '触发上游限流，冷却期满后将自动恢复。';
+    case 'model_unavailable':
+      return '该免费模型已下架或不再免费，请更换其他可用模型或从免费池中移除该失效模型。';
     case 'transient_failure':
       return '近期调用失败，已进入短期退避冷却，到期自动探测恢复。';
   }
@@ -228,6 +253,16 @@ export function classifyProviderFailure(
       detail,
       actionHint: defaultActionHint('rate_limited'),
       errorCode: code || 'HTTP_429',
+    };
+  }
+
+  if (isDelistedModelError(hay, status)) {
+    return {
+      reason: 'model_unavailable',
+      recoverAfterSec: Math.max(retryAfterSec ?? 0, MODEL_UNAVAILABLE_COOLDOWN_SEC),
+      detail,
+      actionHint: defaultActionHint('model_unavailable'),
+      errorCode: 'MODEL_UNAVAILABLE',
     };
   }
 

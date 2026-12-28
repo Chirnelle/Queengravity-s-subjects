@@ -12,6 +12,12 @@ export interface QoderTraeCliBinary {
     argsPrefix: string[];
     available: boolean;
     source: 'override' | 'known_path' | 'path' | 'missing';
+    /**
+     * Region-aware Qoder lookups only: whether the resolved binary belongs to
+     * the requested provider region (`qoder-cn` → `~/.qoder-cn`, `qoder-global`
+     * → `~/.qoder`). `false` means a cross-region / PATH fallback was used.
+     */
+    regionMatched?: boolean;
 }
 export interface QoderTraeCliTaskOptions {
     providerId: string;
@@ -47,7 +53,7 @@ export interface QoderTraeCliResult {
     family: QoderTraeFamily;
     exitCode: number;
 }
-export type QoderTraeCliErrorCode = 'CLI_NOT_FOUND' | 'AUTH_REQUIRED' | 'QUOTA_EXHAUSTED' | 'RATE_LIMITED' | 'CLI_TIMEOUT' | 'CLI_ABORTED' | 'CLI_FAILED';
+export type QoderTraeCliErrorCode = 'CLI_NOT_FOUND' | 'AUTH_REQUIRED' | 'QUOTA_EXHAUSTED' | 'RATE_LIMITED' | 'CLI_TIMEOUT' | 'NETWORK_TIMEOUT' | 'CLI_ABORTED' | 'CLI_FAILED';
 export declare class QoderTraeCliError extends Error {
     readonly code: QoderTraeCliErrorCode;
     readonly exitCode: number | null;
@@ -75,7 +81,7 @@ export interface QoderTraeAccountProfileEnvSource {
  * the isolated logged-in `TRAE_HOME` (and qoder sees its `QODER_CONFIG_DIR`).
  */
 export declare function buildQoderTraeCliProbeEnv(family: QoderTraeFamily, providerId: string | null | undefined, accounts: QoderTraeAccountProfileEnvSource | null | undefined, baseEnv?: NodeJS.ProcessEnv): NodeJS.ProcessEnv;
-export declare function resolveQoderTraeCliBinary(family: QoderTraeFamily, env?: NodeJS.ProcessEnv, override?: string): QoderTraeCliBinary;
+export declare function resolveQoderTraeCliBinary(family: QoderTraeFamily, env?: NodeJS.ProcessEnv, override?: string, providerId?: string): QoderTraeCliBinary;
 export declare function buildQoderCliArgs(opts: QoderTraeCliTaskOptions): string[];
 export declare function buildTraeCliArgs(opts: QoderTraeCliTaskOptions): string[];
 export declare function parseQoderTraeOutput(rawStdout: string, fallbackModel?: string): {
@@ -102,7 +108,7 @@ export interface QoderTraeCliProbeResult {
     error?: string;
     errorCode?: 'cli_not_found' | 'probe_failed' | 'empty_model_list';
 }
-export declare function probeQoderTraeCliModels(family: QoderTraeFamily, env?: NodeJS.ProcessEnv, override?: string): QoderTraeCliProbeResult;
+export declare function probeQoderTraeCliModels(family: QoderTraeFamily, env?: NodeJS.ProcessEnv, override?: string, providerId?: string): QoderTraeCliProbeResult;
 export interface QoderTraeAuthDeps {
     env?: NodeJS.ProcessEnv;
     resolveBinary?: typeof resolveQoderTraeCliBinary;

@@ -1,29 +1,32 @@
 /**
  * HTTP + SSE routes for `/_hub/*` (Contract v1 §1, §4; v2 §5). Node stdlib only.
- * Security: reject any request carrying an Origin header (403); require a
+ * Security: reject any request carrying a non-loopback Origin header (403); require a
  * Bearer token verified with timingSafeEqual (401).
+ *
+ * Route domains are split under `./routes/*`; this file is the thin entrypoint.
  */
 import * as http from 'node:http';
 import type { HubStateStore } from './stateStore';
 import type { AdvisorCoordinator } from './bridges/advisorCoordinator';
-import { type LocalModelLifecycleManager } from './localModelLifecycle';
+import type { LocalModelLifecycleManager } from './localModelLifecycle';
 import type { TaskManager } from './taskManager';
 import type { QuotaManager } from './quota';
 import type { WorkbuddyModelsManager } from './workbuddyModels';
 import type { WorkbuddyAuthService } from './workbuddyAuthService';
 import type { HubAnalyticsStore } from './analytics';
+import type { OrchestratorService } from './orchestrator/adapters';
 import type { SubagentTelemetry } from './telemetry';
 import type { HubPublicSnapshot } from './types';
-import { type HudVisualSignals, type HudVisualStateTracker } from './hudVisualState';
+import type { HudVisualSignals, HudVisualStateTracker } from './hudVisualState';
+import type { ContextCompactionConfig } from './contextCompactor';
+import type { PricingCatalog } from './pricingCatalog';
+import type { FreeProviderAuthManager } from './freeProviderAuth';
 import type { WorkbuddyCheckinScheduler } from './workbuddyCheckinScheduler';
 import type { ProviderCheckinScheduler } from './providers/providerCheckinScheduler';
-import { type ProviderRegistry } from './providers/types';
-import type { FreeProviderAuthManager } from './freeProviderAuth';
-import type { PricingCatalog } from './pricingCatalog';
-import { type WorkbuddySourceId } from './workbuddyProfiles';
-import { type ContextCompactionConfig } from './contextCompactor';
-import type { OrchestratorService } from './orchestrator/adapters';
+import type { ProviderRegistry } from './providers/types';
+import type { WorkbuddySourceId } from './workbuddyProfiles';
 import type { WorkbuddyProfileLock } from './workspaceLock';
+import { renderWorkbuddyLocalUiHtml } from './routes/workbuddyUiHtml';
 export interface HubRoutesOptions {
     store: HubStateStore;
     env?: NodeJS.ProcessEnv;
@@ -69,12 +72,10 @@ export interface HubRoutesOptions {
     freeProviderAuth?: FreeProviderAuthManager | null;
     now?: () => number;
 }
+export { renderWorkbuddyLocalUiHtml };
 /**
- * Lightweight local WorkBuddy free-quota UI (Contract UI v3.4 §1.3).
- * Renders at `GET /_hub/ui#workbuddy` with manual cap override, a 14-day
- * sample table, and sanitized field-name diagnostics. All DOM writes use
- * `textContent`; no external resources are loaded.
+ * Handle a `/_hub/*` request. Returns `true` when the request was handled,
+ * `false` when the path is not a hub route (caller should continue).
  */
-export declare function renderWorkbuddyLocalUiHtml(token: string): string;
 export declare function handleHubRequest(req: http.IncomingMessage, res: http.ServerResponse, options: HubRoutesOptions): boolean;
 //# sourceMappingURL=httpRoutes.d.ts.map

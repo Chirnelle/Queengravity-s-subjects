@@ -80,6 +80,8 @@ export interface TaskPacket {
   deadlineMs?: number;
   verify?: string;
   budgetHint?: string;
+  /** Explicit opt-in for write tasks that are expected to complete without touching files. */
+  allowNoChanges?: boolean;
   contractVersion: ContractVersion;
 }
 
@@ -800,6 +802,7 @@ export function parseTaskPacket(
   }
   const sessionHint = optionalString(obj.sessionHint, 'sessionHint', add);
   const budgetHint = optionalString(obj.budgetHint, 'budgetHint', add);
+  const allowNoChanges = typeof obj.allowNoChanges === 'boolean' ? obj.allowNoChanges : undefined;
 
   if (issues.length > 0) return { ok: false, issues };
   return {
@@ -808,7 +811,9 @@ export function parseTaskPacket(
       packetId, title, objective, writeDomain, ...(cwd ? { cwd } : {}), permissionMode, tool, allowedPaths,
       readOnlyPaths, inputRefs, acceptanceCriteria, retry, tier, engine, sessionHint,
       maxTurns, ...(deadlineMs !== undefined ? { deadlineMs } : {}),
-      ...(verify ? { verify } : {}), budgetHint, contractVersion: CONTRACT_VERSION,
+      ...(verify ? { verify } : {}), budgetHint,
+      ...(allowNoChanges !== undefined ? { allowNoChanges } : {}),
+      contractVersion: CONTRACT_VERSION,
     },
   };
 }
@@ -1208,6 +1213,20 @@ export function acceptSubagentReport(
     if (typeof p !== 'string' || !isChangedPathAllowed(p, packet.writeDomain, packet.allowedPaths)) {
       reasons.push(`changedPath not allowed: ${String(p)}`);
     }
+  }
+  // Write-task zero-change hard gate (parity with orchestrator/adapters.ts).
+  // Only completed reports can be flagged: a failed/needs_input report already
+  // reports why nothing was written and must keep its own failure classification.
+  if (
+    report.status === 'completed' &&
+    !report.failure &&
+    packet.tool === 'delegate_heavy_subagent' &&
+    Array.isArray(packet.allowedPaths) &&
+    packet.allowedPaths.length > 0 &&
+    packet.allowNoChanges !== true &&
+    changedPaths.length === 0
+  ) {
+    reasons.push('NO_CHANGES_WRITTEN: write task modified 0 files');
   }
 
   if (typeof report.diffHash !== 'string' || (report.diffHash !== '' && !HASH.test(report.diffHash))) {

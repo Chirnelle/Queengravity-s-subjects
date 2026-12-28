@@ -1,6 +1,7 @@
 import type { HubStateStore } from '../stateStore';
 import type { TaskManager, TaskResult } from '../taskManager';
-import type { PeerReviewPolicy } from '../types';
+import type { HubState, PeerReviewPolicy, ProviderConfig, VisibleProviderSummary } from '../types';
+import { type ProviderBlockReason } from '../providerReadiness';
 import type { OrchestratorSummary } from '../telemetry';
 import { WorkbuddyProfileLock } from '../workspaceLock';
 import { type DagSpec, type DagTaskNode, type EscalationItem, type HandoffFields, type HandoffParseResult, type OrchestratorCheckpointMessage, type OrchestratorStore, type RunEvent, type RunOutcome, type RunStats, type RunVerification, type RunVerifier, type TaskManifest, type WorkerExecutor, type WorkerSlot, type WorkerTier } from './types';
@@ -42,6 +43,31 @@ export interface BuildWorkerSlotsOptions {
     allowDeepseekWorker?: boolean;
     accountKeysByProvider?: Record<string, string[]>;
 }
+export interface OrchestratorWorkerPool {
+    workers: WorkerSlot[];
+    nonRoutableWorkers: OrchestratorNonRoutableWorker[];
+}
+/**
+ * Split live worker slots into routable workers and readiness-blocked workers,
+ * using `evaluateProviderReadiness` as the single source of truth.
+ */
+export declare function partitionWorkerSlotsByReadiness(workers: readonly WorkerSlot[], input: {
+    state: HubState;
+    providers: readonly ProviderConfig[];
+    nowMs: number;
+}): OrchestratorWorkerPool;
+/**
+ * Providers blocked by readiness that never produced worker slots because the
+ * routing gate dropped them earlier (logged-out WorkBuddy, provider cooldown,
+ * unavailable, disabled, missing API key or no usable models).
+ */
+export declare function nonRoutableWorkersFromProviders(input: {
+    state: HubState;
+    providers: readonly ProviderConfig[];
+    visibleProviders: readonly VisibleProviderSummary[];
+    representedProviderIds?: ReadonlySet<string>;
+    nowMs: number;
+}): OrchestratorNonRoutableWorker[];
 /**
  * Derive tiered worker slots from the live routing plan, preserving free_first
  * ordering and user provider priority. Configured Trae/Qoder CLI providers
@@ -94,7 +120,12 @@ export interface OrchestratorNonRoutableWorker {
     accountKey: string;
     label?: string;
     routable: false;
+    /** Machine-readable block reason (same value as `blockReason` when known). */
     reason: string;
+    /** Provider readiness block reason from `evaluateProviderReadiness`. */
+    blockReason?: ProviderBlockReason;
+    /** Human-readable readiness detail for diagnostics/HUD. */
+    detail?: string;
 }
 export interface OrchestratorCapabilities {
     ok: true;
@@ -113,7 +144,7 @@ export interface OrchestratorCapabilities {
         };
     };
     workers: WorkerSlot[];
-    /** Providers that remain non-routable (currently none; kept for schema compatibility). */
+    /** Workers blocked by provider readiness (disabled / disconnected / missing key / cooldown / unavailable). */
     nonRoutableWorkers: OrchestratorNonRoutableWorker[];
     tiers: Record<WorkerTier, number>;
     workerCount: number;

@@ -11,7 +11,7 @@ export type ProviderCategory = 'official' | 'cli' | 'relay' | 'local' | 'ide';
 export type AnomalyKind = 'tool_loop' | 'retry_storm' | 'hanging' | 'awaiting_approval' | 'provider_auth_401' | 'provider_billing_402' | 'provider_rate_limit_429' | 'context_high' | 'fatal' | 'circuit_broken';
 export type AnomalySeverity = 'urgent_loop' | 'blocking' | 'hanging' | 'context' | 'fatal_transient';
 export type AgentAutoTuneMode = 'off' | 'approve' | 'auto_safe';
-export type ProviderUnavailableReason = 'not_logged_in' | 'membership_required' | 'no_credits' | 'quota_exhausted' | 'rate_limited' | 'transient_failure';
+export type ProviderUnavailableReason = 'not_logged_in' | 'membership_required' | 'no_credits' | 'quota_exhausted' | 'rate_limited' | 'model_unavailable' | 'transient_failure';
 export interface ProviderAvailabilityRecord {
     providerId: string;
     status: 'available' | 'unavailable' | 'probing';

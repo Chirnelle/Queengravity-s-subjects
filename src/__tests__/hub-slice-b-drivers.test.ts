@@ -8,11 +8,13 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   CliSubagentError,
   createStreamJsonAccumulator,
+  extractSafeCliErrorSummary,
   killProcessTree,
   parseNpmCmdShim,
   resolveCodebuddyBinary,
   runCliSubagentTask,
 } from '../hub/drivers/cliSubagent';
+import { sanitizeZeroBodyPayload } from '../hub/contextCompactor';
 import { OAuthCreditsQuota } from '../hub/quota/oauthCredits';
 import { resolveWorkbuddyCliModelId } from '../hub/workbuddyModels';
 import type { FetchLike } from '../hub/quota/balanceApi';
@@ -749,5 +751,154 @@ describe('resolveWorkbuddyCliModelId — WorkBuddy CLI model slug translation', 
     const intl = await run('Hy4 flash', 'workbuddy-intl');
     expect(intl.modelArg).toBe('hy4flash-free');
     expect(intl.result.model).toBe('Hy4 flash');
+  });
+});
+
+describe('cliSubagent — W1-C error fidelity & Max turns preservation', () => {
+  it('detects Max turns (8) exceeded across result/error/message nested frames', () => {
+    const variants: Array<Record<string, unknown>> = [
+      {
+        type: 'result',
+        subtype: 'error_max_turns',
+        is_error: true,
+        result: 'Failed to create result message: Max turns (8) exceeded',
+      },
+      {
+        type: 'error',
+        error: { message: 'Failed to create result message: Max turns (8) exceeded' },
+      },
+      {
+        type: 'result',
+        message: { error: { message: 'Max turns (8) exceeded' } },
+      },
+      {
+        type: 'assistant',
+        result: 'Max turns (8) exceeded',
+      },
+    ];
+    for (const frame of variants) {
+      const acc = createStreamJsonAccumulator();
+      acc.push(frame);
+      expect(acc.getMaxTurnsReached()).toBe(true);
+      expect(acc.getStopReason()).toMatch(/max[_-]?turns/i);
+    }
+
+    const plain = createStreamJsonAccumulator();
+    plain.push({ type: 'result', result: 'Normal answer' });
+    expect(plain.getMaxTurnsReached()).toBe(false);
+  });
+
+  it('extractSafeCliErrorSummary returns plain text kept verbatim by sanitizeZeroBodyPayload', () => {
+    const rawLine = JSON.stringify({
+      type: 'result',
+      subtype: 'error_max_turns',
+      is_error: true,
+      session_id: 'sess-max-turns',
+      usage: { input_tokens: 100, output_tokens: 20 },
+      result: 'Failed to create result message: Max turns (8) exceeded',
+    });
+    const summary = extractSafeCliErrorSummary(rawLine);
+    expect(summary).toBe('Failed to create result message: Max turns (8) exceeded');
+    expect(summary.length).toBeLessThanOrEqual(240);
+    expect(summary).not.toContain('{');
+    expect(summary).not.toContain('"type"');
+    expect(summary).not.toContain('stream-json');
+    expect(sanitizeZeroBodyPayload(summary)).toBe(summary);
+    expect(sanitizeZeroBodyPayload(summary)).not.toContain('[omitted stream-json chunk]');
+
+    // Nested error.message is preferred; plain text input is preserved.
+    expect(
+      extractSafeCliErrorSummary(
+        JSON.stringify({ type: 'error', error: { message: 'Max turns (8) exceeded' } }),
+      ),
+    ).toBe('Max turns (8) exceeded');
+    expect(extractSafeCliErrorSummary('Max turns (8) exceeded')).toBe('Max turns (8) exceeded');
+
+    // Pure stream-json frame with no readable scalar text yields empty string,
+    // never the raw JSON structure.
+    expect(extractSafeCliErrorSummary(JSON.stringify({ type: 'result', subtype: 'error_max_turns' }))).toBe(
+      'error_max_turns',
+    );
+    expect(extractSafeCliErrorSummary(JSON.stringify({ type: 'assistant', delta: { text: 'hi' } }))).toBe('');
+  });
+
+  it('runCliSubagentTask surfaces readable MAX_TURNS_EXCEEDED error without raw stream-json', async () => {
+    const child = createFakeChild(8123);
+    const rawLine = JSON.stringify({
+      type: 'result',
+      subtype: 'error_max_turns',
+      is_error: true,
+      session_id: 'sess-w1c',
+      usage: { input_tokens: 12, output_tokens: 3 },
+      result: 'Failed to create result message: Max turns (8) exceeded',
+    });
+    const spawnImpl = (() => {
+      queueMicrotask(() => {
+        child.stdout.write(rawLine + '\n');
+        child.stdout.end();
+        child.emit('close', 1);
+      });
+      return child as unknown as cp.ChildProcess;
+    }) as unknown as typeof cp.spawn;
+
+    let caught: unknown;
+    try {
+      await runCliSubagentTask({
+        prompt: 'do work',
+        maxTurns: 8,
+        binary: { available: true, command: 'codebuddy', source: 'path' },
+        spawnImpl,
+      });
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(CliSubagentError);
+    const err = caught as CliSubagentError;
+    expect(err.code).toBe('MAX_TURNS_EXCEEDED');
+    expect(err.errorCategory).toBe('max_turns');
+    expect(err.message).toContain('Max turns (8) exceeded');
+    expect(err.message).not.toContain('{');
+    expect(err.message).not.toContain('"type"');
+    expect(err.message).not.toContain('[omitted stream-json chunk]');
+    expect(sanitizeZeroBodyPayload(err.message)).toBe(err.message);
+  });
+
+  it('runCliSubagentTask keeps readable summary from last raw NDJSON line when structured message is generic', async () => {
+    const child = createFakeChild(8124);
+    // An error frame with no message-like field produces the generic
+    // "CLI reported an error" message; the raw NDJSON line carries the readable
+    // Max turns detail and must never leak as raw stream-json.
+    const rawLine = JSON.stringify({
+      type: 'error',
+      code: 500,
+      subtype: 'error_max_turns',
+      session_id: 'sess-w1c-2',
+      result: 'Failed to create result message: Max turns (8) exceeded',
+    });
+    const spawnImpl = (() => {
+      queueMicrotask(() => {
+        child.stdout.write(rawLine + '\n');
+        child.stdout.end();
+        child.emit('close', 1);
+      });
+      return child as unknown as cp.ChildProcess;
+    }) as unknown as typeof cp.spawn;
+
+    await expect(
+      runCliSubagentTask({
+        prompt: 'do work',
+        maxTurns: 8,
+        binary: { available: true, command: 'codebuddy', source: 'path' },
+        spawnImpl,
+      }),
+    ).rejects.toMatchObject({
+      code: 'MAX_TURNS_EXCEEDED',
+      errorCategory: 'max_turns',
+      message: expect.stringContaining('Max turns (8) exceeded'),
+    });
+
+    const summary = extractSafeCliErrorSummary(rawLine);
+    expect(summary).toContain('Max turns (8) exceeded');
+    expect(sanitizeZeroBodyPayload(summary)).toBe(summary);
   });
 });

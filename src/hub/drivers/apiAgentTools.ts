@@ -94,6 +94,9 @@ const MAX_READ_FILE_BYTES = 2 * 1024 * 1024;
 const MAX_READ_LINES = 400;
 const MAX_LIST_ENTRIES = 120;
 const MAX_CMD_OUTPUT_CHARS = 8000;
+const MAX_SEARCH_RESULTS = 50;
+const MAX_SEARCH_OUTPUT_BYTES = 16 * 1024;
+const MAX_SEARCH_LINE_SNIPPET = 500;
 const DEFAULT_IGNORE_DIRS = new Set(['.git', 'node_modules', 'dist', '.next', '__pycache__', '.venv']);
 
 export function isShellAuthorized(permissionMode?: string): boolean {
@@ -145,7 +148,7 @@ function assertPathPolicyAllowed(
 ): void {
   const normalized = normalizeRelForPolicy(rel);
   if (
-    normalized === '.' ||
+    (op === 'write' && normalized === '.') ||
     normalized.includes('\0') ||
     isForbiddenLocalPath(normalized) ||
     ctx.denyPath?.(normalized, abs, op) === true
@@ -241,6 +244,22 @@ function getToolSpecs(allowShell: boolean, opts: LocalToolSpecOptions = {}): Too
           endLine: { type: 'number', description: '1-based inclusive end line (max 400 lines per read).' },
         },
         required: ['path'],
+      },
+    },
+    {
+      name: 'search_text',
+      description:
+        'Read-only search for literal text or a regular expression across files inside the workspace cwd. Returns relPath:lineNo: lineSnippet matches.',
+      parameters: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: 'Literal text or regular expression to search for.' },
+          path: { type: 'string', description: 'Optional file or directory path inside cwd (default ".").' },
+          isRegex: { type: 'boolean', description: 'Treat query as a regular expression (default false).' },
+          caseSensitive: { type: 'boolean', description: 'Use case-sensitive matching (default false).' },
+          maxResults: { type: 'number', description: 'Max matches to return (default 50, max 50).' },
+        },
+        required: ['query'],
       },
     },
   ];
@@ -499,10 +518,10 @@ export function buildLocalToolsSystemNote(
 ): string {
   const effectiveReadOnly = Boolean(opts.readOnly || opts.webEnabled);
   const baseNames = effectiveReadOnly
-    ? 'list_dir, read_file'
+    ? 'list_dir, read_file, search_text'
     : allowShell
-      ? 'list_dir, read_file, edit_file, write_file, run_command'
-      : 'list_dir, read_file, edit_file, write_file';
+      ? 'list_dir, read_file, search_text, edit_file, write_file, run_command'
+      : 'list_dir, read_file, search_text, edit_file, write_file';
   let toolNames = opts.webEnabled ? `${baseNames}, web_search, web_fetch` : baseNames;
   if (opts.browserEnabled) {
     toolNames = `${toolNames}, browser_open, browser_act, browser_extract, browser_screenshot`;
@@ -541,6 +560,148 @@ function runShellInCwd(command: string, cwd: string, timeoutSec: number): Promis
       });
     });
   });
+}
+
+function truncateUtf8ToBytes(text: string, maxBytes: number): string {
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text;
+  let out = Buffer.from(text, 'utf8').subarray(0, maxBytes).toString('utf8');
+  if (out.endsWith('\uFFFD')) out = out.slice(0, -1);
+  return out;
+}
+
+function searchTextInWorkspace(ctx: LocalToolContext, args: Record<string, unknown>): LocalToolResult {
+  const query = typeof args.query === 'string' ? args.query : '';
+  if (!query.trim()) return { ok: false, output: 'Error: query is required.' };
+
+  const target = typeof args.path === 'string' && args.path.trim() ? args.path.trim() : '.';
+  const { abs, rel } = resolveSafeWorkspacePath(ctx.cwd, target);
+  assertPathPolicyAllowed(ctx, rel, abs, 'read');
+  if (!fs.existsSync(abs)) return { ok: false, output: `Error: path not found: ${rel}` };
+  const targetStat = fs.statSync(abs);
+  if (!targetStat.isFile() && !targetStat.isDirectory()) {
+    return { ok: false, output: `Error: path is neither a file nor a directory: ${rel}` };
+  }
+
+  const isRegex = args.isRegex === true;
+  const caseSensitive = args.caseSensitive === true;
+  let regex: RegExp | null = null;
+  if (isRegex) {
+    try {
+      regex = new RegExp(query, caseSensitive ? '' : 'i');
+    } catch (error) {
+      return {
+        ok: false,
+        output: `Error: invalid regular expression: ${error instanceof Error ? error.message : String(error)}`,
+      };
+    }
+  }
+  const lowerQuery = query.toLowerCase();
+  const requestedMax =
+    typeof args.maxResults === 'number' && Number.isFinite(args.maxResults)
+      ? Math.floor(args.maxResults)
+      : MAX_SEARCH_RESULTS;
+  const maxResults = Math.max(1, Math.min(MAX_SEARCH_RESULTS, requestedMax));
+
+  const entries: string[] = [];
+  let usedBytes = 0;
+  let truncatedBySize = false;
+  let stopped = false;
+
+  const matchesLine = (line: string): boolean => {
+    if (regex) return regex.test(line);
+    return caseSensitive ? line.includes(query) : line.toLowerCase().includes(lowerQuery);
+  };
+
+  const searchFile = (fileAbs: string, fileRel: string): void => {
+    if (stopped) return;
+    let st: fs.Stats;
+    try {
+      st = fs.statSync(fileAbs);
+    } catch {
+      return;
+    }
+    if (!st.isFile() || st.size > MAX_READ_FILE_BYTES) return;
+    try {
+      assertPathPolicyAllowed(ctx, fileRel, fileAbs, 'read');
+    } catch {
+      return;
+    }
+    let buffer: Buffer;
+    try {
+      buffer = fs.readFileSync(fileAbs);
+    } catch {
+      return;
+    }
+    // Skip binary files (NUL byte in the leading sample).
+    if (buffer.subarray(0, 8000).includes(0)) return;
+    const lines = buffer.toString('utf8').split(/\r?\n/);
+    for (let i = 0; i < lines.length; i += 1) {
+      if (stopped) return;
+      const line = lines[i];
+      if (!matchesLine(line)) continue;
+      const trimmed = line.trim();
+      const snippet =
+        trimmed.length > MAX_SEARCH_LINE_SNIPPET
+          ? `${trimmed.slice(0, MAX_SEARCH_LINE_SNIPPET)}...`
+          : trimmed;
+      const entry = `${fileRel}:${i + 1}: ${snippet}`;
+      const entryBytes = Buffer.byteLength(entry, 'utf8') + (entries.length > 0 ? 1 : 0);
+      if (usedBytes + entryBytes > MAX_SEARCH_OUTPUT_BYTES) {
+        truncatedBySize = true;
+        stopped = true;
+        return;
+      }
+      entries.push(entry);
+      usedBytes += entryBytes;
+      if (entries.length >= maxResults) {
+        stopped = true;
+        return;
+      }
+    }
+  };
+
+  const walk = (dirAbs: string, dirRel: string): void => {
+    if (stopped) return;
+    let dirents: fs.Dirent[];
+    try {
+      dirents = fs.readdirSync(dirAbs, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    dirents.sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of dirents) {
+      if (stopped) return;
+      // Never follow symlinks/junctions out of (or within) the workspace.
+      if (entry.isSymbolicLink()) continue;
+      const childRel = dirRel ? `${dirRel}/${entry.name}` : entry.name;
+      const childAbs = path.join(dirAbs, entry.name);
+      if (entry.isDirectory()) {
+        if (DEFAULT_IGNORE_DIRS.has(entry.name)) continue;
+        if (isForbiddenLocalPath(childRel)) continue;
+        walk(childAbs, childRel);
+      } else if (entry.isFile()) {
+        searchFile(childAbs, childRel);
+      }
+    }
+  };
+
+  if (targetStat.isDirectory()) {
+    walk(abs, rel === '.' ? '' : rel);
+  } else {
+    searchFile(abs, rel);
+  }
+
+  if (entries.length === 0) {
+    if (truncatedBySize) return { ok: true, output: 'No matches returned (output size limit reached).' };
+    return { ok: true, output: `No matches for "${query}" in ${rel}.` };
+  }
+  let output = entries.join('\n');
+  if (truncatedBySize) {
+    const footer = '\n... (results truncated; refine the query or path)';
+    const budget = MAX_SEARCH_OUTPUT_BYTES - Buffer.byteLength(footer, 'utf8');
+    output = `${truncateUtf8ToBytes(output, budget)}${footer}`;
+  }
+  return { ok: true, output };
 }
 
 export async function executeLocalToolCall(
@@ -664,10 +825,18 @@ export async function executeLocalToolCall(
           .map((line, i) => `${start + i}: ${line}`)
           .join('\n')
           .slice(0, MAX_READ_BYTES);
+        const pagingHint =
+          allLines.length > MAX_READ_LINES
+            ? `\n[hint: this file has ${allLines.length} total lines (max ${MAX_READ_LINES} lines per read). ` +
+              'Use search_text to locate matches, or pass startLine+endLine to read a narrower range.]'
+            : '';
         return {
           ok: true,
-          output: `file=${rel} lines=${start}-${end}/${allLines.length}\n${slice}`,
+          output: `file=${rel} lines=${start}-${end}/${allLines.length}${pagingHint}\n${slice}`,
         };
+      }
+      case 'search_text': {
+        return searchTextInWorkspace(ctx, args);
       }
       case 'edit_file': {
         const filePath = typeof args.path === 'string' ? args.path : '';

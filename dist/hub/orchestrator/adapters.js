@@ -35,6 +35,8 @@ var __importStar = (this && this.__importStar) || (function () {
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.OrchestratorService = void 0;
 exports.createTaskManagerWorkerExecutor = createTaskManagerWorkerExecutor;
+exports.partitionWorkerSlotsByReadiness = partitionWorkerSlotsByReadiness;
+exports.nonRoutableWorkersFromProviders = nonRoutableWorkersFromProviders;
 exports.buildOrchestratorWorkerSlots = buildOrchestratorWorkerSlots;
 exports.createOrchestratorService = createOrchestratorService;
 /**
@@ -52,6 +54,7 @@ exports.createOrchestratorService = createOrchestratorService;
  */
 const fs = __importStar(require("node:fs"));
 const path = __importStar(require("node:path"));
+const providerReadiness_1 = require("../providerReadiness");
 const contractV1_1 = require("../contractV1");
 const routingPlan_1 = require("../routingPlan");
 const costRouter_1 = require("../costRouter");
@@ -625,6 +628,170 @@ function taskManagerEngineForWorker(worker) {
     if (providerId.startsWith('wb-intl:'))
         return 'workbuddy-intl';
     return providerId;
+}
+function canonicalSlotProviderId(providerId) {
+    const raw = String(providerId || '').trim();
+    const lower = raw.toLowerCase();
+    if (lower === 'wb-cn' || lower.startsWith('wb-cn:'))
+        return 'workbuddy-cn';
+    if (lower === 'wb-intl' || lower.startsWith('wb-intl:'))
+        return 'workbuddy-intl';
+    if (lower === 'workbuddy' || lower.startsWith('workbuddy:'))
+        return 'workbuddy-cn';
+    return raw;
+}
+function providerConfigForSlot(providers, slotProviderId) {
+    const canonical = canonicalSlotProviderId(slotProviderId).toLowerCase();
+    if (!canonical)
+        return undefined;
+    const direct = providers.find((p) => p && String(p.id ?? '').trim().toLowerCase() === canonical);
+    if (direct)
+        return direct;
+    if (canonical === 'workbuddy-cn')
+        return providers.find((p) => p && p.workbuddySource === 'cn');
+    if (canonical === 'workbuddy-intl')
+        return providers.find((p) => p && p.workbuddySource === 'intl');
+    return undefined;
+}
+function readinessProviderInput(provider, canonicalId) {
+    const normCanonical = canonicalId.toLowerCase();
+    const useCanonical = (normCanonical === 'workbuddy-cn' || normCanonical === 'workbuddy-intl') &&
+        String(provider.id ?? '').trim().toLowerCase() !== normCanonical;
+    return {
+        id: useCanonical ? canonicalId : String(provider.id ?? canonicalId),
+        driver: provider.driver,
+        base_url: provider.base_url,
+        apiKey: provider.apiKey,
+        apiKeyEnc: provider.apiKeyEnc,
+        api_key_ref: provider.api_key_ref,
+        models: provider.models,
+    };
+}
+/** Treat bare `providerId` cooldown entries as provider-wide (`providerId:*`). */
+function cooldownsForReadiness(state) {
+    const raw = state.cooldowns ?? {};
+    const normalized = { ...raw };
+    for (const [key, entry] of Object.entries(raw)) {
+        if (!entry || key.includes(':'))
+            continue;
+        const wildcard = `${key}:*`;
+        if (!normalized[wildcard])
+            normalized[wildcard] = entry;
+    }
+    return normalized;
+}
+function blockedWorkerFromSlot(slot, blockReason, detail) {
+    return {
+        workerId: slot.workerId,
+        providerId: slot.providerId,
+        accountKey: slot.accountKey,
+        routable: false,
+        reason: blockReason,
+        blockReason,
+        ...(detail ? { detail } : {}),
+    };
+}
+/**
+ * Split live worker slots into routable workers and readiness-blocked workers,
+ * using `evaluateProviderReadiness` as the single source of truth.
+ */
+function partitionWorkerSlotsByReadiness(workers, input) {
+    const cooldowns = cooldownsForReadiness(input.state);
+    const routable = [];
+    const nonRoutableWorkers = [];
+    for (const slot of workers) {
+        if (!slot || typeof slot !== 'object')
+            continue;
+        if (slot.routable === false) {
+            nonRoutableWorkers.push({
+                workerId: slot.workerId,
+                providerId: slot.providerId,
+                accountKey: slot.accountKey,
+                routable: false,
+                reason: slot.lastErrorCode || 'not_routable',
+            });
+            continue;
+        }
+        const provider = providerConfigForSlot(input.providers, slot.providerId);
+        if (provider) {
+            const canonical = canonicalSlotProviderId(slot.providerId);
+            const readiness = (0, providerReadiness_1.evaluateProviderReadiness)({
+                provider: readinessProviderInput(provider, canonical),
+                disabledProviders: input.state.disabledProviders,
+                availability: input.state.providerAvailability,
+                workbuddySources: input.state.workbuddySources,
+                cooldowns,
+                nowMs: input.nowMs,
+            });
+            if (!readiness.ready) {
+                nonRoutableWorkers.push(blockedWorkerFromSlot(slot, readiness.blockReason ?? 'unavailable', readiness.detail));
+                continue;
+            }
+        }
+        if (slot.state === 'COOLDOWN_429' || slot.state === 'EXHAUSTED') {
+            nonRoutableWorkers.push(blockedWorkerFromSlot(slot, 'provider_cooldown', slot.lastErrorCode ? `${slot.state} (${slot.lastErrorCode})` : slot.state));
+            continue;
+        }
+        routable.push(slot);
+    }
+    return { workers: routable, nonRoutableWorkers };
+}
+/**
+ * Providers blocked by readiness that never produced worker slots because the
+ * routing gate dropped them earlier (logged-out WorkBuddy, provider cooldown,
+ * unavailable, disabled, missing API key or no usable models).
+ */
+function nonRoutableWorkersFromProviders(input) {
+    const cooldowns = cooldownsForReadiness(input.state);
+    const represented = input.representedProviderIds ?? new Set();
+    const seen = new Set();
+    const out = [];
+    for (const visible of input.visibleProviders) {
+        if (!visible || typeof visible.id !== 'string' || !visible.id.trim())
+            continue;
+        const canonical = canonicalSlotProviderId(visible.id);
+        const key = canonical.toLowerCase();
+        if (!key || seen.has(key) || represented.has(key))
+            continue;
+        seen.add(key);
+        const config = providerConfigForSlot(input.providers, visible.id);
+        const readiness = (0, providerReadiness_1.evaluateProviderReadiness)({
+            provider: config
+                ? {
+                    ...readinessProviderInput(config, canonical),
+                    base_url: config.base_url ?? visible.baseUrl ?? visible.endpoint,
+                    models: config.models?.length ? config.models : visible.models,
+                    apiKey: config.apiKey ?? (visible.hasApiKey ? 'configured' : undefined),
+                }
+                : {
+                    id: canonical,
+                    driver: visible.driver,
+                    base_url: visible.baseUrl ?? visible.endpoint,
+                    apiKey: visible.hasApiKey ? 'configured' : undefined,
+                    models: visible.models,
+                },
+            disabledProviders: input.state.disabledProviders,
+            availability: input.state.providerAvailability,
+            workbuddySources: input.state.workbuddySources,
+            cooldowns,
+            nowMs: input.nowMs,
+        });
+        if (readiness.ready)
+            continue;
+        const blockReason = readiness.blockReason ?? 'unavailable';
+        const safeProvider = canonical.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 48);
+        out.push({
+            workerId: `nr-${safeProvider}`,
+            providerId: canonical,
+            accountKey: 'default',
+            ...(visible.label ? { label: visible.label } : {}),
+            routable: false,
+            reason: blockReason,
+            blockReason,
+            ...(readiness.detail ? { detail: readiness.detail } : {}),
+        });
+    }
+    return out;
 }
 /**
  * Derive tiered worker slots from the live routing plan, preserving free_first
@@ -1622,8 +1789,8 @@ class OrchestratorService {
         return { ok: true, runId, status, outcome: status };
     }
     nonRoutableWorkerMetadata() {
-        // Trae/Qoder now execute through the real CLI driver and are routable;
-        // no canonical provider remains non-routable.
+        // Trae/Qoder execute through the real CLI driver and are routable; all
+        // non-routable entries now come from provider readiness evaluation.
         return [];
     }
     /** Plan A Step 5 — bounded read-only summary for HUD/telemetry snapshots. */
@@ -1726,7 +1893,47 @@ class OrchestratorService {
             blocked = true;
             reason = error instanceof Error ? error.message : String(error);
         }
-        const workers = this.currentWorkerSlots();
+        const slots = this.currentWorkerSlots();
+        const nowMs = this.now();
+        let providers = [];
+        let visibleProviders = [];
+        try {
+            const configs = typeof this.hubStore.getConfigs === 'function' ? this.hubStore.getConfigs() : undefined;
+            providers = Array.isArray(configs?.providers?.providers) ? configs.providers.providers : [];
+        }
+        catch {
+            providers = [];
+        }
+        try {
+            const visible = typeof this.hubStore.getVisibleProviders === 'function'
+                ? this.hubStore.getVisibleProviders()
+                : [];
+            visibleProviders = Array.isArray(visible) ? visible : [];
+        }
+        catch {
+            visibleProviders = [];
+        }
+        const partition = partitionWorkerSlotsByReadiness(slots, { state, providers, nowMs });
+        const explicitSlots = this.workerSlotsOption !== undefined;
+        const representedProviderIds = new Set();
+        for (const worker of [...partition.workers, ...partition.nonRoutableWorkers]) {
+            const canonical = canonicalSlotProviderId(worker.providerId).toLowerCase();
+            if (canonical)
+                representedProviderIds.add(canonical);
+            const raw = String(worker.providerId ?? '').trim().toLowerCase();
+            if (raw)
+                representedProviderIds.add(raw);
+        }
+        const blockedProviders = explicitSlots
+            ? []
+            : nonRoutableWorkersFromProviders({
+                state,
+                providers,
+                visibleProviders,
+                representedProviderIds,
+                nowMs,
+            });
+        const workers = partition.workers;
         const tiers = {
             tier_reasoning: 0,
             tier_standard: 0,
@@ -1744,7 +1951,11 @@ class OrchestratorService {
                 ...(state.providerPriority ? { providerPriority: state.providerPriority } : {}),
             },
             workers,
-            nonRoutableWorkers: this.nonRoutableWorkerMetadata(),
+            nonRoutableWorkers: [
+                ...this.nonRoutableWorkerMetadata(),
+                ...partition.nonRoutableWorkers,
+                ...blockedProviders,
+            ],
             tiers,
             workerCount: workers.length,
         };

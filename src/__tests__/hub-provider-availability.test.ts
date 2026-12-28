@@ -17,11 +17,20 @@ import {
   isProviderUnavailable,
   markProviderAvailable,
   markProviderUnavailable,
+  MODEL_UNAVAILABLE_COOLDOWN_SEC,
   RECENTLY_HEALTHY_RETRY_SEC,
   TRANSIENT_BACKOFF_SEC,
   wasProviderRecentlyHealthy,
 } from '../hub/providerAvailability';
+import { evaluateProviderReadiness } from '../hub/providerReadiness';
 import { isUnsupportedSubagentModel } from '../hub/routingPlan';
+import {
+  createOrchestratorService,
+  nonRoutableWorkersFromProviders,
+  partitionWorkerSlotsByReadiness,
+} from '../hub/orchestrator/adapters';
+import type { WorkerSlot } from '../hub/orchestrator/types';
+import type { HubState, ProviderConfig, VisibleProviderSummary } from '../hub/types';
 import type { HubPublicSnapshot, ProviderAvailabilityRecord } from '../hud/types';
 import { renderUnavailableProvidersBanner } from '../hud/overviewPanel';
 import { renderProviderAvailabilityNotice } from '../hud/providerCards';
@@ -202,5 +211,358 @@ describe('ProviderAvailabilityLedger (Phase 1-3)', () => {
     expect(isUnsupportedSubagentModel('groq_free', { id: 'allam-2-7b' })).toBeTruthy();
     expect(isUnsupportedSubagentModel('groq_free', { id: 'canopylabs/orpheus-v1-english' })).toBeTruthy();
     expect(isUnsupportedSubagentModel('groq_free', { id: 'openai/gpt-oss-120b' })).toBeNull();
+  });
+
+  it('classifies HTTP 404 delisted/no-longer-free models as model_unavailable with a long cooldown instead of a short transient failure', () => {
+    const openrouter = classifyProviderFailure(
+      new Error('HTTP 404: This model is unavailable for free. The paid version is available now.'),
+      { fallbackKind: '503', priorFailureCount: 0, recentlyHealthy: true },
+    );
+    expect(openrouter.reason as string).toBe('model_unavailable');
+    expect(openrouter.reason).not.toBe('transient_failure');
+    expect(openrouter.recoverAfterSec).toBe(MODEL_UNAVAILABLE_COOLDOWN_SEC);
+    expect(openrouter.recoverAfterSec).toBeGreaterThanOrEqual(6 * 60 * 60);
+    expect(openrouter.errorCode).toBe('MODEL_UNAVAILABLE');
+    expect(openrouter.actionHint).toMatch(/更换|移除/);
+    expect(openrouter.detail).toContain('unavailable for free');
+
+    const notFound = classifyProviderFailure({ status: 404, message: 'HTTP 404: model not found' }, { fallbackKind: '503' });
+    expect(notFound.reason as string).toBe('model_unavailable');
+    expect(notFound.recoverAfterSec).toBe(MODEL_UNAVAILABLE_COOLDOWN_SEC);
+
+    const shortRetry = classifyProviderFailure('HTTP 404: model `foo` is no longer available', {
+      fallbackKind: '503',
+      retryAfterSec: 60,
+    });
+    expect(shortRetry.reason as string).toBe('model_unavailable');
+    expect(shortRetry.recoverAfterSec).toBe(MODEL_UNAVAILABLE_COOLDOWN_SEC);
+
+    // A generic 404 without delisted-model semantics still falls back to transient behavior.
+    expect(classifyProviderFailure('HTTP 404', { fallbackKind: '503' }).reason).toBe('transient_failure');
+  });
+});
+
+describe('ProviderReadiness single source of truth (W1-E)', () => {
+  const t0 = Date.parse('2026-12-28T00:00:00Z');
+  const models = [
+    { id: 'model-a', is_free: true },
+    { id: 'model-b', is_free: true },
+  ];
+
+  it('follows precedence: disabled -> unavailable -> workbuddy login -> models -> cooldown -> api key', () => {
+    expect(
+      evaluateProviderReadiness({
+        provider: { id: 'openrouter_free', driver: 'api_agent', base_url: 'https://openrouter.ai/api/v1', models: [] },
+        disabledProviders: ['OpenRouter_Free'],
+        availability: { openrouter_free: { status: 'unavailable', recoverAt: new Date(t0 + 60_000).toISOString() } },
+        nowMs: t0,
+      }),
+    ).toMatchObject({ providerId: 'openrouter_free', ready: false, blockReason: 'disabled' });
+
+    const google = {
+      id: 'google_ai_studio',
+      driver: 'api_agent',
+      base_url: 'https://generativelanguage.googleapis.com/v1beta',
+      apiKeyEnc: 'dpapi:key',
+      models,
+    };
+    expect(
+      evaluateProviderReadiness({
+        provider: google,
+        availability: { google_ai_studio: { status: 'unavailable', recoverAt: new Date(t0 + 60_000).toISOString() } },
+        nowMs: t0,
+      }).blockReason,
+    ).toBe('unavailable');
+    // Expired recoverAt auto-recovers.
+    expect(
+      evaluateProviderReadiness({
+        provider: google,
+        availability: { google_ai_studio: { status: 'unavailable', recoverAt: new Date(t0 - 1).toISOString() } },
+        nowMs: t0,
+      }),
+    ).toEqual({ providerId: 'google_ai_studio', ready: true });
+  });
+
+  it('requires WorkBuddy sources to be enabled, logged in, and not disconnected', () => {
+    const wbProvider = { id: 'workbuddy-intl', driver: 'cli_subagent', models: [{ id: 'Fast', available: true }] };
+    expect(
+      evaluateProviderReadiness({
+        provider: wbProvider,
+        workbuddySources: { 'workbuddy-intl': { enabled: true, loggedIn: false, auth: { state: 'disconnected' } } },
+        nowMs: t0,
+      }),
+    ).toMatchObject({ providerId: 'workbuddy-intl', ready: false, blockReason: 'not_logged_in' });
+    expect(
+      evaluateProviderReadiness({
+        provider: wbProvider,
+        workbuddySources: { 'workbuddy-intl': { enabled: false, loggedIn: true, auth: { state: 'connected_verified' } } },
+        nowMs: t0,
+      }).blockReason,
+    ).toBe('not_logged_in');
+    expect(
+      evaluateProviderReadiness({
+        provider: wbProvider,
+        workbuddySources: { 'workbuddy-intl': { enabled: true, loggedIn: true, auth: { state: 'connected_verified' } } },
+        nowMs: t0,
+      }),
+    ).toEqual({ providerId: 'workbuddy-intl', ready: true });
+    // Missing source cannot satisfy loggedIn === true.
+    expect(evaluateProviderReadiness({ provider: wbProvider, nowMs: t0 }).blockReason).toBe('not_logged_in');
+  });
+
+  it('detects no_models, all_models_unavailable, wildcard cooldown, and all-model cooldown', () => {
+    expect(
+      evaluateProviderReadiness({
+        provider: { id: 'qwen', driver: 'api_agent', base_url: 'http://127.0.0.1:8080/v1', models: [] },
+        nowMs: t0,
+      }).blockReason,
+    ).toBe('no_models');
+    expect(
+      evaluateProviderReadiness({
+        provider: {
+          id: 'qwen',
+          driver: 'api_agent',
+          base_url: 'http://127.0.0.1:8080/v1',
+          models: [
+            { id: 'Qwen', available: false },
+            { id: 'Qwen2', available: false },
+          ],
+        },
+        nowMs: t0,
+      }).blockReason,
+    ).toBe('all_models_unavailable');
+    expect(
+      evaluateProviderReadiness({
+        provider: {
+          id: 'qwen',
+          driver: 'api_agent',
+          base_url: 'http://127.0.0.1:8080/v1',
+          models: [
+            { id: 'Qwen', available: false },
+            { id: 'Qwen2', available: true },
+          ],
+        },
+        nowMs: t0,
+      }),
+    ).toEqual({ providerId: 'qwen', ready: true });
+
+    const provider = {
+      id: 'freeai_free',
+      driver: 'api_agent',
+      base_url: 'https://www.freeai.com/api/v1',
+      apiKeyEnc: 'dpapi:key',
+      models,
+    };
+    expect(
+      evaluateProviderReadiness({
+        provider,
+        cooldowns: { 'freeai_free:*': { until: new Date(t0 + 60_000).toISOString() } },
+        nowMs: t0,
+      }).blockReason,
+    ).toBe('provider_cooldown');
+    expect(
+      evaluateProviderReadiness({
+        provider,
+        cooldowns: { 'freeai_free:*': { until: new Date(t0 - 60_000).toISOString() } },
+        nowMs: t0,
+      }),
+    ).toEqual({ providerId: 'freeai_free', ready: true });
+
+    expect(
+      evaluateProviderReadiness({
+        provider,
+        cooldowns: {
+          'freeai_free:model-a': { until: t0 + 60_000 },
+          'freeai_free:model-b': { expiresAt: new Date(t0 + 120_000).toISOString() },
+        },
+        nowMs: t0,
+      }).blockReason,
+    ).toBe('provider_cooldown');
+    // Only one of two models cooling down keeps the provider ready.
+    expect(
+      evaluateProviderReadiness({
+        provider,
+        cooldowns: { 'freeai_free:model-a': { until: t0 + 60_000 } },
+        nowMs: t0,
+      }).ready,
+    ).toBe(true);
+  });
+
+  it('requires API keys for remote api_agent providers but allows localhost and keyless whitelist', () => {
+    expect(
+      evaluateProviderReadiness({
+        provider: { id: 'freeai_free', driver: 'api_agent', base_url: 'https://www.freeai.com/api/v1', models },
+        nowMs: t0,
+      }).blockReason,
+    ).toBe('missing_api_key');
+    expect(
+      evaluateProviderReadiness({
+        provider: { id: 'freeai_free', driver: 'api_agent', base_url: 'https://www.freeai.com/api/v1', api_key: 'sk-live', models },
+        nowMs: t0,
+      }),
+    ).toEqual({ providerId: 'freeai_free', ready: true });
+    expect(
+      evaluateProviderReadiness({
+        provider: { id: 'qwen', driver: 'api_agent', base_url: 'http://localhost:8080/v1', models },
+        nowMs: t0,
+      }),
+    ).toEqual({ providerId: 'qwen', ready: true });
+    expect(
+      evaluateProviderReadiness({
+        provider: { id: 'opencode', driver: 'api_agent', base_url: 'https://opencode.ai/inference/openai/v1', models },
+        nowMs: t0,
+      }),
+    ).toEqual({ providerId: 'opencode', ready: true });
+    // Missing driver (minimal fixtures) is not key-gated.
+    expect(
+      evaluateProviderReadiness({
+        provider: { id: 'qoder-cn', models: [{ id: 'DeepSeek-Flash' }] },
+        nowMs: t0,
+      }),
+    ).toEqual({ providerId: 'qoder-cn', ready: true });
+  });
+});
+
+describe('get_worker_capabilities readiness truth source (W3-INT)', () => {
+  const t0 = Date.parse('2026-12-28T00:00:00Z');
+  const baseState = (overrides: Record<string, unknown> = {}) =>
+    ({
+      routing: { allowAgentPickEngine: false, lockedTarget: 'auto' },
+      architecture: { mode: 'demiurge' },
+      peerReview: null,
+      providerPriority: { enabled: false, order: [] },
+      disabledProviders: [],
+      providerAvailability: {},
+      cooldowns: {},
+      workbuddySources: {},
+      ...overrides,
+    }) as unknown as HubState;
+
+  const provider = (id: string, extra: Partial<ProviderConfig> = {}): ProviderConfig =>
+    ({
+      id,
+      driver: 'api_agent',
+      quota_driver: 'rate_limit',
+      base_url: 'https://api.example.com/v1',
+      models: [{ id: 'm1' }],
+      ...extra,
+    }) as ProviderConfig;
+
+  const slot = (providerId: string, extra: Partial<WorkerSlot> = {}): WorkerSlot => ({
+    workerId: `w-${providerId}`,
+    providerId,
+    accountKey: 'default',
+    tier: 'tier_standard',
+    maxConcurrency: 1,
+    inFlight: 0,
+    state: 'IDLE',
+    routable: true,
+    ...extra,
+  });
+
+  it('moves disconnected, keyless, and cooled-down worker slots into nonRoutableWorkers with blockReason', () => {
+    const wb = provider('workbuddy-cn', {
+      driver: 'cli_subagent',
+      base_url: undefined,
+      workbuddySource: 'cn',
+      models: [{ id: 'cn-free', is_free: true }],
+    });
+    const keyless = provider('relay_no_key');
+    const cooled = provider('cool_prov', { apiKeyEnc: 'dpapi:key' });
+    const ready = provider('ready_prov', { apiKeyEnc: 'dpapi:key' });
+    const state = baseState({
+      workbuddySources: {
+        'workbuddy-cn': { enabled: true, loggedIn: false, auth: { state: 'disconnected' } },
+      },
+      cooldowns: { 'cool_prov:*': { until: new Date(t0 + 60_000).toISOString(), reason: '429' } },
+    });
+    const pool = partitionWorkerSlotsByReadiness(
+      [slot('wb-cn:default'), slot('relay_no_key'), slot('cool_prov'), slot('ready_prov')],
+      { state, providers: [wb, keyless, cooled, ready], nowMs: t0 },
+    );
+    expect(pool.workers.map((w) => w.providerId)).toEqual(['ready_prov']);
+    const byProvider = Object.fromEntries(pool.nonRoutableWorkers.map((w) => [w.providerId, w]));
+    expect(byProvider['wb-cn:default']).toMatchObject({ routable: false, blockReason: 'not_logged_in' });
+    expect(byProvider.relay_no_key).toMatchObject({ routable: false, blockReason: 'missing_api_key' });
+    expect(byProvider.cool_prov).toMatchObject({ routable: false, blockReason: 'provider_cooldown' });
+    expect(byProvider.cool_prov.detail).toContain('cooldown');
+  });
+
+  it('reports blocked providers that never produced slots (disconnected WorkBuddy / unkeyed / cooldown)', () => {
+    const wb = provider('workbuddy-cn', {
+      driver: 'cli_subagent',
+      base_url: undefined,
+      workbuddySource: 'cn',
+      models: [{ id: 'cn-free', is_free: true }],
+    });
+    const wbIntl = provider('workbuddy-intl', {
+      driver: 'cli_subagent',
+      base_url: undefined,
+      workbuddySource: 'intl',
+      models: [{ id: 'intl-free', is_free: true }],
+    });
+    const keyless = provider('relay_no_key');
+    const cooled = provider('cool_prov', { apiKeyEnc: 'dpapi:key' });
+    const ready = provider('ready_prov', { apiKeyEnc: 'dpapi:key' });
+    const visible = [
+      { id: 'workbuddy-cn', label: 'WorkBuddy CN', driver: 'cli_subagent', configured: true, models: wb.models, hasApiKey: false },
+      { id: 'workbuddy-intl', label: 'WorkBuddy INTL', driver: 'cli_subagent', configured: true, models: wbIntl.models, hasApiKey: false },
+      { id: 'relay_no_key', label: 'Relay No Key', driver: 'api_agent', configured: false, models: keyless.models, hasApiKey: false, baseUrl: keyless.base_url },
+      { id: 'cool_prov', label: 'Cooled', driver: 'api_agent', configured: true, models: cooled.models, hasApiKey: true, baseUrl: cooled.base_url },
+      { id: 'ready_prov', label: 'Ready', driver: 'api_agent', configured: true, models: ready.models, hasApiKey: true, baseUrl: ready.base_url },
+    ] as unknown as VisibleProviderSummary[];
+    const state = baseState({
+      workbuddySources: {
+        'workbuddy-cn': { enabled: true, loggedIn: false, auth: { state: 'disconnected' } },
+        'workbuddy-intl': { enabled: true, loggedIn: true, auth: { state: 'connected_verified' } },
+      },
+      // Bare providerId cooldown keys count as provider-wide cooldown.
+      cooldowns: { cool_prov: { until: t0 + 60_000, reason: '429' } },
+    });
+    const blocked = nonRoutableWorkersFromProviders({
+      state,
+      providers: [wb, wbIntl, keyless, cooled, ready],
+      visibleProviders: visible,
+      representedProviderIds: new Set(['ready_prov']),
+      nowMs: t0,
+    });
+    const byProvider = Object.fromEntries(blocked.map((w) => [w.providerId, w]));
+    expect(byProvider['workbuddy-cn']).toMatchObject({ routable: false, blockReason: 'not_logged_in' });
+    expect(byProvider['workbuddy-intl']).toBeUndefined();
+    expect(byProvider['relay_no_key']).toMatchObject({ routable: false, blockReason: 'missing_api_key' });
+    expect(byProvider['cool_prov']).toMatchObject({ routable: false, blockReason: 'provider_cooldown' });
+    expect(byProvider['ready_prov']).toBeUndefined();
+  });
+
+  it('getCapabilities partitions live slots and marks cooldown slot states with provider_cooldown', () => {
+    const ready = provider('ready_prov', { apiKeyEnc: 'dpapi:key' });
+    const keyless = provider('relay_no_key');
+    const state = baseState();
+    const fakeStore = {
+      getState: () => state,
+      getEffectiveState: () => state,
+      getConfigs: () => ({
+        providers: { version: 1, providers: [ready, keyless] },
+        tiers: { version: 1, tiers: {} },
+      }),
+      getVisibleProviders: () => [],
+    } as any;
+    const service = createOrchestratorService({
+      store: fakeStore,
+      tasks: {} as any,
+      workerSlots: [
+        slot('ready_prov'),
+        slot('relay_no_key'),
+        slot('ready_prov', { workerId: 'w-cooled', state: 'COOLDOWN_429', lastErrorCode: 'HTTP_429' }),
+      ],
+      now: () => t0,
+    });
+    const caps = service.getCapabilities();
+    expect(caps.workerCount).toBe(1);
+    expect(caps.workers.map((w) => w.workerId)).toEqual(['w-ready_prov']);
+    expect(caps.tiers).toMatchObject({ tier_standard: 1, tier_reasoning: 0, tier_fast: 0 });
+    const byId = Object.fromEntries(caps.nonRoutableWorkers.map((w) => [w.workerId, w]));
+    expect(byId['w-relay_no_key']).toMatchObject({ routable: false, blockReason: 'missing_api_key' });
+    expect(byId['w-cooled']).toMatchObject({ routable: false, blockReason: 'provider_cooldown' });
   });
 });

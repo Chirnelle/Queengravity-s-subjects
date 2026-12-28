@@ -18,6 +18,11 @@ import {
   getVisibleProviders,
 } from '../hub/config';
 import { HubStateStore, writeRuntimeFile, removeRuntimeFile } from '../hub/stateStore';
+import {
+  acceptSubagentReport,
+  buildSubagentReport,
+  parseTaskPacket,
+} from '../hub/contractV1';
 import { evaluatePolicy, evaluateNativeSubagentPolicy } from '../hub/policyGuard';
 import { estimateRequestTokens, selectCandidates, executeWithFallback } from '../hub/fallbackRouter';
 import { WorkspaceLock, normalizeWorkspaceKey } from '../hub/workspaceLock';
@@ -1204,6 +1209,174 @@ describe('hub/workspaceLock — contract v1 §3', () => {
     const again = await lock.acquire(dir);
     again();
     expect(lock.activeCount(dir)).toBe(0);
+  });
+});
+
+describe('hub/stateStore — W1-F hardening', () => {
+  it('rejects zero-change write reports unless allowNoChanges is true', () => {
+    const writeDomain = makeTempDir();
+    const raw = {
+      packetId: 'pkt-zero',
+      title: 'Write task',
+      objective: 'Modify src/a.ts',
+      writeDomain,
+      tool: 'delegate_heavy_subagent' as const,
+      allowedPaths: ['src/a.ts'],
+    };
+    const parsed = parseTaskPacket(raw);
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    const report = buildSubagentReport({
+      packet: parsed.packet,
+      taskId: 'task-zero',
+      status: 'completed',
+      summary: 'done',
+      changedPaths: [],
+      diffHash: '',
+    });
+    const rejected = acceptSubagentReport(parsed.packet, report);
+    expect(rejected.accepted).toBe(false);
+    expect(rejected.reasons).toContain('NO_CHANGES_WRITTEN: write task modified 0 files');
+
+    const allowedParsed = parseTaskPacket({ ...raw, allowNoChanges: true });
+    expect(allowedParsed.ok).toBe(true);
+    if (!allowedParsed.ok) return;
+    expect(allowedParsed.packet.allowNoChanges).toBe(true);
+    const allowedReport = buildSubagentReport({
+      packet: allowedParsed.packet,
+      taskId: 'task-zero',
+      status: 'completed',
+      summary: 'done',
+      changedPaths: [],
+      diffHash: '',
+    });
+    expect(acceptSubagentReport(allowedParsed.packet, allowedReport)).toEqual({ accepted: true, reasons: [] });
+
+    const explicitFalse = parseTaskPacket({ ...raw, allowNoChanges: false });
+    expect(explicitFalse.ok).toBe(true);
+    if (explicitFalse.ok) {
+      expect(explicitFalse.packet.allowNoChanges).toBe(false);
+      const stillRejected = acceptSubagentReport(
+        explicitFalse.packet,
+        buildSubagentReport({
+          packet: explicitFalse.packet,
+          taskId: 'task-zero',
+          status: 'completed',
+          summary: 'done',
+          changedPaths: [],
+          diffHash: '',
+        }),
+      );
+      expect(stillRejected.accepted).toBe(false);
+      expect(stillRejected.reasons).toContain('NO_CHANGES_WRITTEN: write task modified 0 files');
+    }
+
+    // Non-write offload and packetless-allowedPaths write tasks are not gated.
+    const offload = parseTaskPacket({ ...raw, tool: 'offload_fast_task' });
+    expect(offload.ok).toBe(true);
+    if (offload.ok) {
+      const offloadReport = buildSubagentReport({
+        packet: offload.packet,
+        taskId: 'task-offload',
+        status: 'completed',
+        summary: 'done',
+        changedPaths: [],
+        diffHash: '',
+      });
+      expect(acceptSubagentReport(offload.packet, offloadReport).accepted).toBe(true);
+    }
+    const noPaths = parseTaskPacket({ ...raw, allowedPaths: [] });
+    expect(noPaths.ok).toBe(true);
+    if (noPaths.ok) {
+      const noPathsReport = buildSubagentReport({
+        packet: noPaths.packet,
+        taskId: 'task-no-paths',
+        status: 'completed',
+        summary: 'done',
+        changedPaths: [],
+        diffHash: '',
+      });
+      expect(acceptSubagentReport(noPaths.packet, noPathsReport).accepted).toBe(true);
+    }
+  });
+
+  it('auto-prunes 100 expired cooldowns on boot, on write, and via pruneExpiredCooldowns', () => {
+    const dir = makeTempDir();
+    const now = Date.now();
+    fs.mkdirSync(path.join(dir, 'hub'), { recursive: true });
+    const cooldowns: Record<string, { until: string | number; reason: string }> = {
+      'keep:model': { until: new Date(now + 3_600_000).toISOString(), reason: 'busy' },
+    };
+    for (let i = 0; i < 100; i += 1) {
+      if (i % 2 === 0) {
+        cooldowns[`dead:${i}`] = { until: new Date(now - 60_000 - i).toISOString(), reason: '429' };
+      } else {
+        // Legacy numeric timestamp shape must be pruned as well.
+        cooldowns[`dead-num:${i}`] = { until: now - 60_000 - i, reason: '429' };
+      }
+    }
+    fs.writeFileSync(statePathFor(dir), JSON.stringify({ version: 1, cooldowns }), 'utf8');
+
+    const store = newStore(dir);
+    try {
+      expect(Object.keys(store.getState().cooldowns)).toEqual(['keep:model']);
+      expect(store.pruneExpiredCooldowns()).toBe(0);
+
+      for (let i = 0; i < 100; i += 1) {
+        store.getState().cooldowns[`zombie:${i}`] = {
+          until: new Date(now - 1_000).toISOString(),
+          reason: 'old',
+        };
+      }
+      store.setCooldown('fresh:model', {
+        until: new Date(now + 3_600_000).toISOString(),
+        reason: '429',
+      });
+      expect(Object.keys(store.getState().cooldowns).sort()).toEqual(['fresh:model', 'keep:model']);
+
+      for (let i = 0; i < 100; i += 1) {
+        (store.getState().cooldowns as Record<string, any>)[`zombie2:${i}`] = {
+          until: now - 5_000,
+          reason: 'old',
+        };
+      }
+      expect(store.pruneExpiredCooldowns(now)).toBe(100);
+      expect(store.getState().cooldowns['keep:model']).toBeDefined();
+      expect(store.getState().cooldowns['fresh:model']).toBeDefined();
+    } finally {
+      store.dispose();
+    }
+  });
+
+  it('caps persisted task logs at 40 entries and 300 chars per line', () => {
+    const dir = makeTempDir();
+    const store = newStore(dir);
+    try {
+      const logs = Array.from({ length: 100 }, (_, i) => `${'x'.repeat(500)}END-${i}`);
+      store.upsertTask(task({ taskId: 'log-cap', logs }));
+      const stored = store.getState().tasks.find((t) => t.taskId === 'log-cap')!;
+      expect(stored.logs).toHaveLength(40);
+      expect(stored.logs.every((line) => line.length <= 300)).toBe(true);
+      expect(stored.logs[0].endsWith('END-60')).toBe(true);
+      expect(stored.logs[39].endsWith('END-99')).toBe(true);
+
+      for (let i = 0; i < 50; i += 1) {
+        store.appendTaskLog('log-cap', `${'y'.repeat(400)}TAIL-${i}`);
+      }
+      const after = store.getState().tasks.find((t) => t.taskId === 'log-cap')!;
+      expect(after.logs).toHaveLength(40);
+      expect(after.logs.every((line) => line.length <= 300)).toBe(true);
+      expect(after.logs[39].endsWith('TAIL-49')).toBe(true);
+
+      const onDisk = JSON.parse(fs.readFileSync(statePathFor(dir), 'utf8'));
+      const persisted = (onDisk.tasks as Array<{ taskId: string; logs: string[] }>).find(
+        (t) => t.taskId === 'log-cap',
+      )!;
+      expect(persisted.logs).toHaveLength(40);
+      expect(persisted.logs.every((line) => line.length <= 300)).toBe(true);
+    } finally {
+      store.dispose();
+    }
   });
 });
 

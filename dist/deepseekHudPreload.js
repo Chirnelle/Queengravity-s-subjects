@@ -11955,6 +11955,8 @@ function hudProviderReasonZh(reason) {
             return '等待额度刷新';
         case 'rate_limited':
             return '限流中';
+        case 'model_unavailable':
+            return '模型已下架';
         default:
             return '调用失败暂避';
     }
@@ -14571,6 +14573,8 @@ function providerUnavailableLabelZh(reason) {
             return '等待额度刷新（已暂停调用）';
         case 'rate_limited':
             return '触发限流（冷却中）';
+        case 'model_unavailable':
+            return '模型已下架/不再免费（已暂停调用）';
         default:
             return '近期调用失败（退避冷却中）';
     }

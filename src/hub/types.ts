@@ -990,6 +990,7 @@ export type ProviderUnavailableReason =
   | 'no_credits'
   | 'quota_exhausted'
   | 'rate_limited'
+  | 'model_unavailable'
   | 'transient_failure';
 
 export interface ProviderAvailabilityRecord {

@@ -89,6 +89,8 @@ describe('REQ-007 bounded state store history and compact persistence', () => {
     expect(task.logs[task.logs.length - 1]).toContain('appended-27-');
     expect(task.logs.some((line) => line.startsWith('line-0-'))).toBe(false);
 
+    // appendTaskLog coalesces bursty writes (250ms debounce); dispose flushes the pending persist.
+    store.dispose();
     const persistedRaw = fs.readFileSync(path.join(dir, 'hub', 'hub-state.json'), 'utf8');
     const persistedParsed = JSON.parse(persistedRaw);
     const persistedTask = persistedParsed.tasks.find(

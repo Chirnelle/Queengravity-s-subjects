@@ -1,7 +1,7 @@
 import type { ApiFormat, ProviderConfig, ProviderModelSpec, ThinkingLevel, ThinkingMapping } from '../types';
 import { type LocalToolWebBridge } from './apiAgentTools';
 import { type ContextCompactionConfig, type ContextMessage, type SemanticSummarizer } from '../contextCompactor';
-export type ApiAgentErrorCode = 'rate_limit' | 'quota_exhausted' | 'timeout' | 'context' | 'http' | 'network' | 'config' | 'aborted';
+export type ApiAgentErrorCode = 'rate_limit' | 'quota_exhausted' | 'timeout' | 'context' | 'http' | 'network' | 'config' | 'aborted' | 'API_MAX_TURNS_NO_CHANGES' | 'TOOLS_UNSUPPORTED';
 export declare class ApiAgentError extends Error {
     readonly code: ApiAgentErrorCode;
     readonly status?: number;
@@ -54,6 +54,12 @@ export interface ApiAgentResult {
     messages?: ContextMessage[];
     /** REQ-030: Workspace files modified via bounded local tool-calling loop. */
     modifiedFiles?: string[];
+    /** True when the model still wanted to call tools after the final allowed turn. */
+    maxTurnsReached?: boolean;
+    /** True when the provider rejected tool-calling and the run fell back to plain text. */
+    unsupportedTools?: boolean;
+    /** Total number of local tool calls actually executed during the run. */
+    executedToolCallsCount?: number;
 }
 export interface RunApiAgentOptions {
     provider: ProviderConfig;

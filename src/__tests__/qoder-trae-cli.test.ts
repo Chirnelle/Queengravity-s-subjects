@@ -8,6 +8,7 @@ import {
   classifyQoderTraeCliError,
   isQoderTraeProviderId,
   parseQoderTraeOutput,
+  resolveQoderTraeCliBinary,
   runQoderTraeCliTask,
 } from '../hub/drivers/qoderTraeCli';
 import { ProviderAccountStore } from '../hub/providers/accounts';
@@ -154,6 +155,118 @@ describe('REQ-025 — Qoder & Trae CLI driver, local login snapshot, and unified
     expect(res.text).toContain('depth=1');
     expect(res.sessionId).toBe('s-ok');
     expect(res.tokens).toEqual({ input: 5, output: 7, total: 12 });
+  });
+
+  it('classifies TimeoutError/network failures and qodercli :undefined critical errors as retryable NETWORK_TIMEOUT', () => {
+    for (const stderr of [
+      'TimeoutError: Request timed out',
+      'Error: read ECONNRESET',
+      'connect ETIMEDOUT 1.2.3.4:443',
+      'getaddrinfo ENOTFOUND api.qoder.sh',
+      'connect ECONNREFUSED 127.0.0.1:443',
+    ]) {
+      const err = classifyQoderTraeCliError(1, '', stderr, 'qoder');
+      expect(err.code).toBe('NETWORK_TIMEOUT');
+      expect(err.retryable).toBe(true);
+      expect(err.message).toContain('network timeout');
+    }
+
+    const critical = classifyQoderTraeCliError(
+      1,
+      '',
+      'An unexpected critical error occurred:undefined',
+      'qoder',
+    );
+    expect(critical.code).toBe('NETWORK_TIMEOUT');
+    expect(critical.retryable).toBe(true);
+    expect(critical.message).not.toContain(':undefined');
+    expect(critical.message).toContain('network timeout or connection failure');
+  });
+
+  it('resolves qoder-cn / qoder-global binaries with region priority and fallback flag', () => {
+    const home = tempDir('agy-qoder-region-');
+    const exe = process.platform === 'win32' ? 'qodercli.exe' : 'qodercli';
+    const globalBin = path.join(home, '.qoder', 'bin', 'qodercli', exe);
+    const cnBin = path.join(home, '.qoder-cn', 'bin', 'qodercli', exe);
+    const baseEnv = { USERPROFILE: home, HOME: home, PATH: '' };
+
+    // Only the international binary exists: qoder-cn must fall back and flag it.
+    fs.mkdirSync(path.dirname(globalBin), { recursive: true });
+    fs.writeFileSync(globalBin, 'stub', 'utf8');
+    const cnFallback = resolveQoderTraeCliBinary('qoder', baseEnv, undefined, 'qoder-cn');
+    expect(cnFallback.command).toBe(globalBin);
+    expect(cnFallback.source).toBe('known_path');
+    expect(cnFallback.regionMatched).toBe(false);
+    expect(resolveQoderTraeCliBinary('qoder', baseEnv, undefined, 'qoder-global')).toMatchObject({
+      command: globalBin,
+      regionMatched: true,
+    });
+
+    // Both exist: each region picks its own binary; legacy 3-arg call keeps global-first order.
+    fs.mkdirSync(path.dirname(cnBin), { recursive: true });
+    fs.writeFileSync(cnBin, 'stub', 'utf8');
+    expect(resolveQoderTraeCliBinary('qoder', baseEnv, undefined, 'qoder-cn')).toMatchObject({
+      command: cnBin,
+      regionMatched: true,
+    });
+    expect(resolveQoderTraeCliBinary('qoder', baseEnv, undefined, 'qoder-global')).toMatchObject({
+      command: globalBin,
+      regionMatched: true,
+    });
+    const legacy = resolveQoderTraeCliBinary('qoder', baseEnv);
+    expect(legacy.command).toBe(globalBin);
+    expect(legacy.regionMatched).toBeUndefined();
+
+    // PATH fallback is flagged as cross-region for explicit region requests.
+    const pathDir = tempDir('agy-qoder-path-');
+    const pathBin = path.join(pathDir, exe);
+    fs.writeFileSync(pathBin, 'stub', 'utf8');
+    const cnHome = tempDir('agy-qoder-empty-home-');
+    const pathEnv = { USERPROFILE: cnHome, HOME: cnHome, PATH: pathDir };
+    expect(resolveQoderTraeCliBinary('qoder', pathEnv, undefined, 'qoder-cn')).toMatchObject({
+      command: pathBin,
+      source: 'path',
+      available: true,
+      regionMatched: false,
+    });
+  });
+
+  it('injects QODER_CONFIG_DIR when running qoder tasks', async () => {
+    const root = tempDir();
+    const stubScript = path.join(root, process.platform === 'win32' ? 'env-qoder.cmd' : 'env-qoder.sh');
+    const nodeCode =
+      "let d='';process.stdin.on('data',c=>d+=c);process.stdin.on('end',()=>console.log(JSON.stringify({result:JSON.stringify({cfg:process.env.QODER_CONFIG_DIR||'',trae:process.env.TRAE_HOME||''}),session_id:'s-env'})))";
+    if (process.platform === 'win32') {
+      fs.writeFileSync(stubScript, `@echo off\r\nnode -e "${nodeCode}"\r\n`, 'utf8');
+    } else {
+      fs.writeFileSync(stubScript, `#!/bin/sh\nnode -e "${nodeCode}"\n`, { mode: 0o755 });
+    }
+    const fakeHome = path.join(root, 'home');
+    fs.mkdirSync(fakeHome, { recursive: true });
+    const baseEnv = { ...process.env, USERPROFILE: fakeHome, HOME: fakeHome };
+
+    const explicit = await runQoderTraeCliTask({
+      providerId: 'qoder-cn',
+      prompt: 'hello',
+      mode: 'offload',
+      binaryOverride: stubScript,
+      cwd: root,
+      configDir: '  /tmp/qoder-cn-profile  ',
+      env: baseEnv,
+    });
+    expect(JSON.parse(explicit.text)).toMatchObject({ cfg: '/tmp/qoder-cn-profile', trae: '' });
+
+    const defaulted = await runQoderTraeCliTask({
+      providerId: 'qoder-cn',
+      prompt: 'hello',
+      mode: 'offload',
+      binaryOverride: stubScript,
+      cwd: root,
+      env: { ...baseEnv, QODER_CONFIG_DIR: '' },
+    });
+    expect(JSON.parse(defaulted.text)).toMatchObject({
+      cfg: path.join(fakeHome, '.qoder-cn'),
+    });
   });
 
   it('collapses Qoder CN/Global and Trae CN/Global into unified Overview rows with region switchers', () => {

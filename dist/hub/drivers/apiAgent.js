@@ -564,6 +564,9 @@ async function runApiAgentTask(options) {
     const maxToolTurns = localToolsActive
         ? Math.max(1, Math.min(30, typeof options.maxTurns === 'number' && options.maxTurns >= 1 ? Math.floor(options.maxTurns) : 12))
         : 1;
+    // Remember whether this run was supposed to be able to edit files before the loop can
+    // flip `localToolsActive` off (unsupported-tools fallback).
+    const localToolsWriteMode = localToolsActive && !readOnly;
     if (localToolsActive && toolCtx) {
         const toolOpts = {
             ...(readOnly ? { readOnly: true } : {}),
@@ -609,6 +612,7 @@ async function runApiAgentTask(options) {
             totalUsage.reasoning = (totalUsage.reasoning ?? 0) + u.reasoning;
     };
     let lastNonEmptyText = '';
+    let maxTurnsReached = false;
     const executedToolCalls = [];
     for (let turn = 0; turn < maxToolTurns; turn += 1) {
         const controller = new AbortController();
@@ -659,6 +663,7 @@ async function runApiAgentTask(options) {
                 delete body.tool_choice;
                 localToolsActive = false;
                 unsupportedToolsNotice = true;
+                turn -= 1;
                 continue;
             }
             if (turn === 0 &&
@@ -697,13 +702,15 @@ async function runApiAgentTask(options) {
         if (turnText.trim().length > 0) {
             lastNonEmptyText = turnText;
         }
-        if (!localToolsActive || !toolCtx || turn >= maxToolTurns - 1)
+        if (!localToolsActive || !toolCtx)
             break;
+        let hadToolCalls = false;
         if (format === 'anthropic') {
             const contentBlocks = Array.isArray(json.content) ? json.content : [];
             const toolUses = contentBlocks.filter((b) => b && b.type === 'tool_use' && typeof b.name === 'string');
             if (toolUses.length === 0)
                 break;
+            hadToolCalls = true;
             const msgs = Array.isArray(body.messages) ? body.messages : [];
             msgs.push({ role: 'assistant', content: contentBlocks });
             const toolResults = [];
@@ -719,15 +726,15 @@ async function runApiAgentTask(options) {
             }
             msgs.push({ role: 'user', content: toolResults });
             body.messages = msgs;
-            continue;
         }
-        if (format === 'google') {
+        else if (format === 'google') {
             const candidates = Array.isArray(json.candidates) ? json.candidates : [];
             const contentObj = (candidates[0]?.content ?? {});
             const parts = Array.isArray(contentObj.parts) ? contentObj.parts : [];
             const fnCalls = parts.filter((p) => p && p.functionCall && typeof p.functionCall === 'object');
             if (fnCalls.length === 0)
                 break;
+            hadToolCalls = true;
             const contents = Array.isArray(body.contents) ? body.contents : [];
             contents.push({ role: 'model', parts });
             const respParts = [];
@@ -740,44 +747,51 @@ async function runApiAgentTask(options) {
             }
             contents.push({ role: 'user', parts: respParts });
             body.contents = contents;
-            continue;
         }
-        // OpenAI / OpenAI-compatible tool_calls loop
-        const choices = Array.isArray(json.choices) ? json.choices : [];
-        const msg = (choices[0]?.message ?? {});
-        const toolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
-        if (toolCalls.length === 0)
-            break;
-        const msgs = Array.isArray(body.messages) ? body.messages : [];
-        msgs.push({
-            role: 'assistant',
-            content: typeof msg.content === 'string' ? msg.content : null,
-            tool_calls: toolCalls,
-        });
-        for (const tc of toolCalls) {
-            const fn = (tc.function ?? {});
-            const name = String(fn.name || '');
-            let parsedArgs = {};
-            if (typeof fn.arguments === 'string' && fn.arguments.trim()) {
-                try {
-                    parsedArgs = JSON.parse(fn.arguments);
-                }
-                catch {
-                    parsedArgs = {};
-                }
-            }
-            else if (fn.arguments && typeof fn.arguments === 'object') {
-                parsedArgs = fn.arguments;
-            }
-            const res = await (0, apiAgentTools_1.executeLocalToolCall)({ name, args: parsedArgs }, toolCtx);
-            executedToolCalls.push({ name, ok: res.ok });
+        else {
+            // OpenAI / OpenAI-compatible tool_calls loop
+            const choices = Array.isArray(json.choices) ? json.choices : [];
+            const msg = (choices[0]?.message ?? {});
+            const toolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
+            if (toolCalls.length === 0)
+                break;
+            hadToolCalls = true;
+            const msgs = Array.isArray(body.messages) ? body.messages : [];
             msgs.push({
-                role: 'tool',
-                tool_call_id: String(tc.id || ''),
-                content: res.output,
+                role: 'assistant',
+                content: typeof msg.content === 'string' ? msg.content : null,
+                tool_calls: toolCalls,
             });
+            for (const tc of toolCalls) {
+                const fn = (tc.function ?? {});
+                const name = String(fn.name || '');
+                let parsedArgs = {};
+                if (typeof fn.arguments === 'string' && fn.arguments.trim()) {
+                    try {
+                        parsedArgs = JSON.parse(fn.arguments);
+                    }
+                    catch {
+                        parsedArgs = {};
+                    }
+                }
+                else if (fn.arguments && typeof fn.arguments === 'object') {
+                    parsedArgs = fn.arguments;
+                }
+                const res = await (0, apiAgentTools_1.executeLocalToolCall)({ name, args: parsedArgs }, toolCtx);
+                executedToolCalls.push({ name, ok: res.ok });
+                msgs.push({
+                    role: 'tool',
+                    tool_call_id: String(tc.id || ''),
+                    content: res.output,
+                });
+            }
+            body.messages = msgs;
         }
-        body.messages = msgs;
+        // Tools on the final allowed turn still run; only continuation is cut short.
+        if (hadToolCalls && turn >= maxToolTurns - 1) {
+            maxTurnsReached = true;
+            break;
+        }
     }
     const modifiedFiles = toolCtx ? Array.from(toolCtx.modifiedFiles) : [];
     if (!finalText.trim()) {
@@ -799,12 +813,26 @@ async function runApiAgentTask(options) {
     if (unsupportedToolsNotice) {
         finalText = `${finalText}\n\n[Notice: This API model does not support tool-calling; no local files were modified.]`.trim();
     }
+    // Write-mode runs must never silently "succeed" with zero on-disk changes when
+    // the tool loop exhausted its turns or the endpoint refused tool-calling.
+    // Read-only / tools-disabled runs are allowed to produce zero changes.
+    if (localToolsWriteMode) {
+        if (unsupportedToolsNotice && modifiedFiles.length === 0) {
+            throw new ApiAgentError('TOOLS_UNSUPPORTED', 'This API model/endpoint does not support tool-calling; no workspace files were modified.');
+        }
+        if (maxTurnsReached && modifiedFiles.length === 0) {
+            throw new ApiAgentError('API_MAX_TURNS_NO_CHANGES', `Reached max tool turns (${maxToolTurns}) without modifying any workspace files.`);
+        }
+    }
     return {
         text: finalText,
         model: effectiveModel,
         ...(hasUsage ? { usage: totalUsage } : {}),
         ...(lastRateLimit ? { rateLimit: lastRateLimit } : {}),
         ...(modifiedFiles.length > 0 ? { modifiedFiles } : {}),
+        ...(maxTurnsReached ? { maxTurnsReached: true } : {}),
+        ...(unsupportedToolsNotice ? { unsupportedTools: true } : {}),
+        executedToolCallsCount: executedToolCalls.length,
         compactionCount,
         savedTokensEst,
         compactionPhase,

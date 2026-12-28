@@ -49,7 +49,9 @@ export type ApiAgentErrorCode =
   | 'http'
   | 'network'
   | 'config'
-  | 'aborted';
+  | 'aborted'
+  | 'API_MAX_TURNS_NO_CHANGES'
+  | 'TOOLS_UNSUPPORTED';
 
 export class ApiAgentError extends Error {
   readonly code: ApiAgentErrorCode;
@@ -247,6 +249,12 @@ export interface ApiAgentResult {
   messages?: ContextMessage[];
   /** REQ-030: Workspace files modified via bounded local tool-calling loop. */
   modifiedFiles?: string[];
+  /** True when the model still wanted to call tools after the final allowed turn. */
+  maxTurnsReached?: boolean;
+  /** True when the provider rejected tool-calling and the run fell back to plain text. */
+  unsupportedTools?: boolean;
+  /** Total number of local tool calls actually executed during the run. */
+  executedToolCallsCount?: number;
 }
 
 export interface RunApiAgentOptions {
@@ -640,6 +648,9 @@ export async function runApiAgentTask(options: RunApiAgentOptions): Promise<ApiA
   const maxToolTurns = localToolsActive
     ? Math.max(1, Math.min(30, typeof options.maxTurns === 'number' && options.maxTurns >= 1 ? Math.floor(options.maxTurns) : 12))
     : 1;
+  // Remember whether this run was supposed to be able to edit files before the loop can
+  // flip `localToolsActive` off (unsupported-tools fallback).
+  const localToolsWriteMode = localToolsActive && !readOnly;
 
   if (localToolsActive && toolCtx) {
     const toolOpts = {
@@ -684,6 +695,7 @@ export async function runApiAgentTask(options: RunApiAgentOptions): Promise<ApiA
   };
 
   let lastNonEmptyText = '';
+  let maxTurnsReached = false;
   const executedToolCalls: Array<{ name: string; ok: boolean }> = [];
   for (let turn = 0; turn < maxToolTurns; turn += 1) {
     const controller = new AbortController();
@@ -729,6 +741,7 @@ export async function runApiAgentTask(options: RunApiAgentOptions): Promise<ApiA
         delete body.tool_choice;
         localToolsActive = false;
         unsupportedToolsNotice = true;
+        turn -= 1;
         continue;
       }
       if (
@@ -772,12 +785,14 @@ export async function runApiAgentTask(options: RunApiAgentOptions): Promise<ApiA
       lastNonEmptyText = turnText;
     }
 
-    if (!localToolsActive || !toolCtx || turn >= maxToolTurns - 1) break;
+    if (!localToolsActive || !toolCtx) break;
 
+    let hadToolCalls = false;
     if (format === 'anthropic') {
       const contentBlocks = Array.isArray(json.content) ? (json.content as Array<Record<string, unknown>>) : [];
       const toolUses = contentBlocks.filter((b) => b && b.type === 'tool_use' && typeof b.name === 'string');
       if (toolUses.length === 0) break;
+      hadToolCalls = true;
       const msgs = Array.isArray(body.messages) ? (body.messages as Array<Record<string, unknown>>) : [];
       msgs.push({ role: 'assistant', content: contentBlocks });
       const toolResults: Array<Record<string, unknown>> = [];
@@ -796,15 +811,13 @@ export async function runApiAgentTask(options: RunApiAgentOptions): Promise<ApiA
       }
       msgs.push({ role: 'user', content: toolResults });
       body.messages = msgs;
-      continue;
-    }
-
-    if (format === 'google') {
+    } else if (format === 'google') {
       const candidates = Array.isArray(json.candidates) ? (json.candidates as Array<Record<string, unknown>>) : [];
       const contentObj = (candidates[0]?.content ?? {}) as Record<string, unknown>;
       const parts = Array.isArray(contentObj.parts) ? (contentObj.parts as Array<Record<string, unknown>>) : [];
       const fnCalls = parts.filter((p) => p && p.functionCall && typeof p.functionCall === 'object');
       if (fnCalls.length === 0) break;
+      hadToolCalls = true;
       const contents = Array.isArray(body.contents) ? (body.contents as Array<Record<string, unknown>>) : [];
       contents.push({ role: 'model', parts });
       const respParts: Array<Record<string, unknown>> = [];
@@ -820,42 +833,48 @@ export async function runApiAgentTask(options: RunApiAgentOptions): Promise<ApiA
       }
       contents.push({ role: 'user', parts: respParts });
       body.contents = contents;
-      continue;
+    } else {
+      // OpenAI / OpenAI-compatible tool_calls loop
+      const choices = Array.isArray(json.choices) ? (json.choices as Array<Record<string, unknown>>) : [];
+      const msg = (choices[0]?.message ?? {}) as Record<string, unknown>;
+      const toolCalls = Array.isArray(msg.tool_calls) ? (msg.tool_calls as Array<Record<string, unknown>>) : [];
+      if (toolCalls.length === 0) break;
+      hadToolCalls = true;
+      const msgs = Array.isArray(body.messages) ? (body.messages as Array<Record<string, unknown>>) : [];
+      msgs.push({
+        role: 'assistant',
+        content: typeof msg.content === 'string' ? msg.content : null,
+        tool_calls: toolCalls,
+      });
+      for (const tc of toolCalls) {
+        const fn = (tc.function ?? {}) as Record<string, unknown>;
+        const name = String(fn.name || '');
+        let parsedArgs: Record<string, unknown> = {};
+        if (typeof fn.arguments === 'string' && fn.arguments.trim()) {
+          try {
+            parsedArgs = JSON.parse(fn.arguments) as Record<string, unknown>;
+          } catch {
+            parsedArgs = {};
+          }
+        } else if (fn.arguments && typeof fn.arguments === 'object') {
+          parsedArgs = fn.arguments as Record<string, unknown>;
+        }
+        const res = await executeLocalToolCall({ name, args: parsedArgs }, toolCtx);
+        executedToolCalls.push({ name, ok: res.ok });
+        msgs.push({
+          role: 'tool',
+          tool_call_id: String(tc.id || ''),
+          content: res.output,
+        });
+      }
+      body.messages = msgs;
     }
 
-    // OpenAI / OpenAI-compatible tool_calls loop
-    const choices = Array.isArray(json.choices) ? (json.choices as Array<Record<string, unknown>>) : [];
-    const msg = (choices[0]?.message ?? {}) as Record<string, unknown>;
-    const toolCalls = Array.isArray(msg.tool_calls) ? (msg.tool_calls as Array<Record<string, unknown>>) : [];
-    if (toolCalls.length === 0) break;
-    const msgs = Array.isArray(body.messages) ? (body.messages as Array<Record<string, unknown>>) : [];
-    msgs.push({
-      role: 'assistant',
-      content: typeof msg.content === 'string' ? msg.content : null,
-      tool_calls: toolCalls,
-    });
-    for (const tc of toolCalls) {
-      const fn = (tc.function ?? {}) as Record<string, unknown>;
-      const name = String(fn.name || '');
-      let parsedArgs: Record<string, unknown> = {};
-      if (typeof fn.arguments === 'string' && fn.arguments.trim()) {
-        try {
-          parsedArgs = JSON.parse(fn.arguments) as Record<string, unknown>;
-        } catch {
-          parsedArgs = {};
-        }
-      } else if (fn.arguments && typeof fn.arguments === 'object') {
-        parsedArgs = fn.arguments as Record<string, unknown>;
-      }
-      const res = await executeLocalToolCall({ name, args: parsedArgs }, toolCtx);
-      executedToolCalls.push({ name, ok: res.ok });
-      msgs.push({
-        role: 'tool',
-        tool_call_id: String(tc.id || ''),
-        content: res.output,
-      });
+    // Tools on the final allowed turn still run; only continuation is cut short.
+    if (hadToolCalls && turn >= maxToolTurns - 1) {
+      maxTurnsReached = true;
+      break;
     }
-    body.messages = msgs;
   }
 
   const modifiedFiles = toolCtx ? Array.from(toolCtx.modifiedFiles) : [];
@@ -880,12 +899,33 @@ export async function runApiAgentTask(options: RunApiAgentOptions): Promise<ApiA
     finalText = `${finalText}\n\n[Notice: This API model does not support tool-calling; no local files were modified.]`.trim();
   }
 
+  // Write-mode runs must never silently "succeed" with zero on-disk changes when
+  // the tool loop exhausted its turns or the endpoint refused tool-calling.
+  // Read-only / tools-disabled runs are allowed to produce zero changes.
+  if (localToolsWriteMode) {
+    if (unsupportedToolsNotice && modifiedFiles.length === 0) {
+      throw new ApiAgentError(
+        'TOOLS_UNSUPPORTED',
+        'This API model/endpoint does not support tool-calling; no workspace files were modified.',
+      );
+    }
+    if (maxTurnsReached && modifiedFiles.length === 0) {
+      throw new ApiAgentError(
+        'API_MAX_TURNS_NO_CHANGES',
+        `Reached max tool turns (${maxToolTurns}) without modifying any workspace files.`,
+      );
+    }
+  }
+
   return {
     text: finalText,
     model: effectiveModel,
     ...(hasUsage ? { usage: totalUsage } : {}),
     ...(lastRateLimit ? { rateLimit: lastRateLimit } : {}),
     ...(modifiedFiles.length > 0 ? { modifiedFiles } : {}),
+    ...(maxTurnsReached ? { maxTurnsReached: true } : {}),
+    ...(unsupportedToolsNotice ? { unsupportedTools: true } : {}),
+    executedToolCallsCount: executedToolCalls.length,
     compactionCount,
     savedTokensEst,
     compactionPhase,

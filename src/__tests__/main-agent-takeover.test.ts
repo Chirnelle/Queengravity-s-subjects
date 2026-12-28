@@ -19,7 +19,15 @@ import {
   planMainAgentTakeover,
   type MainAgentTakeoverRequest,
 } from '../hub/mainAgent';
-import { CONTRACT_VERSION, ContractViolationError, type SubagentReport, type TaskPacket } from '../hub/contractV1';
+import {
+  CONTRACT_VERSION,
+  ContractViolationError,
+  acceptSubagentReport,
+  buildSubagentReport,
+  parseTaskPacket,
+  type SubagentReport,
+  type TaskPacket,
+} from '../hub/contractV1';
 import { HubStateStore } from '../hub/stateStore';
 import { createHubRuntime, type HubRuntime } from '../hub/index';
 import type { TaskSnapshot, VisibleProviderSummary } from '../hub/types';
@@ -390,7 +398,8 @@ describe('REQ-015 MVP2+ MainAgent HTTP, store and HUD integration', () => {
     expect(legacySpy).not.toHaveBeenCalled();
     legacySpy.mockRestore();
 
-    const packet = makePacket(dataDir, { packetId: 'pkt-compact' });
+    // Mocked worker returns no changedPaths; the packet explicitly opts into a zero-change completion.
+    const packet = makePacket(dataDir, { packetId: 'pkt-compact', allowNoChanges: true });
     const text = `secret-free output\n${'verbose output\n'.repeat(200)}\n${trailer({ status: 'completed', summary: 'x'.repeat(4000) })}`;
     const spy = vi.spyOn(runtime.tasks, 'runDelegate').mockResolvedValue({
       taskId: 'task-compact', sessionId: 'sess-compact', text, provider: 'workbuddy-cn', model: 'workbuddy-default',
@@ -476,7 +485,7 @@ describe('REQ-015 MVP2+ MainAgent HTTP, store and HUD integration', () => {
   it('exposes compact-return endpoint and keeps Solo guard blocking dispatch before/after takeover', async () => {
     const { runtime, dataDir } = await makeRuntime({ AGY_SOLO: '1' });
     const initial = await hubFetch(runtime.port, runtime.token, 'GET', '/_hub/main-agent');
-    expect(initial.json.mainAgent.soloGuard).toMatchObject({ active: true, architectureMode: 'auto' });
+    expect(initial.json.mainAgent.soloGuard).toMatchObject({ active: true, architectureMode: 'demiurge' });
     const packet = makePacket(dataDir, { packetId: 'pkt-solo' });
     const spy = vi.spyOn(runtime.tasks, 'runDelegate').mockResolvedValue({ taskId: 'x', text: 'x', tokens: { input: 1, output: 1 } } as any);
     const blocked = await hubFetch(runtime.port, runtime.token, 'POST', '/_hub/delegate', { packet });
@@ -543,5 +552,97 @@ describe('REQ-015 MVP2+ MainAgent HTTP, store and HUD integration', () => {
     expect(html).toContain('&lt;img src=x onerror=alert(1)&gt;');
     expect(html).toContain('WorkBuddy &lt;INTL&gt;');
     expect(renderArchitectureBar(snapshot)).toContain('data-agy-main-agent="true"');
+  });
+});
+
+describe('W1-F — write-task zero-change gate and state hardening', () => {
+  it('rejects delegate_heavy_subagent reports with no changed files unless allowNoChanges is true', () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-main-agent-'));
+    dirs.push(dataDir);
+    const basePacket = makePacket(dataDir);
+    const report = buildSubagentReport({
+      packet: basePacket,
+      taskId: 'task-zero',
+      status: 'completed',
+      summary: 'completed without edits',
+      changedPaths: [],
+      diffHash: '',
+    });
+    const rejected = acceptSubagentReport(basePacket, report);
+    expect(rejected.accepted).toBe(false);
+    expect(rejected.reasons).toContain('NO_CHANGES_WRITTEN: write task modified 0 files');
+
+    const parsed = parseTaskPacket({ ...basePacket, allowNoChanges: true });
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    expect(parsed.packet.allowNoChanges).toBe(true);
+    const allowedReport = buildSubagentReport({
+      packet: parsed.packet,
+      taskId: 'task-zero',
+      status: 'completed',
+      summary: 'completed without edits',
+      changedPaths: [],
+      diffHash: '',
+    });
+    expect(acceptSubagentReport(parsed.packet, allowedReport)).toEqual({ accepted: true, reasons: [] });
+  });
+
+  it('auto-prunes 100 expired cooldowns on store boot and setCooldown', () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-main-agent-'));
+    dirs.push(dataDir);
+    const now = Date.now();
+    const hubDir = path.join(dataDir, 'hub');
+    fs.mkdirSync(hubDir, { recursive: true });
+    const cooldowns: Record<string, { until: string | number; reason: string }> = {
+      'keep:model': { until: new Date(now + 3_600_000).toISOString(), reason: 'busy' },
+    };
+    for (let i = 0; i < 100; i += 1) {
+      cooldowns[`stale:${i}`] = {
+        until: i % 2 === 0 ? new Date(now - 60_000 - i).toISOString() : now - 60_000 - i,
+        reason: '429',
+      };
+    }
+    fs.writeFileSync(path.join(hubDir, 'hub-state.json'), JSON.stringify({ version: 1, cooldowns }), 'utf8');
+    const store = new HubStateStore({ dataDir, watch: false, cliReady: true, env: {} as NodeJS.ProcessEnv });
+    try {
+      expect(Object.keys(store.getState().cooldowns)).toEqual(['keep:model']);
+      for (let i = 0; i < 100; i += 1) {
+        store.getState().cooldowns[`zombie:${i}`] = {
+          until: new Date(now - 1_000).toISOString(),
+          reason: 'old',
+        };
+      }
+      store.setCooldown('fresh:model', {
+        until: new Date(now + 3_600_000).toISOString(),
+        reason: '429',
+      });
+      expect(Object.keys(store.getState().cooldowns).sort()).toEqual(['fresh:model', 'keep:model']);
+      expect(store.pruneExpiredCooldowns()).toBe(0);
+    } finally {
+      store.dispose();
+    }
+  });
+
+  it('caps persisted task logs at 40 entries and 300 chars per line', () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-main-agent-'));
+    dirs.push(dataDir);
+    const store = new HubStateStore({ dataDir, watch: false, cliReady: true, env: {} as NodeJS.ProcessEnv });
+    try {
+      const logs = Array.from({ length: 100 }, (_, i) => `${'z'.repeat(500)}LOG-${i}`);
+      store.upsertTask(makeTask({ taskId: 'log-cap', logs }));
+      const stored = store.getState().tasks.find((t) => t.taskId === 'log-cap')!;
+      expect(stored.logs).toHaveLength(40);
+      expect(stored.logs.every((line) => line.length <= 300)).toBe(true);
+      expect(stored.logs[39].endsWith('LOG-99')).toBe(true);
+      for (let i = 0; i < 20; i += 1) {
+        store.appendTaskLog('log-cap', `${'w'.repeat(400)}APPEND-${i}`);
+      }
+      const after = store.getState().tasks.find((t) => t.taskId === 'log-cap')!;
+      expect(after.logs).toHaveLength(40);
+      expect(after.logs.every((line) => line.length <= 300)).toBe(true);
+      expect(after.logs[39].endsWith('APPEND-19')).toBe(true);
+    } finally {
+      store.dispose();
+    }
   });
 });

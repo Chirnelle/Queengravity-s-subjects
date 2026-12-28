@@ -1,19 +1,21 @@
 import { runQoderTraeCliTask } from './drivers/qoderTraeCli';
 import { runCliSubagentTask, type ResolvedCliBinary } from './drivers/cliSubagent';
 import type { TraeWorkerManager } from './ide/traeWorkerManager';
-import { type ResolveDeps } from './config';
-import { type CdpBrowserManager } from './browser/cdpBrowser';
-import { type AuthBrowserManager } from './browser/authBrowserManager';
-import { type WorkbuddySourceId } from './types';
+import type { CdpBrowserManager } from './browser/cdpBrowser';
+import type { AuthBrowserManager } from './browser/authBrowserManager';
+import { type TaskDetailView, type TaskSnapshot, type ThinkingLevel, type WorkbuddySourceId } from './types';
+import type { ResolveDeps } from './config';
 import type { QuotaManager } from './quota';
 import type { WorkbuddyModelsManager } from './workbuddyModels';
 import type { HubStateStore } from './stateStore';
-import { type HubAnalyticsStore } from './analytics';
+import type { HubAnalyticsStore } from './analytics';
 import type { SubagentTelemetry } from './telemetry';
-import type { TaskDetailView, TaskSnapshot, ThinkingLevel } from './types';
 import { WorkspaceLock, WorkbuddyProfileLock, PathWriteLock, type BusyChannelInfo } from './workspaceLock';
 import type { ProviderAccountStore } from './providers/accounts';
 import { type ContextCompactionConfig, type ContextMessage, type SemanticSummarizer } from './contextCompactor';
+import { DemiurgeAdmissionTracker, type DemiurgeAdmissionDecision, type DemiurgeCircuitSnapshot, type DemiurgeMetrics } from './execution/admissionTracker';
+export { TaskManagerError, computeExponentialCooldownSec } from './execution/fallbackGuard';
+export { DemiurgeAdmissionTracker, type DemiurgeMetrics, type DemiurgeCircuitSnapshot, type DemiurgeAdmissionTrackerOptions, type DemiurgeAdmissionDecision, } from './execution/admissionTracker';
 export interface DeepseekUsageEvent {
     model: string;
     inputTokens: number;
@@ -172,73 +174,6 @@ export interface TaskSendMessageResult {
     canMessage?: boolean;
     messageUnsupportedReason?: string;
 }
-export declare class TaskManagerError extends Error {
-    readonly code: string;
-    readonly status?: number;
-    readonly details?: Record<string, unknown>;
-    constructor(code: string, message: string, options?: {
-        status?: number;
-        details?: Record<string, unknown>;
-    });
-}
-export declare function computeExponentialCooldownSec(kind: string, consecutiveFailures: number): number;
-export interface DemiurgeMetrics {
-    rejectedTooBroad: number;
-    rejectedPathLocked: number;
-    rejectedSaturated: number;
-    stallAborts: number;
-    circuitOpens: number;
-    soloFallbacks: number;
-}
-export interface DemiurgeCircuitSnapshot {
-    open: boolean;
-    openUntil?: number;
-    openUntilIso?: string;
-    consecutiveFailures: number;
-    failuresInWindow: number;
-    totalInWindow: number;
-    failureRate: number;
-}
-export interface DemiurgeAdmissionTrackerOptions {
-    maxConcurrent?: number;
-    maxPerSession?: number;
-    circuitOpenMs?: number;
-    failureWindowMs?: number;
-    now?: () => number;
-}
-export type DemiurgeAdmissionDecision = {
-    ok: true;
-} | {
-    ok: false;
-    code: 'HUB_SATURATED' | 'SESSION_CIRCUIT_OPEN';
-    status: 503;
-    details: Record<string, unknown>;
-};
-/**
- * Demiurge fairness admission + per-session circuit breaker. Pure in-memory
- * bookkeeping with injectable clock for deterministic tests.
- */
-export declare class DemiurgeAdmissionTracker {
-    private readonly maxConcurrent;
-    private readonly maxPerSession;
-    private readonly circuitOpenMs;
-    private readonly failureWindowMs;
-    private readonly now;
-    private readonly active;
-    private readonly outcomes;
-    constructor(options?: DemiurgeAdmissionTrackerOptions);
-    private prune;
-    private evictStaleOutcomes;
-    getCircuit(sessionId: string, nowMs?: number): DemiurgeCircuitSnapshot;
-    check(sessionId: string, architectureMode: string | null | undefined, nowMs?: number, busyChannels?: BusyChannelInfo[]): DemiurgeAdmissionDecision;
-    start(sessionId: string, taskId: string): void;
-    finish(sessionId: string, taskId: string): void;
-    recordOutcome(sessionId: string, ok: boolean, nowMs?: number): {
-        circuitOpened: boolean;
-    };
-    reset(sessionId: string): void;
-    activeCount(sessionId?: string): number;
-}
 export declare class TaskManager {
     private readonly store;
     private readonly quota;
@@ -295,12 +230,6 @@ export declare class TaskManager {
     private publishSoloFallback;
     /** Record a failed Demiurge dispatch and open the Solo window when it trips the circuit. */
     private recordDemiurgeFailure;
-    /**
-     * REQ-028: Pick the first idle isolated CLI account slot for a Qoder/Trae provider.
-     * Distinct accounts with isolated `--config-dir` / `TRAE_HOME` can safely run in parallel;
-     * two sessions targeting the same account profile are serialized/avoided.
-     */
-    private acquireIdleCliAccountSlot;
     private getEffectiveCompaction;
     private createTask;
     private patchTask;
@@ -314,13 +243,6 @@ export declare class TaskManager {
     private recordWorkbuddyAuthFailure;
     /** Synchronously mark a task aborted in the store (before aborting its controller). */
     private markAborted;
-    private isCliTarget;
-    private getWorkbuddyDriver;
-    private getWorkbuddyModelsManager;
-    private getWorkbuddyRoutingModels;
-    private resolveSourceIdForProvider;
-    private findDecisionProvider;
-    private resolveResetTimezone;
     private run;
     runOffload(request: OffloadRequest): Promise<TaskResult>;
     runDelegate(request: DelegateRequest): Promise<TaskResult>;

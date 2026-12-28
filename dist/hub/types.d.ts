@@ -596,7 +596,7 @@ export interface AgentAutoTuneState {
         actor: 'user' | 'agent';
     }>;
 }
-export type ProviderUnavailableReason = 'not_logged_in' | 'membership_required' | 'no_credits' | 'quota_exhausted' | 'rate_limited' | 'transient_failure';
+export type ProviderUnavailableReason = 'not_logged_in' | 'membership_required' | 'no_credits' | 'quota_exhausted' | 'rate_limited' | 'model_unavailable' | 'transient_failure';
 export interface ProviderAvailabilityRecord {
     providerId: string;
     status: 'available' | 'unavailable' | 'probing';

@@ -3,7 +3,14 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { runApiAgentTask } from '../hub/drivers/apiAgent';
-import { executeLocalToolCall, resolveSafeWorkspacePath } from '../hub/drivers/apiAgentTools';
+import {
+  buildLocalToolsSystemNote,
+  executeLocalToolCall,
+  getAnthropicToolSchemas,
+  getGoogleToolSchemas,
+  getOpenAiToolSchemas,
+  resolveSafeWorkspacePath,
+} from '../hub/drivers/apiAgentTools';
 import { HubStateStore } from '../hub/stateStore';
 import { QuotaManager } from '../hub/quota';
 import { TaskManager } from '../hub/taskManager';
@@ -211,7 +218,48 @@ describe('REQ-030: Bounded local tool-calling engine for all api_agent & custom 
     expect(res.modifiedFiles).toEqual(['src/hello.txt']);
   });
 
-  it('gracefully falls back without tools when an older model rejects tool-calling', async () => {
+  it('throws TOOLS_UNSUPPORTED in write mode when an older model rejects tool-calling', async () => {
+    const cwd = makeTempDir();
+    let callCount = 0;
+    const mockFetch = vi.fn(async (_url: string | URL, init?: RequestInit) => {
+      callCount += 1;
+      const body = JSON.parse(String(init?.body || '{}'));
+      if (callCount === 1) {
+        expect(body.tools).toBeDefined();
+        return new Response('{"error":"tools are not supported by this model"}', { status: 400 });
+      }
+      expect(body.tools).toBeUndefined();
+      return new Response(
+        JSON.stringify({
+          choices: [{ message: { content: 'Here is the suggested patch.' } }],
+          usage: { prompt_tokens: 20, completion_tokens: 10 },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }) as unknown as typeof fetch;
+
+    await expect(
+      runApiAgentTask({
+        provider: {
+          id: 'legacy-api',
+          driver: 'api_agent',
+          quota_driver: 'rate_limit',
+          api_format: 'openai',
+          base_url: 'https://api.legacy.test/v1',
+          models: [{ id: 'legacy-1', context_window: 32000 }],
+        },
+        model: { id: 'legacy-1', context_window: 32000 },
+        apiKey: 'k',
+        prompt: 'Edit foo.py',
+        enableLocalTools: true,
+        cwd,
+        fetch: mockFetch,
+      }),
+    ).rejects.toMatchObject({ code: 'TOOLS_UNSUPPORTED' });
+    expect(callCount).toBe(2);
+  });
+
+  it('read-only mode returns unsupportedTools notice instead of throwing when tools are unsupported', async () => {
     const cwd = makeTempDir();
     let callCount = 0;
     const mockFetch = vi.fn(async (_url: string | URL, init?: RequestInit) => {
@@ -242,8 +290,9 @@ describe('REQ-030: Bounded local tool-calling engine for all api_agent & custom 
       },
       model: { id: 'legacy-1', context_window: 32000 },
       apiKey: 'k',
-      prompt: 'Edit foo.py',
+      prompt: 'Analyze foo.py',
       enableLocalTools: true,
+      readOnly: true,
       cwd,
       fetch: mockFetch,
     });
@@ -251,6 +300,183 @@ describe('REQ-030: Bounded local tool-calling engine for all api_agent & custom 
     expect(callCount).toBe(2);
     expect(res.text).toContain('Here is the suggested patch.');
     expect(res.text).toContain('does not support tool-calling; no local files were modified');
+    expect(res.unsupportedTools).toBe(true);
+  });
+
+  it('executes edit_file issued on the final allowed turn instead of dropping it', async () => {
+    const cwd = makeTempDir();
+    const target = path.join(cwd, 'app.ts');
+    fs.writeFileSync(target, 'export const v = 1;\n', 'utf8');
+    let callCount = 0;
+    const mockFetch = vi.fn(async () => {
+      callCount += 1;
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                role: 'assistant',
+                content: null,
+                tool_calls: [
+                  {
+                    id: 'tc_final',
+                    type: 'function',
+                    function: {
+                      name: 'edit_file',
+                      arguments: JSON.stringify({
+                        path: 'app.ts',
+                        target: 'export const v = 1;',
+                        replacement: 'export const v = 2;',
+                      }),
+                    },
+                  },
+                ],
+              },
+              finish_reason: 'tool_calls',
+            },
+          ],
+          usage: { prompt_tokens: 30, completion_tokens: 10 },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }) as unknown as typeof fetch;
+
+    const res = await runApiAgentTask({
+      provider: {
+        id: 'openai-test',
+        driver: 'api_agent',
+        quota_driver: 'rate_limit',
+        api_format: 'openai',
+        base_url: 'https://api.test/v1',
+        models: [{ id: 'm1', context_window: 32000 }],
+      },
+      model: { id: 'm1', context_window: 32000 },
+      apiKey: 'k',
+      prompt: 'Bump v to 2',
+      enableLocalTools: true,
+      cwd,
+      maxTurns: 1,
+      fetch: mockFetch,
+    });
+
+    expect(callCount).toBe(1);
+    expect(fs.readFileSync(target, 'utf8')).toBe('export const v = 2;\n');
+    expect(res.modifiedFiles).toEqual(['app.ts']);
+    expect(res.maxTurnsReached).toBe(true);
+    expect(res.executedToolCallsCount).toBe(1);
+  });
+
+  it('throws API_MAX_TURNS_NO_CHANGES in write mode when turns run out with zero file changes', async () => {
+    const cwd = makeTempDir();
+    fs.writeFileSync(path.join(cwd, 'readme.txt'), 'hello world\n', 'utf8');
+    let callCount = 0;
+    const mockFetch = vi.fn(async () => {
+      callCount += 1;
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                role: 'assistant',
+                content: null,
+                tool_calls: [
+                  {
+                    id: `tc_${callCount}`,
+                    type: 'function',
+                    function: {
+                      name: 'read_file',
+                      arguments: JSON.stringify({ path: 'readme.txt' }),
+                    },
+                  },
+                ],
+              },
+              finish_reason: 'tool_calls',
+            },
+          ],
+          usage: { prompt_tokens: 20, completion_tokens: 8 },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }) as unknown as typeof fetch;
+
+    await expect(
+      runApiAgentTask({
+        provider: {
+          id: 'openai-test',
+          driver: 'api_agent',
+          quota_driver: 'rate_limit',
+          api_format: 'openai',
+          base_url: 'https://api.test/v1',
+          models: [{ id: 'm1', context_window: 32000 }],
+        },
+        model: { id: 'm1', context_window: 32000 },
+        apiKey: 'k',
+        prompt: 'Inspect only',
+        enableLocalTools: true,
+        cwd,
+        maxTurns: 1,
+        fetch: mockFetch,
+      }),
+    ).rejects.toMatchObject({ code: 'API_MAX_TURNS_NO_CHANGES' });
+    expect(callCount).toBe(1);
+  });
+
+  it('read-only mode exposes maxTurnsReached without throwing when turns run out', async () => {
+    const cwd = makeTempDir();
+    fs.writeFileSync(path.join(cwd, 'readme.txt'), 'hello world\n', 'utf8');
+    let callCount = 0;
+    const mockFetch = vi.fn(async () => {
+      callCount += 1;
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                role: 'assistant',
+                content: null,
+                tool_calls: [
+                  {
+                    id: `tc_ro_${callCount}`,
+                    type: 'function',
+                    function: {
+                      name: 'search_text',
+                      arguments: JSON.stringify({ query: 'hello', path: 'readme.txt' }),
+                    },
+                  },
+                ],
+              },
+              finish_reason: 'tool_calls',
+            },
+          ],
+          usage: { prompt_tokens: 20, completion_tokens: 8 },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }) as unknown as typeof fetch;
+
+    const res = await runApiAgentTask({
+      provider: {
+        id: 'openai-test',
+        driver: 'api_agent',
+        quota_driver: 'rate_limit',
+        api_format: 'openai',
+        base_url: 'https://api.test/v1',
+        models: [{ id: 'm1', context_window: 32000 }],
+      },
+      model: { id: 'm1', context_window: 32000 },
+      apiKey: 'k',
+      prompt: 'Inspect only',
+      enableLocalTools: true,
+      readOnly: true,
+      cwd,
+      maxTurns: 1,
+      fetch: mockFetch,
+    });
+
+    expect(callCount).toBe(1);
+    expect(res.maxTurnsReached).toBe(true);
+    expect(res.executedToolCallsCount).toBe(1);
+    expect(res.modifiedFiles).toBeUndefined();
   });
 
   it('automatically enables local file editing for any newly added custom provider via TaskManager.runDelegate', async () => {
@@ -387,7 +613,7 @@ describe('REQ-030: Bounded local tool-calling engine for all api_agent & custom 
       cwd,
       fetch: mockFetch,
     });
-    expect(sawTools).toEqual(['list_dir', 'read_file']);
+    expect(sawTools).toEqual(['list_dir', 'read_file', 'search_text']);
 
     const readOnlyCtx = { cwd, allowShell: false, modifiedFiles: new Set<string>(), readOnly: true };
     expect(
@@ -451,5 +677,164 @@ describe('REQ-030: Bounded local tool-calling engine for all api_agent & custom 
     expect(() => resolveSafeWorkspacePath(cwd, 'linked-outside/secret.txt')).toThrow(
       /escapes workspace cwd|symlink/i,
     );
+  });
+
+  it('registers search_text in all three tool schemas and system notes for read/write modes', () => {
+    for (const opts of [{}, { readOnly: true }, { webEnabled: true }]) {
+      const openaiNames = getOpenAiToolSchemas(false, opts).map((t: any) => t.function.name);
+      const anthropicNames = getAnthropicToolSchemas(false, opts).map((t: any) => t.name);
+      const googleSchemas = getGoogleToolSchemas(false, opts) as Array<{ functionDeclarations: any[] }>;
+      const googleNames = googleSchemas[0].functionDeclarations.map((d) => d.name);
+      for (const names of [openaiNames, anthropicNames, googleNames]) {
+        expect(names).toContain('search_text');
+      }
+      expect(buildLocalToolsSystemNote('/tmp/ws', false, opts)).toContain('search_text');
+    }
+  });
+
+  describe('search_text (read-only sandboxed search)', () => {
+    it('finds literal matches case-insensitively, formats relPath:lineNo and skips ignored/sensitive paths', async () => {
+      const cwd = makeTempDir('agy-search-');
+      fs.mkdirSync(path.join(cwd, 'src'), { recursive: true });
+      fs.mkdirSync(path.join(cwd, 'node_modules', 'pkg'), { recursive: true });
+      fs.mkdirSync(path.join(cwd, '.git'), { recursive: true });
+      fs.writeFileSync(path.join(cwd, 'src', 'a.ts'), 'const a = 1;\n// TODO: fix Alpha\n', 'utf8');
+      fs.writeFileSync(path.join(cwd, 'src', 'b.ts'), 'export const b = 2;\n// todo lowercase\n', 'utf8');
+      fs.writeFileSync(path.join(cwd, 'node_modules', 'pkg', 'x.js'), '// TODO ignored\n', 'utf8');
+      fs.writeFileSync(path.join(cwd, '.git', 'config'), '// TODO ignored\n', 'utf8');
+      fs.writeFileSync(path.join(cwd, '.env'), 'TODO=secret\n', 'utf8');
+      const ctx = { cwd, allowShell: false, modifiedFiles: new Set<string>(), readOnly: true };
+
+      const res = await executeLocalToolCall({ name: 'search_text', args: { query: 'TODO' } }, ctx);
+      expect(res.ok).toBe(true);
+      expect(res.output).toContain('src/a.ts:2: // TODO: fix Alpha');
+      expect(res.output).toContain('src/b.ts:2: // todo lowercase');
+      expect(res.output).not.toContain('node_modules');
+      expect(res.output).not.toContain('.git');
+      expect(res.output).not.toContain('.env');
+
+      const caseSensitive = await executeLocalToolCall(
+        { name: 'search_text', args: { query: 'TODO', caseSensitive: true } },
+        ctx,
+      );
+      expect(caseSensitive.ok).toBe(true);
+      expect(caseSensitive.output).toContain('src/a.ts:2:');
+      expect(caseSensitive.output).not.toContain('src/b.ts');
+    });
+
+    it('supports regex search and maxResults', async () => {
+      const cwd = makeTempDir('agy-search-regex-');
+      fs.writeFileSync(
+        path.join(cwd, 'nums.ts'),
+        'const v1 = 10;\nconst v2 = 20;\nconst v3 = abc;\n',
+        'utf8',
+      );
+      const ctx = { cwd, allowShell: false, modifiedFiles: new Set<string>() };
+
+      const res = await executeLocalToolCall(
+        {
+          name: 'search_text',
+          args: { query: 'v\\d+\\s*=\\s*\\d+', isRegex: true, maxResults: 1 },
+        },
+        ctx,
+      );
+      expect(res.ok).toBe(true);
+      expect(res.output).toContain('nums.ts:1: const v1 = 10;');
+      expect(res.output).not.toContain('nums.ts:2:');
+
+      const invalid = await executeLocalToolCall(
+        { name: 'search_text', args: { query: '(unclosed', isRegex: true } },
+        ctx,
+      );
+      expect(invalid.ok).toBe(false);
+      expect(invalid.output).toMatch(/invalid regular expression/i);
+    });
+
+    it('rejects paths escaping cwd', async () => {
+      const cwd = makeTempDir('agy-search-escape-');
+      const outside = makeTempDir('agy-search-outside-');
+      fs.writeFileSync(path.join(outside, 'secret.txt'), 'outside-secret-token\n', 'utf8');
+      const ctx = { cwd, allowShell: false, modifiedFiles: new Set<string>() };
+
+      const relativeEscape = await executeLocalToolCall(
+        { name: 'search_text', args: { query: 'secret', path: '../' + path.basename(outside) } },
+        ctx,
+      );
+      expect(relativeEscape.ok).toBe(false);
+      expect(relativeEscape.output).toMatch(/escapes workspace cwd/i);
+
+      const absoluteEscape = await executeLocalToolCall(
+        { name: 'search_text', args: { query: 'secret', path: path.join(outside, 'secret.txt') } },
+        ctx,
+      );
+      expect(absoluteEscape.ok).toBe(false);
+      expect(absoluteEscape.output).toMatch(/escapes workspace cwd/i);
+    });
+
+    it('blocks sensitive files both as explicit targets and during directory walks', async () => {
+      const cwd = makeTempDir('agy-search-sensitive-');
+      fs.mkdirSync(path.join(cwd, '.agents'), { recursive: true });
+      fs.mkdirSync(path.join(cwd, 'certs'), { recursive: true });
+      fs.writeFileSync(path.join(cwd, '.env'), 'SECRET_TOKEN=abc123\n', 'utf8');
+      fs.writeFileSync(path.join(cwd, '.agents', 'hooks.json'), '{"token":"abc123"}\n', 'utf8');
+      fs.writeFileSync(path.join(cwd, 'certs', 'server.key'), 'abc123 private key\n', 'utf8');
+      fs.writeFileSync(path.join(cwd, 'ok.txt'), 'abc123 is fine here\n', 'utf8');
+      const ctx = { cwd, allowShell: false, modifiedFiles: new Set<string>() };
+
+      for (const target of ['.env', '.agents/hooks.json', 'certs/server.key']) {
+        const direct = await executeLocalToolCall(
+          { name: 'search_text', args: { query: 'abc123', path: target } },
+          ctx,
+        );
+        expect(direct.ok).toBe(false);
+        expect(direct.output).toMatch(/forbidden/i);
+      }
+
+      const walk = await executeLocalToolCall({ name: 'search_text', args: { query: 'abc123' } }, ctx);
+      expect(walk.ok).toBe(true);
+      expect(walk.output).toContain('ok.txt:1:');
+      expect(walk.output).not.toContain('.env');
+      expect(walk.output).not.toContain('hooks.json');
+      expect(walk.output).not.toContain('server.key');
+    });
+
+    it('returns a paging hint with total lines when read_file is truncated at MAX_READ_LINES', async () => {
+      const cwd = makeTempDir('agy-read-hint-');
+      const lines = Array.from({ length: 520 }, (_, i) => `line ${i + 1}`);
+      fs.writeFileSync(path.join(cwd, 'big.txt'), lines.join('\n'), 'utf8');
+      const ctx = { cwd, allowShell: false, modifiedFiles: new Set<string>() };
+
+      const res = await executeLocalToolCall({ name: 'read_file', args: { path: 'big.txt' } }, ctx);
+      expect(res.ok).toBe(true);
+      expect(res.output).toContain('lines=1-400/520');
+      expect(res.output).toContain('search_text');
+      expect(res.output).toContain('startLine');
+      expect(res.output).toContain('endLine');
+      expect(res.output).toContain('520 total lines');
+    });
+
+    it('truncates large search output and caps default matches at 50', async () => {
+      const cwd = makeTempDir('agy-search-cap-');
+      const many = Array.from({ length: 80 }, (_, i) => `needle line ${i + 1}`).join('\n');
+      fs.writeFileSync(path.join(cwd, 'many.txt'), many, 'utf8');
+      const longLines = Array.from({ length: 60 }, (_, i) => `needle ${i + 1} ${'x'.repeat(1200)}`).join('\n');
+      fs.writeFileSync(path.join(cwd, 'long.txt'), longLines, 'utf8');
+      const ctx = { cwd, allowShell: false, modifiedFiles: new Set<string>() };
+
+      const defaultCap = await executeLocalToolCall(
+        { name: 'search_text', args: { query: 'needle', path: 'many.txt' } },
+        ctx,
+      );
+      expect(defaultCap.ok).toBe(true);
+      expect(defaultCap.output.split('\n')).toHaveLength(50);
+
+      const sizeCapped = await executeLocalToolCall(
+        { name: 'search_text', args: { query: 'needle', path: '.', maxResults: 50 } },
+        ctx,
+      );
+      expect(sizeCapped.ok).toBe(true);
+      expect(Buffer.byteLength(sizeCapped.output, 'utf8')).toBeLessThanOrEqual(16 * 1024);
+      expect(sizeCapped.output).toContain('results truncated');
+    });
   });
 });

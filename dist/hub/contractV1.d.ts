@@ -39,6 +39,8 @@ export interface TaskPacket {
     deadlineMs?: number;
     verify?: string;
     budgetHint?: string;
+    /** Explicit opt-in for write tasks that are expected to complete without touching files. */
+    allowNoChanges?: boolean;
     contractVersion: ContractVersion;
 }
 export interface SubagentReport {

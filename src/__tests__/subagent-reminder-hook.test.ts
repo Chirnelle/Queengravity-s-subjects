@@ -124,6 +124,110 @@ describe('PreInvocation subagent-reminder-hook', () => {
     expect(evaluatePreInvocation({ conversationId: 'conv-t', lastUserInput: 'next task' }, { dataDir: throttleDir, now: 18_000 }).injectSteps).toHaveLength(1);
   });
 
+  it('excludes disconnected workbuddy-intl, cooled-down providers, all-unavailable models, and keyless remote api_agent', () => {
+    const now = Date.parse('2026-12-28T12:00:00Z');
+    const dataDir = setupHubDir(
+      {
+        architecture: { mode: 'demiurge' },
+        workbuddySources: {
+          'workbuddy-cn': { enabled: true, loggedIn: true, auth: { state: 'connected_verified' } },
+          'workbuddy-intl': { enabled: true, loggedIn: false, auth: { state: 'disconnected' } },
+        },
+        cooldowns: {
+          'freeai_free:*': { until: new Date(now + 60_000).toISOString(), reason: 'quota_exhausted' },
+          'google_gemini:old-model': { until: new Date(now - 60_000).toISOString(), reason: 'error' },
+        },
+        providerPriority: {
+          enabled: true,
+          order: ['workbuddy-cn', 'workbuddy-intl', 'qwen', 'freeai_free', 'google_gemini', 'opencode'],
+        },
+      },
+      [
+        { id: 'workbuddy-cn', driver: 'cli_subagent', models: [{ id: 'Fast', available: true }] },
+        { id: 'workbuddy-intl', driver: 'cli_subagent', models: [{ id: 'Fast', available: true }] },
+        { id: 'qwen', driver: 'api_agent', base_url: 'http://127.0.0.1:8080/v1', models: [{ id: 'Qwen', available: false }] },
+        {
+          id: 'freeai_free',
+          driver: 'api_agent',
+          base_url: 'https://www.freeai.com/api/v1',
+          apiKeyEnc: 'dpapi:key',
+          models: [{ id: 'auto/coding:free', is_free: true }],
+        },
+        {
+          id: 'google_gemini',
+          driver: 'api_agent',
+          base_url: 'https://generativelanguage.googleapis.com/v1beta',
+          apiKeyEnc: 'dpapi:key',
+          models: [{ id: 'gemini-2.5-flash', is_free: true }],
+        },
+        {
+          id: 'opencode',
+          driver: 'api_agent',
+          base_url: 'https://opencode.ai/inference/openai/v1',
+          models: [{ id: 'free-model:free', is_free: true }],
+        },
+        {
+          id: 'missing_key_free',
+          driver: 'api_agent',
+          base_url: 'https://example.com/v1',
+          models: [{ id: 'x:free', is_free: true }],
+        },
+      ],
+    );
+    const out = evaluatePreInvocation({ conversationId: 'conv-ready' }, { dataDir, now });
+    const msg = out.injectSteps?.[0]?.systemMessage?.systemMessage || '';
+    expect(msg).toContain('Free Workers Ready: 3 (workbuddy-cn, google_gemini, opencode)');
+    expect(msg).not.toContain('workbuddy-intl');
+    expect(msg).not.toContain('qwen');
+    expect(msg).not.toContain('freeai_free');
+    expect(msg).not.toContain('missing_key_free');
+  });
+
+  it('excludes a provider when all of its models are cooling down or its wildcard cooldown is active', () => {
+    const now = Date.parse('2026-12-28T12:00:00Z');
+    const dataDir = setupHubDir(
+      {
+        architecture: { mode: 'demiurge' },
+        cooldowns: {
+          'local_free:model-a': { until: new Date(now + 60_000).toISOString(), reason: 'error' },
+          'qoder-cn:*': { until: new Date(now + 60_000).toISOString(), reason: 'error' },
+        },
+      },
+      [
+        {
+          id: 'local_free',
+          driver: 'api_agent',
+          base_url: 'http://localhost:11434/v1',
+          models: [{ id: 'model-a', is_free: true }],
+        },
+        { id: 'qoder-cn', models: [{ id: 'DeepSeek-Flash' }] },
+        { id: 'freeai_free', models: [{ id: 'auto/coding:free', is_free: true }] },
+      ],
+    );
+    const out = evaluatePreInvocation({ conversationId: 'conv-cool' }, { dataDir, now });
+    expect(out.injectSteps?.[0]?.systemMessage?.systemMessage).toContain('Free Workers Ready: 1 (freeai_free)');
+  });
+
+  it('excludes a remote api_agent provider whose apiKeyEnc failed decryption (parity with providerReadiness)', () => {
+    const dataDir = setupHubDir(
+      { architecture: { mode: 'demiurge' }, disabledProviders: [] },
+      [
+        {
+          id: 'enc_broken_free',
+          driver: 'api_agent',
+          base_url: 'https://example.com/v1',
+          apiKeyEnc: 'DECRYPTION_FAILED:dpapi:bad',
+          models: [{ id: 'x:free', is_free: true }],
+        },
+        { id: 'freeai_free', models: [{ id: 'auto/coding:free', is_free: true }] },
+      ],
+    );
+    const out = evaluatePreInvocation({ conversationId: 'conv-enc' }, { dataDir, now: 10_000 });
+    const msg = out.injectSteps?.[0]?.systemMessage?.systemMessage || '';
+    expect(msg).toContain('Free Workers Ready: 1 (freeai_free)');
+    expect(msg).not.toContain('enc_broken_free');
+  });
+
   it('auto-mode-hook extracts writePath from mcp_agy-fast_fast_apply_edits', () => {
     const act = buildActivity({
       conversationId: 'conv-1',

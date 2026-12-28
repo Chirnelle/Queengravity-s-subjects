@@ -300,7 +300,7 @@ describe('Demiurge HTTP route guards (Ticket 01/05)', () => {
     const offload = vi
       .spyOn(runtime.tasks, 'runOffload')
       .mockResolvedValue(okResult({ text: longText }));
-    const packet = { ...rawPacket(), writeDomain: dataDir };
+    const packet = { ...rawPacket({ allowNoChanges: true }), writeDomain: dataDir };
     const packetRes = await hubFetch(runtime.port, runtime.token, 'POST', '/_hub/delegate', {
       packet,
     });

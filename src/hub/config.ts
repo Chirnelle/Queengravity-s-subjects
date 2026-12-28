@@ -34,6 +34,10 @@ import {
   normalizeWorkbuddySourceId,
 } from './workbuddyProfiles';
 import {
+  migrateLegacyProviderEntry,
+  migrateLegacyProvidersConfig,
+} from './legacyModelMigration';
+import {
   buildQoderTraeCliProbeEnv,
   qoderTraeFamilyOf,
   resolveQoderTraeCliBinary,
@@ -711,7 +715,10 @@ function mergeProviderModels(
   return [...byId.values()];
 }
 
-function normalizeProviderEntry(p: Record<string, unknown>): ProviderConfig {
+function normalizeProviderEntry(
+  p: Record<string, unknown>,
+  onLegacyMigrated?: () => void,
+): ProviderConfig {
   const id = String(p.id);
   const driver =
     p.driver === 'cli_subagent' ? 'cli_subagent' : p.driver === 'ide' ? 'ide' : 'api_agent';
@@ -781,7 +788,7 @@ function normalizeProviderEntry(p: Record<string, unknown>): ProviderConfig {
         })()
       : models;
 
-  return {
+  const entry: ProviderConfig = {
     id,
     ...(typeof p.label === 'string' ? { label: p.label } : {}),
     driver,
@@ -810,6 +817,11 @@ function normalizeProviderEntry(p: Record<string, unknown>): ProviderConfig {
     ...(typeof p.userAdded === 'boolean' ? { userAdded: p.userAdded } : {}),
     models: normalizedModels,
   };
+  const legacyResult = migrateLegacyProviderEntry(entry);
+  if (legacyResult.changed) {
+    onLegacyMigrated?.();
+  }
+  return legacyResult.provider;
 }
 
 function migrateLegacyWorkbuddyProviderConfig(legacy: ProviderConfig): ProviderConfig {
@@ -846,16 +858,16 @@ function normalizeProviders(raw: unknown): NormalizedConfigValue<ProvidersConfig
   const root = raw as Record<string, unknown>;
   if (!Array.isArray(root.providers)) return { value: fallback, changed: false };
   const providers: ProviderConfig[] = [];
+  let changed = false;
   for (const entry of root.providers) {
     if (!entry || typeof entry !== 'object') continue;
     const p = entry as Record<string, unknown>;
     if (typeof p.id !== 'string' || !p.id) continue;
-    providers.push(normalizeProviderEntry(p));
+    providers.push(normalizeProviderEntry(p, () => { changed = true; }));
   }
 
   // Contract v1 §B — migrate legacy `workbuddy` provider to `workbuddy-cn` +
   // add `workbuddy-intl` without losing customized settings (models, cli_command, etc.).
-  let changed = false;
   const legacyProviders = providers.filter((p) => p.id === 'workbuddy' || p.id === 'workbuddy_cli');
   if (legacyProviders.length > 0) {
     changed = true;
@@ -1008,6 +1020,11 @@ export function loadHubConfigs(hubDir: string): {
   }
   const normalizedTiers = normalizeTiers(readJson(tiersPath));
   const tiers = normalizedTiers.value;
+  const legacyMigration = migrateLegacyProvidersConfig(providers);
+  if (legacyMigration.changed) {
+    providers = legacyMigration.config;
+    providersChanged = true;
+  }
   // Write normalized migrations back atomically so stale on-disk configs are
   // upgraded once (idempotent; untouched when nothing migrated).
   if (providersChanged) {

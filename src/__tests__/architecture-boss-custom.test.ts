@@ -111,6 +111,7 @@ function makePacket(writeDomain: string, overrides: Partial<TaskPacket> = {}): T
     permissionMode: 'acceptEdits',
     tool: 'delegate_heavy_subagent',
     allowedPaths: ['src/a.ts'],
+    allowNoChanges: true,
     inputRefs: [],
     acceptanceCriteria: ['Requirement is implemented and verified'],
     retry: { envRetries: 2, codeRepairRounds: 2, fallbackOn: ['429'] },

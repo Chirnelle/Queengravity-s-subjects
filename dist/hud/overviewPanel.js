@@ -443,6 +443,8 @@ function hudProviderReasonZh(reason) {
             return '等待额度刷新';
         case 'rate_limited':
             return '限流中';
+        case 'model_unavailable':
+            return '模型已下架';
         default:
             return '调用失败暂避';
     }

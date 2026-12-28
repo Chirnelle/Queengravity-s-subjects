@@ -147,6 +147,14 @@ export function evaluatePreInvocation(input = {}, options = {}) {
 
   const disabled = new Set(Array.isArray(state.disabledProviders) ? state.disabledProviders : []);
   const availability = state.providerAvailability && typeof state.providerAvailability === 'object' ? state.providerAvailability : {};
+  const workbuddySources =
+    state.workbuddySources && typeof state.workbuddySources === 'object' && !Array.isArray(state.workbuddySources)
+      ? state.workbuddySources
+      : null;
+  const cooldowns =
+    state.cooldowns && typeof state.cooldowns === 'object' && !Array.isArray(state.cooldowns)
+      ? state.cooldowns
+      : {};
   const isUnavailable = (pid) => {
     const rec = availability[String(pid || '').toLowerCase()] || availability[pid];
     if (!rec || rec.status !== 'unavailable') return false;
@@ -155,6 +163,59 @@ export function evaluatePreInvocation(input = {}, options = {}) {
       if (Number.isFinite(recoverMs) && recoverMs <= now) return false;
     }
     return true;
+  };
+  const isCooldownActive = (entry) => {
+    if (!entry || typeof entry !== 'object') return false;
+    const raw = entry.until !== undefined ? entry.until : entry.expiresAt;
+    const untilMs =
+      typeof raw === 'number' ? raw : typeof raw === 'string' && raw.trim() ? Date.parse(raw) : NaN;
+    return Number.isFinite(untilMs) && untilMs > now;
+  };
+  const isLocalEndpoint = (baseUrl) => {
+    const raw = String(baseUrl || '').trim();
+    if (!raw) return false;
+    const candidate = /^[a-z][a-z0-9+.-]*:\/\//i.test(raw) ? raw : `http://${raw}`;
+    try {
+      const host = new URL(candidate).hostname.toLowerCase().replace(/^\[|\]$/g, '');
+      return (
+        host === 'localhost' ||
+        host.endsWith('.localhost') ||
+        host === '0.0.0.0' ||
+        host === '::1' ||
+        host === 'host.docker.internal' ||
+        /^127(?:\.\d{1,3}){3}$/.test(host)
+      );
+    } catch {
+      return /^(?:localhost|127(?:\.\d{1,3}){3}|0\.0\.0\.0|\[?::1\]?)(?::|\/|$)/i.test(raw);
+    }
+  };
+  const KEYLESS_PROVIDER_IDS = new Set([
+    'opencode',
+    'opencode_free',
+    'zen',
+    'google-cloudcode',
+    'ollama',
+    'lmstudio',
+    'llamacpp',
+    'vllm',
+    'localai',
+    'tabby',
+    'textgen',
+    'litellm',
+    'aphrodite',
+    'custom',
+  ]);
+  const isKeylessProvider = (p) => {
+    const id = String(p.id || '').trim().toLowerCase();
+    const rawApiKey =
+      typeof p.api_key === 'string'
+        ? p.api_key.trim()
+        : typeof p.apiKey === 'string'
+          ? p.apiKey.trim()
+          : '';
+    if (rawApiKey === 'none' || rawApiKey === 'keyless') return true;
+    if (KEYLESS_PROVIDER_IDS.has(id) || /^opencode(?:[-_]free)?$/.test(id)) return true;
+    return false;
   };
   const providersDoc = readJson(path.join(hubDir, 'providers.json'));
   const providers = Array.isArray(providersDoc)
@@ -169,8 +230,48 @@ export function evaluatePreInvocation(input = {}, options = {}) {
   const freeReady = providers
     .filter((p) => {
       if (!p || !p.id || disabled.has(p.id) || isUnavailable(p.id)) return false;
-      const models = Array.isArray(p.models) ? p.models : [];
+      const models = Array.isArray(p.models) ? p.models.filter((m) => m && typeof m === 'object') : [];
       if (models.length === 0) return false;
+      const pid = String(p.id).trim().toLowerCase();
+      if (pid === 'workbuddy-cn' || pid === 'workbuddy-intl') {
+        if (workbuddySources) {
+          const source = workbuddySources[pid] ?? workbuddySources[p.id];
+          if (
+            source &&
+            (source.enabled === false ||
+              source.loggedIn === false ||
+              source.auth?.state === 'disconnected')
+          ) {
+            return false;
+          }
+        }
+      }
+      if (models.every((m) => m.available === false)) return false;
+      if (isCooldownActive(cooldowns[`${p.id}:*`])) return false;
+      const modelIds = models.map((m) => (m.id ? String(m.id) : '')).filter(Boolean);
+      if (modelIds.length > 0 && modelIds.every((mid) => isCooldownActive(cooldowns[`${p.id}:${mid}`]))) {
+        return false;
+      }
+      const driver = String(p.driver || '').trim().toLowerCase();
+      if (driver === 'api_agent' && !isKeylessProvider(p) && !isLocalEndpoint(p.base_url ?? p.baseUrl)) {
+        const rawApiKey =
+          typeof p.api_key === 'string'
+            ? p.api_key.trim()
+            : typeof p.apiKey === 'string'
+              ? p.apiKey.trim()
+              : '';
+        const encryptedKey =
+          typeof p.apiKeyEnc === 'string' &&
+          p.apiKeyEnc.trim() &&
+          !p.apiKeyEnc.trim().startsWith('DECRYPTION_FAILED')
+            ? p.apiKeyEnc.trim()
+            : '';
+        const hasKey =
+          Boolean(rawApiKey && rawApiKey !== 'none' && rawApiKey !== 'keyless') ||
+          Boolean(encryptedKey) ||
+          Boolean(typeof p.api_key_ref === 'string' && p.api_key_ref.trim());
+        if (!hasKey) return false;
+      }
       const isFreePool =
         /free|gemini|google_ai_studio|groq|cloudflare|qoder|trae|workbuddy/i.test(p.id) ||
         models.some((m) => m && (m.is_free === true || String(m.id || '').endsWith(':free')));

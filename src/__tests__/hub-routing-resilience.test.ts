@@ -402,6 +402,7 @@ describe('Hub routing resilience & Demiurge stall fixes', () => {
             cwd: dataDir,
             permissionMode: 'acceptEdits',
             acceptanceCriteria: ['routes to prov_b'],
+            allowNoChanges: true,
           },
         }),
       });
@@ -515,4 +516,178 @@ describe('Coding pool fast circuit breaker (A2a)', () => {
       expect(onSwitch).toHaveBeenCalledWith(dead.nodeKey, healthy, '503');
     },
   );
+});
+
+describe('W2-A dirty-write fallback guard', () => {
+  function seedTwoApiProviders(prefix: string) {
+    const dataDir = tmp(prefix);
+    const hubDir = path.join(dataDir, 'hub');
+    fs.mkdirSync(hubDir, { recursive: true });
+    fs.mkdirSync(path.join(dataDir, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(dataDir, 'src', 'a.ts'), 'export const a = 1;\n', 'utf8');
+    const providers: ProviderConfig[] = [
+      {
+        id: 'prov_a',
+        label: 'Prov A',
+        driver: 'api_agent',
+        quota_driver: 'rate_limit',
+        api_format: 'openai_chat',
+        base_url: 'https://a.test/v1',
+        api_key_ref: 'env:KEY_A',
+        models: [{ id: 'model-a', is_free: true, context_window: 128000 }],
+      },
+      {
+        id: 'prov_b',
+        label: 'Prov B',
+        driver: 'api_agent',
+        quota_driver: 'rate_limit',
+        api_format: 'openai_chat',
+        base_url: 'https://b.test/v1',
+        api_key_ref: 'env:KEY_B',
+        models: [{ id: 'model-b', is_free: true, context_window: 128000 }],
+      },
+    ];
+    fs.writeFileSync(path.join(hubDir, 'providers.json'), JSON.stringify({ version: 1, providers }), 'utf8');
+    fs.writeFileSync(
+      path.join(hubDir, 'tiers.json'),
+      JSON.stringify({
+        version: 1,
+        tiers: {
+          dirty_guard: {
+            label: 'dirty_guard',
+            chain: ['prov_a:model-a', 'prov_b:model-b'],
+            fallback_on: ['rate_limit', 'quota', 'error', 'timeout', 'context'],
+          },
+        },
+      }),
+      'utf8',
+    );
+    return { dataDir, hubDir };
+  }
+
+  function okResponse(tag: string): Response {
+    return new Response(
+      JSON.stringify({
+        choices: [{ message: { content: tag }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 5, completion_tokens: 2 },
+      }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    );
+  }
+
+  it('aborts fallback with DIRTY_WRITE_ABORTED and locks dirtyTargets when first candidate modified allowedPaths before MAX_TURNS_EXCEEDED', async () => {
+    const { dataDir, hubDir } = seedTwoApiProviders('hub-dirty-guard-');
+    const targetFile = path.join(dataDir, 'src', 'a.ts');
+    const calledUrls: string[] = [];
+    const fetchMock = vi.fn(async (url: string) => {
+      calledUrls.push(String(url));
+      if (String(url).includes('a.test')) {
+        // Simulate a worker that already mutated the allowed path before failing.
+        fs.writeFileSync(targetFile, 'export const a = 2; // partial write\n', 'utf8');
+        return new Response(
+          JSON.stringify({ error: { message: 'MAX_TURNS_EXCEEDED: max turns reached' } }),
+          { status: 500, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return okResponse('should-not-be-called');
+    }) as unknown as typeof fetch;
+
+    const env = { KEY_A: 'ka', KEY_B: 'kb' } as NodeJS.ProcessEnv;
+    const store = new HubStateStore({ dataDir, watch: false, env });
+    store.setArchitectureMode('demiurge');
+    const quota = new QuotaManager({ store, hubDir, fetch: fetchMock });
+    const tasks = new TaskManager({
+      store,
+      quota,
+      hubDir,
+      fetch: fetchMock,
+      resolveDeps: { env },
+    });
+
+    const req = {
+      prompt: 'edit src/a.ts',
+      tier: 'dirty_guard',
+      cwd: dataDir,
+      allowedPaths: ['src/a.ts'],
+      session_id: 'dirty-guard-session',
+    };
+
+    const error = await tasks.runDelegate(req).then(
+      () => undefined,
+      (err: unknown) => err as {
+        code?: string;
+        status?: number;
+        details?: Record<string, unknown>;
+      },
+    );
+    expect(error).toBeDefined();
+    expect(error?.code).toBe('DIRTY_WRITE_ABORTED');
+    expect(error?.status).toBe(409);
+    expect(error?.details?.dirtyPaths).toEqual(['src/a.ts']);
+    expect(error?.details?.actualChangedPaths).toEqual(['src/a.ts']);
+    expect(error?.details?.partialWriteState).toBe('dirty_modified');
+    expect(error?.details?.failed_candidate).toBe('prov_a:model-a');
+    expect(typeof error?.details?.actualDiffHash).toBe('string');
+    // The second provider candidate MUST NOT be invoked after a dirty write.
+    expect(calledUrls.filter((u) => u.includes('b.test'))).toHaveLength(0);
+    expect(calledUrls.filter((u) => u.includes('a.test'))).toHaveLength(1);
+
+    const dirtyTargets = (
+      tasks as unknown as { dirtyTargets: Map<string, { taskId: string; dirtyPaths: string[] }> }
+    ).dirtyTargets;
+    expect(dirtyTargets.size).toBe(1);
+    const [locked] = [...dirtyTargets.values()];
+    expect(locked.dirtyPaths).toEqual(['src/a.ts']);
+
+    // Locked dirtyTargets blocks the next request on the same session/paths.
+    await expect(tasks.runDelegate(req)).rejects.toMatchObject({
+      code: 'DIRTY_PATHS_UNVERIFIED',
+      status: 409,
+    });
+  });
+
+  it('falls back to the second candidate when the first candidate fails with zero file changes', async () => {
+    const { dataDir, hubDir } = seedTwoApiProviders('hub-clean-fallback-');
+    const targetFile = path.join(dataDir, 'src', 'a.ts');
+    const before = fs.readFileSync(targetFile, 'utf8');
+    const calledUrls: string[] = [];
+    const fetchMock = vi.fn(async (url: string) => {
+      calledUrls.push(String(url));
+      if (String(url).includes('a.test')) {
+        return new Response(
+          JSON.stringify({ error: { message: 'upstream exploded before any tool call' } }),
+          { status: 500, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return okResponse('fallback-ok');
+    }) as unknown as typeof fetch;
+
+    const env = { KEY_A: 'ka', KEY_B: 'kb' } as NodeJS.ProcessEnv;
+    const store = new HubStateStore({ dataDir, watch: false, env });
+    store.setArchitectureMode('demiurge');
+    const quota = new QuotaManager({ store, hubDir, fetch: fetchMock });
+    const tasks = new TaskManager({
+      store,
+      quota,
+      hubDir,
+      fetch: fetchMock,
+      resolveDeps: { env },
+    });
+
+    const result = await tasks.runDelegate({
+      prompt: 'edit src/a.ts',
+      tier: 'dirty_guard',
+      cwd: dataDir,
+      allowedPaths: ['src/a.ts'],
+      session_id: 'clean-fallback-session',
+    });
+
+    expect(result.provider).toBe('prov_b');
+    expect(result.text).toContain('fallback-ok');
+    expect(calledUrls.filter((u) => u.includes('a.test'))).toHaveLength(1);
+    expect(calledUrls.filter((u) => u.includes('b.test'))).toHaveLength(1);
+    expect(fs.readFileSync(targetFile, 'utf8')).toBe(before);
+    const dirtyTargets = (tasks as unknown as { dirtyTargets: Map<string, unknown> }).dirtyTargets;
+    expect(dirtyTargets.size).toBe(0);
+  });
 });

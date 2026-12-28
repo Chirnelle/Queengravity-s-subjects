@@ -40,7 +40,10 @@ class QoderTraeCliError extends Error {
         this.exitCode = opts.exitCode ?? null;
         this.retryable =
             opts.retryable ??
-                (code === 'RATE_LIMITED' || code === 'QUOTA_EXHAUSTED' || code === 'CLI_TIMEOUT');
+                (code === 'RATE_LIMITED' ||
+                    code === 'QUOTA_EXHAUSTED' ||
+                    code === 'CLI_TIMEOUT' ||
+                    code === 'NETWORK_TIMEOUT');
     }
 }
 exports.QoderTraeCliError = QoderTraeCliError;
@@ -114,7 +117,7 @@ function findOnPath(names, env) {
     }
     return null;
 }
-function resolveQoderTraeCliBinary(family, env = process.env, override) {
+function resolveQoderTraeCliBinary(family, env = process.env, override, providerId) {
     if (override && override.trim()) {
         const cmd = override.trim();
         const exists = node_fs_1.default.existsSync(cmd);
@@ -122,20 +125,50 @@ function resolveQoderTraeCliBinary(family, env = process.env, override) {
     }
     const home = env.USERPROFILE || env.HOME || node_os_1.default.homedir();
     const localAppData = env.LOCALAPPDATA || node_path_1.default.join(home, 'AppData', 'Local');
+    // Region-aware Qoder lookup: CN must prefer the CN CLI install so it never
+    // silently launches the international `~/.qoder` binary against `api.qoder.sh`.
+    const canonicalProvider = providerId !== undefined ? (0, types_1.parseProviderId)(providerId) : null;
+    const qoderRegion = family === 'qoder'
+        ? canonicalProvider === 'qoder-cn'
+            ? 'cn'
+            : canonicalProvider === 'qoder-global'
+                ? 'global'
+                : null
+        : null;
+    const qoderExeName = process.platform === 'win32' ? 'qodercli.exe' : 'qodercli';
+    const qoderGlobalBinary = node_path_1.default.join(home, '.qoder', 'bin', 'qodercli', qoderExeName);
+    const qoderCnBinary = node_path_1.default.join(home, '.qoder-cn', 'bin', 'qodercli', qoderExeName);
     const knownPaths = family === 'qoder'
-        ? [
-            node_path_1.default.join(home, '.qoder', 'bin', 'qodercli', process.platform === 'win32' ? 'qodercli.exe' : 'qodercli'),
-            node_path_1.default.join(home, '.qoder-cn', 'bin', 'qodercli', process.platform === 'win32' ? 'qodercli.exe' : 'qodercli'),
-        ]
+        ? qoderRegion === 'cn'
+            ? [
+                { path: qoderCnBinary, region: 'cn' },
+                { path: qoderGlobalBinary, region: 'global' },
+            ]
+            : qoderRegion === 'global'
+                ? [
+                    { path: qoderGlobalBinary, region: 'global' },
+                    { path: qoderCnBinary, region: 'cn' },
+                ]
+                : [
+                    { path: qoderGlobalBinary, region: 'global' },
+                    { path: qoderCnBinary, region: 'cn' },
+                ]
         : [
-            node_path_1.default.join(localAppData, 'Programs', 'TraeCLI', 'bin', process.platform === 'win32' ? 'traex.exe' : 'traex'),
-            node_path_1.default.join(localAppData, 'Programs', 'TraeCLI', 'bin', process.platform === 'win32' ? 'trae-cli.cmd' : 'trae-cli'),
-            node_path_1.default.join(localAppData, 'Programs', 'TraeCLI', 'bin', process.platform === 'win32' ? 'traecli.exe' : 'traecli'),
+            { path: node_path_1.default.join(localAppData, 'Programs', 'TraeCLI', 'bin', process.platform === 'win32' ? 'traex.exe' : 'traex') },
+            { path: node_path_1.default.join(localAppData, 'Programs', 'TraeCLI', 'bin', process.platform === 'win32' ? 'trae-cli.cmd' : 'trae-cli') },
+            { path: node_path_1.default.join(localAppData, 'Programs', 'TraeCLI', 'bin', process.platform === 'win32' ? 'traecli.exe' : 'traecli') },
         ];
     for (const candidate of knownPaths) {
         try {
-            if (node_fs_1.default.existsSync(candidate) && node_fs_1.default.statSync(candidate).isFile()) {
-                return { family, command: candidate, argsPrefix: [], available: true, source: 'known_path' };
+            if (node_fs_1.default.existsSync(candidate.path) && node_fs_1.default.statSync(candidate.path).isFile()) {
+                return {
+                    family,
+                    command: candidate.path,
+                    argsPrefix: [],
+                    available: true,
+                    source: 'known_path',
+                    ...(qoderRegion ? { regionMatched: candidate.region === qoderRegion } : {}),
+                };
             }
         }
         catch {
@@ -144,7 +177,14 @@ function resolveQoderTraeCliBinary(family, env = process.env, override) {
     }
     const onPath = findOnPath(family === 'qoder' ? ['qodercli', 'qoder'] : ['traex', 'trae-cli', 'traecli'], env);
     if (onPath) {
-        return { family, command: onPath, argsPrefix: [], available: true, source: 'path' };
+        return {
+            family,
+            command: onPath,
+            argsPrefix: [],
+            available: true,
+            source: 'path',
+            ...(qoderRegion ? { regionMatched: false } : {}),
+        };
     }
     return {
         family,
@@ -152,6 +192,7 @@ function resolveQoderTraeCliBinary(family, env = process.env, override) {
         argsPrefix: [],
         available: false,
         source: 'missing',
+        ...(qoderRegion ? { regionMatched: false } : {}),
     };
 }
 function mapQoderPermissionMode(mode) {
@@ -269,9 +310,19 @@ function parseQoderTraeOutput(rawStdout, fallbackModel) {
     }
     return { text: trimmed, model: fallbackModel, tokens: emptyTokens };
 }
+const NETWORK_TIMEOUT_ERROR_RE = /TimeoutError|Request\s+timed\s+out|ECONNRESET|ETIMEDOUT|ENOTFOUND|ECONNREFUSED|An\s+unexpected\s+critical\s+error\s+occurred\s*:\s*undefined/i;
+function cleanQoderTraeCliErrorText(raw) {
+    return raw
+        // qodercli prints `... occurred:undefined` when the underlying network
+        // failure carries no message; strip the meaningless suffix and hint at cause.
+        .replace(/:\s*undefined\b/gi, '')
+        .replace(/An\s+unexpected\s+critical\s+error\s+occurred/gi, 'An unexpected critical error occurred (network timeout or connection failure)')
+        .trim();
+}
 function classifyQoderTraeCliError(exitCode, stdout, stderr, family) {
     const combined = `${stderr || ''}\n${stdout || ''}`.trim();
-    const sample = combined.slice(0, 400) || `${family} CLI exited with code ${exitCode ?? 'unknown'}`;
+    const readable = cleanQoderTraeCliErrorText(combined);
+    const sample = readable.slice(0, 400) || `${family} CLI exited with code ${exitCode ?? 'unknown'}`;
     if (/not\s+logged\s+in|unauthorized|auth(?:entication)?\s+(?:required|failed|expired)|401|login\s+required/i.test(combined)) {
         return new QoderTraeCliError('AUTH_REQUIRED', `${family} CLI requires login: ${sample}`, { exitCode, retryable: false });
     }
@@ -280,6 +331,12 @@ function classifyQoderTraeCliError(exitCode, stdout, stderr, family) {
     }
     if (/rate\s+limit|too\s+many\s+requests|429/i.test(combined)) {
         return new QoderTraeCliError('RATE_LIMITED', `${family} CLI rate limited: ${sample}`, { exitCode, retryable: true });
+    }
+    if (NETWORK_TIMEOUT_ERROR_RE.test(combined)) {
+        return new QoderTraeCliError('NETWORK_TIMEOUT', `${family} CLI network timeout: ${sample}`, {
+            exitCode,
+            retryable: true,
+        });
     }
     return new QoderTraeCliError('CLI_FAILED', `${family} CLI failed (exit ${exitCode ?? 'null'}): ${sample}`, { exitCode, retryable: false });
 }
@@ -295,7 +352,20 @@ async function runQoderTraeCliTask(options) {
     if (family === 'trae' && options.traeHome && options.traeHome.trim()) {
         env.TRAE_HOME = options.traeHome.trim();
     }
-    const bin = resolveQoderTraeCliBinary(family, env, options.binaryOverride);
+    if (family === 'qoder') {
+        const configDir = options.configDir?.trim();
+        if (configDir) {
+            env.QODER_CONFIG_DIR = configDir;
+        }
+        else if ((0, types_1.parseProviderId)(options.providerId) === 'qoder-cn' &&
+            !env.QODER_CONFIG_DIR?.trim()) {
+            // Never let a qoder-cn task fall back to the international `~/.qoder`
+            // config directory (and its `api.qoder.sh` endpoint).
+            const home = env.USERPROFILE?.trim() || env.HOME?.trim() || node_os_1.default.homedir();
+            env.QODER_CONFIG_DIR = node_path_1.default.join(home, '.qoder-cn');
+        }
+    }
+    const bin = resolveQoderTraeCliBinary(family, env, options.binaryOverride, options.providerId);
     if (!bin.available) {
         throw new QoderTraeCliError('CLI_NOT_FOUND', `${family === 'qoder' ? 'qodercli' : 'trae-cli'} binary not found. Install the official CLI and log in first.`, { retryable: false });
     }
@@ -519,8 +589,8 @@ function parseQoderTraeModelList(stdout, opts) {
     }
     return out;
 }
-function probeQoderTraeCliModels(family, env = process.env, override) {
-    const bin = resolveQoderTraeCliBinary(family, env, override);
+function probeQoderTraeCliModels(family, env = process.env, override, providerId) {
+    const bin = resolveQoderTraeCliBinary(family, env, override, providerId);
     const cliName = family === 'qoder' ? 'qodercli' : 'trae-cli';
     if (!bin.available) {
         return {
@@ -774,7 +844,7 @@ async function launchQoderTraeOneClickAuth(input, deps) {
     emit('starting', `Preparing ${label} authorization…`);
     let binary = null;
     try {
-        binary = resolveBinaryImpl(family, env);
+        binary = resolveBinaryImpl(family, env, undefined, providerId);
     }
     catch {
         binary = null;

@@ -90,6 +90,7 @@ function makePacket(dataDir: string, overrides: Partial<TaskPacket> = {}): TaskP
     permissionMode: 'acceptEdits',
     tool: 'delegate_heavy_subagent',
     allowedPaths: ['src/a.ts'],
+    allowNoChanges: true,
     inputRefs: [{ kind: 'report', path: 'notes.md', sha256: '0'.repeat(64), bytes: 5, offloaded: false }],
     acceptanceCriteria: ['All checks pass', 'Report via SubagentReport'],
     retry: { envRetries: 2, codeRepairRounds: 2, fallbackOn: ['429'] },
@@ -184,9 +185,12 @@ describe('REQ-015 Contract v1 HTTP integration', () => {
       vi.spyOn(runtime.tasks, 'runDelegate').mockResolvedValue(makeTaskResult({ taskId: 'task-bad', text }));
 
       const res = await hubFetch(runtime.port, runtime.token, 'POST', '/_hub/delegate', { packet });
-      expect(res.status).toBe(200);
+      expect(res.status).toBe(422);
+      expect(res.json.ok).toBe(false);
+      expect(res.json.code).toBe('OUT_OF_SCOPE_WRITE');
+      expect(res.json.report).toMatchObject({ status: 'failed', failure: { code: 'OUT_OF_SCOPE_WRITE' } });
       expect(res.json.contract.accepted).toBe(false);
-      expect(res.json.contract.reasons.length).toBeGreaterThan(0);
+      expect((res.json.contract.reasons as string[]).join('\n')).toContain('changedPath not allowed');
     }
   });
 

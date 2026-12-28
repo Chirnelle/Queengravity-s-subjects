@@ -19,6 +19,8 @@ export declare const DEFAULT_RATE_LIMIT_SEC: number;
 export declare const DEFAULT_DAILY_QUOTA_SEC: number;
 export declare const DEFAULT_WEEKLY_QUOTA_SEC: number;
 export declare const PASSIVE_PROBE_INTERVAL_SEC: number;
+/** Long cooldown (6h) for models that were delisted or are no longer offered for free. */
+export declare const MODEL_UNAVAILABLE_COOLDOWN_SEC: number;
 export interface ClassifiedProviderFailure {
     reason: ProviderUnavailableReason;
     recoverAfterSec: number | null;
