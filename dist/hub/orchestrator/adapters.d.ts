@@ -1,6 +1,6 @@
 import type { HubStateStore } from '../stateStore';
 import type { TaskManager, TaskResult } from '../taskManager';
-import type { HubState, PeerReviewPolicy, ProviderConfig, VisibleProviderSummary } from '../types';
+import { type HubState, type PeerReviewPolicy, type ProviderConfig, type VisibleProviderSummary } from '../types';
 import { type ProviderBlockReason } from '../providerReadiness';
 import type { OrchestratorSummary } from '../telemetry';
 import { WorkbuddyProfileLock } from '../workspaceLock';
@@ -38,6 +38,7 @@ export interface BuildWorkerSlotsOptions {
     profileLock?: WorkbuddyProfileLock;
     cliReady?: boolean;
     now?: number;
+    sessionId?: string;
     defaultMaxConcurrency?: number;
     providerAccounts?: OrchestratorProviderAccountSource;
     allowDeepseekWorker?: boolean;
@@ -54,6 +55,10 @@ export interface OrchestratorWorkerPool {
 export declare function partitionWorkerSlotsByReadiness(workers: readonly WorkerSlot[], input: {
     state: HubState;
     providers: readonly ProviderConfig[];
+    providerCheckins?: Record<string, {
+        loggedIn?: boolean;
+        loginStatus?: string;
+    }>;
     nowMs: number;
 }): OrchestratorWorkerPool;
 /**
@@ -65,6 +70,10 @@ export declare function nonRoutableWorkersFromProviders(input: {
     state: HubState;
     providers: readonly ProviderConfig[];
     visibleProviders: readonly VisibleProviderSummary[];
+    providerCheckins?: Record<string, {
+        loggedIn?: boolean;
+        loginStatus?: string;
+    }>;
     representedProviderIds?: ReadonlySet<string>;
     nowMs: number;
 }): OrchestratorNonRoutableWorker[];
@@ -187,6 +196,10 @@ export interface CreateOrchestratorServiceOptions {
     maxParallel?: number;
     maxWaitMs?: number;
     providerAccounts?: OrchestratorProviderAccountSource;
+    providerCheckins?: () => Record<string, {
+        loggedIn?: boolean;
+        loginStatus?: string;
+    }> | undefined;
     allowDeepseekWorker?: boolean;
     accountKeysByProvider?: Record<string, string[]>;
     /** Defaults to the user's `<hubDir>/verify.json`. */
@@ -213,6 +226,7 @@ export declare class OrchestratorService {
     private readonly workerSlotsOption?;
     private readonly executorOption?;
     private readonly providerAccounts?;
+    private readonly providerCheckins?;
     private readonly allowDeepseekWorker?;
     private readonly accountKeysByProvider?;
     private readonly telemetry?;
@@ -226,7 +240,7 @@ export declare class OrchestratorService {
     private currentWorkerSlots;
     private checkpointStore;
     private requireRunTask;
-    createRun(input: CreateOrchestratorRunInput): Promise<OrchestratorRunCreated>;
+    createRun(input: CreateOrchestratorRunInput, sessionId?: string): Promise<OrchestratorRunCreated>;
     /** Start a dispatcher for `runId` in the background and register it as the live run. */
     private launch;
     /**

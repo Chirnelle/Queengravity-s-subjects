@@ -59,6 +59,28 @@ export interface ProviderModelSpec {
 export type ProviderDriver = 'api_agent' | 'cli_subagent' | 'ide';
 export type QuotaDriver = 'balance_api' | 'rate_limit' | 'local_ledger' | 'oauth_credits';
 
+export interface ProviderApiKeySlot {
+  /** Stable slot identifier within the provider (e.g. "key-1", "work", "backup"). */
+  id: string;
+  /** Optional user-friendly label (never contains the secret). */
+  label?: string;
+  /** Legacy/plaintext API key (auto-migrated to apiKeyEnc when safeStorage is available). */
+  apiKey?: string;
+  /** DPAPI/safeStorage encrypted API key ("dpapi:<base64>"). */
+  apiKeyEnc?: string;
+  /** Reference string ("inline:...", "env:...", "custom_model:..."). */
+  api_key_ref?: string;
+  /** Default true; set false to temporarily disable this key slot without deleting it. */
+  enabled?: boolean;
+}
+
+export interface ProviderApiKeySlotPublic {
+  id: string;
+  label: string;
+  enabled: boolean;
+  configured: boolean;
+}
+
 export interface ProviderConfig {
   id: string;
   label?: string;
@@ -71,7 +93,11 @@ export interface ProviderConfig {
   apiKey?: string;
   /** Contract UI v3.7 §1 — DPAPI/safeStorage encrypted API key ("dpapi:<base64>"). */
   apiKeyEnc?: string;
+  /** Multi-API key pool for the same provider (concurrent/failover key slots). */
+  apiKeys?: ProviderApiKeySlot[];
   thinking_mapping?: ThinkingMapping;
+  /** Default thinking level for this provider (editable in providers.json; overridden by request/HUD). */
+  thinking_level?: ThinkingLevel;
   cli_command?: string;
   dynamic_models?: boolean;
   category?: ProviderCategory;
@@ -1008,6 +1034,13 @@ export interface ProviderAvailabilityRecord {
   acknowledgedByUserAt?: string | null;
 }
 
+export interface ProviderConcurrencyMemoryRecord {
+  maxConcurrency: number;
+  lastReducedAt: number;
+  reason?: string;
+  consecutiveSuccesses?: number;
+}
+
 export interface HubState {
   version: 1;
   updatedAt: string;
@@ -1025,7 +1058,13 @@ export interface HubState {
   workbuddyActiveSource?: WorkbuddySourceId;
   providerSettings: Record<
     string,
-    { selectedModel?: string; thinkingLevel?: ThinkingLevel; enabledFreeModels?: string[] }
+    {
+      selectedModel?: string;
+      thinkingLevel?: ThinkingLevel;
+      enabledFreeModels?: string[];
+      /** Explicit per-provider model whitelist; when non-empty, only listed models may be routed. */
+      modelWhitelist?: string[];
+    }
   >;
   cooldowns: Record<string, CooldownEntry>;
   quotas: Record<string, ProviderQuotaSnapshot>;
@@ -1053,6 +1092,8 @@ export interface HubState {
   agentAutoTune?: AgentAutoTuneState;
   /** Temporary provider unavailability ledger (auto-recovers on expiry, events, or passive probe). */
   providerAvailability?: Record<string, ProviderAvailabilityRecord>;
+  /** Learned per-provider concurrency caps persisted after concurrent errors. */
+  providerConcurrencyCaps?: Record<string, ProviderConcurrencyMemoryRecord>;
   /** REQ-029 — per-session architecture/routing overrides; global values remain fallback. */
   sessionSettings?: Record<string, SessionOverrideSettings>;
   /** REQ-036 — AI-managed provider groups for free-quota concurrent dispatch (no raw keys). */
@@ -1078,11 +1119,15 @@ export interface VisibleProviderSummary {
   configured: boolean;
   models: ProviderModelSpec[];
   thinkingKinds: 'none' | 'model_switch' | 'field';
+  /** Default thinking level configured in providers.json (if set). */
+  defaultThinkingLevel?: ThinkingLevel;
   category?: ProviderCategory;
   /** REQ-056 — IDE worker adapter type (`trae` for CDP + MCP callback worker). */
   ideType?: string;
   endpoint?: string;
   hasApiKey: boolean;
+  /** Sanitized multi-API key slot metadata (never contains raw keys). */
+  apiKeySlots?: ProviderApiKeySlotPublic[];
   baseUrl?: string;
   workbuddySource?: 'cn' | 'intl';
   resetTimezone?: string;
@@ -1594,35 +1639,95 @@ export function isThinkingLevel(value: unknown): value is ThinkingLevel {
   return typeof value === 'string' && (THINKING_LEVELS as readonly string[]).includes(value);
 }
 
-function canonicalWorkbuddyDisabledId(providerId: string): 'workbuddy-cn' | 'workbuddy-intl' | null {
-  if (!providerId) return null;
+function canonicalDisabledProviderId(providerId: string): string {
+  if (!providerId) return '';
   const id = providerId.trim().toLowerCase();
+  if (!id) return '';
   if (
     id === WORKBUDDY_SOURCE_CN ||
     id === 'workbuddy' ||
     id === 'workbuddy_cli' ||
-    id === 'workbuddy:active'
+    id === 'workbuddy:active' ||
+    id === 'workbuddy_cn' ||
+    id === 'wb-cn' ||
+    id.startsWith('wb-cn:')
   ) {
     return WORKBUDDY_SOURCE_CN;
   }
-  if (id === WORKBUDDY_SOURCE_INTL) return WORKBUDDY_SOURCE_INTL;
-  return null;
+  if (
+    id === WORKBUDDY_SOURCE_INTL ||
+    id === 'workbuddy_intl' ||
+    id === 'wb-intl' ||
+    id.startsWith('wb-intl:')
+  ) {
+    return WORKBUDDY_SOURCE_INTL;
+  }
+  if (id === 'qoder' || id === 'qoder_cn' || id === 'qoder-cn') return 'qoder-cn';
+  if (id === 'qoder_global' || id === 'qoder-global' || id === 'qoder-intl' || id === 'qoder_intl') {
+    return 'qoder-global';
+  }
+  if (id === 'trae' || id === 'trae_cn' || id === 'trae-cn') return 'trae-cn';
+  if (id === 'trae_global' || id === 'trae-global' || id === 'trae-intl' || id === 'trae_intl') {
+    return 'trae-global';
+  }
+  if (id === 'ds') return 'deepseek';
+  return id;
 }
 
 /** True when the user has explicitly disabled `providerId` in HubState. */
 export function isProviderDisabled(state: HubState, providerId: string): boolean {
-  if (!providerId || !Array.isArray(state.disabledProviders)) return false;
-  const disabled = state.disabledProviders;
-  if (disabled.includes(providerId)) return true;
-  // Legacy `workbuddy`/`workbuddy_cli`/`workbuddy:active` alias -> `workbuddy-cn`.
-  const canonical = canonicalWorkbuddyDisabledId(providerId);
-  if (canonical && disabled.includes(canonical)) return true;
-  if (canonical === WORKBUDDY_SOURCE_CN) {
-    return (
-      disabled.includes('workbuddy') ||
-      disabled.includes('workbuddy_cli') ||
-      disabled.includes('workbuddy:active')
-    );
+  if (!providerId || !Array.isArray(state.disabledProviders) || state.disabledProviders.length === 0) {
+    return false;
+  }
+  const targetRaw = providerId.trim().toLowerCase();
+  const targetCanonical = canonicalDisabledProviderId(providerId);
+  for (const entry of state.disabledProviders) {
+    if (typeof entry !== 'string') continue;
+    const entryRaw = entry.trim().toLowerCase();
+    if (!entryRaw) continue;
+    if (entryRaw === targetRaw) return true;
+    const entryCanonical = canonicalDisabledProviderId(entry);
+    if (entryCanonical && entryCanonical === targetCanonical) return true;
   }
   return false;
+}
+
+/** Resolve effective model whitelist for a provider (empty array = allow all available models). */
+export function getProviderModelWhitelist(state: HubState | undefined, providerId: string): string[] {
+  if (!state?.providerSettings || !providerId) return [];
+  const norm = providerId.trim().toLowerCase();
+  const settings =
+    state.providerSettings[providerId] ??
+    Object.entries(state.providerSettings).find(([k]) => k.trim().toLowerCase() === norm)?.[1];
+  if (!settings) return [];
+  const raw = Array.isArray(settings.modelWhitelist)
+    ? settings.modelWhitelist
+    : Array.isArray(settings.enabledFreeModels)
+      ? settings.enabledFreeModels
+      : [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim();
+    if (!trimmed) continue;
+    const lower = trimmed.toLowerCase();
+    if (seen.has(lower)) continue;
+    seen.add(lower);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+/** True when `modelId` is permitted by the provider's model whitelist (always true if whitelist is empty). */
+export function isModelAllowedByWhitelist(
+  state: HubState | undefined,
+  providerId: string,
+  modelId: string,
+): boolean {
+  const whitelist = getProviderModelWhitelist(state, providerId);
+  if (whitelist.length === 0) return true;
+  const target = String(modelId || '').trim().toLowerCase();
+  if (!target) return false;
+  return whitelist.some((entry) => entry.toLowerCase() === target);
 }

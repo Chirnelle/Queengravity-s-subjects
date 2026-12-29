@@ -420,4 +420,48 @@ describe('hud inlineSubagentView (Scheme B)', () => {
 
     view.destroy();
   });
+
+  it('renders Antigravity-native row markup: spinner while running, check icon when done, no legacy dot/badge', () => {
+    dom = new JSDOM(`
+      <main data-testid="conversation-view">
+        <div class="tool-step" id="native-step">Ran delegate_heavy_subagent</div>
+      </main>
+    `);
+    const doc = dom.window.document;
+    const win = dom.window as unknown as Window;
+    const nowMs = Date.parse('2026-12-28T09:00:20Z');
+    const view = createInlineSubagentView({ doc, win, now: () => nowMs });
+    const baseTask = {
+      taskId: 'task-native-1',
+      title: 'Native row markup check',
+      tool: 'delegate_heavy_subagent' as const,
+      provider: 'workbuddy-cn',
+      model: 'Hy4 flash',
+      startedAt: '2026-12-28T09:00:00Z',
+      updatedAt: '2026-12-28T09:00:19Z',
+    };
+
+    view.updateSnapshot(makeSnapshot({ tasks: [{ ...baseTask, status: 'running' }] }));
+
+    const card = doc.getElementById('native-step')!.nextElementSibling as HTMLElement;
+    const head = card.querySelector<HTMLElement>('.agy-inline-head')!;
+    expect(head.getAttribute('data-status')).toBe('running');
+    expect(head.querySelector('.agy-inline-icon--running svg.agy-inline-spinner')).not.toBeNull();
+    expect(head.querySelector('.agy-inline-chevron svg')).not.toBeNull();
+    expect(card.querySelector('.agy-inline-dot')).toBeNull();
+    expect(card.querySelector('.agy-inline-badge')).toBeNull();
+
+    view.updateSnapshot(
+      makeSnapshot({
+        tasks: [{ ...baseTask, status: 'completed', endedAt: '2026-12-28T09:00:18Z', updatedAt: '2026-12-28T09:00:18Z' }],
+      }),
+    );
+
+    const headDone = card.querySelector<HTMLElement>('.agy-inline-head')!;
+    expect(headDone.getAttribute('data-status')).toBe('done');
+    expect(headDone.querySelector('.agy-inline-icon--done svg')).not.toBeNull();
+    expect(headDone.querySelector('.agy-inline-spinner')).toBeNull();
+
+    view.destroy();
+  });
 });

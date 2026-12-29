@@ -21,6 +21,13 @@ export declare function evaluateProviderReadiness(input: {
         apiKey?: string;
         apiKeyEnc?: string;
         api_key_ref?: string;
+        apiKeys?: Array<{
+            api_key?: string;
+            apiKey?: string;
+            apiKeyEnc?: string;
+            api_key_ref?: string;
+            enabled?: boolean;
+        }>;
         models?: Array<{
             id: string;
             available?: boolean;
@@ -39,10 +46,15 @@ export declare function evaluateProviderReadiness(input: {
             state?: string;
         };
     }>;
+    providerCheckins?: Record<string, {
+        loggedIn?: boolean;
+        loginStatus?: string;
+    }>;
     cooldowns?: Record<string, {
         until?: string | number;
         expiresAt?: string | number;
     }>;
+    modelWhitelist?: readonly string[];
     nowMs?: number;
 }): ProviderReadinessResult;
 //# sourceMappingURL=providerReadiness.d.ts.map

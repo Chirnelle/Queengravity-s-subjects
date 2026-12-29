@@ -410,6 +410,7 @@ export async function handleOrchestratorPostRoutes(
           }
           const created = await getOrchestratorService(options).createRun(
             body as unknown as CreateOrchestratorRunInput,
+            routingSessionId,
           );
           getAutoMode(options).noteDag(routingSessionId, countDagWriteTasks(body));
           sendJson(res, 200, created);

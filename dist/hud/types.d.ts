@@ -268,9 +268,16 @@ export interface VisibleProviderSummary {
     configured: boolean;
     models: ProviderModelSpec[];
     thinkingKinds: 'none' | 'model_switch' | 'field';
+    defaultThinkingLevel?: ThinkingLevel;
     category?: ProviderCategory;
     endpoint?: string;
     hasApiKey: boolean;
+    apiKeySlots?: Array<{
+        id: string;
+        label: string;
+        enabled: boolean;
+        configured: boolean;
+    }>;
     baseUrl?: string;
     workbuddySource?: 'cn' | 'intl';
     resetTimezone?: string;
@@ -327,6 +334,7 @@ export interface HudOverviewProviderEntry {
     provider: VisibleProviderSummary;
     unifiedWorkbuddy: boolean;
     unifiedWorkbuddySource?: WorkbuddySourceId;
+    unifiedDualFamily?: HudDualRegionFamily;
 }
 /**
  * Contract unified view v1 §A.1 — collapse per-source WorkBuddy providers
@@ -687,6 +695,7 @@ export interface HubState {
         selectedModel?: string;
         thinkingLevel?: ThinkingLevel;
         enabledFreeModels?: string[];
+        modelWhitelist?: string[];
     }>;
     cooldowns: Record<string, CooldownEntry>;
     quotas: Record<string, ProviderQuotaSnapshot>;
@@ -718,6 +727,10 @@ export interface HubState {
     /** Authorized Agent Self-Tuning state (HUD-only mode toggle + proposals + rollback snapshots). */
     agentAutoTune?: AgentAutoTuneState;
     providerAvailability?: Record<string, ProviderAvailabilityRecord>;
+    sessionSettings?: Record<string, {
+        disabledProviders?: string[];
+        routing?: HubState['routing'];
+    }>;
 }
 export type CapsuleVisualPhase = 'idle' | 'running' | 'parallel' | 'waiting' | 'degraded' | 'anomaly_low' | 'anomaly_high' | 'settled';
 export interface HudVisualTelemetry {

@@ -25,6 +25,7 @@ import {
   WORKBUDDY_SOURCE_CN,
   WORKBUDDY_SOURCE_IDS,
   WORKBUDDY_SOURCE_INTL,
+  isModelAllowedByWhitelist,
   isProviderDisabled,
   nodeKey,
   normalizeRoutingTarget,
@@ -449,9 +450,14 @@ export function isUnsupportedSubagentModel(
   const id = String(model?.id || '').trim();
   if (!id) return 'invalid_model_id';
   if (pid === 'openrouter_free') {
+    const hasNonZeroPrice =
+      (typeof model.price_per_1m_in === 'number' && model.price_per_1m_in > 0) ||
+      (typeof model.price_per_1m_out === 'number' && model.price_per_1m_out > 0);
     const isFreeModel =
-      id.endsWith(':free') ||
-      (model.price_per_1m_in === 0 && model.price_per_1m_out === 0);
+      !hasNonZeroPrice &&
+      (model.is_free === true ||
+        id.endsWith(':free') ||
+        (model.price_per_1m_in === 0 && model.price_per_1m_out === 0));
     if (!isFreeModel) return 'paid_model_in_free_provider';
   }
   if (NON_TOOL_TEXT_MODEL_RE.test(id)) {
@@ -1710,12 +1716,21 @@ function pickApiModel(
     const match = provider.models.find((m) => m.id === explicitModelId);
     if (match) return match;
   }
+  const usable = provider.models.filter(
+    (m) =>
+      m &&
+      typeof m.id === 'string' &&
+      m.id &&
+      m.available !== false &&
+      isModelAllowedByWhitelist(state, provider.id, m.id),
+  );
   const selected = state.providerSettings?.[provider.id]?.selectedModel;
   if (selected) {
-    const match = provider.models.find((m) => m.id === selected);
+    const match = usable.find((m) => m.id === selected);
     if (match) return match;
   }
-  return provider.models[0];
+  if (usable.length > 0) return usable[0];
+  return undefined;
 }
 
 function isChainProviderAvailable(provider: ProviderConfig, state: HubState): boolean {
@@ -2235,6 +2250,15 @@ function gateNode(
       return addSkipped('model_ineligible');
     }
   }
+  if (model.available === false) {
+    return addSkipped('model_unavailable');
+  }
+  if (
+    !isModelAllowedByWhitelist(state, provider.id, model.id) ||
+    (wbSource && !isModelAllowedByWhitelist(state, wbSource, model.id))
+  ) {
+    return addSkipped('not_in_model_whitelist');
+  }
 
   // Bucket / cost family / native cost
   let bucket: 0 | 1 | 2;
@@ -2281,7 +2305,11 @@ function gateNode(
   }
 
   // 6b. Unsupported / paid-in-free / non-tool-calling model filter
-  if (!scope.isExplicitSingleTarget && !scope.isExplicitLock) {
+  const explicitModelPinned =
+    (scope.isExplicitSingleTarget || scope.isExplicitLock) &&
+    typeof scope.target === 'string' &&
+    (scope.target.includes(':') || scope.target.startsWith('models/'));
+  if (!explicitModelPinned) {
     const unsupportedReason = isUnsupportedSubagentModel(provider.id, model);
     if (unsupportedReason) {
       return addSkipped(unsupportedReason);

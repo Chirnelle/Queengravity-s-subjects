@@ -13,6 +13,7 @@ import type {
   ThinkingMapping,
 } from '../types';
 import { parseRetryAfter } from '../../proxy/requestOptions';
+import { getEffectiveThinkingMapping } from '../config';
 import {
   buildLocalToolsSystemNote,
   executeLocalToolCall,
@@ -119,7 +120,7 @@ export function applyThinkingLevel(
     return mapping.high;
   }
   const value = mapping.map[level];
-  if (value === undefined) return modelId;
+  if (value === undefined || value === null) return modelId;
   let field = mapping.field;
   if (apiFormat === 'google') {
     // Google expects thinking config under generationConfig.
@@ -603,8 +604,9 @@ export async function runApiAgentTask(options: RunApiAgentOptions): Promise<ApiA
       body = buildBody(format, model.id, prompt, context);
     }
   }
+  const effectiveThinkingMapping = getEffectiveThinkingMapping(provider);
   const effectiveModel = thinkingLevel
-    ? applyThinkingLevel(provider.thinking_mapping, thinkingLevel, body, model.id, format)
+    ? applyThinkingLevel(effectiveThinkingMapping, thinkingLevel, body, model.id, format)
     : model.id;
   if (effectiveModel !== model.id) body.model = effectiveModel;
 

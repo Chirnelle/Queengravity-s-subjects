@@ -135,6 +135,7 @@ class HubStateStore {
         this.env = options.env;
         this.resolveAccountCliEnv = options.resolveAccountCliEnv;
         this.resolveCliBinary = options.resolveCliBinary;
+        this.isCliLoggedIn = options.isCliLoggedIn;
         this.cliReady = options.cliReady === true;
         this.compactionOverride = options.compaction;
         (0, config_1.ensureHubConfigFiles)(this.hubDir);
@@ -207,6 +208,10 @@ class HubStateStore {
             this.persist(this.state);
         }
     }
+    setCliLoginChecker(checker) {
+        this.isCliLoggedIn = checker;
+        this.visible = this.computeVisible();
+    }
     computeVisible() {
         return (0, config_1.getVisibleProviders)(this.configs.providers, {
             env: this.env,
@@ -214,6 +219,7 @@ class HubStateStore {
             cliReady: this.cliReady,
             ...(this.resolveAccountCliEnv ? { resolveAccountCliEnv: this.resolveAccountCliEnv } : {}),
             ...(this.resolveCliBinary ? { resolveCliBinary: this.resolveCliBinary } : {}),
+            ...(this.isCliLoggedIn ? { isCliLoggedIn: this.isCliLoggedIn } : {}),
         });
     }
     commit(mutate) {
@@ -435,7 +441,17 @@ class HubStateStore {
     setProviderSetting(providerId, patch) {
         return this.commit((state) => {
             const current = state.providerSettings[providerId] ?? {};
-            state.providerSettings[providerId] = { ...current, ...patch };
+            const next = { ...current, ...patch };
+            if (Array.isArray(patch.modelWhitelist)) {
+                const cleaned = Array.from(new Set(patch.modelWhitelist
+                    .filter((m) => typeof m === 'string' && m.trim().length > 0)
+                    .map((m) => m.trim())));
+                if (cleaned.length > 0)
+                    next.modelWhitelist = cleaned;
+                else
+                    delete next.modelWhitelist;
+            }
+            state.providerSettings[providerId] = next;
         });
     }
     setPinnedSlots(slots) {
@@ -598,6 +614,67 @@ class HubStateStore {
             }
         });
         return cleared;
+    }
+    /**
+     * Learned per-provider concurrency cap (from `providerConcurrencyCaps`), if any.
+     * Returns a sanitized integer >= 1, or undefined when no cap was ever learned.
+     */
+    getLearnedMaxConcurrency(providerId) {
+        const key = (0, providerAvailability_1.normalizeProviderKey)(providerId);
+        if (!key)
+            return undefined;
+        const rec = this.state.providerConcurrencyCaps?.[key];
+        if (!rec)
+            return undefined;
+        const raw = rec.maxConcurrency;
+        if (typeof raw !== 'number' || !Number.isFinite(raw))
+            return undefined;
+        return Math.max(1, Math.floor(raw));
+    }
+    /**
+     * Record a concurrency-induced error for a provider and lower the learned cap by one step.
+     * Never raises an existing cap and never drops below 1. Returns the new cap.
+     */
+    recordProviderConcurrencyError(providerId, currentConcurrency, reason) {
+        const key = (0, providerAvailability_1.normalizeProviderKey)(providerId);
+        const observedRaw = typeof currentConcurrency === 'number' && Number.isFinite(currentConcurrency)
+            ? Math.floor(currentConcurrency)
+            : 1;
+        const observed = Math.max(1, observedRaw);
+        const existing = key ? this.getLearnedMaxConcurrency(key) : undefined;
+        const nextCap = Math.max(1, Math.min(existing ?? observed, observed) - 1);
+        if (!key)
+            return nextCap;
+        const lastReducedAt = this.now();
+        const trimmedReason = reason ? String(reason).slice(0, 120) : '';
+        this.commit((draft) => {
+            if (!draft.providerConcurrencyCaps)
+                draft.providerConcurrencyCaps = {};
+            draft.providerConcurrencyCaps[key] = {
+                maxConcurrency: nextCap,
+                lastReducedAt,
+                ...(trimmedReason ? { reason: trimmedReason } : {}),
+                consecutiveSuccesses: 0,
+            };
+        });
+        return nextCap;
+    }
+    /** Record a successful run at the learned concurrency cap (resets the reduction streak counter upward). */
+    recordProviderConcurrencySuccess(providerId) {
+        const key = (0, providerAvailability_1.normalizeProviderKey)(providerId);
+        if (!key)
+            return;
+        if (!this.state.providerConcurrencyCaps?.[key])
+            return;
+        this.commit((draft) => {
+            const rec = draft.providerConcurrencyCaps?.[key];
+            if (!rec)
+                return;
+            const prior = typeof rec.consecutiveSuccesses === 'number' && Number.isFinite(rec.consecutiveSuccesses)
+                ? rec.consecutiveSuccesses
+                : 0;
+            rec.consecutiveSuccesses = prior + 1;
+        });
     }
     /** Acknowledge unavailable-provider HUD alerts (clears capsule badge + yellow banner, keeps provider detail notice). */
     acknowledgeProviderAlerts(providerIds) {

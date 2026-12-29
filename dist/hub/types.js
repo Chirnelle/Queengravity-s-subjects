@@ -22,6 +22,8 @@ exports.nodeKey = nodeKey;
 exports.splitNodeKey = splitNodeKey;
 exports.isThinkingLevel = isThinkingLevel;
 exports.isProviderDisabled = isProviderDisabled;
+exports.getProviderModelWhitelist = getProviderModelWhitelist;
+exports.isModelAllowedByWhitelist = isModelAllowedByWhitelist;
 exports.WORKBUDDY_EDITIONS = ['cn', 'intl', 'cloudhosted', 'selfhosted', 'iOA'];
 /** Contract v1 §A — dual WorkBuddy virtual source ids. */
 exports.WORKBUDDY_SOURCE_CN = 'workbuddy-cn';
@@ -487,36 +489,100 @@ exports.THINKING_LEVELS = ['off', 'low', 'medium', 'high'];
 function isThinkingLevel(value) {
     return typeof value === 'string' && exports.THINKING_LEVELS.includes(value);
 }
-function canonicalWorkbuddyDisabledId(providerId) {
+function canonicalDisabledProviderId(providerId) {
     if (!providerId)
-        return null;
+        return '';
     const id = providerId.trim().toLowerCase();
+    if (!id)
+        return '';
     if (id === exports.WORKBUDDY_SOURCE_CN ||
         id === 'workbuddy' ||
         id === 'workbuddy_cli' ||
-        id === 'workbuddy:active') {
+        id === 'workbuddy:active' ||
+        id === 'workbuddy_cn' ||
+        id === 'wb-cn' ||
+        id.startsWith('wb-cn:')) {
         return exports.WORKBUDDY_SOURCE_CN;
     }
-    if (id === exports.WORKBUDDY_SOURCE_INTL)
+    if (id === exports.WORKBUDDY_SOURCE_INTL ||
+        id === 'workbuddy_intl' ||
+        id === 'wb-intl' ||
+        id.startsWith('wb-intl:')) {
         return exports.WORKBUDDY_SOURCE_INTL;
-    return null;
+    }
+    if (id === 'qoder' || id === 'qoder_cn' || id === 'qoder-cn')
+        return 'qoder-cn';
+    if (id === 'qoder_global' || id === 'qoder-global' || id === 'qoder-intl' || id === 'qoder_intl') {
+        return 'qoder-global';
+    }
+    if (id === 'trae' || id === 'trae_cn' || id === 'trae-cn')
+        return 'trae-cn';
+    if (id === 'trae_global' || id === 'trae-global' || id === 'trae-intl' || id === 'trae_intl') {
+        return 'trae-global';
+    }
+    if (id === 'ds')
+        return 'deepseek';
+    return id;
 }
 /** True when the user has explicitly disabled `providerId` in HubState. */
 function isProviderDisabled(state, providerId) {
-    if (!providerId || !Array.isArray(state.disabledProviders))
+    if (!providerId || !Array.isArray(state.disabledProviders) || state.disabledProviders.length === 0) {
         return false;
-    const disabled = state.disabledProviders;
-    if (disabled.includes(providerId))
-        return true;
-    // Legacy `workbuddy`/`workbuddy_cli`/`workbuddy:active` alias -> `workbuddy-cn`.
-    const canonical = canonicalWorkbuddyDisabledId(providerId);
-    if (canonical && disabled.includes(canonical))
-        return true;
-    if (canonical === exports.WORKBUDDY_SOURCE_CN) {
-        return (disabled.includes('workbuddy') ||
-            disabled.includes('workbuddy_cli') ||
-            disabled.includes('workbuddy:active'));
+    }
+    const targetRaw = providerId.trim().toLowerCase();
+    const targetCanonical = canonicalDisabledProviderId(providerId);
+    for (const entry of state.disabledProviders) {
+        if (typeof entry !== 'string')
+            continue;
+        const entryRaw = entry.trim().toLowerCase();
+        if (!entryRaw)
+            continue;
+        if (entryRaw === targetRaw)
+            return true;
+        const entryCanonical = canonicalDisabledProviderId(entry);
+        if (entryCanonical && entryCanonical === targetCanonical)
+            return true;
     }
     return false;
+}
+/** Resolve effective model whitelist for a provider (empty array = allow all available models). */
+function getProviderModelWhitelist(state, providerId) {
+    if (!state?.providerSettings || !providerId)
+        return [];
+    const norm = providerId.trim().toLowerCase();
+    const settings = state.providerSettings[providerId] ??
+        Object.entries(state.providerSettings).find(([k]) => k.trim().toLowerCase() === norm)?.[1];
+    if (!settings)
+        return [];
+    const raw = Array.isArray(settings.modelWhitelist)
+        ? settings.modelWhitelist
+        : Array.isArray(settings.enabledFreeModels)
+            ? settings.enabledFreeModels
+            : [];
+    const out = [];
+    const seen = new Set();
+    for (const item of raw) {
+        if (typeof item !== 'string')
+            continue;
+        const trimmed = item.trim();
+        if (!trimmed)
+            continue;
+        const lower = trimmed.toLowerCase();
+        if (seen.has(lower))
+            continue;
+        seen.add(lower);
+        out.push(trimmed);
+    }
+    return out;
+}
+/** True when `modelId` is permitted by the provider's model whitelist (always true if whitelist is empty). */
+function isModelAllowedByWhitelist(state, providerId, modelId) {
+    const whitelist = getProviderModelWhitelist(state, providerId);
+    if (whitelist.length === 0)
+        return true;
+    const target = String(modelId || '').trim().toLowerCase();
+    if (!target)
+        return false;
+    return whitelist.some((entry) => entry.toLowerCase() === target);
 }
 //# sourceMappingURL=types.js.map

@@ -321,6 +321,10 @@ function roamingBase(env: NodeJS.ProcessEnv): string {
   const appData = env.APPDATA?.trim();
   if (appData) return appData;
   if (process.platform === 'win32') return path.join(os.homedir(), 'AppData', 'Roaming');
+  if (process.platform === 'darwin') return path.join(os.homedir(), 'Library', 'Application Support');
+  if (process.platform === 'linux') {
+    return env.XDG_CONFIG_HOME?.trim() || path.join(os.homedir(), '.config');
+  }
   return '';
 }
 

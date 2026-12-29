@@ -396,6 +396,16 @@ export function getOrchestratorService(options: HubRoutesOptions): OrchestratorS
     now: options.now,
     telemetry: options.telemetry,
     ...(options.providerAccounts ? { providerAccounts: options.providerAccounts } : {}),
+    ...(options.providerCheckinScheduler
+      ? {
+          providerCheckins: () =>
+            buildProviderCheckinSnapshot({
+              providerCheckinScheduler: entry.options.providerCheckinScheduler,
+              providerRegistry: entry.options.providerRegistry,
+              providerAccounts: entry.options.providerAccounts,
+            }).providerCheckins,
+        }
+      : {}),
     ...(options.allowDeepseekWorker === true ? { allowDeepseekWorker: true } : {}),
     ...(options.accountKeysByProvider ? { accountKeysByProvider: options.accountKeysByProvider } : {}),
   });

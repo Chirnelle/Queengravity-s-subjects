@@ -43,7 +43,10 @@ exports.createDefaultProvidersConfig = createDefaultProvidersConfig;
 exports.createDefaultTiersConfig = createDefaultTiersConfig;
 exports.ensureHubConfigFiles = ensureHubConfigFiles;
 exports.loadHubConfigs = loadHubConfigs;
+exports.resolveProviderApiKeys = resolveProviderApiKeys;
 exports.resolveProviderApiKey = resolveProviderApiKey;
+exports.getProviderApiKeySlotsPublic = getProviderApiKeySlotsPublic;
+exports.getEffectiveThinkingMapping = getEffectiveThinkingMapping;
 exports.isBuiltinProviderId = isBuiltinProviderId;
 exports.getVisibleProviders = getVisibleProviders;
 exports.updateProviderConfigInFile = updateProviderConfigInFile;
@@ -58,6 +61,7 @@ const crypto = __importStar(require("node:crypto"));
 const node_child_process_1 = require("node:child_process");
 const fs = __importStar(require("node:fs"));
 const path = __importStar(require("node:path"));
+const types_1 = require("./types");
 const contextCompactor_1 = require("./contextCompactor");
 const workbuddyProfiles_1 = require("./workbuddyProfiles");
 const legacyModelMigration_1 = require("./legacyModelMigration");
@@ -75,9 +79,16 @@ function cliProviderConfigured(providerId, deps) {
         ? (0, qoderTraeCli_1.buildQoderTraeCliProbeEnv)(family, providerId, { resolveAccountCliEnv: deps.resolveAccountCliEnv }, baseEnv)
         : baseEnv;
     try {
-        if (deps.resolveCliBinary)
-            return Boolean(deps.resolveCliBinary(family, env).available);
-        return (0, qoderTraeCli_1.resolveQoderTraeCliBinary)(family, env).available;
+        const binAvailable = deps.resolveCliBinary
+            ? Boolean(deps.resolveCliBinary(family, env).available)
+            : (0, qoderTraeCli_1.resolveQoderTraeCliBinary)(family, env).available;
+        if (!binAvailable)
+            return false;
+        if (typeof deps.isCliLoggedIn === 'function') {
+            const profileAuthed = deps.resolveAccountCliEnv?.(providerId)?.hasProfileAuth === true;
+            return profileAuthed || deps.isCliLoggedIn(providerId) === true;
+        }
+        return true;
     }
     catch {
         return false;
@@ -716,6 +727,28 @@ function normalizeProviderEntry(p, onLegacyMigrated) {
             ];
         })()
         : models;
+    const normalizedApiKeys = [];
+    if (Array.isArray(p.apiKeys)) {
+        const seenSlotIds = new Set();
+        p.apiKeys.forEach((rawSlot, idx) => {
+            if (!rawSlot || typeof rawSlot !== 'object')
+                return;
+            const s = rawSlot;
+            const rawId = typeof s.id === 'string' && s.id.trim() ? s.id.trim() : `key-${idx + 1}`;
+            if (seenSlotIds.has(rawId))
+                return;
+            seenSlotIds.add(rawId);
+            const slot = {
+                id: rawId,
+                ...(typeof s.label === 'string' && s.label.trim() ? { label: s.label.trim().slice(0, 40) } : {}),
+                ...(typeof s.apiKey === 'string' && s.apiKey.trim() ? { apiKey: s.apiKey.trim() } : {}),
+                ...(typeof s.apiKeyEnc === 'string' && s.apiKeyEnc.trim() ? { apiKeyEnc: s.apiKeyEnc.trim() } : {}),
+                ...(typeof s.api_key_ref === 'string' && s.api_key_ref.trim() ? { api_key_ref: s.api_key_ref.trim() } : {}),
+                ...(typeof s.enabled === 'boolean' ? { enabled: s.enabled } : {}),
+            };
+            normalizedApiKeys.push(slot);
+        });
+    }
     const entry = {
         id,
         ...(typeof p.label === 'string' ? { label: p.label } : {}),
@@ -726,9 +759,11 @@ function normalizeProviderEntry(p, onLegacyMigrated) {
         ...(typeof p.api_key_ref === 'string' ? { api_key_ref: p.api_key_ref } : {}),
         ...(typeof p.apiKey === 'string' && p.apiKey.trim() ? { apiKey: p.apiKey.trim() } : {}),
         ...(typeof p.apiKeyEnc === 'string' && p.apiKeyEnc.trim() ? { apiKeyEnc: p.apiKeyEnc.trim() } : {}),
+        ...(normalizedApiKeys.length > 0 ? { apiKeys: normalizedApiKeys } : {}),
         ...(p.thinking_mapping && typeof p.thinking_mapping === 'object'
             ? { thinking_mapping: p.thinking_mapping }
             : {}),
+        ...((0, types_1.isThinkingLevel)(p.thinking_level) ? { thinking_level: p.thinking_level } : {}),
         ...(typeof p.cli_command === 'string' ? { cli_command: p.cli_command } : {}),
         ...(typeof p.dynamic_models === 'boolean' ? { dynamic_models: p.dynamic_models } : {}),
         ...(p.category === 'official' ||
@@ -966,12 +1001,55 @@ function loadHubConfigs(hubDir) {
  * Contract UI v3.7 §1 — encrypt legacy plaintext `apiKey` / `api_key_ref: inline:`
  * values in place into `apiKeyEnc` (`dpapi:<base64>`) and strip plaintext fields.
  */
+function migrateApiKeySlot(slot) {
+    if (!isSafeStorageAvailable())
+        return { slot, migrated: false };
+    if (slot.apiKeyEnc) {
+        const copy = { ...slot };
+        let migrated = false;
+        if ('apiKey' in copy) {
+            delete copy.apiKey;
+            migrated = true;
+        }
+        if (copy.api_key_ref?.startsWith('inline:')) {
+            delete copy.api_key_ref;
+            migrated = true;
+        }
+        return { slot: migrated ? copy : slot, migrated };
+    }
+    const plain = typeof slot.apiKey === 'string' && slot.apiKey.trim()
+        ? slot.apiKey.trim()
+        : typeof slot.api_key_ref === 'string' && slot.api_key_ref.startsWith('inline:')
+            ? slot.api_key_ref.slice('inline:'.length).trim()
+            : '';
+    if (!plain || plain === 'none')
+        return { slot, migrated: false };
+    const encrypted = encryptApiKey(plain);
+    if (!encrypted)
+        return { slot, migrated: false };
+    const copy = { ...slot, apiKeyEnc: encrypted };
+    delete copy.apiKey;
+    if (copy.api_key_ref?.startsWith('inline:'))
+        delete copy.api_key_ref;
+    return { slot: copy, migrated: true };
+}
 function migrateProviderApiKey(provider) {
     if (!isSafeStorageAvailable())
         return { provider, migrated: false };
-    if (provider.apiKeyEnc) {
-        const copy = { ...provider };
-        let migrated = false;
+    let slotsMigrated = false;
+    let nextApiKeys = provider.apiKeys;
+    if (Array.isArray(provider.apiKeys) && provider.apiKeys.length > 0) {
+        nextApiKeys = provider.apiKeys.map((slot) => {
+            const res = migrateApiKeySlot(slot);
+            if (res.migrated)
+                slotsMigrated = true;
+            return res.slot;
+        });
+    }
+    const base = slotsMigrated ? { ...provider, apiKeys: nextApiKeys } : provider;
+    if (base.apiKeyEnc) {
+        const copy = { ...base };
+        let migrated = slotsMigrated;
         if ('apiKey' in copy) {
             delete copy.apiKey;
             migrated = true;
@@ -982,14 +1060,14 @@ function migrateProviderApiKey(provider) {
         }
         return { provider: copy, migrated };
     }
-    const legacyPlain = typeof provider.apiKey === 'string' && provider.apiKey.trim()
-        ? provider.apiKey.trim()
-        : typeof provider.api_key_ref === 'string' && provider.api_key_ref.startsWith('inline:')
-            ? provider.api_key_ref.slice('inline:'.length).trim()
+    const legacyPlain = typeof base.apiKey === 'string' && base.apiKey.trim()
+        ? base.apiKey.trim()
+        : typeof base.api_key_ref === 'string' && base.api_key_ref.startsWith('inline:')
+            ? base.api_key_ref.slice('inline:'.length).trim()
             : '';
     if (!legacyPlain || legacyPlain === 'none') {
-        const copy = { ...provider };
-        let migrated = false;
+        const copy = { ...base };
+        let migrated = slotsMigrated;
         if ('apiKey' in copy) {
             delete copy.apiKey;
             migrated = true;
@@ -998,12 +1076,12 @@ function migrateProviderApiKey(provider) {
             delete copy.api_key_ref;
             migrated = true;
         }
-        return { provider: migrated ? copy : provider, migrated };
+        return { provider: migrated ? copy : base, migrated };
     }
     const encrypted = encryptApiKey(legacyPlain);
     if (!encrypted)
-        return { provider, migrated: false };
-    const copy = { ...provider, apiKeyEnc: encrypted };
+        return { provider: base, migrated: slotsMigrated };
+    const copy = { ...base, apiKeyEnc: encrypted };
     delete copy.apiKey;
     if (copy.api_key_ref?.startsWith('inline:'))
         delete copy.api_key_ref;
@@ -1031,20 +1109,16 @@ function usableKey(value) {
         return undefined;
     return trimmed;
 }
-/**
- * Resolve a provider's API key. Supports `env:<NAME>`, `custom_model:auto:<providerId>`
- * and `custom_model:<exactName>`. Fail-closed: returns undefined when missing/disabled.
- */
-function resolveProviderApiKey(provider, deps = {}) {
-    if (provider.apiKeyEnc) {
-        return usableKey(decryptApiKey(provider.apiKeyEnc, deps.env));
+function resolveSingleKeySource(source, deps = {}) {
+    if (source.apiKeyEnc) {
+        return usableKey(decryptApiKey(source.apiKeyEnc, deps.env));
     }
-    if (typeof provider.apiKey === 'string') {
-        const legacy = usableKey(provider.apiKey);
+    if (typeof source.apiKey === 'string') {
+        const legacy = usableKey(source.apiKey);
         if (legacy)
             return legacy;
     }
-    const ref = provider.api_key_ref;
+    const ref = source.api_key_ref;
     if (!ref)
         return undefined;
     if (ref.startsWith('inline:')) {
@@ -1078,11 +1152,85 @@ function resolveProviderApiKey(provider, deps = {}) {
     }
     return undefined;
 }
+/**
+ * Resolve ALL enabled usable API keys configured for a provider (primary key + multi-key pool).
+ * Deduplicates by resolved key value while preserving deterministic slot order.
+ */
+function resolveProviderApiKeys(provider, deps = {}) {
+    const out = [];
+    const seenValues = new Set();
+    const primary = resolveSingleKeySource(provider, deps);
+    if (primary) {
+        seenValues.add(primary);
+        out.push({ id: 'default', label: 'Primary', apiKey: primary });
+    }
+    if (Array.isArray(provider.apiKeys)) {
+        provider.apiKeys.forEach((slot, idx) => {
+            if (!slot || slot.enabled === false)
+                return;
+            const resolved = resolveSingleKeySource(slot, deps);
+            if (!resolved || seenValues.has(resolved))
+                return;
+            seenValues.add(resolved);
+            const id = typeof slot.id === 'string' && slot.id.trim() ? slot.id.trim() : `key-${idx + 1}`;
+            const label = typeof slot.label === 'string' && slot.label.trim() ? slot.label.trim() : id;
+            out.push({ id, label, apiKey: resolved });
+        });
+    }
+    return out;
+}
+/**
+ * Resolve a provider's API key. Supports `env:<NAME>`, `custom_model:auto:<providerId>`,
+ * `custom_model:<exactName>`, and multi-key `apiKeys` pool. Fail-closed: returns undefined when missing/disabled.
+ */
+function resolveProviderApiKey(provider, deps = {}) {
+    const primary = resolveSingleKeySource(provider, deps);
+    if (primary)
+        return primary;
+    const slots = resolveProviderApiKeys(provider, deps);
+    return slots[0]?.apiKey;
+}
+/** Sanitized public projection of a provider's multi-API key slots (never exposes raw secrets). */
+function getProviderApiKeySlotsPublic(provider, deps = {}) {
+    if (!Array.isArray(provider.apiKeys) || provider.apiKeys.length === 0)
+        return [];
+    return provider.apiKeys.map((slot, idx) => {
+        const id = typeof slot.id === 'string' && slot.id.trim() ? slot.id.trim() : `key-${idx + 1}`;
+        const label = typeof slot.label === 'string' && slot.label.trim() ? slot.label.trim() : id;
+        const configured = Boolean(resolveSingleKeySource(slot, deps));
+        return {
+            id,
+            label,
+            enabled: slot.enabled !== false,
+            configured,
+        };
+    });
+}
 // ───────────────────────────── Visible providers ─────────────────────────────
 function thinkingKinds(mapping) {
     if (!mapping || mapping.kind === 'none')
         return 'none';
     return mapping.kind;
+}
+const DEFAULT_OPENCODE_THINKING_MAPPING = {
+    kind: 'field',
+    field: 'reasoning_effort',
+    map: { off: null, low: 'low', medium: 'medium', high: 'high' },
+};
+/**
+ * Effective thinking_mapping for a provider: explicit config in providers.json always wins
+ * (including `{ kind: 'none' }` to disable), while OpenCode providers automatically default
+ * to OpenAI-compatible `reasoning_effort` so thinking level works out of the box.
+ */
+function getEffectiveThinkingMapping(provider) {
+    if (provider.thinking_mapping)
+        return provider.thinking_mapping;
+    const id = String(provider.id || '').trim().toLowerCase();
+    const base = String(provider.base_url || '').trim().toLowerCase();
+    if (id === 'opencode' || id.startsWith('opencode') || base.includes('opencode.ai')) {
+        return DEFAULT_OPENCODE_THINKING_MAPPING;
+    }
+    return undefined;
 }
 /**
  * REQ-017 §1.1 / §2.3 — built-in provider ids protected from hard deletion.
@@ -1201,15 +1349,18 @@ function getVisibleProviders(config, deps = {}) {
         const source = builtin ? 'builtin' : 'custom_config';
         const key = resolveProviderApiKey(provider, deps);
         const hasApiKey = Boolean(key);
+        const apiKeySlots = getProviderApiKeySlotsPublic(provider, deps);
         const common = {
             id: provider.id,
             label,
             driver: provider.driver,
             quota_driver: provider.quota_driver,
             models: provider.models,
-            thinkingKinds: thinkingKinds(provider.thinking_mapping),
+            thinkingKinds: thinkingKinds(getEffectiveThinkingMapping(provider)),
+            ...(provider.thinking_level ? { defaultThinkingLevel: provider.thinking_level } : {}),
             category,
             hasApiKey,
+            ...(apiKeySlots.length > 0 ? { apiKeySlots } : {}),
             source,
             deletable: !builtin,
             ...(builtin ? {} : { userAdded: provider.userAdded === true }),
@@ -1387,12 +1538,28 @@ function updateProviderConfigInFile(hubDir, providerId, patch) {
         throw new HubConfigError('patch_required', 'Provider config patch is required', 400);
     }
     const hasApiKey = patch.apiKey !== undefined;
+    const hasApiKeys = Array.isArray(patch.apiKeys);
+    const hasAddApiKey = patch.addApiKey !== undefined;
+    const hasRemoveApiKey = typeof patch.removeApiKeyId === 'string' && patch.removeApiKeyId.trim().length > 0;
+    const hasSetApiKeyEnabled = patch.setApiKeyEnabled !== undefined;
     const hasBaseUrl = patch.baseUrl !== undefined;
     const hasApiFormat = patch.apiFormat !== undefined;
     const hasModels = Array.isArray(patch.models);
     const hasPricing = patch.pricing !== undefined;
-    if (!hasApiKey && !hasBaseUrl && !hasApiFormat && !hasModels && !hasPricing) {
-        throw new HubConfigError('patch_required', 'apiKey, baseUrl, apiFormat, models or pricing is required', 400);
+    const hasThinkingLevel = patch.thinkingLevel !== undefined;
+    const hasThinkingMapping = patch.thinkingMapping !== undefined;
+    if (!hasApiKey &&
+        !hasApiKeys &&
+        !hasAddApiKey &&
+        !hasRemoveApiKey &&
+        !hasSetApiKeyEnabled &&
+        !hasBaseUrl &&
+        !hasApiFormat &&
+        !hasModels &&
+        !hasPricing &&
+        !hasThinkingLevel &&
+        !hasThinkingMapping) {
+        throw new HubConfigError('patch_required', 'apiKey, apiKeys, addApiKey, removeApiKeyId, setApiKeyEnabled, baseUrl, apiFormat, models, pricing, thinkingLevel or thinkingMapping is required', 400);
     }
     const { providersPath } = ensureHubConfigFiles(hubDir);
     const { value: config } = normalizeProviders(readJson(providersPath));
@@ -1403,6 +1570,9 @@ function updateProviderConfigInFile(hubDir, providerId, patch) {
     const provider = {
         ...config.providers[index],
         models: [...config.providers[index].models],
+        ...(Array.isArray(config.providers[index].apiKeys)
+            ? { apiKeys: config.providers[index].apiKeys.map((s) => ({ ...s })) }
+            : {}),
     };
     if (hasApiKey) {
         if (typeof patch.apiKey !== 'string') {
@@ -1427,6 +1597,86 @@ function updateProviderConfigInFile(hubDir, providerId, patch) {
             delete provider.api_key_ref;
         }
     }
+    if (hasApiKeys) {
+        const nextSlots = [];
+        const seen = new Set();
+        for (const raw of patch.apiKeys ?? []) {
+            if (!raw || typeof raw !== 'object')
+                continue;
+            const slotId = typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : `key-${nextSlots.length + 1}`;
+            if (seen.has(slotId))
+                continue;
+            seen.add(slotId);
+            const slot = {
+                id: slotId,
+                ...(typeof raw.label === 'string' && raw.label.trim() ? { label: raw.label.trim().slice(0, 40) } : {}),
+                enabled: raw.enabled !== false,
+            };
+            if (typeof raw.apiKey === 'string' && raw.apiKey.trim()) {
+                const encrypted = encryptApiKey(raw.apiKey.trim());
+                if (encrypted)
+                    slot.apiKeyEnc = encrypted;
+                else
+                    slot.api_key_ref = `inline:${raw.apiKey.trim()}`;
+            }
+            else if (typeof raw.apiKeyEnc === 'string' && raw.apiKeyEnc.trim()) {
+                slot.apiKeyEnc = raw.apiKeyEnc.trim();
+            }
+            else if (typeof raw.api_key_ref === 'string' && raw.api_key_ref.trim()) {
+                slot.api_key_ref = raw.api_key_ref.trim();
+            }
+            nextSlots.push(slot);
+        }
+        if (nextSlots.length > 0)
+            provider.apiKeys = nextSlots;
+        else
+            delete provider.apiKeys;
+    }
+    if (hasAddApiKey && patch.addApiKey) {
+        const rawKey = typeof patch.addApiKey.apiKey === 'string' ? patch.addApiKey.apiKey.trim() : '';
+        if (!rawKey) {
+            throw new HubConfigError('invalid_api_key', 'addApiKey.apiKey must be a non-empty string', 400);
+        }
+        const current = Array.isArray(provider.apiKeys) ? [...provider.apiKeys] : [];
+        const existingIds = new Set(current.map((s) => s.id));
+        let slotId = typeof patch.addApiKey.id === 'string' && patch.addApiKey.id.trim()
+            ? patch.addApiKey.id.trim().replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 32)
+            : '';
+        if (!slotId || existingIds.has(slotId)) {
+            let n = current.length + 1;
+            while (existingIds.has(`key-${n}`))
+                n += 1;
+            slotId = `key-${n}`;
+        }
+        const label = typeof patch.addApiKey.label === 'string' && patch.addApiKey.label.trim()
+            ? patch.addApiKey.label.trim().slice(0, 40)
+            : slotId;
+        const encrypted = encryptApiKey(rawKey);
+        const slot = {
+            id: slotId,
+            label,
+            enabled: patch.addApiKey.enabled !== false,
+            ...(encrypted ? { apiKeyEnc: encrypted } : { api_key_ref: `inline:${rawKey}` }),
+        };
+        current.push(slot);
+        provider.apiKeys = current;
+    }
+    if (hasRemoveApiKey) {
+        const targetId = patch.removeApiKeyId.trim();
+        const current = Array.isArray(provider.apiKeys) ? provider.apiKeys : [];
+        const remaining = current.filter((s) => s.id !== targetId);
+        if (remaining.length > 0)
+            provider.apiKeys = remaining;
+        else
+            delete provider.apiKeys;
+    }
+    if (hasSetApiKeyEnabled && patch.setApiKeyEnabled) {
+        const targetId = String(patch.setApiKeyEnabled.id || '').trim();
+        const nextEnabled = patch.setApiKeyEnabled.enabled !== false;
+        if (Array.isArray(provider.apiKeys)) {
+            provider.apiKeys = provider.apiKeys.map((s) => s.id === targetId ? { ...s, enabled: nextEnabled } : s);
+        }
+    }
     if (hasBaseUrl) {
         provider.base_url = normalizeBaseUrl(patch.baseUrl);
     }
@@ -1435,6 +1685,28 @@ function updateProviderConfigInFile(hubDir, providerId, patch) {
             throw new HubConfigError('invalid_api_format', "apiFormat must be 'openai' | 'anthropic' | 'google' | 'ollama' | 'auto'", 400);
         }
         provider.api_format = patch.apiFormat;
+    }
+    if (hasThinkingLevel) {
+        if (patch.thinkingLevel === null) {
+            delete provider.thinking_level;
+        }
+        else if ((0, types_1.isThinkingLevel)(patch.thinkingLevel)) {
+            provider.thinking_level = patch.thinkingLevel;
+        }
+        else {
+            throw new HubConfigError('invalid_thinking_level', "thinkingLevel must be 'off' | 'low' | 'medium' | 'high' or null", 400);
+        }
+    }
+    if (hasThinkingMapping) {
+        if (patch.thinkingMapping === null) {
+            delete provider.thinking_mapping;
+        }
+        else if (patch.thinkingMapping && typeof patch.thinkingMapping === 'object') {
+            provider.thinking_mapping = patch.thinkingMapping;
+        }
+        else {
+            throw new HubConfigError('invalid_thinking_mapping', 'thinkingMapping must be a ThinkingMapping object or null', 400);
+        }
     }
     if (hasModels) {
         const incoming = (patch.models ?? [])

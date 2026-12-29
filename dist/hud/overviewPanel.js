@@ -8,6 +8,7 @@
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.CAPSULE_METRIC_OPTIONS = exports.ARCHITECTURE_MODE_OPTIONS = exports.METRIC_RANGE_OPTIONS = exports.HUD_FREE_BLUEPRINTS = void 0;
 exports.parseHudFreeBatchKeys = parseHudFreeBatchKeys;
+exports.hudProviderMatchesFreeBlueprint = hudProviderMatchesFreeBlueprint;
 exports.activeRoutingTier = activeRoutingTier;
 exports.resolveSessionSwarmSettings = resolveSessionSwarmSettings;
 exports.renderRoutingStrip = renderRoutingStrip;
@@ -53,7 +54,10 @@ function parseHudFreeBatchKeys(rawText) {
         const line = rawLine.trim();
         if (!line || line.startsWith('#') || line.startsWith('//'))
             continue;
-        const sepMatch = /^([^=:,\t]+?)\s*[=:,\t]\s*(.+)$/.exec(line);
+        const sepMatch = /^([^=,\t]+?)\s*=\s*(.+)$/.exec(line) ||
+            /^([^=,\t]+)\s*:\s*(.+)$/.exec(line) ||
+            /^([^,]+?)\s*,\s*(.+)$/.exec(line) ||
+            /^([^\t]+?)\t\s*(.+)$/.exec(line);
         if (!sepMatch) {
             unmatched.push(line.slice(0, 32));
             continue;
@@ -101,6 +105,47 @@ exports.HUD_FREE_BLUEPRINTS = [
     { id: 'opencode_go', label: 'OpenCode Go', apiFormat: 'openai', baseUrl: 'https://opencode.ai/inference/go/v1', defaultModel: 'opencode-go-default' },
     { id: 'freeai_free', label: 'FreeAI.com (Free)', apiFormat: 'openai', baseUrl: 'https://www.freeai.com/api/v1', defaultModel: 'auto/coding:free' },
 ];
+const HUD_FREE_PROVIDER_ALIASES = {
+    opencode_go: 'opencode_go',
+    openrouter: 'openrouter_free',
+    groq: 'groq_free',
+    cerebras: 'cerebras_free',
+    sambanova: 'sambanova_free',
+    github: 'github_models',
+    cloudflare: 'cloudflare_workers_ai',
+    huggingface: 'huggingface_router',
+    hf: 'huggingface_router',
+    mistral: 'mistral_free',
+    siliconflow: 'siliconflow_free',
+    zai: 'zai_anthropic',
+    z_ai: 'zai_anthropic',
+    modelscope: 'modelscope_free',
+    kilo: 'kilo_gateway',
+    vercel: 'vercel_ai_gateway',
+    meganova: 'meganova_free',
+    ovh: 'ovh_ai_endpoints',
+    freeai: 'freeai_free',
+    google: 'google_gemini',
+    gemini: 'google_gemini',
+    nvidia: 'nvidia_nim',
+    nim: 'nvidia_nim',
+};
+function normalizeHudFreeId(value) {
+    return String(value || '').trim().toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+}
+/** Match an existing provider id to a free blueprint (aliases/normalized ids incl. opencode-go). */
+function hudProviderMatchesFreeBlueprint(blueprintId, providerId) {
+    const bpNorm = normalizeHudFreeId(blueprintId);
+    const provNorm = normalizeHudFreeId(providerId);
+    if (!bpNorm || !provNorm)
+        return false;
+    if (bpNorm === provNorm)
+        return true;
+    if (HUD_FREE_PROVIDER_ALIASES[provNorm] === bpNorm)
+        return true;
+    const bp = exports.HUD_FREE_BLUEPRINTS.find((entry) => normalizeHudFreeId(entry.id) === bpNorm);
+    return Boolean(bp && normalizeHudFreeId(bp.label) === provNorm);
+}
 const CATEGORY_LABELS = {
     official: 'Official API',
     cli: 'Agent CLI',
@@ -1556,7 +1601,7 @@ function renderProviderRows(deps) {
         `<div style="margin-top:6px;display:flex;flex-wrap:wrap;gap:4px;">` +
         freeCatalogItems
             .map((bp) => {
-            const added = configuredIds.has(bp.id);
+            const added = configuredIds.has(bp.id) || providers.some((p) => hudProviderMatchesFreeBlueprint(bp.id, p.id));
             return (`<span style="display:inline-flex;align-items:center;gap:2px;">` +
                 `<button type="button" class="agy-hub-btn agy-hub-btn--sm${added ? ' agy-hub-active' : ''}" ` +
                 `data-agy-hub-control="pick-free-blueprint" data-agy-hub-value="${(0, types_1.esc)(bp.id)}" ` +
@@ -1578,6 +1623,8 @@ function renderProviderRows(deps) {
         `placeholder="groq_free=gsk_...&#10;openrouter_free=sk-or-...&#10;google_gemini=AIza...&#10;nvidia_nim=nvapi-..." ` +
         `style="width:100%;font-size:10px;font-family:monospace;resize:vertical;padding:4px 6px;"></textarea>` +
         `<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-top:4px;">` +
+        `<button type="button" class="agy-hub-btn agy-hub-btn--sm" data-agy-hub-control="auto-onboard-free" ` +
+        `title="Discover, verify, and enroll free providers from Hub config, environment variables, or pasted keys">Auto-Onboard</button>` +
         `<button type="button" class="agy-hub-btn agy-hub-btn--sm agy-hub-btn--primary" data-agy-hub-control="batch-import-free-keys">Import All &amp; Add to free-pool</button>` +
         (deps.freeBatchStatus ? `<span style="font-size:10px;opacity:0.88;" data-agy-free-batch-status="true">${(0, types_1.esc)(deps.freeBatchStatus)}</span>` : '') +
         `</div>` +

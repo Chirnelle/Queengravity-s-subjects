@@ -134,8 +134,12 @@ function isUnsupportedSubagentModel(providerId, model) {
     if (!id)
         return 'invalid_model_id';
     if (pid === 'openrouter_free') {
-        const isFreeModel = id.endsWith(':free') ||
-            (model.price_per_1m_in === 0 && model.price_per_1m_out === 0);
+        const hasNonZeroPrice = (typeof model.price_per_1m_in === 'number' && model.price_per_1m_in > 0) ||
+            (typeof model.price_per_1m_out === 'number' && model.price_per_1m_out > 0);
+        const isFreeModel = !hasNonZeroPrice &&
+            (model.is_free === true ||
+                id.endsWith(':free') ||
+                (model.price_per_1m_in === 0 && model.price_per_1m_out === 0));
         if (!isFreeModel)
             return 'paid_model_in_free_provider';
     }
@@ -1225,13 +1229,20 @@ function pickApiModel(provider, state, explicitModelId) {
         if (match)
             return match;
     }
+    const usable = provider.models.filter((m) => m &&
+        typeof m.id === 'string' &&
+        m.id &&
+        m.available !== false &&
+        (0, types_1.isModelAllowedByWhitelist)(state, provider.id, m.id));
     const selected = state.providerSettings?.[provider.id]?.selectedModel;
     if (selected) {
-        const match = provider.models.find((m) => m.id === selected);
+        const match = usable.find((m) => m.id === selected);
         if (match)
             return match;
     }
-    return provider.models[0];
+    if (usable.length > 0)
+        return usable[0];
+    return undefined;
 }
 function isChainProviderAvailable(provider, state) {
     if ((0, types_1.isProviderDisabled)(state, provider.id))
@@ -1686,6 +1697,13 @@ function gateNode(raw, scope, request, state, now, maxContextPct, skipped, skipp
             return addSkipped('model_ineligible');
         }
     }
+    if (model.available === false) {
+        return addSkipped('model_unavailable');
+    }
+    if (!(0, types_1.isModelAllowedByWhitelist)(state, provider.id, model.id) ||
+        (wbSource && !(0, types_1.isModelAllowedByWhitelist)(state, wbSource, model.id))) {
+        return addSkipped('not_in_model_whitelist');
+    }
     // Bucket / cost family / native cost
     let bucket;
     let costFamily;
@@ -1732,7 +1750,10 @@ function gateNode(raw, scope, request, state, now, maxContextPct, skipped, skipp
         return addSkipped('cooldown');
     }
     // 6b. Unsupported / paid-in-free / non-tool-calling model filter
-    if (!scope.isExplicitSingleTarget && !scope.isExplicitLock) {
+    const explicitModelPinned = (scope.isExplicitSingleTarget || scope.isExplicitLock) &&
+        typeof scope.target === 'string' &&
+        (scope.target.includes(':') || scope.target.startsWith('models/'));
+    if (!explicitModelPinned) {
         const unsupportedReason = isUnsupportedSubagentModel(provider.id, model);
         if (unsupportedReason) {
             return addSkipped(unsupportedReason);

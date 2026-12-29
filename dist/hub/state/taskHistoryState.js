@@ -659,6 +659,30 @@ function migrateState(raw, now, targetCtx) {
         if (Object.keys(cleanAvail).length > 0)
             state.providerAvailability = cleanAvail;
     }
+    if (raw.providerConcurrencyCaps && typeof raw.providerConcurrencyCaps === 'object' && !Array.isArray(raw.providerConcurrencyCaps)) {
+        const cleanCaps = {};
+        for (const [k, v] of Object.entries(raw.providerConcurrencyCaps)) {
+            if (!v || typeof v !== 'object' || Array.isArray(v))
+                continue;
+            const rec = v;
+            const pid = (0, providerAvailability_1.normalizeProviderKey)(k);
+            const maxC = typeof rec.maxConcurrency === 'number' && Number.isFinite(rec.maxConcurrency)
+                ? Math.max(1, Math.floor(rec.maxConcurrency))
+                : 0;
+            if (!pid || maxC < 1)
+                continue;
+            cleanCaps[pid] = {
+                maxConcurrency: maxC,
+                lastReducedAt: typeof rec.lastReducedAt === 'number' && Number.isFinite(rec.lastReducedAt) ? rec.lastReducedAt : now,
+                ...(typeof rec.reason === 'string' && rec.reason.trim() ? { reason: rec.reason.trim().slice(0, 120) } : {}),
+                ...(typeof rec.consecutiveSuccesses === 'number' && Number.isFinite(rec.consecutiveSuccesses)
+                    ? { consecutiveSuccesses: Math.max(0, Math.floor(rec.consecutiveSuccesses)) }
+                    : {}),
+            };
+        }
+        if (Object.keys(cleanCaps).length > 0)
+            state.providerConcurrencyCaps = cleanCaps;
+    }
     const migratedSessionSettings = sanitizeSessionSettings(raw.sessionSettings, now, targetCtx, state.routing);
     if (migratedSessionSettings)
         state.sessionSettings = migratedSessionSettings;

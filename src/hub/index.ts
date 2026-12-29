@@ -22,6 +22,7 @@ import {
 import { handleHubRequest } from './httpRoutes';
 import { FreeProviderAuthManager } from './freeProviderAuth';
 import { findFreeProviderBlueprint } from './freeProviderCatalog';
+import { enrollFreeProviderConfig } from './freeProviderOnboarding';
 import { discoverProviderModelsForHub } from './providerDiscovery';
 import { ProviderGroupManager } from './providerGroups';
 import { ProviderGroupScheduler } from './providerGroupScheduler';
@@ -192,6 +193,8 @@ export interface HubRuntimeOptions {
   /** Optional pricing catalog / dependency overrides for automatic pricing refresh. */
   pricingCatalog?: import('./pricingCatalog').PricingCatalog;
   providerPricingDeps?: import('./providerPricing').ProviderPricingDeps;
+  /** Optional model-discovery dependency overrides (tests / free-provider onboarding). */
+  providerDiscoveryDeps?: import('./providerDiscovery').ProviderDiscoveryDeps;
   /** Set false to disable automatic pricing refresh at startup/discovery (tests). */
   autoPricingRefresh?: boolean;
   /** REQ-056 — optional TRAE IDE worker dependency/timing overrides (tests). */
@@ -264,6 +267,8 @@ export interface HubRuntime {
   readonly hubDir: string;
   readonly pricingCatalog?: import('./pricingCatalog').PricingCatalog;
   readonly providerPricingDeps?: import('./providerPricing').ProviderPricingDeps;
+  readonly providerDiscoveryDeps?: import('./providerDiscovery').ProviderDiscoveryDeps;
+  readonly env?: NodeJS.ProcessEnv;
   readonly workbuddyModelsBySource: Record<WorkbuddySourceId, WorkbuddyModelsManager>;
   readonly server: http.Server;
   readonly advisorCoordinator: AdvisorCoordinator;
@@ -1077,6 +1082,7 @@ export async function createHubRuntime(options: HubRuntimeOptions): Promise<HubR
             kind: 'api',
           },
           {
+            ...(options.providerDiscoveryDeps ?? {}),
             ...(options.env ? { env: options.env } : {}),
             providerAccounts: providerAccountStore,
           },
@@ -1108,46 +1114,15 @@ export async function createHubRuntime(options: HubRuntimeOptions): Promise<HubR
             context_window: m.contextWindow ?? 131072,
             is_free: m.isFree ?? true,
           }));
-        const models =
-          mappedModels.length > 0
-            ? mappedModels
-            : blueprint.defaultModels.map((m) => ({
-                id: m.id,
-                context_window: m.contextWindow,
-                is_free: m.isFree ?? true,
-              }));
-        const existingProviders = store.getConfigs().providers.providers;
-        const exists = existingProviders.some((p) => p.id === blueprint.id);
-        if (exists) {
-          store.updateProviderConfig(blueprint.id, {
-            apiKey,
-            baseUrl,
-            apiFormat: blueprint.apiFormat,
-            models,
-          });
-        } else {
-          store.addProvider({
-            id: blueprint.id,
-            label: blueprint.label,
-            kind: 'api',
-            baseUrl,
-            apiFormat: blueprint.apiFormat,
-            defaultModel: models[0]?.id || blueprint.defaultModels[0]?.id || '',
-            models,
-            apiKey,
-          });
-        }
-        const mgr = new ProviderGroupManager(store.getProviderGroups());
-        const existingGroup = mgr.getGroup('free-pool');
-        mgr.upsertGroup({
-          id: 'free-pool',
-          name: existingGroup?.name || 'Free Pool',
-          providerIds: Array.from(new Set([...(existingGroup?.providerIds ?? []), blueprint.id])),
-          enabled: true,
-          autoBalance: true,
-          maxConcurrencyPerProvider: existingGroup?.maxConcurrencyPerProvider ?? 2,
+        const result = enrollFreeProviderConfig({
+          store,
+          blueprint,
+          apiKey,
+          baseUrl,
+          apiFormat: blueprint.apiFormat,
+          ...(mappedModels.length > 0 ? { models: mappedModels } : {}),
         });
-        store.setProviderGroups(mgr.toRecord());
+        if (!result.ok) return { ok: false, errorCode: result.errorCode || 'enroll_failed' };
         return { ok: true };
       } catch {
         return { ok: false, errorCode: 'enroll_failed' };
@@ -1371,6 +1346,20 @@ export async function createHubRuntime(options: HubRuntimeOptions): Promise<HubR
         /* state broadcast is best-effort */
       }
     },
+  });
+  store.setCliLoginChecker((providerId) => {
+    try {
+      const checkins = buildProviderCheckinSnapshot({
+        providerCheckinScheduler,
+        providerRegistry,
+        providerAccounts: providerAccountStore,
+      }).providerCheckins;
+      const rec = checkins?.[providerId];
+      if (!rec) return false;
+      return rec.loggedIn === true;
+    } catch {
+      return false;
+    }
   });
   const visualTracker = createHudVisualStateTracker();
   let lastFallbackAtMs: number | undefined;
@@ -1880,6 +1869,7 @@ export async function createHubRuntime(options: HubRuntimeOptions): Promise<HubR
       ...(options.getDeepseekStats ? { getDeepseekStats: options.getDeepseekStats } : {}),
       ...(options.pricingCatalog ? { pricingCatalog: options.pricingCatalog } : {}),
       ...(options.providerPricingDeps ? { providerPricingDeps: options.providerPricingDeps } : {}),
+      ...(options.providerDiscoveryDeps ? { providerDiscoveryDeps: options.providerDiscoveryDeps } : {}),
     });
 
   const attachToExternalServer = options.attachToExternalServer === true;
@@ -1934,6 +1924,8 @@ export async function createHubRuntime(options: HubRuntimeOptions): Promise<HubR
     advisorCoordinator,
     ...(options.pricingCatalog ? { pricingCatalog: options.pricingCatalog } : {}),
     ...(options.providerPricingDeps ? { providerPricingDeps: options.providerPricingDeps } : {}),
+    ...(options.providerDiscoveryDeps ? { providerDiscoveryDeps: options.providerDiscoveryDeps } : {}),
+    ...(options.env ? { env: options.env } : {}),
     handleHttpRequest,
     bindRuntimePort(port: number): HubRuntimeInfo {
       boundPort = port;

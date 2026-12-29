@@ -294,9 +294,11 @@ export interface VisibleProviderSummary {
   configured: boolean;
   models: ProviderModelSpec[];
   thinkingKinds: 'none' | 'model_switch' | 'field';
+  defaultThinkingLevel?: ThinkingLevel;
   category?: ProviderCategory;
   endpoint?: string;
   hasApiKey: boolean;
+  apiKeySlots?: Array<{ id: string; label: string; enabled: boolean; configured: boolean }>;
   baseUrl?: string;
   workbuddySource?: 'cn' | 'intl';
   resetTimezone?: string;
@@ -468,6 +470,7 @@ export interface HudOverviewProviderEntry {
   provider: VisibleProviderSummary;
   unifiedWorkbuddy: boolean;
   unifiedWorkbuddySource?: WorkbuddySourceId;
+  unifiedDualFamily?: HudDualRegionFamily;
 }
 
 /**
@@ -486,28 +489,68 @@ export function collapseHudWorkbuddyOverviewProviders(
   const hasPerSource = list.some(
     (p) => p.id === WORKBUDDY_SOURCE_CN || p.id === WORKBUDDY_SOURCE_INTL,
   );
-  if (!hasPerSource) {
-    return list.map((provider) => ({ provider, unifiedWorkbuddy: false }));
+  const activeWbSource = hasPerSource
+    ? resolveHudActiveWorkbuddySource(snapshot, selectedProviderId, activeWorkbuddySourceId)
+    : undefined;
+  const activeWbProvider = hasPerSource
+    ? list.find((p) => hudProviderIdsMatch(p.id, activeWbSource)) ??
+      list.find((p) => isWorkbuddyProviderId(p.id)) ??
+      list[0]
+    : undefined;
+
+  // REQ-050 — collapse dual-region CLI families (qoder CN/Global, trae CN/Global)
+  // only when 2+ entries of the same family are present.
+  const dualFamilyCounts = new Map<HudDualRegionFamily, number>();
+  for (const provider of list) {
+    if (isWorkbuddyProviderId(provider.id)) continue;
+    const family = hudDualRegionFamilyOf(provider.id);
+    if (!family) continue;
+    dualFamilyCounts.set(family, (dualFamilyCounts.get(family) ?? 0) + 1);
   }
-  const activeWbSource = resolveHudActiveWorkbuddySource(
-    snapshot,
-    selectedProviderId,
-    activeWorkbuddySourceId,
-  );
-  const activeWbProvider =
-    list.find((p) => hudProviderIdsMatch(p.id, activeWbSource)) ??
-    list.find((p) => isWorkbuddyProviderId(p.id)) ??
-    list[0];
+  const rawDisabled = snapshot?.state?.disabledProviders;
+  const disabledProviders: string[] = Array.isArray(rawDisabled)
+    ? rawDisabled.filter((entry): entry is string => typeof entry === 'string')
+    : [];
+  const dualRepresentatives = new Map<HudDualRegionFamily, VisibleProviderSummary>();
+  for (const [family, count] of dualFamilyCounts.entries()) {
+    if (count < 2) continue;
+    const members = list.filter(
+      (p) => !isWorkbuddyProviderId(p.id) && hudDualRegionFamilyOf(p.id) === family,
+    );
+    const representative =
+      members.find((p) => hudDualRegionFamilyMatch(p.id, selectedProviderId)) ??
+      members.find((p) => snapshot?.providerCheckins?.[p.id]?.loggedIn === true) ??
+      members.find((p) => !disabledProviders.includes(p.id)) ??
+      members[0];
+    if (representative) dualRepresentatives.set(family, representative);
+  }
+
   const entries: HudOverviewProviderEntry[] = [];
   let emittedWorkbuddy = false;
+  const emittedDualFamilies = new Set<HudDualRegionFamily>();
   for (const provider of list) {
-    if (isWorkbuddyProviderId(provider.id)) {
+    if (hasPerSource && isWorkbuddyProviderId(provider.id)) {
       if (emittedWorkbuddy) continue;
       emittedWorkbuddy = true;
       entries.push({
         provider: activeWbProvider ?? provider,
         unifiedWorkbuddy: true,
         unifiedWorkbuddySource: activeWbSource,
+      });
+      continue;
+    }
+    const family = hudDualRegionFamilyOf(provider.id);
+    const dualRepresentative = family ? dualRepresentatives.get(family) : undefined;
+    if (family && dualRepresentative) {
+      if (emittedDualFamilies.has(family)) continue;
+      emittedDualFamilies.add(family);
+      entries.push({
+        provider: {
+          ...dualRepresentative,
+          label: family === 'qoder' ? 'Qoder' : 'Trae',
+        },
+        unifiedWorkbuddy: false,
+        unifiedDualFamily: family,
       });
       continue;
     }
@@ -1083,7 +1126,12 @@ export interface HubState {
   workbuddyActiveSource?: WorkbuddySourceId;
   providerSettings: Record<
     string,
-    { selectedModel?: string; thinkingLevel?: ThinkingLevel; enabledFreeModels?: string[] }
+    {
+      selectedModel?: string;
+      thinkingLevel?: ThinkingLevel;
+      enabledFreeModels?: string[];
+      modelWhitelist?: string[];
+    }
   >;
   cooldowns: Record<string, CooldownEntry>;
   quotas: Record<string, ProviderQuotaSnapshot>;
@@ -1108,6 +1156,7 @@ export interface HubState {
   /** Authorized Agent Self-Tuning state (HUD-only mode toggle + proposals + rollback snapshots). */
   agentAutoTune?: AgentAutoTuneState;
   providerAvailability?: Record<string, ProviderAvailabilityRecord>;
+  sessionSettings?: Record<string, { disabledProviders?: string[]; routing?: HubState['routing'] }>;
 }
 
 export type CapsuleVisualPhase =

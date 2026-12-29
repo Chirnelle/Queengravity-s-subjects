@@ -35,30 +35,46 @@ export function acquireIdleCliAccountSlot(params: {
   providerAccounts?: ProviderAccountStore;
   providerId: string;
   taskId: string;
+  cooldowns?: Record<string, { until?: string }>;
+  nowMs?: number;
+  excludeAccountKeys?: ReadonlySet<string>;
 }):
   | { ok: true; lease: WorkbuddyProfileLease; accountKey?: string; configDir?: string; traeHome?: string }
   | { ok: false; holderTaskId: string; retryAfterMs: number } {
-  const { profileLock, providerAccounts, providerId, taskId } = params;
+  const { profileLock, providerAccounts, providerId, taskId, cooldowns, nowMs = Date.now(), excludeAccountKeys } = params;
   type Slot = { lockKey: string; accountKey?: string; configDir?: string; traeHome?: string };
   const slots: Slot[] = [];
+  const isAccountCoolingDown = (accountKey: string): boolean => {
+    if (!cooldowns) return false;
+    const entry = cooldowns[`${providerId}:account:${accountKey}`] ?? cooldowns[`${providerId}:${accountKey}`];
+    if (!entry || typeof entry.until !== 'string') return false;
+    const until = Date.parse(entry.until);
+    return Number.isFinite(until) && until > nowMs;
+  };
   if (providerAccounts) {
     const pid = providerId as Parameters<ProviderAccountStore['getActiveAccount']>[0];
     const active = providerAccounts.getActiveAccount(pid);
     const all = providerAccounts.listAccounts().filter((a) => a.providerId === pid);
     const ordered = active ? [active, ...all.filter((a) => a.accountKey !== active.accountKey)] : all;
+    const healthySlots: Slot[] = [];
+    const coolingSlots: Slot[] = [];
     for (const acc of ordered) {
+      if (excludeAccountKeys?.has(acc.accountKey)) continue;
       const env = providerAccounts.resolveAccountCliEnv(pid, acc.accountKey);
       if (env.hasProfileAuth) {
-        slots.push({
+        const slot: Slot = {
           lockKey: cliAccountLockKey({ providerId, accountKey: acc.accountKey }),
           accountKey: acc.accountKey,
           ...(env.configDir ? { configDir: env.configDir } : {}),
           ...(env.traeHome ? { traeHome: env.traeHome } : {}),
-        });
+        };
+        if (isAccountCoolingDown(acc.accountKey)) coolingSlots.push(slot);
+        else healthySlots.push(slot);
       }
     }
+    slots.push(...healthySlots, ...coolingSlots);
   }
-  if (slots.length === 0) {
+  if (slots.length === 0 && (!excludeAccountKeys || excludeAccountKeys.size === 0)) {
     slots.push({ lockKey: cliAccountLockKey({ providerId }) });
   }
   let lastHolder = 'unknown';
@@ -114,6 +130,8 @@ export async function runQoderTraeCandidate(
     providerAccounts: ctx.providerAccounts,
     providerId: freshProvider.id,
     taskId: task.taskId,
+    cooldowns: ctx.freshState?.cooldowns,
+    nowMs: ctx.now(),
   });
   if (!slotAcquire.ok) {
     const busySlot = slotAcquire as { holderTaskId: string; retryAfterMs: number };
@@ -281,14 +299,27 @@ export async function runQoderTraeCandidate(
     }
     const modelUnavailable = isModelUnavailableError(error);
     const effectiveKind = modelUnavailable ? '503' : kind;
-    if (ctx.explicitSingleTarget || !shouldFallback(effectiveKind, ctx.fallbackOn)) throw error;
+    const authFailover = kind === 'auth_error';
+    if (authFailover) {
+      try {
+        ctx.store.recordProviderFailure(freshProvider.id, error, {
+          fallbackKind: 'auth',
+          taskId: task.taskId,
+        });
+      } catch {
+        /* best-effort availability ledger update */
+      }
+      loop.failedProvidersInTask.add(freshProvider.id);
+    }
+    if (ctx.explicitSingleTarget || (!authFailover && !shouldFallback(effectiveKind, ctx.fallbackOn))) throw error;
     loop.lastError = error;
     loop.fallbackFailuresInTask += 1;
     loop.lastFailedKey = nodeKey;
     const { cooldownSec, consecutiveFailures } = ctx.recordFailureCooldown(
       nodeKey,
       effectiveKind,
-      modelUnavailable ? MODEL_QUARANTINE_COOLDOWN_SEC : undefined,
+      modelUnavailable ? MODEL_QUARANTINE_COOLDOWN_SEC : authFailover ? 3600 : undefined,
+      authFailover ? freshProvider.id : undefined,
     );
     ctx.log(task.taskId, `cooldown: ${nodeKey} (${effectiveKind}, ${cooldownSec}s, streak=${consecutiveFailures})`);
     ctx.telemetry?.updateActivity(ctx.activityId, { retryIncrement: 1 });

@@ -135,6 +135,7 @@ const BASE_BUILD_FILES = [
   'hub/providerPricing.js',
   'hub/freeProviderCatalog.js',
   'hub/freeProviderAuth.js',
+  'hub/freeProviderOnboarding.js',
   'hub/nativeSubagentRouter.js',
   'hub/routingPlan.js',
   'hub/costRouter.js',

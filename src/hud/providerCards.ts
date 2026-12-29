@@ -760,7 +760,7 @@ function renderProviderHeader(deps: ProviderCardDeps, provider: VisibleProviderS
     ? ''
     : `<button type="button" class="agy-hub-btn agy-hub-btn--sm${active ? ' agy-hub-active' : ''}" ` +
       `data-agy-hub-control="set-active-subagent" data-agy-hub-value="${esc(provider.id)}" ` +
-      `title="Set Active" aria-label="Set Active">Set Active</button>`;
+      `title="Set preferred provider (does not lock routing)" aria-label="Set Active">Set Active</button>`;
 
   const pinBtn =
     `<button type="button" class="agy-hub-pin-btn${isPinned ? ' agy-hub-active' : ''}" ` +
@@ -905,7 +905,37 @@ function renderThinkingSelect(
 function renderControlCard(deps: ProviderCardDeps, provider: VisibleProviderSummary): string {
   const settings = deps.snapshot?.state?.providerSettings?.[provider.id] || {};
   const selectedModel = settings.selectedModel || provider.models?.[0]?.id || '';
-  const thinking = settings.thinkingLevel || 'off';
+  const thinking = settings.thinkingLevel || provider.defaultThinkingLevel || 'off';
+  const whitelist = Array.isArray(settings.modelWhitelist) ? settings.modelWhitelist : [];
+  const whitelistLower = new Set(whitelist.map((m) => String(m).trim().toLowerCase()));
+  const models = provider.models || [];
+  const whitelistHtml =
+    models.length > 0
+      ? `<details class="agy-hub-whitelist-box" data-agy-whitelist-provider="${esc(provider.id)}" style="margin-top:8px;">` +
+        `<summary class="agy-hub-ctrl-label" style="cursor:pointer;display:flex;justify-content:space-between;align-items:center;">` +
+        `<span>Model Whitelist (${whitelist.length > 0 ? `${whitelist.length} allowed` : 'All available'})</span>` +
+        `</summary>` +
+        (whitelist.length > 0
+          ? `<button type="button" class="agy-hub-btn agy-hub-btn--sm" data-agy-hub-control="provider-model-whitelist-clear" data-agy-hub-value="${esc(provider.id)}">Allow All</button>`
+          : '') +
+        `<div class="agy-hub-whitelist-list" style="display:flex;flex-wrap:wrap;gap:4px;margin-top:4px;">` +
+        models
+          .map((m) => {
+            const ext = m as { available?: boolean; unavailableReason?: string };
+            const unavailable = ext.available === false;
+            const checked = whitelistLower.has(m.id.trim().toLowerCase());
+            return (
+              `<button type="button" class="agy-hub-btn agy-hub-btn--sm${checked ? ' agy-hub-btn--primary' : ''}" ` +
+              `data-agy-hub-control="provider-model-whitelist-toggle" ` +
+              `data-agy-hub-value="${esc(`${provider.id}::${m.id}`)}" ` +
+              `${unavailable ? 'disabled ' : ''}` +
+              `title="${unavailable ? esc(ext.unavailableReason || 'Unavailable') : checked ? 'Remove from whitelist' : 'Add to whitelist'}">` +
+              `${checked ? '\u2713 ' : ''}${esc(m.id)}${unavailable ? ' [Unavailable]' : ''}</button>`
+            );
+          })
+          .join('') +
+        `</div></details>`
+      : '';
   return (
     `<div class="agy-hub-card agy-hub-ctrl-card">` +
     `<div class="agy-hub-card-title">Model &amp; Thinking</div>` +
@@ -917,6 +947,7 @@ function renderControlCard(deps: ProviderCardDeps, provider: VisibleProviderSumm
     renderThinkingSelect(provider, thinking, 'provider-thinking') +
     `</label>` +
     `</div>` +
+    whitelistHtml +
     `</div>`
   );
 }
@@ -1195,6 +1226,32 @@ function renderConnectionCard(deps: ProviderCardDeps, provider: VisibleProviderS
   }
 
   const keyPlaceholder = provider.hasApiKey ? '\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022 (saved)' : 'Enter API key';
+  const extraSlots = Array.isArray(provider.apiKeySlots) ? provider.apiKeySlots : [];
+  const slotsListHtml =
+    extraSlots.length > 0
+      ? `<div class="agy-hub-apikey-slots" style="margin-top:8px;display:flex;flex-direction:column;gap:4px;">` +
+        extraSlots
+          .map(
+            (slot) =>
+              `<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:11px;">` +
+              `<span>${esc(slot.label || slot.id)}${slot.enabled ? '' : ' (disabled)'}</span>` +
+              `<span style="display:flex;gap:4px;">` +
+              `<button type="button" class="agy-hub-btn agy-hub-btn--sm" data-agy-hub-control="provider-toggle-api-key" data-agy-hub-value="${esc(`${provider.id}::${slot.id}::${slot.enabled ? '1' : '0'}`)}">${slot.enabled ? 'Disable' : 'Enable'}</button>` +
+              `<button type="button" class="agy-hub-btn agy-hub-btn--sm agy-hub-btn--danger" data-agy-hub-control="provider-remove-api-key" data-agy-hub-value="${esc(`${provider.id}::${slot.id}`)}">Remove</button>` +
+              `</span></div>`,
+          )
+          .join('') +
+        `</div>`
+      : '';
+  const addSlotHtml =
+    `<div class="agy-hub-apikey-add" style="margin-top:8px;">` +
+    `<div class="agy-hub-ctrl-label">Multi-API Key Pool (${extraSlots.length + (provider.hasApiKey ? 1 : 0)} configured)</div>` +
+    slotsListHtml +
+    `<div style="display:flex;gap:4px;margin-top:6px;">` +
+    `<input class="agy-hub-input" type="text" data-agy-hub-input="provider-extra-key-label" data-agy-hub-provider="${id}" placeholder="Label (e.g. backup)" style="max-width:110px;" />` +
+    `<input class="agy-hub-input" type="password" autocomplete="off" data-agy-hub-input="provider-extra-key-value" data-agy-hub-provider="${id}" placeholder="Additional API key" />` +
+    `<button type="button" class="agy-hub-btn agy-hub-btn--sm" data-agy-hub-control="provider-add-api-key" data-agy-hub-value="${id}">+ Add Key</button>` +
+    `</div></div>`;
   return (
     `<div class="agy-hub-card agy-hub-connection-card" data-agy-provider-kind="api" data-agy-has-api-key="${provider.hasApiKey ? 'true' : 'false'}">` +
     `<div class="agy-hub-card-title">Connection</div>` +
@@ -1207,6 +1264,7 @@ function renderConnectionCard(deps: ProviderCardDeps, provider: VisibleProviderS
     `data-agy-original-base-url="${esc(baseUrlVal)}" placeholder="https://api.example.com" value="${esc(baseUrlVal)}" /></label>` +
     `</div>` +
     `<div class="agy-hub-conn-actions">${saveBtn}</div>` +
+    addSlotHtml +
     `</div>`
   );
 }
@@ -2213,10 +2271,12 @@ export function renderCapabilityCard(deps: WorkbuddyCardDeps, taskDrawerHtml?: s
       : '';
 
   const isIdeWorker = provider.id === 'trae_local' || provider.driver === 'ide';
+  const fallbackDual = !isWorkbuddy && !isIdeWorker ? resolveDualRegionCliPair(provider.id, deps.snapshot?.providers || []) : null;
   return (
     renderProviderHeader(deps, provider) +
     `<div class="agy-hub-panel-body"${isWorkbuddy ? ' data-agy-cli-template="true"' : ''}>` +
     (isWorkbuddy && wbView ? renderWorkbuddySourceSwitch(wbView.sourceId) : '') +
+    (fallbackDual ? renderCliRegionSwitch(fallbackDual.family, provider.id, fallbackDual.cnId, fallbackDual.globalId) : '') +
     wbLoginStatusBanner +
     renderDisabledBanner(deps, provider.id) +
     (isIdeWorker ? renderTraeWorkerPanel(deps as unknown as ProviderCardDeps) : '') +

@@ -1319,7 +1319,18 @@ function augmentVisibleProviderIdsWithManagedCliAccounts(params) {
                 continue;
             if (visibleProviderIds.has(provider.id))
                 continue;
-            if (managedAccounts.some((account) => account.providerId === provider.id)) {
+            const pid = provider.id;
+            const hasRealLogin = managedAccounts.some((account) => {
+                if (account.providerId !== provider.id)
+                    return false;
+                try {
+                    return providerAccounts.resolveAccountCliEnv(pid, account.accountKey).hasProfileAuth === true;
+                }
+                catch {
+                    return false;
+                }
+            });
+            if (hasRealLogin) {
                 visibleProviderIds.add(provider.id);
             }
         }

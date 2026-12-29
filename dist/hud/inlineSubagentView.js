@@ -263,22 +263,55 @@ function lastThinkingSnippet(thinking) {
 function isTaskActive(status) {
     return status === 'running' || status === 'queued';
 }
-function statusDotClass(status) {
-    switch (status) {
-        case 'running':
-        case 'queued':
-            return 'agy-inline-dot--running';
-        case 'completed':
-        case 'done':
-        case 'ALL_DONE':
-            return 'agy-inline-dot--done';
-        case 'failed':
-        case 'FAILED':
-        case 'ESCALATED':
-            return 'agy-inline-dot--failed';
-        default:
-            return 'agy-inline-dot--muted';
+function statusKind(status) {
+    const s = String(status || '').toLowerCase();
+    if (s === 'running' || s === 'queued')
+        return 'running';
+    if (s === 'completed' || s === 'done' || s === 'all_done')
+        return 'done';
+    if (s === 'failed' || s === 'escalated')
+        return 'failed';
+    return 'muted';
+}
+function renderStatusIcon(kind) {
+    let svg;
+    if (kind === 'running') {
+        svg =
+            '<svg class="agy-inline-spinner" width="14" height="14" viewBox="0 0 16 16" fill="none">' +
+                '<circle cx="8" cy="8" r="5.5" stroke="currentColor" stroke-width="1.5" opacity="0.25"/>' +
+                '<path d="M13.5 8a5.5 5.5 0 0 0-5.5-5.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>' +
+                '</svg>';
     }
+    else if (kind === 'done') {
+        svg =
+            '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">' +
+                '<circle cx="8" cy="8" r="5.75"/>' +
+                '<path d="M5.5 8.25L7.25 10L10.75 6.25"/>' +
+                '</svg>';
+    }
+    else if (kind === 'failed') {
+        svg =
+            '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">' +
+                '<circle cx="8" cy="8" r="5.75"/>' +
+                '<path d="M8 5.25V8.5"/>' +
+                '<circle cx="8" cy="10.75" r="0.6" fill="currentColor" stroke="none"/>' +
+                '</svg>';
+    }
+    else {
+        svg =
+            '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">' +
+                '<circle cx="8" cy="8" r="5.75"/>' +
+                '<path d="M5.75 8H10.25"/>' +
+                '</svg>';
+    }
+    return `<span class="agy-inline-icon agy-inline-icon--${kind}" aria-hidden="true">${svg}</span>`;
+}
+function renderChevronIcon() {
+    return ('<span class="agy-inline-chevron" aria-hidden="true">' +
+        '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">' +
+        '<path d="M6 4.25L10 8L6 11.75"/>' +
+        '</svg>' +
+        '</span>');
 }
 function toolBadgeLabel(tool) {
     if (tool === 'submit_and_wait')
@@ -400,14 +433,16 @@ function createInlineSubagentView(deps) {
             const run = binding.run;
             const elapsed = formatElapsed(run.createdAt, run.done ? run.updatedAt : undefined, nowMs);
             const pct = run.tasks.total > 0 ? Math.round((run.tasks.done / run.tasks.total) * 100) : 0;
-            const statusCls = statusDotClass(run.done ? (run.tasks.failed > 0 ? 'failed' : 'done') : 'running');
-            const header = `<button type="button" class="agy-inline-head" data-agy-inline-action="toggle" aria-expanded="${expanded ? 'true' : 'false'}">` +
-                `<span class="agy-inline-dot ${statusCls}"></span>` +
-                `<span class="agy-inline-badge">${(0, types_1.esc)(toolBadgeLabel(binding.tool))}</span>` +
+            const kind = statusKind(run.done ? (run.tasks.failed > 0 ? 'failed' : 'done') : 'running');
+            const header = `<button type="button" class="agy-inline-head" data-agy-inline-action="toggle" data-status="${kind}" aria-expanded="${expanded ? 'true' : 'false'}">` +
+                `${renderStatusIcon(kind)}` +
+                `<span class="agy-inline-kind">${(0, types_1.esc)(toolBadgeLabel(binding.tool))}</span>` +
                 `<span class="agy-inline-title">Orchestrator Run · ${run.tasks.done}/${run.tasks.total} done</span>` +
-                (run.tasks.running > 0 ? `<span class="agy-inline-pill">${run.tasks.running} running</span>` : '') +
+                (run.tasks.running > 0 ? `<span class="agy-inline-meta">${run.tasks.running} running</span>` : '') +
+                `<span class="agy-inline-right">` +
                 (elapsed ? `<span class="agy-inline-elapsed">${(0, types_1.esc)(elapsed)}</span>` : '') +
-                `<span class="agy-inline-chevron">${expanded ? '▾' : '▸'}</span>` +
+                `${renderChevronIcon()}` +
+                `</span>` +
                 `</button>`;
             if (!expanded)
                 return header;
@@ -433,15 +468,16 @@ function createInlineSubagentView(deps) {
         const snippet = lastThinkingSnippet(thinking) || (0, taskDrawer_1.taskStatusLabel)(task.status);
         const elapsed = formatElapsed(task.startedAt, task.endedAt, nowMs);
         const active = isTaskActive(task.status);
-        const statusCls = statusDotClass(task.status);
-        const header = `<button type="button" class="agy-inline-head" data-agy-inline-action="toggle" aria-expanded="${expanded ? 'true' : 'false'}">` +
-            `<span class="agy-inline-dot ${statusCls}"></span>` +
-            `<span class="agy-inline-badge">${(0, types_1.esc)(toolBadgeLabel(binding.tool))}</span>` +
+        const kind = statusKind(task.status);
+        const header = `<button type="button" class="agy-inline-head" data-agy-inline-action="toggle" data-status="${kind}" aria-expanded="${expanded ? 'true' : 'false'}">` +
+            `${renderStatusIcon(kind)}` +
             `<span class="agy-inline-title">${(0, types_1.esc)(title)}</span>` +
-            (routePill ? `<span class="agy-inline-pill">${(0, types_1.esc)(routePill)}</span>` : '') +
+            (routePill ? `<span class="agy-inline-meta">${(0, types_1.esc)(routePill)}</span>` : '') +
             `<span class="agy-inline-snippet">${(0, types_1.esc)(snippet)}</span>` +
+            `<span class="agy-inline-right">` +
             (elapsed ? `<span class="agy-inline-elapsed">${(0, types_1.esc)(elapsed)}</span>` : '') +
-            `<span class="agy-inline-chevron">${expanded ? '▾' : '▸'}</span>` +
+            `${renderChevronIcon()}` +
+            `</span>` +
             `</button>`;
         if (!expanded)
             return header;

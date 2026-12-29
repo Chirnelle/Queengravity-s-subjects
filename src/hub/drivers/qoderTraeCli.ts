@@ -144,6 +144,7 @@ export function buildQoderTraeCliProbeEnv(
   baseEnv: NodeJS.ProcessEnv = process.env,
 ): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...baseEnv };
+  const home = env.USERPROFILE || env.HOME || os.homedir();
   try {
     const normalized = parseProviderId(providerId) ?? `${family}-cn`;
     const profile = accounts?.resolveAccountCliEnv?.(normalized);
@@ -154,6 +155,14 @@ export function buildQoderTraeCliProbeEnv(
     }
     if (family === 'qoder' && profile?.configDir && profile.configDir.trim()) {
       env.QODER_CONFIG_DIR = profile.configDir.trim();
+    }
+    if (family === 'qoder' && !env.QODER_CONFIG_DIR) {
+      env.QODER_CONFIG_DIR = path.join(home, normalized === 'qoder-cn' ? '.qoder-cn' : '.qoder');
+    }
+    if (family === 'trae' && !env.TRAE_HOME) {
+      const defaultTraeHome = path.join(home, normalized === 'trae-cn' ? '.trae-cn' : '.trae');
+      env.TRAE_HOME = defaultTraeHome;
+      if (!env.TRAECLI_HOME) env.TRAECLI_HOME = defaultTraeHome;
     }
   } catch {
     /* fall back to the base environment */
@@ -168,10 +177,13 @@ function findOnPath(names: string[], env: NodeJS.ProcessEnv): string | null {
     process.platform === 'win32'
       ? (env.PATHEXT || '.EXE;.CMD;.BAT;.COM').split(';').filter(Boolean)
       : [''];
-  for (const dir of dirs) {
-    for (const name of names) {
-      const hasExt = Boolean(path.extname(name));
-      const candidates = hasExt ? [name] : exts.map((ext) => `${name}${ext.toLowerCase()}`);
+  // Prefer earlier binary names across all PATH directories (e.g. `qodercli`
+  // must win over the `qoder` launcher/dispatcher even if `~/.qoder/entry` is
+  // earlier in PATH).
+  for (const name of names) {
+    const hasExt = Boolean(path.extname(name));
+    const candidates = hasExt ? [name] : exts.map((ext) => `${name}${ext.toLowerCase()}`);
+    for (const dir of dirs) {
       for (const cand of candidates) {
         const full = path.join(dir, cand);
         try {
@@ -182,6 +194,74 @@ function findOnPath(names: string[], env: NodeJS.ProcessEnv): string | null {
       }
     }
   }
+  return null;
+}
+
+function compareQoderVersionDesc(a: string, b: string): number {
+  const parse = (v: string): { core: number[]; pre: string } => {
+    const [corePart, ...preParts] = v.split('-');
+    const core = corePart.split('.').map((part) => Number.parseInt(part, 10) || 0);
+    return { core, pre: preParts.join('-') };
+  };
+  const pa = parse(a);
+  const pb = parse(b);
+  const len = Math.max(pa.core.length, pb.core.length);
+  for (let i = 0; i < len; i += 1) {
+    const diff = (pa.core[i] ?? 0) - (pb.core[i] ?? 0);
+    if (diff !== 0) return diff;
+  }
+  if (!pa.pre && pb.pre) return 1;
+  if (pa.pre && !pb.pre) return -1;
+  return pa.pre.localeCompare(pb.pre, 'en', { numeric: true });
+}
+
+function findQoderBinaryInInstallDir(installDir: string, exeName: string): string | null {
+  try {
+    const direct = path.join(installDir, exeName);
+    if (fs.existsSync(direct) && fs.statSync(direct).isFile()) return direct;
+  } catch {
+    /* continue to versioned scan */
+  }
+  let entries: string[];
+  try {
+    entries = fs.readdirSync(installDir);
+  } catch {
+    return null;
+  }
+  const prefix = 'qodercli-';
+  const versioned: Array<{ version: string; full: string }> = [];
+  for (const entry of entries) {
+    if (!entry.startsWith(prefix)) continue;
+    let version = entry.slice(prefix.length);
+    if (process.platform === 'win32') {
+      if (!/\.exe$/i.test(version)) continue;
+      version = version.slice(0, -4);
+    }
+    if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(version)) continue;
+    const full = path.join(installDir, entry);
+    try {
+      if (fs.statSync(full).isFile()) versioned.push({ version, full });
+    } catch {
+      /* skip unreadable entries */
+    }
+  }
+  if (versioned.length === 0) return null;
+  versioned.sort((a, b) => compareQoderVersionDesc(a.version, b.version));
+  return versioned[0]!.full;
+}
+
+function inferQoderRegionFromBinaryPath(binaryPath: string, home: string): ProviderRegion | null {
+  let resolved = path.resolve(binaryPath);
+  try {
+    resolved = fs.realpathSync(binaryPath);
+  } catch {
+    /* keep lexical path */
+  }
+  const resolvedHome = path.resolve(home);
+  const isInside = (base: string): boolean =>
+    resolved === base || resolved.startsWith(`${base}${path.sep}`);
+  if (isInside(path.join(resolvedHome, '.qoder-cn'))) return 'cn';
+  if (isInside(path.join(resolvedHome, '.qoder'))) return 'global';
   return null;
 }
 
@@ -210,46 +290,78 @@ export function resolveQoderTraeCliBinary(
           ? 'global'
           : null
       : null;
+  const traeRegion: ProviderRegion | null =
+    family === 'trae'
+      ? canonicalProvider === 'trae-cn'
+        ? 'cn'
+        : canonicalProvider === 'trae-global'
+          ? 'global'
+          : null
+      : null;
+  const traeExeNames =
+    process.platform === 'win32'
+      ? ['traex.exe', 'trae-cli.cmd', 'traecli.exe']
+      : ['traex', 'trae-cli', 'traecli'];
   const qoderExeName = process.platform === 'win32' ? 'qodercli.exe' : 'qodercli';
-  const qoderGlobalBinary = path.join(home, '.qoder', 'bin', 'qodercli', qoderExeName);
-  const qoderCnBinary = path.join(home, '.qoder-cn', 'bin', 'qodercli', qoderExeName);
+  const qoderGlobalInstallDir = path.join(home, '.qoder', 'bin', 'qodercli');
+  const qoderCnInstallDir = path.join(home, '.qoder-cn', 'bin', 'qodercli');
 
-  const knownPaths: Array<{ path: string; region?: ProviderRegion }> =
+  const knownPaths: Array<{ path?: string; qoderInstallDir?: string; region?: ProviderRegion }> =
     family === 'qoder'
       ? qoderRegion === 'cn'
         ? [
-            { path: qoderCnBinary, region: 'cn' },
-            { path: qoderGlobalBinary, region: 'global' },
+            { qoderInstallDir: qoderCnInstallDir, region: 'cn' },
+            { qoderInstallDir: qoderGlobalInstallDir, region: 'global' },
           ]
         : qoderRegion === 'global'
           ? [
-              { path: qoderGlobalBinary, region: 'global' },
-              { path: qoderCnBinary, region: 'cn' },
+              { qoderInstallDir: qoderGlobalInstallDir, region: 'global' },
+              { qoderInstallDir: qoderCnInstallDir, region: 'cn' },
             ]
           : [
-              { path: qoderGlobalBinary, region: 'global' },
-              { path: qoderCnBinary, region: 'cn' },
+              { qoderInstallDir: qoderGlobalInstallDir, region: 'global' },
+              { qoderInstallDir: qoderCnInstallDir, region: 'cn' },
             ]
-      : [
-          { path: path.join(localAppData, 'Programs', 'TraeCLI', 'bin', process.platform === 'win32' ? 'traex.exe' : 'traex') },
-          { path: path.join(localAppData, 'Programs', 'TraeCLI', 'bin', process.platform === 'win32' ? 'trae-cli.cmd' : 'trae-cli') },
-          { path: path.join(localAppData, 'Programs', 'TraeCLI', 'bin', process.platform === 'win32' ? 'traecli.exe' : 'traecli') },
-        ];
+      : (() => {
+          const cnBinDir = path.join(home, '.trae-cn', 'bin');
+          const globalBinDir = path.join(home, '.trae', 'bin');
+          const regionDirs = traeRegion === 'cn' ? [cnBinDir, globalBinDir] : [globalBinDir, cnBinDir];
+          const traeCandidates: Array<{ path?: string; qoderInstallDir?: string; region?: ProviderRegion }> = [];
+          for (const dir of regionDirs) {
+            for (const name of traeExeNames) traeCandidates.push({ path: path.join(dir, name) });
+          }
+          if (process.platform !== 'win32') {
+            for (const name of traeExeNames) {
+              traeCandidates.push({ path: path.join(home, '.local', 'bin', name) });
+            }
+          }
+          const traeCliBinDir = path.join(localAppData, 'Programs', 'TraeCLI', 'bin');
+          for (const name of traeExeNames) traeCandidates.push({ path: path.join(traeCliBinDir, name) });
+          return traeCandidates;
+        })();
 
   for (const candidate of knownPaths) {
-    try {
-      if (fs.existsSync(candidate.path) && fs.statSync(candidate.path).isFile()) {
-        return {
-          family,
-          command: candidate.path,
-          argsPrefix: [],
-          available: true,
-          source: 'known_path',
-          ...(qoderRegion ? { regionMatched: candidate.region === qoderRegion } : {}),
-        };
+    let resolvedPath: string | null = null;
+    if (candidate.qoderInstallDir) {
+      resolvedPath = findQoderBinaryInInstallDir(candidate.qoderInstallDir, qoderExeName);
+    } else if (candidate.path) {
+      try {
+        if (fs.existsSync(candidate.path) && fs.statSync(candidate.path).isFile()) {
+          resolvedPath = candidate.path;
+        }
+      } catch {
+        resolvedPath = null;
       }
-    } catch {
-      /* continue */
+    }
+    if (resolvedPath) {
+      return {
+        family,
+        command: resolvedPath,
+        argsPrefix: [],
+        available: true,
+        source: 'known_path',
+        ...(qoderRegion ? { regionMatched: candidate.region === qoderRegion } : {}),
+      };
     }
   }
 
@@ -258,13 +370,16 @@ export function resolveQoderTraeCliBinary(
     env,
   );
   if (onPath) {
+    const regionMatched = qoderRegion
+      ? inferQoderRegionFromBinaryPath(onPath, home) === qoderRegion
+      : false;
     return {
       family,
       command: onPath,
       argsPrefix: [],
       available: true,
       source: 'path',
-      ...(qoderRegion ? { regionMatched: false } : {}),
+      ...(qoderRegion ? { regionMatched } : {}),
     };
   }
 
@@ -1085,6 +1200,18 @@ export async function launchQoderTraeOneClickAuth(
     qoderSpawnEnv = { ...env, QODER_CONFIG_DIR: qoderConfigDir };
   }
 
+  // Region-isolated Trae login: CN and Global must never share TRAE_HOME so a
+  // `trae-cn` login cannot be reused by `trae-global` (and vice versa).
+  const home = env.USERPROFILE || env.HOME || os.homedir();
+  const traeHomeDir = env.TRAE_HOME?.trim() || path.join(home, region === 'cn' ? '.trae-cn' : '.trae');
+  const traeSpawnEnv: NodeJS.ProcessEnv = {
+    ...env,
+    TRAE_HOME: traeHomeDir,
+    TRAECLI_HOME: env.TRAECLI_HOME?.trim() || traeHomeDir,
+  };
+  const loginSpawnEnv =
+    family === 'qoder' && qoderConfigDir ? qoderSpawnEnv : family === 'trae' ? traeSpawnEnv : env;
+
   try {
     if (cliSupportsLogin) {
       const initial = await readCredential();
@@ -1097,7 +1224,7 @@ export async function launchQoderTraeOneClickAuth(
           ];
           const logout = spawnLoginImpl(binary!.command, args, {
             shell: needsShell(binary!.command),
-            env: qoderConfigDir ? qoderSpawnEnv : env,
+            env: loginSpawnEnv,
           });
           if (logout && logout.ok) {
             const outcome = await waitForExitBounded(logout.waitExit, 5_000);
@@ -1126,7 +1253,7 @@ export async function launchQoderTraeOneClickAuth(
           ],
           {
             shell: needsShell(binary!.command),
-            env: qoderConfigDir ? qoderSpawnEnv : env,
+            env: loginSpawnEnv,
           },
         );
         if (res && res.ok) {

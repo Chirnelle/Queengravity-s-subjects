@@ -15,7 +15,13 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import type { HubStateStore } from '../stateStore';
 import type { TaskManager, TaskResult } from '../taskManager';
-import type { HubState, PeerReviewPolicy, ProviderConfig, VisibleProviderSummary } from '../types';
+import {
+  getProviderModelWhitelist,
+  type HubState,
+  type PeerReviewPolicy,
+  type ProviderConfig,
+  type VisibleProviderSummary,
+} from '../types';
 import {
   evaluateProviderReadiness,
   type ProviderBlockReason,
@@ -581,6 +587,7 @@ export interface BuildWorkerSlotsOptions {
   profileLock?: WorkbuddyProfileLock;
   cliReady?: boolean;
   now?: number;
+  sessionId?: string;
   defaultMaxConcurrency?: number;
   providerAccounts?: OrchestratorProviderAccountSource;
   allowDeepseekWorker?: boolean;
@@ -674,8 +681,23 @@ function accountKeysForProvider(
   } else if (Array.isArray(runtimeProvider.accountKeys) && runtimeProvider.accountKeys.length > 0) {
     candidates = runtimeProvider.accountKeys;
   } else if (Array.isArray(runtimeProvider.apiKeys) && runtimeProvider.apiKeys.length > 0) {
-    // Never copy raw key values into slot metadata; use stable index labels.
-    candidates = runtimeProvider.apiKeys.map((_key, index) => `key-${index + 1}`);
+    // Never copy raw key values into slot metadata; use stable slot ids/labels.
+    const slotKeys: string[] = [];
+    if (provider.apiKeyEnc || provider.apiKey || provider.api_key_ref) {
+      slotKeys.push('default');
+    }
+    runtimeProvider.apiKeys.forEach((slot, index) => {
+      if (typeof slot === 'string') {
+        slotKeys.push(`key-${index + 1}`);
+        return;
+      }
+      if (slot && typeof slot === 'object') {
+        const s = slot as { id?: string; enabled?: boolean };
+        if (s.enabled === false) return;
+        slotKeys.push(typeof s.id === 'string' && s.id.trim() ? s.id.trim() : `key-${index + 1}`);
+      }
+    });
+    candidates = slotKeys;
   }
   const keys: string[] = [];
   const seen = new Set<string>();
@@ -741,6 +763,7 @@ function readinessProviderInput(provider: ProviderConfig, canonicalId: string) {
     apiKey: provider.apiKey,
     apiKeyEnc: provider.apiKeyEnc,
     api_key_ref: provider.api_key_ref,
+    ...(Array.isArray(provider.apiKeys) ? { apiKeys: provider.apiKeys } : {}),
     models: provider.models,
   };
 }
@@ -784,7 +807,12 @@ export interface OrchestratorWorkerPool {
  */
 export function partitionWorkerSlotsByReadiness(
   workers: readonly WorkerSlot[],
-  input: { state: HubState; providers: readonly ProviderConfig[]; nowMs: number },
+  input: {
+    state: HubState;
+    providers: readonly ProviderConfig[];
+    providerCheckins?: Record<string, { loggedIn?: boolean; loginStatus?: string }>;
+    nowMs: number;
+  },
 ): OrchestratorWorkerPool {
   const cooldowns = cooldownsForReadiness(input.state);
   const routable: WorkerSlot[] = [];
@@ -809,7 +837,9 @@ export function partitionWorkerSlotsByReadiness(
         disabledProviders: input.state.disabledProviders,
         availability: input.state.providerAvailability,
         workbuddySources: input.state.workbuddySources,
+        providerCheckins: input.providerCheckins,
         cooldowns,
+        modelWhitelist: getProviderModelWhitelist(input.state, canonical),
         nowMs: input.nowMs,
       });
       if (!readiness.ready) {
@@ -843,6 +873,7 @@ export function nonRoutableWorkersFromProviders(input: {
   state: HubState;
   providers: readonly ProviderConfig[];
   visibleProviders: readonly VisibleProviderSummary[];
+  providerCheckins?: Record<string, { loggedIn?: boolean; loginStatus?: string }>;
   representedProviderIds?: ReadonlySet<string>;
   nowMs: number;
 }): OrchestratorNonRoutableWorker[] {
@@ -875,7 +906,9 @@ export function nonRoutableWorkersFromProviders(input: {
       disabledProviders: input.state.disabledProviders,
       availability: input.state.providerAvailability,
       workbuddySources: input.state.workbuddySources,
+      providerCheckins: input.providerCheckins,
       cooldowns,
+      modelWhitelist: getProviderModelWhitelist(input.state, canonical),
       nowMs: input.nowMs,
     });
     if (readiness.ready) continue;
@@ -908,7 +941,9 @@ export function nonRoutableWorkersFromProviders(input: {
  *  - DeepSeek is opt-in only (default forbidden as a subagent provider).
  */
 export function buildOrchestratorWorkerSlots(options: BuildWorkerSlotsOptions): WorkerSlot[] {
-  const state = options.store.getState();
+  const state = options.sessionId
+    ? options.store.getEffectiveState(options.sessionId)
+    : options.store.getState();
   const configs = options.store.getConfigs() as RoutingConfigs;
   const now = options.now ?? Date.now();
   let visibleProviderIds: Set<string>;
@@ -958,7 +993,12 @@ export function buildOrchestratorWorkerSlots(options: BuildWorkerSlotsOptions): 
     rankIndex += 1;
     const local = isLocalProvider(provider);
     const accountKeys = accountKeysForProvider(provider, sourceId, options);
-    const perSlotConcurrency = sourceId ? 1 : local ? 1 : maxConcurrency;
+    const baseSlotConcurrency = sourceId ? 1 : local ? 1 : maxConcurrency;
+    const learnedCap = options.store.getLearnedMaxConcurrency?.(provider.id);
+    const perSlotConcurrency =
+      typeof learnedCap === 'number' && Number.isFinite(learnedCap)
+        ? Math.max(1, Math.min(baseSlotConcurrency, learnedCap))
+        : baseSlotConcurrency;
     const multiAccount = accountKeys.length > 1;
     for (const accountKey of accountKeys) {
       const slotProviderId = sourceId
@@ -1339,6 +1379,7 @@ export interface CreateOrchestratorServiceOptions {
   maxParallel?: number;
   maxWaitMs?: number;
   providerAccounts?: OrchestratorProviderAccountSource;
+  providerCheckins?: () => Record<string, { loggedIn?: boolean; loginStatus?: string }> | undefined;
   allowDeepseekWorker?: boolean;
   accountKeysByProvider?: Record<string, string[]>;
   /** Defaults to the user's `<hubDir>/verify.json`. */
@@ -1432,6 +1473,7 @@ export class OrchestratorService {
   private readonly workerSlotsOption?: WorkerSlot[] | (() => WorkerSlot[]);
   private readonly executorOption?: WorkerExecutor;
   private readonly providerAccounts?: OrchestratorProviderAccountSource;
+  private readonly providerCheckins?: () => Record<string, { loggedIn?: boolean; loginStatus?: string }> | undefined;
   private readonly allowDeepseekWorker?: boolean;
   private readonly accountKeysByProvider?: Record<string, string[]>;
   private readonly telemetry?: {
@@ -1467,6 +1509,7 @@ export class OrchestratorService {
     this.workerSlotsOption = options.workerSlots;
     this.executorOption = options.executor;
     this.providerAccounts = options.providerAccounts;
+    this.providerCheckins = options.providerCheckins;
     this.allowDeepseekWorker = options.allowDeepseekWorker;
     this.accountKeysByProvider = options.accountKeysByProvider;
     this.verify = options.verify ?? createRunVerifier(new ProjectVerifier(options.hubDir));
@@ -1558,7 +1601,7 @@ export class OrchestratorService {
     return { mode };
   }
 
-  private currentWorkerSlots(): WorkerSlot[] {
+  private currentWorkerSlots(sessionId?: string): WorkerSlot[] {
     if (typeof this.workerSlotsOption === 'function') return this.workerSlotsOption();
     if (Array.isArray(this.workerSlotsOption)) return this.workerSlotsOption.map((w) => ({ ...w }));
     return buildOrchestratorWorkerSlots({
@@ -1567,6 +1610,7 @@ export class OrchestratorService {
       profileLock: this.profileLock,
       cliReady: typeof this.cliReady === 'function' ? this.cliReady() : this.cliReady,
       now: this.now(),
+      ...(sessionId ? { sessionId } : {}),
       ...(this.providerAccounts ? { providerAccounts: this.providerAccounts } : {}),
       ...(this.allowDeepseekWorker === true ? { allowDeepseekWorker: true } : {}),
       ...(this.accountKeysByProvider ? { accountKeysByProvider: this.accountKeysByProvider } : {}),
@@ -1596,8 +1640,8 @@ export class OrchestratorService {
     return { record, task };
   }
 
-  async createRun(input: CreateOrchestratorRunInput): Promise<OrchestratorRunCreated> {
-    const arch = this.assertArchitectureAllowsDispatch();
+  async createRun(input: CreateOrchestratorRunInput, sessionId?: string): Promise<OrchestratorRunCreated> {
+    const arch = this.assertArchitectureAllowsDispatch(sessionId);
     if (!input || typeof input !== 'object' || Array.isArray(input)) {
       throw new OrchestratorValidationError(ORCH_TASK_SPEC_INVALID, 'Run input must be an object');
     }
@@ -1634,8 +1678,11 @@ export class OrchestratorService {
       throw serviceError('ORCH_RUN_EXISTS', `Run already exists: ${runId}`, 409);
     }
     const dagForRun: DagSpec = { ...normalized, runId };
-    return this.launch(runId, arch.mode, (dispatcher, options) =>
-      dispatcher.run(dagForRun, { ...options, runId }),
+    return this.launch(
+      runId,
+      arch.mode,
+      (dispatcher, options) => dispatcher.run(dagForRun, { ...options, runId }),
+      sessionId,
     );
   }
 
@@ -1644,10 +1691,11 @@ export class OrchestratorService {
     runId: string,
     architectureMode: string,
     start: (dispatcher: OrchestratorDispatcher, options: DispatcherRunOptions) => Promise<RunWaitResult>,
+    sessionId?: string,
   ): OrchestratorRunCreated {
-    const state = this.hubStore.getState();
+    const state = sessionId ? this.hubStore.getEffectiveState(sessionId) : this.hubStore.getState();
     const controller = new AbortController();
-    const workers = this.currentWorkerSlots();
+    const workers = this.currentWorkerSlots(sessionId);
     const active: InternalRun = {
       runId,
       controller,
@@ -2227,7 +2275,7 @@ export class OrchestratorService {
       blocked = true;
       reason = error instanceof Error ? error.message : String(error);
     }
-    const slots = this.currentWorkerSlots();
+    const slots = this.currentWorkerSlots(sessionId);
     const nowMs = this.now();
     let providers: ProviderConfig[] = [];
     let visibleProviders: VisibleProviderSummary[] = [];
@@ -2247,7 +2295,18 @@ export class OrchestratorService {
     } catch {
       visibleProviders = [];
     }
-    const partition = partitionWorkerSlotsByReadiness(slots, { state, providers, nowMs });
+    let checkins: Record<string, { loggedIn?: boolean; loginStatus?: string }> | undefined;
+    try {
+      checkins = this.providerCheckins?.();
+    } catch {
+      checkins = undefined;
+    }
+    const partition = partitionWorkerSlotsByReadiness(slots, {
+      state,
+      providers,
+      ...(checkins ? { providerCheckins: checkins } : {}),
+      nowMs,
+    });
     const explicitSlots = this.workerSlotsOption !== undefined;
     const representedProviderIds = new Set<string>();
     for (const worker of [...partition.workers, ...partition.nonRoutableWorkers]) {
@@ -2262,6 +2321,7 @@ export class OrchestratorService {
           state,
           providers,
           visibleProviders,
+          ...(checkins ? { providerCheckins: checkins } : {}),
           representedProviderIds,
           nowMs,
         });

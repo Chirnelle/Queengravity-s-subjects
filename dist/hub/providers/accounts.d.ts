@@ -71,6 +71,7 @@ export declare class ProviderAccountStore {
     getAccount(accountKey: string): ProviderAccountRecord | null;
     getLaunchDescriptor(accountKey: string): ProviderLaunchDescriptor | null;
     getActiveAccount(providerId: ProviderId): ProviderAccountRecord | null;
+    private isAllowedProvider;
     addAccount(input: {
         providerId: ProviderId;
         accountId: string;

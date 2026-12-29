@@ -393,19 +393,85 @@ export const FREE_PROVIDER_BLUEPRINTS: readonly FreeProviderBlueprint[] = [
   },
 ];
 
+function normalizeBlueprintLookupKey(value: string): string {
+  return String(value ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+}
+
+const FREE_PROVIDER_ALIASES: Record<string, string> = {
+  google_ai_studio: 'google_gemini',
+  google_ai: 'google_gemini',
+  google: 'google_gemini',
+  gemini: 'google_gemini',
+  aistudio: 'google_gemini',
+  freeai: 'freeai_free',
+  'freeai.com': 'freeai_free',
+  'www.freeai.com': 'freeai_free',
+  freeai_com: 'freeai_free',
+  freeai_com_free: 'freeai_free',
+  opencode_go_v1: 'opencode_go',
+  groq: 'groq_free',
+  cerebras: 'cerebras_free',
+  sambanova: 'sambanova_free',
+  openrouter: 'openrouter_free',
+  nvidia: 'nvidia_nim',
+  nvidia_nim_api: 'nvidia_nim',
+  github: 'github_models',
+  github_models_inference: 'github_models',
+  cloudflare: 'cloudflare_workers_ai',
+  workers_ai: 'cloudflare_workers_ai',
+  cf_workers_ai: 'cloudflare_workers_ai',
+  huggingface: 'huggingface_router',
+  hugging_face: 'huggingface_router',
+  hf: 'huggingface_router',
+  hf_router: 'huggingface_router',
+  mistral: 'mistral_free',
+  mistral_ai: 'mistral_free',
+  siliconflow: 'siliconflow_free',
+  silicon_flow: 'siliconflow_free',
+  zai: 'zai_anthropic',
+  z_ai: 'zai_anthropic',
+  glm: 'zai_anthropic',
+  modelscope: 'modelscope_free',
+  model_scope: 'modelscope_free',
+  kilo: 'kilo_gateway',
+  kilo_ai: 'kilo_gateway',
+  kilogateway: 'kilo_gateway',
+  blockrun: 'kilo_gateway',
+  vercel: 'vercel_ai_gateway',
+  ai_gateway: 'vercel_ai_gateway',
+  meganova: 'meganova_free',
+  meganova_ai: 'meganova_free',
+  mega_nova: 'meganova_free',
+  ovh: 'ovh_ai_endpoints',
+  ovh_ai: 'ovh_ai_endpoints',
+  ovh_endpoints: 'ovh_ai_endpoints',
+};
+
 export function findFreeProviderBlueprint(id: string): FreeProviderBlueprint | undefined {
-  const raw = id.trim().toLowerCase();
-  const aliases: Record<string, string> = {
-    google_ai_studio: 'google_gemini',
-    'google-ai-studio': 'google_gemini',
-    aistudio: 'google_gemini',
-    freeai: 'freeai_free',
-    'freeai.com': 'freeai_free',
-    'www.freeai.com': 'freeai_free',
-    freeai_com: 'freeai_free',
-  };
-  const norm = aliases[raw] ?? raw;
-  return FREE_PROVIDER_BLUEPRINTS.find((b) => b.id === norm);
+  const raw = String(id ?? '').trim().toLowerCase();
+  if (!raw) return undefined;
+  const aliased = FREE_PROVIDER_ALIASES[raw];
+  const candidates = new Set<string>([raw, normalizeBlueprintLookupKey(raw)]);
+  if (aliased) {
+    candidates.add(aliased);
+    candidates.add(normalizeBlueprintLookupKey(aliased));
+  }
+  const direct = FREE_PROVIDER_BLUEPRINTS.find(
+    (b) =>
+      candidates.has(b.id) ||
+      candidates.has(normalizeBlueprintLookupKey(b.id)) ||
+      candidates.has(normalizeBlueprintLookupKey(b.label)),
+  );
+  if (direct) return direct;
+  const byAlias = FREE_PROVIDER_ALIASES[normalizeBlueprintLookupKey(raw)];
+  if (byAlias) {
+    return FREE_PROVIDER_BLUEPRINTS.find((b) => b.id === byAlias);
+  }
+  return undefined;
 }
 
 export interface BatchImportRow {

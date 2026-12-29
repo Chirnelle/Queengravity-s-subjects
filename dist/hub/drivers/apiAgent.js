@@ -45,6 +45,7 @@ const node_crypto_1 = require("node:crypto");
 const fs = __importStar(require("node:fs"));
 const path = __importStar(require("node:path"));
 const requestOptions_1 = require("../../proxy/requestOptions");
+const config_1 = require("../config");
 const apiAgentTools_1 = require("./apiAgentTools");
 const contextCompactor_1 = require("../contextCompactor");
 class ApiAgentError extends Error {
@@ -104,7 +105,7 @@ function applyThinkingLevel(mapping, level, body, modelId, apiFormat = 'openai')
         return mapping.high;
     }
     const value = mapping.map[level];
-    if (value === undefined)
+    if (value === undefined || value === null)
         return modelId;
     let field = mapping.field;
     if (apiFormat === 'google') {
@@ -521,8 +522,9 @@ async function runApiAgentTask(options) {
             body = buildBody(format, model.id, prompt, context);
         }
     }
+    const effectiveThinkingMapping = (0, config_1.getEffectiveThinkingMapping)(provider);
     const effectiveModel = thinkingLevel
-        ? applyThinkingLevel(provider.thinking_mapping, thinkingLevel, body, model.id, format)
+        ? applyThinkingLevel(effectiveThinkingMapping, thinkingLevel, body, model.id, format)
         : model.id;
     if (effectiveModel !== model.id)
         body.model = effectiveModel;

@@ -9,6 +9,7 @@ const workbuddyFreeQuota_1 = require("../workbuddyFreeQuota");
 const workbuddyCheckin_1 = require("../workbuddyCheckin");
 const qoderTraeCli_1 = require("../drivers/qoderTraeCli");
 const freeProviderCatalog_1 = require("../freeProviderCatalog");
+const freeProviderOnboarding_1 = require("../freeProviderOnboarding");
 const providerGroups_1 = require("../providerGroups");
 const types_1 = require("../providers/types");
 const providerDelete_1 = require("../providerDelete");
@@ -17,6 +18,19 @@ const providerPricing_1 = require("../providerPricing");
 const workbuddyProfiles_1 = require("../workbuddyProfiles");
 const accounts_1 = require("../providers/accounts");
 const routeContext_1 = require("./routeContext");
+function buildFreeProviderOnboardDeps(options) {
+    return {
+        store: options.store,
+        ...(options.env ? { env: options.env } : {}),
+        ...(typeof options.now === 'function' ? { now: options.now } : {}),
+        providerDiscoveryDeps: {
+            ...(options.providerDiscoveryDeps ?? {}),
+            ...(options.providerAccounts ? { providerAccounts: options.providerAccounts } : {}),
+        },
+        ...(options.freeProviderAuth !== undefined ? { freeProviderAuth: options.freeProviderAuth } : {}),
+        ...(options.broadcastState ? { broadcastState: options.broadcastState } : {}),
+    };
+}
 function handleProviderAuthRoutes(ctx) {
     const { req, res, options, url, pathname, method } = ctx;
     if (method === 'GET' && pathname === '/_hub/workbuddy/snapshot') {
@@ -138,6 +152,18 @@ function handleProviderAuthRoutes(ctx) {
             : [];
         const summary = (0, freeProviderCatalog_1.buildSafePoolSummary)(options.store.getConfigs().providers.providers, options.store.getState(), Date.now(), busyChannels);
         (0, routeContext_1.sendJson)(res, 200, { ok: true, pool: summary });
+        return true;
+    }
+    if (method === 'GET' && pathname === '/_hub/free-pool/onboard/plan') {
+        void (async () => {
+            try {
+                const report = await (0, freeProviderOnboarding_1.runFreeProviderAutoOnboard)({ dryRun: true }, buildFreeProviderOnboardDeps(options));
+                (0, routeContext_1.sendJson)(res, 200, report);
+            }
+            catch {
+                (0, routeContext_1.sendJson)(res, 500, { ok: false, error: 'onboard_plan_failed' });
+            }
+        })();
         return true;
     }
     if (method === 'GET' && pathname === '/_hub/free-pool/auth/status') {
@@ -284,6 +310,88 @@ function handleProviderAuthRoutes(ctx) {
 }
 async function handleProviderAuthPostRoutes(ctx, body) {
     const { req, res, options, url, pathname, method } = ctx;
+    if (pathname === '/_hub/free-pool/onboard') {
+        const rawProviderIds = body.providerIds !== undefined ? body.providerIds : body.providerId;
+        let providerIds;
+        if (rawProviderIds !== undefined) {
+            const list = Array.isArray(rawProviderIds)
+                ? rawProviderIds
+                : typeof rawProviderIds === 'string'
+                    ? rawProviderIds.split(',')
+                    : null;
+            if (!list ||
+                list.length === 0 ||
+                list.some((value) => typeof value !== 'string' || !value.trim() || value.trim().length > 128)) {
+                return (0, routeContext_1.sendJson)(res, 400, { ok: false, error: 'invalid_provider_ids' });
+            }
+            providerIds = Array.from(new Set(list.map((value) => value.trim())));
+            if (providerIds.length > 64) {
+                return (0, routeContext_1.sendJson)(res, 400, { ok: false, error: 'invalid_provider_ids' });
+            }
+        }
+        const input = body.input;
+        if (input !== undefined && typeof input !== 'string' && !Array.isArray(input)) {
+            return (0, routeContext_1.sendJson)(res, 400, { ok: false, error: 'invalid_input' });
+        }
+        if (typeof input === 'string' && input.length > 256 * 1024) {
+            return (0, routeContext_1.sendJson)(res, 400, { ok: false, error: 'invalid_input' });
+        }
+        const readBool = (key) => {
+            const value = body[key];
+            if (value === undefined)
+                return { ok: true };
+            if (typeof value !== 'boolean')
+                return { ok: false };
+            return { ok: true, value };
+        };
+        const dryRun = readBool('dryRun');
+        const verify = readBool('verify');
+        const startAuthRaw = body.startAuth !== undefined ? body.startAuth : body.startOAuth;
+        if (startAuthRaw !== undefined && typeof startAuthRaw !== 'boolean') {
+            return (0, routeContext_1.sendJson)(res, 400, { ok: false, error: 'invalid_request' });
+        }
+        const startAuth = typeof startAuthRaw === 'boolean' ? startAuthRaw : undefined;
+        const useEnv = readBool('useEnv');
+        const useExisting = readBool('useExisting');
+        const enable = readBool('enable');
+        const clearCooldowns = readBool('clearCooldowns');
+        if (!dryRun.ok || !verify.ok || !useEnv.ok || !useExisting.ok || !enable.ok || !clearCooldowns.ok) {
+            return (0, routeContext_1.sendJson)(res, 400, { ok: false, error: 'invalid_request' });
+        }
+        let group;
+        if (body.group !== undefined) {
+            if (typeof body.group !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(body.group.trim())) {
+                return (0, routeContext_1.sendJson)(res, 400, { ok: false, error: 'invalid_group' });
+            }
+            group = body.group.trim();
+        }
+        let addToGroup;
+        if (body.addToGroup !== undefined) {
+            if (typeof body.addToGroup === 'boolean')
+                addToGroup = body.addToGroup;
+            else if (typeof body.addToGroup === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(body.addToGroup.trim())) {
+                addToGroup = body.addToGroup.trim();
+            }
+            else {
+                return (0, routeContext_1.sendJson)(res, 400, { ok: false, error: 'invalid_group' });
+            }
+        }
+        const params = {
+            ...(providerIds ? { providerIds } : {}),
+            ...(input !== undefined ? { input: input } : {}),
+            ...(dryRun.value !== undefined ? { dryRun: dryRun.value } : {}),
+            ...(verify.value !== undefined ? { verify: verify.value } : {}),
+            ...(startAuth !== undefined ? { startAuth } : {}),
+            ...(useEnv.value !== undefined ? { useEnv: useEnv.value } : {}),
+            ...(useExisting.value !== undefined ? { useExisting: useExisting.value } : {}),
+            ...(enable.value !== undefined ? { enable: enable.value } : {}),
+            ...(clearCooldowns.value !== undefined ? { clearCooldowns: clearCooldowns.value } : {}),
+            ...(group !== undefined ? { group } : {}),
+            ...(addToGroup !== undefined ? { addToGroup } : {}),
+        };
+        const report = await (0, freeProviderOnboarding_1.runFreeProviderAutoOnboard)(params, buildFreeProviderOnboardDeps(options));
+        return (0, routeContext_1.sendJson)(res, 200, report);
+    }
     if (pathname === '/_hub/free-pool/auth/start') {
         const manager = options.freeProviderAuth;
         if (!manager)
@@ -371,8 +479,12 @@ async function handleProviderAuthPostRoutes(ctx, body) {
             const pid = (0, types_1.parseProviderId)(providerId);
             if (!pid)
                 return null;
-            const family = pid.startsWith('qoder') ? 'qoder' : 'trae';
-            const region = pid.endsWith('-cn') ? 'cn' : 'global';
+            const family = pid.startsWith('workbuddy')
+                ? 'workbuddy'
+                : pid.startsWith('qoder')
+                    ? 'qoder'
+                    : 'trae';
+            const region = pid === 'workbuddy-intl' ? 'intl' : pid.endsWith('-cn') ? 'cn' : 'global';
             return `${family}:${region}:${accountId}`;
         };
         const broadcast = () => {
@@ -632,16 +744,48 @@ async function handleProviderAuthPostRoutes(ctx, body) {
             return (0, routeContext_1.sendJson)(res, 200, { ok: true, action, order, enabled });
         }
         if (action === 'import') {
-            const rawInput = typeof body.input === 'string' || Array.isArray(body.input)
-                ? body.input
-                : '';
-            const parsed = (0, freeProviderCatalog_1.parseBatchProviderImport)(rawInput);
+            if (typeof body.input !== 'string' && !Array.isArray(body.input)) {
+                return (0, routeContext_1.sendJson)(res, 400, { ok: false, error: 'invalid_input' });
+            }
+            const rawInput = body.input;
+            const preview = (0, freeProviderOnboarding_1.parseFreeProviderOnboardingInput)(rawInput);
+            const dryRun = body.dryRun === true;
+            const hasInput = typeof rawInput === 'string' ? rawInput.trim().length > 0 : rawInput.length > 0;
+            if (preview.rows.length === 0) {
+                return (0, routeContext_1.sendJson)(res, 200, {
+                    ok: preview.errors.length === 0,
+                    action,
+                    dryRun,
+                    importedCount: 0,
+                    providerIds: [],
+                    errors: preview.errors,
+                    ...(hasInput ? {} : { hint: 'Provide provider=API_KEY rows.' }),
+                });
+            }
+            const targetIds = Array.from(new Set(preview.rows.map((row) => row.blueprintId)));
+            const report = await (0, freeProviderOnboarding_1.runFreeProviderAutoOnboard)({
+                providerIds: targetIds,
+                input: rawInput,
+                dryRun,
+                verify: body.verify === true,
+                useEnv: false,
+                startAuth: false,
+                enable: body.enable === true,
+                clearCooldowns: body.clearCooldowns === true,
+                addToGroup: typeof body.group === 'string' ? body.group : true,
+            }, buildFreeProviderOnboardDeps(options));
+            const enrolledIds = report.items
+                .filter((item) => item.status === 'enrolled' || item.status === 'updated')
+                .map((item) => item.configProviderId || item.existingProviderId || item.providerId);
             return (0, routeContext_1.sendJson)(res, 200, {
-                ok: true,
+                ok: report.ok && preview.errors.length === 0,
                 action,
-                importedCount: parsed.items.length,
-                providerIds: parsed.items.map((i) => i.config.id),
-                errors: parsed.errors,
+                dryRun: report.dryRun,
+                importedCount: enrolledIds.length,
+                providerIds: enrolledIds,
+                errors: [...preview.errors, ...report.errors],
+                summary: report.summary,
+                report,
             });
         }
         return (0, routeContext_1.sendJson)(res, 400, {

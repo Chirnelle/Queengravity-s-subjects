@@ -1,4 +1,4 @@
-import type { ApiFormat, ProviderConfig, ProviderModelSpec, ProvidersConfigFile, ProviderSource, TiersConfigFile, VisibleProviderSummary } from './types';
+import { type ApiFormat, type ProviderApiKeySlot, type ProviderApiKeySlotPublic, type ProviderConfig, type ProviderModelSpec, type ProvidersConfigFile, type ProviderSource, type ThinkingLevel, type ThinkingMapping, type TiersConfigFile, type VisibleProviderSummary } from './types';
 import { type ContextCompactionConfig } from './contextCompactor';
 import { type QoderTraeFamily } from './drivers/qoderTraeCli';
 export { createDefaultCompactionConfig, normalizeCompactionConfig } from './contextCompactor';
@@ -23,9 +23,27 @@ export interface ResolveDeps {
     resolveCliBinary?: (family: QoderTraeFamily, env: NodeJS.ProcessEnv) => {
         available: boolean;
     };
+    /** Optional real login-state check for Qoder/Trae CLI providers (returns false when not logged in). */
+    isCliLoggedIn?: (providerId: string) => boolean;
 }
 export interface UpdateProviderConfigInput {
     apiKey?: string;
+    /** Replace the multi-API key slot list. */
+    apiKeys?: ProviderApiKeySlot[];
+    /** Add a new API key slot to the provider's key pool. */
+    addApiKey?: {
+        id?: string;
+        label?: string;
+        apiKey: string;
+        enabled?: boolean;
+    };
+    /** Remove an API key slot by its slot id. */
+    removeApiKeyId?: string;
+    /** Toggle an API key slot enabled/disabled without deleting it. */
+    setApiKeyEnabled?: {
+        id: string;
+        enabled: boolean;
+    };
     baseUrl?: string;
     /** REQ-017 §3.4 — API format; additive, defaults to preserved value. */
     apiFormat?: ApiFormat;
@@ -34,6 +52,10 @@ export interface UpdateProviderConfigInput {
     mergeMode?: 'replace' | 'merge_preserve_manual';
     /** REQ-017 §4.2 — pricing patch applied to the first model (or all when no models). */
     pricing?: Partial<ProviderModelSpec>;
+    /** Default thinking level saved in providers.json (null clears it). */
+    thinkingLevel?: ThinkingLevel | null;
+    /** Custom thinking_mapping saved in providers.json (null clears it). */
+    thinkingMapping?: ThinkingMapping | null;
 }
 export interface AddProviderInput {
     id?: string;
@@ -91,11 +113,29 @@ export declare function loadHubConfigs(hubDir: string): {
     tiers: TiersConfigFile;
     compaction: ContextCompactionConfig;
 };
+export interface ResolvedProviderApiKeySlot {
+    id: string;
+    label: string;
+    apiKey: string;
+}
 /**
- * Resolve a provider's API key. Supports `env:<NAME>`, `custom_model:auto:<providerId>`
- * and `custom_model:<exactName>`. Fail-closed: returns undefined when missing/disabled.
+ * Resolve ALL enabled usable API keys configured for a provider (primary key + multi-key pool).
+ * Deduplicates by resolved key value while preserving deterministic slot order.
+ */
+export declare function resolveProviderApiKeys(provider: ProviderConfig, deps?: ResolveDeps): ResolvedProviderApiKeySlot[];
+/**
+ * Resolve a provider's API key. Supports `env:<NAME>`, `custom_model:auto:<providerId>`,
+ * `custom_model:<exactName>`, and multi-key `apiKeys` pool. Fail-closed: returns undefined when missing/disabled.
  */
 export declare function resolveProviderApiKey(provider: ProviderConfig, deps?: ResolveDeps): string | undefined;
+/** Sanitized public projection of a provider's multi-API key slots (never exposes raw secrets). */
+export declare function getProviderApiKeySlotsPublic(provider: ProviderConfig, deps?: ResolveDeps): ProviderApiKeySlotPublic[];
+/**
+ * Effective thinking_mapping for a provider: explicit config in providers.json always wins
+ * (including `{ kind: 'none' }` to disable), while OpenCode providers automatically default
+ * to OpenAI-compatible `reasoning_effort` so thinking level works out of the box.
+ */
+export declare function getEffectiveThinkingMapping(provider: Pick<ProviderConfig, 'id' | 'base_url' | 'thinking_mapping'>): ThinkingMapping | undefined;
 /**
  * REQ-017 §1.1 / §2.3 — built-in provider ids protected from hard deletion.
  * Only `custom_config` providers (user-created in providers.json) are deletable.

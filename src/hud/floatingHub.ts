@@ -4620,6 +4620,48 @@ export function createFloatingHub(deps: FloatingHubDeps): FloatingHub {
           }
           return;
         }
+        case 'auto-onboard-free': {
+          const textarea = popover?.querySelector<HTMLTextAreaElement>('[data-agy-hub-input="free-batch-keys"]');
+          const rawText = (textarea?.value || '').trim();
+          freeBatchStatus = 'Auto-onboarding providers...';
+          renderPopover();
+          try {
+            const res = await ipc.invoke(hubIpcChannel('add-provider'), {
+              autoOnboardFreeProviders: true,
+              ...(rawText ? { input: rawText } : {}),
+              addToGroup: true,
+            });
+            if (res?.snapshot) {
+              snapshot = res.snapshot;
+              invalidateSnapshotDerivedCaches();
+            }
+            const summary = res?.summary;
+            if (summary && typeof summary === 'object') {
+              const parts: string[] = [];
+              if (Number(summary.enrolled) > 0) parts.push(`${Number(summary.enrolled)} added`);
+              if (Number(summary.updated) > 0) parts.push(`${Number(summary.updated)} updated`);
+              if (Number(summary.verifiedExisting) > 0) parts.push(`${Number(summary.verifiedExisting)} verified`);
+              if (Number(summary.authStarted) > 0) parts.push(`${Number(summary.authStarted)} sign-in started`);
+              if (Number(summary.needsAuth) > 0) parts.push(`${Number(summary.needsAuth)} need sign-in`);
+              if (Number(summary.needsAccountId) > 0) parts.push(`${Number(summary.needsAccountId)} need account ID`);
+              if (Number(summary.failed) > 0) parts.push(`${Number(summary.failed)} failed`);
+              freeBatchStatus = parts.length > 0 ? parts.join(', ') : 'All free providers checked';
+            } else {
+              freeBatchStatus = res?.ok === false
+                ? `Auto-onboard failed${typeof res?.error === 'string' ? `: ${res.error}` : ''}`
+                : 'Auto-onboard complete';
+            }
+            const enrolledN = summary && typeof summary === 'object'
+              ? Number(summary.enrolled || 0) + Number(summary.updated || 0)
+              : 0;
+            if (enrolledN > 0 && textarea) textarea.value = '';
+          } catch (err) {
+            freeBatchStatus = `Auto-onboard failed: ${err instanceof Error ? err.message : 'unknown error'}`;
+          }
+          void pullHubState(true);
+          renderPopover();
+          return;
+        }
         case 'batch-import-free-keys': {
           const textarea = popover?.querySelector<HTMLTextAreaElement>('[data-agy-hub-input="free-batch-keys"]');
           const rawText = textarea?.value || '';
@@ -5752,6 +5794,80 @@ export function createFloatingHub(deps: FloatingHubDeps): FloatingHub {
         case 'provider-model':
           await ipc.invoke(hubIpcChannel('set-provider-setting'), id, { selectedModel: value || undefined });
           break;
+        case 'provider-model-whitelist-toggle': {
+          const sep = id.indexOf('::');
+          const pid = sep > 0 ? id.slice(0, sep).trim() : '';
+          const modelId = sep > 0 ? id.slice(sep + 2).trim() : '';
+          if (!pid || !modelId) return;
+          const current = Array.isArray(snapshot?.state?.providerSettings?.[pid]?.modelWhitelist)
+            ? [...snapshot!.state!.providerSettings![pid]!.modelWhitelist!]
+            : [];
+          const lower = modelId.toLowerCase();
+          const exists = current.some((m) => String(m).trim().toLowerCase() === lower);
+          const next = exists
+            ? current.filter((m) => String(m).trim().toLowerCase() !== lower)
+            : [...current, modelId];
+          await ipc.invoke(hubIpcChannel('set-provider-setting'), pid, { modelWhitelist: next });
+          break;
+        }
+        case 'provider-model-whitelist-clear': {
+          if (!id) return;
+          await ipc.invoke(hubIpcChannel('set-provider-setting'), id, { modelWhitelist: [] });
+          break;
+        }
+        case 'provider-add-api-key': {
+          if (!id) return;
+          const labelInput = popover?.querySelector<HTMLInputElement>(
+            '[data-agy-hub-input="provider-extra-key-label"]',
+          );
+          const keyInput = popover?.querySelector<HTMLInputElement>(
+            '[data-agy-hub-input="provider-extra-key-value"]',
+          );
+          const apiKey = keyInput?.value.trim() || '';
+          const label = labelInput?.value.trim() || undefined;
+          if (!apiKey) return;
+          const res = await ipc.invoke(hubIpcChannel('update-provider-config'), {
+            providerId: id,
+            addApiKey: { ...(label ? { label } : {}), apiKey },
+          });
+          if (res && res.success !== false) {
+            if (labelInput) labelInput.value = '';
+            if (keyInput) keyInput.value = '';
+            if (res.snapshot) applySnapshot(res.snapshot);
+            else void pullHubState(true);
+            renderPopover();
+          }
+          return;
+        }
+        case 'provider-toggle-api-key': {
+          const parts = id.split('::');
+          const pid = (parts[0] || '').trim();
+          const slotId = (parts[1] || '').trim();
+          const wasEnabled = parts[2] !== '0';
+          if (!pid || !slotId) return;
+          const res = await ipc.invoke(hubIpcChannel('update-provider-config'), {
+            providerId: pid,
+            setApiKeyEnabled: { id: slotId, enabled: !wasEnabled },
+          });
+          if (res?.snapshot) applySnapshot(res.snapshot);
+          else void pullHubState(true);
+          renderPopover();
+          return;
+        }
+        case 'provider-remove-api-key': {
+          const sep = id.indexOf('::');
+          const pid = sep > 0 ? id.slice(0, sep).trim() : '';
+          const slotId = sep > 0 ? id.slice(sep + 2).trim() : '';
+          if (!pid || !slotId) return;
+          const res = await ipc.invoke(hubIpcChannel('update-provider-config'), {
+            providerId: pid,
+            removeApiKeyId: slotId,
+          });
+          if (res?.snapshot) applySnapshot(res.snapshot);
+          else void pullHubState(true);
+          renderPopover();
+          return;
+        }
         case 'provider-fetch-models':
           providerContextMenu = null;
           await fetchProviderModelsForCard(id);
@@ -6222,7 +6338,7 @@ export function createFloatingHub(deps: FloatingHubDeps): FloatingHub {
           await ipc.invoke(hubIpcChannel('recover-activity'), id);
           break;
         case 'set-active-subagent':
-          await ipc.invoke(hubIpcChannel('set-active-subagent'), withSessionScope({ providerId: id, lockRouting: true }));
+          await ipc.invoke(hubIpcChannel('set-active-subagent'), withSessionScope({ providerId: id }));
           break;
         case 'subagent-override': {
           const existingTarget = snapshot?.state?.subagentOverrides?.[id]?.target;
@@ -6483,25 +6599,39 @@ export function createFloatingHub(deps: FloatingHubDeps): FloatingHub {
         }
         case 'provider-menu-toggle-disabled': {
           const pid = providerContextMenu?.providerId || id;
-          const currentlyDisabled = (snapshot?.state?.disabledProviders ?? []).includes(pid);
+          const sid = effectiveScopeSessionId();
+          const effectiveDisabled =
+            (sid && Array.isArray(snapshot?.state?.sessionSettings?.[sid]?.disabledProviders)
+              ? snapshot!.state!.sessionSettings![sid]!.disabledProviders!
+              : snapshot?.state?.disabledProviders) ?? [];
+          const currentlyDisabled = effectiveDisabled.some(
+            (entry) => String(entry || '').trim().toLowerCase() === String(pid || '').trim().toLowerCase(),
+          );
           providerContextMenu = null;
           await ipc.invoke(
             hubIpcChannel('set-provider-disabled'),
             pid,
             !currentlyDisabled,
-            effectiveScopeSessionId(),
+            sid,
           );
           renderPopover();
           void pullHubState(true);
           return;
         }
         case 'toggle-provider-disabled': {
-          const currentlyDisabled = (snapshot?.state?.disabledProviders ?? []).includes(id);
+          const sid = effectiveScopeSessionId();
+          const effectiveDisabled =
+            (sid && Array.isArray(snapshot?.state?.sessionSettings?.[sid]?.disabledProviders)
+              ? snapshot!.state!.sessionSettings![sid]!.disabledProviders!
+              : snapshot?.state?.disabledProviders) ?? [];
+          const currentlyDisabled = effectiveDisabled.some(
+            (entry) => String(entry || '').trim().toLowerCase() === String(id || '').trim().toLowerCase(),
+          );
           await ipc.invoke(
             hubIpcChannel('set-provider-disabled'),
             id,
             !currentlyDisabled,
-            effectiveScopeSessionId(),
+            sid,
           );
           break;
         }

@@ -6,7 +6,13 @@
  */
 import { randomUUID } from 'node:crypto';
 import { runApiAgentTask, ApiAgentError } from '../drivers/apiAgent';
-import { resolveProviderApiKey, type ResolveDeps } from '../config';
+import {
+  resolveProviderApiKey,
+  resolveProviderApiKeys,
+  type ResolveDeps,
+  type ResolvedProviderApiKeySlot,
+} from '../config';
+import { isProviderDisabled } from '../types';
 import { createLocalBrowserBridge, type CdpBrowserManager } from '../browser/cdpBrowser';
 import { createAuthBrowserBridge, type AuthBrowserManager } from '../browser/authBrowserManager';
 import type { LocalToolWebBridge } from '../drivers/apiAgentTools';
@@ -33,6 +39,9 @@ import {
   type CandidateExecutionContext,
 } from './fallbackGuard';
 
+/** Placeholder API key used for local no-auth providers (no key required). */
+export const LOCAL_NO_AUTH_PLACEHOLDER = 'local';
+
 // ───────────────────────────── Web bridge factory ─────────────────────────────
 
 export function resolveRunWebBridge(params: {
@@ -55,8 +64,10 @@ export function resolveRunWebBridge(params: {
   }
   let googleApiKey: string | undefined;
   try {
+    const state = store.getState();
     const providers = store.getConfigs().providers.providers || [];
     for (const id of ['google_ai_studio', 'google_gemini']) {
+      if (isProviderDisabled(state, id)) continue;
       const provider = providers.find((p) => p.id === id);
       if (!provider) continue;
       try {
@@ -108,6 +119,37 @@ export function resolveRunWebBridge(params: {
 
 // ───────────────────────────── API candidate execution ─────────────────────────────
 
+// Round-robin cursor per provider so multi-API key pools distribute load evenly.
+const apiKeyRoundRobinCursor = new Map<string, number>();
+
+function isKeySlotCoolingDown(
+  cooldowns: Record<string, { until?: string }> | undefined,
+  providerId: string,
+  slotId: string,
+  nowMs: number,
+): boolean {
+  if (!cooldowns) return false;
+  const entry = cooldowns[`${providerId}:key:${slotId}`];
+  if (!entry || typeof entry.until !== 'string') return false;
+  const untilMs = Date.parse(entry.until);
+  return Number.isFinite(untilMs) && untilMs > nowMs;
+}
+
+function orderAvailableApiKeySlots(
+  slots: ResolvedProviderApiKeySlot[],
+  providerId: string,
+  cooldowns: Record<string, { until?: string }> | undefined,
+  nowMs: number,
+): ResolvedProviderApiKeySlot[] {
+  if (slots.length <= 1) return slots;
+  const ready = slots.filter((s) => !isKeySlotCoolingDown(cooldowns, providerId, s.id, nowMs));
+  const pool = ready.length > 0 ? ready : slots;
+  const cursor = apiKeyRoundRobinCursor.get(providerId) ?? 0;
+  apiKeyRoundRobinCursor.set(providerId, (cursor + 1) % pool.length);
+  const start = cursor % pool.length;
+  return [...pool.slice(start), ...pool.slice(0, start)];
+}
+
 export async function runApiCandidate(
   ctx: CandidateExecutionContext,
 ): Promise<CandidateAttemptOutcome> {
@@ -149,40 +191,133 @@ export async function runApiCandidate(
   notifyLocalModelActivity('start');
   let candidateBaseline: Map<string, AllowedPathFingerprint> | undefined;
   try {
-    const apiKey = resolveProviderApiKey(freshProvider, ctx.resolveDeps);
-    if (!apiKey) throw new ApiAgentError('config', `Provider ${freshProvider.id} has no API key.`);
-    candidateBaseline = captureCandidateBaseline(ctx.isWriteTask, request.cwd, ctx.allowedPaths);
-    const apiResult = await runApiAgentTask({
-      provider: freshProvider,
-      model: candidate.model,
-      apiKey,
-      prompt: ctx.effectivePrompt,
-      ...(ctx.context ? { context: ctx.context } : {}),
-      ...(request.messages ? { messages: request.messages } : {}),
-      compaction: compactionConfig,
-      ...(ctx.summarize ? { summarize: ctx.summarize } : {}),
-      injectReturnDirective: true,
-      ...(request.thinking_level ? { thinkingLevel: request.thinking_level } : {}),
-      ...((ctx.tool === 'delegate_heavy_subagent' && request.cwd) || request.swarm
-        ? {
-            enableLocalTools: true,
-            cwd: request.cwd ?? process.cwd(),
-            permissionMode: request.permission_mode ?? 'acceptEdits',
-            ...(request.readOnly ? { readOnly: true } : {}),
-            ...(request.writeDomain ? { writeDomain: request.writeDomain } : {}),
-            ...(request.allowedPaths?.length ? { allowedWritePaths: request.allowedPaths } : {}),
-            ...(request.swarm ? { swarm: request.swarm } : {}),
-            ...(ctx.effectiveMaxTurns !== undefined ? { maxTurns: ctx.effectiveMaxTurns } : {}),
-          }
-        : {}),
-      signal,
-      ...(ctx.timeoutMs ? { timeoutMs: ctx.timeoutMs } : {}),
-      ...(ctx.webBridge ? { web: ctx.webBridge, readOnly: true } : {}),
-      fetch: ((...args: Parameters<typeof fetch>) => {
-        ctx.touchProgress();
-        return (ctx.fetchImpl ?? fetch)(...args);
-      }) as typeof fetch,
-    });
+    const allKeySlots = resolveProviderApiKeys(freshProvider, ctx.resolveDeps);
+    const isLocalNoKey =
+      allKeySlots.length === 0 &&
+      (freshProvider.category === 'local' ||
+        /^(?:https?:\/\/)?(?:localhost|127(?:\.\d{1,3}){3}|0\.0\.0\.0|\[?::1\]?)(?::|\/|$)/i.test(
+          String(freshProvider.base_url || '').trim(),
+        ));
+    if (allKeySlots.length === 0 && !isLocalNoKey) {
+      const missingKeyErr = new ApiAgentError('config', `Provider ${freshProvider.id} has no API key.`);
+      try {
+        ctx.store.recordProviderFailure(freshProvider.id, missingKeyErr, {
+          fallbackKind: 'auth',
+          taskId: task.taskId,
+        });
+      } catch {
+        /* best-effort availability ledger update */
+      }
+      throw missingKeyErr;
+    }
+    const localPlaceholder = 'local';
+    const effectiveKeySlots: ResolvedProviderApiKeySlot[] =
+      allKeySlots.length > 0
+        ? allKeySlots
+        : [
+            {
+              id: LOCAL_NO_AUTH_PLACEHOLDER,
+              label: 'Local',
+              apiKey: localPlaceholder,
+            },
+          ];
+    const orderedSlots = orderAvailableApiKeySlots(
+      effectiveKeySlots,
+      freshProvider.id,
+      freshState.cooldowns,
+      ctx.now(),
+    );
+    let apiResult: Awaited<ReturnType<typeof runApiAgentTask>> | undefined;
+    let lastSlotError: unknown;
+    for (let slotIdx = 0; slotIdx < orderedSlots.length; slotIdx += 1) {
+      const slot = orderedSlots[slotIdx];
+      if (orderedSlots.length > 1) {
+        ctx.log(task.taskId, `api_key_slot: ${freshProvider.id} slot=${slot.id} (${slotIdx + 1}/${orderedSlots.length})`);
+      }
+      candidateBaseline = captureCandidateBaseline(ctx.isWriteTask, request.cwd, ctx.allowedPaths);
+      try {
+        apiResult = await runApiAgentTask({
+          provider: freshProvider,
+          model: candidate.model,
+          apiKey: slot.apiKey,
+          prompt: ctx.effectivePrompt,
+          ...(ctx.context ? { context: ctx.context } : {}),
+          ...(request.messages ? { messages: request.messages } : {}),
+          compaction: compactionConfig,
+          ...(ctx.summarize ? { summarize: ctx.summarize } : {}),
+          injectReturnDirective: true,
+          ...((): { thinkingLevel?: typeof request.thinking_level } => {
+            const resolved =
+              request.thinking_level ??
+              freshState.providerSettings?.[freshProvider.id]?.thinkingLevel ??
+              freshProvider.thinking_level;
+            return resolved ? { thinkingLevel: resolved } : {};
+          })(),
+          ...((ctx.tool === 'delegate_heavy_subagent' && request.cwd) || request.swarm
+            ? {
+                enableLocalTools: true,
+                cwd: request.cwd ?? process.cwd(),
+                permissionMode: request.permission_mode ?? 'acceptEdits',
+                ...(request.readOnly ? { readOnly: true } : {}),
+                ...(request.writeDomain ? { writeDomain: request.writeDomain } : {}),
+                ...(request.allowedPaths?.length ? { allowedWritePaths: request.allowedPaths } : {}),
+                ...(request.swarm ? { swarm: request.swarm } : {}),
+                ...(ctx.effectiveMaxTurns !== undefined ? { maxTurns: ctx.effectiveMaxTurns } : {}),
+              }
+            : {}),
+          signal,
+          ...(ctx.timeoutMs ? { timeoutMs: ctx.timeoutMs } : {}),
+          ...(ctx.webBridge ? { web: ctx.webBridge, readOnly: true } : {}),
+          fetch: ((...args: Parameters<typeof fetch>) => {
+            ctx.touchProgress();
+            return (ctx.fetchImpl ?? fetch)(...args);
+          }) as typeof fetch,
+        });
+        break;
+      } catch (slotError) {
+        lastSlotError = slotError;
+        if (signal.aborted || slotIdx >= orderedSlots.length - 1) {
+          throw slotError;
+        }
+        guardDirtyWriteBeforeFallback({
+          isWriteTask: ctx.isWriteTask,
+          cwd: request.cwd,
+          allowedPaths: ctx.allowedPaths,
+          baseline: candidateBaseline,
+          inflightKey: ctx.inflightKey,
+          taskId: task.taskId,
+          nodeKey,
+          dirtyTargets: ctx.dirtyTargets,
+          log: (line) => ctx.log(task.taskId, line),
+          now: ctx.now,
+        });
+        const { kind: slotKind, retryAfterSec: slotRetryAfter } = classifyFallbackError(slotError);
+        const slotFailoverEligible =
+          slotKind === '429' ||
+          slotKind === 'rate_limit' ||
+          slotKind === 'quota_exhausted' ||
+          slotKind === 'auth' ||
+          slotKind === '5xx' ||
+          slotKind === 'timeout' ||
+          isProviderScopedFailure(slotError, slotKind);
+        if (!slotFailoverEligible) {
+          throw slotError;
+        }
+        const keyCooldownNode = `${freshProvider.id}:key:${slot.id}`;
+        const { cooldownSec: slotCdSec } = ctx.recordFailureCooldown(
+          keyCooldownNode,
+          slotKind,
+          slotRetryAfter ?? 300,
+        );
+        ctx.log(
+          task.taskId,
+          `api_key_failover: ${keyCooldownNode} (${slotKind}, ${slotCdSec}s) -> ${orderedSlots[slotIdx + 1].id}`,
+        );
+      }
+    }
+    if (!apiResult) {
+      throw lastSlotError ?? new ApiAgentError('config', `Provider ${freshProvider.id} failed across all API keys.`);
+    }
     if (apiResult.modifiedFiles?.length) {
       ctx.log(task.taskId, `modified_files: ${apiResult.modifiedFiles.join(', ')}`);
     }
@@ -252,6 +387,11 @@ export async function runApiCandidate(
       savedTokensEst,
       endedAt: iso(ctx.now()),
     });
+    try {
+      ctx.store.recordProviderConcurrencySuccess?.(freshProvider.id);
+    } catch {
+      /* best-effort concurrency memory update */
+    }
     ctx.log(task.taskId, `completed: ${nodeKey} spent=${spent}`);
     return { type: 'result', result: final };
   } catch (error) {
@@ -289,6 +429,38 @@ export async function runApiCandidate(
       });
     }
     const { kind, retryAfterSec } = classifyFallbackError(error);
+    const concurrencySensitiveError =
+      kind === '429' ||
+      kind === 'rate_limit' ||
+      kind === '5xx' ||
+      kind === 'timeout' ||
+      kind === 'busy';
+    if (concurrencySensitiveError) {
+      const normPid = freshProvider.id.trim().toLowerCase();
+      const activeForProvider = (freshState.tasks ?? []).filter(
+        (t) =>
+          t &&
+          (t.status === 'running' || t.status === 'queued') &&
+          String(t.provider || '').trim().toLowerCase() === normPid,
+      ).length;
+      if (activeForProvider > 1) {
+        try {
+          const reducedCap = ctx.store.recordProviderConcurrencyError?.(
+            freshProvider.id,
+            activeForProvider,
+            kind,
+          );
+          if (reducedCap !== undefined) {
+            ctx.log(
+              task.taskId,
+              `concurrency_memory: reduced ${freshProvider.id} maxConcurrency to ${reducedCap} (inFlight=${activeForProvider}, kind=${kind})`,
+            );
+          }
+        } catch {
+          /* best-effort concurrency memory update */
+        }
+      }
+    }
     if (kind === 'context') {
       const failedWindow = ctx.candidateWindow(candidate);
       loop.contextWindowFloor = Math.max(loop.contextWindowFloor ?? 0, failedWindow);
@@ -326,7 +498,10 @@ export async function runApiCandidate(
         : '';
     const apiWriteConvergence =
       rawCode === 'API_MAX_TURNS_NO_CHANGES' || rawCode === 'TOOLS_UNSUPPORTED';
-    if (!apiWriteConvergence && !shouldFallback(kind, ctx.fallbackOn)) throw error;
+    const authOrMissingKey =
+      kind === 'auth' ||
+      (error instanceof ApiAgentError && error.code === 'config' && /no API key/i.test(error.message));
+    if (!apiWriteConvergence && !authOrMissingKey && !shouldFallback(kind, ctx.fallbackOn)) throw error;
     loop.lastError = error;
     loop.fallbackFailuresInTask += 1;
     const providerScoped = isProviderScopedFailure(error, kind);

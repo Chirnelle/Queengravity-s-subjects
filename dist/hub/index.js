@@ -58,8 +58,8 @@ const localModelLifecycle_1 = require("./localModelLifecycle");
 const httpRoutes_1 = require("./httpRoutes");
 const freeProviderAuth_1 = require("./freeProviderAuth");
 const freeProviderCatalog_1 = require("./freeProviderCatalog");
+const freeProviderOnboarding_1 = require("./freeProviderOnboarding");
 const providerDiscovery_1 = require("./providerDiscovery");
-const providerGroups_1 = require("./providerGroups");
 const providerGroupScheduler_1 = require("./providerGroupScheduler");
 const traeWorkerManager_1 = require("./ide/traeWorkerManager");
 const swarm_1 = require("./swarm");
@@ -917,6 +917,7 @@ async function createHubRuntime(options) {
                     providerHint: blueprint.id,
                     kind: 'api',
                 }, {
+                    ...(options.providerDiscoveryDeps ?? {}),
                     ...(options.env ? { env: options.env } : {}),
                     providerAccounts: providerAccountStore,
                 });
@@ -951,46 +952,16 @@ async function createHubRuntime(options) {
                     context_window: m.contextWindow ?? 131072,
                     is_free: m.isFree ?? true,
                 }));
-                const models = mappedModels.length > 0
-                    ? mappedModels
-                    : blueprint.defaultModels.map((m) => ({
-                        id: m.id,
-                        context_window: m.contextWindow,
-                        is_free: m.isFree ?? true,
-                    }));
-                const existingProviders = store.getConfigs().providers.providers;
-                const exists = existingProviders.some((p) => p.id === blueprint.id);
-                if (exists) {
-                    store.updateProviderConfig(blueprint.id, {
-                        apiKey,
-                        baseUrl,
-                        apiFormat: blueprint.apiFormat,
-                        models,
-                    });
-                }
-                else {
-                    store.addProvider({
-                        id: blueprint.id,
-                        label: blueprint.label,
-                        kind: 'api',
-                        baseUrl,
-                        apiFormat: blueprint.apiFormat,
-                        defaultModel: models[0]?.id || blueprint.defaultModels[0]?.id || '',
-                        models,
-                        apiKey,
-                    });
-                }
-                const mgr = new providerGroups_1.ProviderGroupManager(store.getProviderGroups());
-                const existingGroup = mgr.getGroup('free-pool');
-                mgr.upsertGroup({
-                    id: 'free-pool',
-                    name: existingGroup?.name || 'Free Pool',
-                    providerIds: Array.from(new Set([...(existingGroup?.providerIds ?? []), blueprint.id])),
-                    enabled: true,
-                    autoBalance: true,
-                    maxConcurrencyPerProvider: existingGroup?.maxConcurrencyPerProvider ?? 2,
+                const result = (0, freeProviderOnboarding_1.enrollFreeProviderConfig)({
+                    store,
+                    blueprint,
+                    apiKey,
+                    baseUrl,
+                    apiFormat: blueprint.apiFormat,
+                    ...(mappedModels.length > 0 ? { models: mappedModels } : {}),
                 });
-                store.setProviderGroups(mgr.toRecord());
+                if (!result.ok)
+                    return { ok: false, errorCode: result.errorCode || 'enroll_failed' };
                 return { ok: true };
             }
             catch {
@@ -1218,6 +1189,22 @@ async function createHubRuntime(options) {
                 /* state broadcast is best-effort */
             }
         },
+    });
+    store.setCliLoginChecker((providerId) => {
+        try {
+            const checkins = (0, providerCheckinSnapshot_1.buildProviderCheckinSnapshot)({
+                providerCheckinScheduler,
+                providerRegistry,
+                providerAccounts: providerAccountStore,
+            }).providerCheckins;
+            const rec = checkins?.[providerId];
+            if (!rec)
+                return false;
+            return rec.loggedIn === true;
+        }
+        catch {
+            return false;
+        }
     });
     const visualTracker = (0, hudVisualState_1.createHudVisualStateTracker)();
     let lastFallbackAtMs;
@@ -1695,6 +1682,7 @@ async function createHubRuntime(options) {
         ...(options.getDeepseekStats ? { getDeepseekStats: options.getDeepseekStats } : {}),
         ...(options.pricingCatalog ? { pricingCatalog: options.pricingCatalog } : {}),
         ...(options.providerPricingDeps ? { providerPricingDeps: options.providerPricingDeps } : {}),
+        ...(options.providerDiscoveryDeps ? { providerDiscoveryDeps: options.providerDiscoveryDeps } : {}),
     });
     const attachToExternalServer = options.attachToExternalServer === true;
     let server;
@@ -1745,6 +1733,8 @@ async function createHubRuntime(options) {
         advisorCoordinator,
         ...(options.pricingCatalog ? { pricingCatalog: options.pricingCatalog } : {}),
         ...(options.providerPricingDeps ? { providerPricingDeps: options.providerPricingDeps } : {}),
+        ...(options.providerDiscoveryDeps ? { providerDiscoveryDeps: options.providerDiscoveryDeps } : {}),
+        ...(options.env ? { env: options.env } : {}),
         handleHttpRequest,
         bindRuntimePort(port) {
             boundPort = port;

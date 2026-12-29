@@ -5846,6 +5846,58 @@ function createFloatingHub(deps) {
                     }
                     return;
                 }
+                case 'auto-onboard-free': {
+                    const textarea = popover?.querySelector('[data-agy-hub-input="free-batch-keys"]');
+                    const rawText = (textarea?.value || '').trim();
+                    freeBatchStatus = 'Auto-onboarding providers...';
+                    renderPopover();
+                    try {
+                        const res = await ipc.invoke((0, types_1.hubIpcChannel)('add-provider'), {
+                            autoOnboardFreeProviders: true,
+                            ...(rawText ? { input: rawText } : {}),
+                            addToGroup: true,
+                        });
+                        if (res?.snapshot) {
+                            snapshot = res.snapshot;
+                            invalidateSnapshotDerivedCaches();
+                        }
+                        const summary = res?.summary;
+                        if (summary && typeof summary === 'object') {
+                            const parts = [];
+                            if (Number(summary.enrolled) > 0)
+                                parts.push(`${Number(summary.enrolled)} added`);
+                            if (Number(summary.updated) > 0)
+                                parts.push(`${Number(summary.updated)} updated`);
+                            if (Number(summary.verifiedExisting) > 0)
+                                parts.push(`${Number(summary.verifiedExisting)} verified`);
+                            if (Number(summary.authStarted) > 0)
+                                parts.push(`${Number(summary.authStarted)} sign-in started`);
+                            if (Number(summary.needsAuth) > 0)
+                                parts.push(`${Number(summary.needsAuth)} need sign-in`);
+                            if (Number(summary.needsAccountId) > 0)
+                                parts.push(`${Number(summary.needsAccountId)} need account ID`);
+                            if (Number(summary.failed) > 0)
+                                parts.push(`${Number(summary.failed)} failed`);
+                            freeBatchStatus = parts.length > 0 ? parts.join(', ') : 'All free providers checked';
+                        }
+                        else {
+                            freeBatchStatus = res?.ok === false
+                                ? `Auto-onboard failed${typeof res?.error === 'string' ? `: ${res.error}` : ''}`
+                                : 'Auto-onboard complete';
+                        }
+                        const enrolledN = summary && typeof summary === 'object'
+                            ? Number(summary.enrolled || 0) + Number(summary.updated || 0)
+                            : 0;
+                        if (enrolledN > 0 && textarea)
+                            textarea.value = '';
+                    }
+                    catch (err) {
+                        freeBatchStatus = `Auto-onboard failed: ${err instanceof Error ? err.message : 'unknown error'}`;
+                    }
+                    void pullHubState(true);
+                    renderPopover();
+                    return;
+                }
                 case 'batch-import-free-keys': {
                     const textarea = popover?.querySelector('[data-agy-hub-input="free-batch-keys"]');
                     const rawText = textarea?.value || '';
@@ -7005,6 +7057,90 @@ function createFloatingHub(deps) {
                 case 'provider-model':
                     await ipc.invoke((0, types_1.hubIpcChannel)('set-provider-setting'), id, { selectedModel: value || undefined });
                     break;
+                case 'provider-model-whitelist-toggle': {
+                    const sep = id.indexOf('::');
+                    const pid = sep > 0 ? id.slice(0, sep).trim() : '';
+                    const modelId = sep > 0 ? id.slice(sep + 2).trim() : '';
+                    if (!pid || !modelId)
+                        return;
+                    const current = Array.isArray(snapshot?.state?.providerSettings?.[pid]?.modelWhitelist)
+                        ? [...snapshot.state.providerSettings[pid].modelWhitelist]
+                        : [];
+                    const lower = modelId.toLowerCase();
+                    const exists = current.some((m) => String(m).trim().toLowerCase() === lower);
+                    const next = exists
+                        ? current.filter((m) => String(m).trim().toLowerCase() !== lower)
+                        : [...current, modelId];
+                    await ipc.invoke((0, types_1.hubIpcChannel)('set-provider-setting'), pid, { modelWhitelist: next });
+                    break;
+                }
+                case 'provider-model-whitelist-clear': {
+                    if (!id)
+                        return;
+                    await ipc.invoke((0, types_1.hubIpcChannel)('set-provider-setting'), id, { modelWhitelist: [] });
+                    break;
+                }
+                case 'provider-add-api-key': {
+                    if (!id)
+                        return;
+                    const labelInput = popover?.querySelector('[data-agy-hub-input="provider-extra-key-label"]');
+                    const keyInput = popover?.querySelector('[data-agy-hub-input="provider-extra-key-value"]');
+                    const apiKey = keyInput?.value.trim() || '';
+                    const label = labelInput?.value.trim() || undefined;
+                    if (!apiKey)
+                        return;
+                    const res = await ipc.invoke((0, types_1.hubIpcChannel)('update-provider-config'), {
+                        providerId: id,
+                        addApiKey: { ...(label ? { label } : {}), apiKey },
+                    });
+                    if (res && res.success !== false) {
+                        if (labelInput)
+                            labelInput.value = '';
+                        if (keyInput)
+                            keyInput.value = '';
+                        if (res.snapshot)
+                            applySnapshot(res.snapshot);
+                        else
+                            void pullHubState(true);
+                        renderPopover();
+                    }
+                    return;
+                }
+                case 'provider-toggle-api-key': {
+                    const parts = id.split('::');
+                    const pid = (parts[0] || '').trim();
+                    const slotId = (parts[1] || '').trim();
+                    const wasEnabled = parts[2] !== '0';
+                    if (!pid || !slotId)
+                        return;
+                    const res = await ipc.invoke((0, types_1.hubIpcChannel)('update-provider-config'), {
+                        providerId: pid,
+                        setApiKeyEnabled: { id: slotId, enabled: !wasEnabled },
+                    });
+                    if (res?.snapshot)
+                        applySnapshot(res.snapshot);
+                    else
+                        void pullHubState(true);
+                    renderPopover();
+                    return;
+                }
+                case 'provider-remove-api-key': {
+                    const sep = id.indexOf('::');
+                    const pid = sep > 0 ? id.slice(0, sep).trim() : '';
+                    const slotId = sep > 0 ? id.slice(sep + 2).trim() : '';
+                    if (!pid || !slotId)
+                        return;
+                    const res = await ipc.invoke((0, types_1.hubIpcChannel)('update-provider-config'), {
+                        providerId: pid,
+                        removeApiKeyId: slotId,
+                    });
+                    if (res?.snapshot)
+                        applySnapshot(res.snapshot);
+                    else
+                        void pullHubState(true);
+                    renderPopover();
+                    return;
+                }
                 case 'provider-fetch-models':
                     providerContextMenu = null;
                     await fetchProviderModelsForCard(id);
@@ -7451,7 +7587,7 @@ function createFloatingHub(deps) {
                     await ipc.invoke((0, types_1.hubIpcChannel)('recover-activity'), id);
                     break;
                 case 'set-active-subagent':
-                    await ipc.invoke((0, types_1.hubIpcChannel)('set-active-subagent'), withSessionScope({ providerId: id, lockRouting: true }));
+                    await ipc.invoke((0, types_1.hubIpcChannel)('set-active-subagent'), withSessionScope({ providerId: id }));
                     break;
                 case 'subagent-override': {
                     const existingTarget = snapshot?.state?.subagentOverrides?.[id]?.target;
@@ -7707,16 +7843,24 @@ function createFloatingHub(deps) {
                 }
                 case 'provider-menu-toggle-disabled': {
                     const pid = providerContextMenu?.providerId || id;
-                    const currentlyDisabled = (snapshot?.state?.disabledProviders ?? []).includes(pid);
+                    const sid = effectiveScopeSessionId();
+                    const effectiveDisabled = (sid && Array.isArray(snapshot?.state?.sessionSettings?.[sid]?.disabledProviders)
+                        ? snapshot.state.sessionSettings[sid].disabledProviders
+                        : snapshot?.state?.disabledProviders) ?? [];
+                    const currentlyDisabled = effectiveDisabled.some((entry) => String(entry || '').trim().toLowerCase() === String(pid || '').trim().toLowerCase());
                     providerContextMenu = null;
-                    await ipc.invoke((0, types_1.hubIpcChannel)('set-provider-disabled'), pid, !currentlyDisabled, effectiveScopeSessionId());
+                    await ipc.invoke((0, types_1.hubIpcChannel)('set-provider-disabled'), pid, !currentlyDisabled, sid);
                     renderPopover();
                     void pullHubState(true);
                     return;
                 }
                 case 'toggle-provider-disabled': {
-                    const currentlyDisabled = (snapshot?.state?.disabledProviders ?? []).includes(id);
-                    await ipc.invoke((0, types_1.hubIpcChannel)('set-provider-disabled'), id, !currentlyDisabled, effectiveScopeSessionId());
+                    const sid = effectiveScopeSessionId();
+                    const effectiveDisabled = (sid && Array.isArray(snapshot?.state?.sessionSettings?.[sid]?.disabledProviders)
+                        ? snapshot.state.sessionSettings[sid].disabledProviders
+                        : snapshot?.state?.disabledProviders) ?? [];
+                    const currentlyDisabled = effectiveDisabled.some((entry) => String(entry || '').trim().toLowerCase() === String(id || '').trim().toLowerCase());
+                    await ipc.invoke((0, types_1.hubIpcChannel)('set-provider-disabled'), id, !currentlyDisabled, sid);
                     break;
                 }
                 case 'toggle-low-privacy': {
@@ -9712,22 +9856,55 @@ function lastThinkingSnippet(thinking) {
 function isTaskActive(status) {
     return status === 'running' || status === 'queued';
 }
-function statusDotClass(status) {
-    switch (status) {
-        case 'running':
-        case 'queued':
-            return 'agy-inline-dot--running';
-        case 'completed':
-        case 'done':
-        case 'ALL_DONE':
-            return 'agy-inline-dot--done';
-        case 'failed':
-        case 'FAILED':
-        case 'ESCALATED':
-            return 'agy-inline-dot--failed';
-        default:
-            return 'agy-inline-dot--muted';
+function statusKind(status) {
+    const s = String(status || '').toLowerCase();
+    if (s === 'running' || s === 'queued')
+        return 'running';
+    if (s === 'completed' || s === 'done' || s === 'all_done')
+        return 'done';
+    if (s === 'failed' || s === 'escalated')
+        return 'failed';
+    return 'muted';
+}
+function renderStatusIcon(kind) {
+    let svg;
+    if (kind === 'running') {
+        svg =
+            '<svg class="agy-inline-spinner" width="14" height="14" viewBox="0 0 16 16" fill="none">' +
+                '<circle cx="8" cy="8" r="5.5" stroke="currentColor" stroke-width="1.5" opacity="0.25"/>' +
+                '<path d="M13.5 8a5.5 5.5 0 0 0-5.5-5.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>' +
+                '</svg>';
     }
+    else if (kind === 'done') {
+        svg =
+            '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">' +
+                '<circle cx="8" cy="8" r="5.75"/>' +
+                '<path d="M5.5 8.25L7.25 10L10.75 6.25"/>' +
+                '</svg>';
+    }
+    else if (kind === 'failed') {
+        svg =
+            '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">' +
+                '<circle cx="8" cy="8" r="5.75"/>' +
+                '<path d="M8 5.25V8.5"/>' +
+                '<circle cx="8" cy="10.75" r="0.6" fill="currentColor" stroke="none"/>' +
+                '</svg>';
+    }
+    else {
+        svg =
+            '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">' +
+                '<circle cx="8" cy="8" r="5.75"/>' +
+                '<path d="M5.75 8H10.25"/>' +
+                '</svg>';
+    }
+    return `<span class="agy-inline-icon agy-inline-icon--${kind}" aria-hidden="true">${svg}</span>`;
+}
+function renderChevronIcon() {
+    return ('<span class="agy-inline-chevron" aria-hidden="true">' +
+        '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">' +
+        '<path d="M6 4.25L10 8L6 11.75"/>' +
+        '</svg>' +
+        '</span>');
 }
 function toolBadgeLabel(tool) {
     if (tool === 'submit_and_wait')
@@ -9849,14 +10026,16 @@ function createInlineSubagentView(deps) {
             const run = binding.run;
             const elapsed = formatElapsed(run.createdAt, run.done ? run.updatedAt : undefined, nowMs);
             const pct = run.tasks.total > 0 ? Math.round((run.tasks.done / run.tasks.total) * 100) : 0;
-            const statusCls = statusDotClass(run.done ? (run.tasks.failed > 0 ? 'failed' : 'done') : 'running');
-            const header = `<button type="button" class="agy-inline-head" data-agy-inline-action="toggle" aria-expanded="${expanded ? 'true' : 'false'}">` +
-                `<span class="agy-inline-dot ${statusCls}"></span>` +
-                `<span class="agy-inline-badge">${(0, types_1.esc)(toolBadgeLabel(binding.tool))}</span>` +
+            const kind = statusKind(run.done ? (run.tasks.failed > 0 ? 'failed' : 'done') : 'running');
+            const header = `<button type="button" class="agy-inline-head" data-agy-inline-action="toggle" data-status="${kind}" aria-expanded="${expanded ? 'true' : 'false'}">` +
+                `${renderStatusIcon(kind)}` +
+                `<span class="agy-inline-kind">${(0, types_1.esc)(toolBadgeLabel(binding.tool))}</span>` +
                 `<span class="agy-inline-title">Orchestrator Run · ${run.tasks.done}/${run.tasks.total} done</span>` +
-                (run.tasks.running > 0 ? `<span class="agy-inline-pill">${run.tasks.running} running</span>` : '') +
+                (run.tasks.running > 0 ? `<span class="agy-inline-meta">${run.tasks.running} running</span>` : '') +
+                `<span class="agy-inline-right">` +
                 (elapsed ? `<span class="agy-inline-elapsed">${(0, types_1.esc)(elapsed)}</span>` : '') +
-                `<span class="agy-inline-chevron">${expanded ? '▾' : '▸'}</span>` +
+                `${renderChevronIcon()}` +
+                `</span>` +
                 `</button>`;
             if (!expanded)
                 return header;
@@ -9882,15 +10061,16 @@ function createInlineSubagentView(deps) {
         const snippet = lastThinkingSnippet(thinking) || (0, taskDrawer_1.taskStatusLabel)(task.status);
         const elapsed = formatElapsed(task.startedAt, task.endedAt, nowMs);
         const active = isTaskActive(task.status);
-        const statusCls = statusDotClass(task.status);
-        const header = `<button type="button" class="agy-inline-head" data-agy-inline-action="toggle" aria-expanded="${expanded ? 'true' : 'false'}">` +
-            `<span class="agy-inline-dot ${statusCls}"></span>` +
-            `<span class="agy-inline-badge">${(0, types_1.esc)(toolBadgeLabel(binding.tool))}</span>` +
+        const kind = statusKind(task.status);
+        const header = `<button type="button" class="agy-inline-head" data-agy-inline-action="toggle" data-status="${kind}" aria-expanded="${expanded ? 'true' : 'false'}">` +
+            `${renderStatusIcon(kind)}` +
             `<span class="agy-inline-title">${(0, types_1.esc)(title)}</span>` +
-            (routePill ? `<span class="agy-inline-pill">${(0, types_1.esc)(routePill)}</span>` : '') +
+            (routePill ? `<span class="agy-inline-meta">${(0, types_1.esc)(routePill)}</span>` : '') +
             `<span class="agy-inline-snippet">${(0, types_1.esc)(snippet)}</span>` +
+            `<span class="agy-inline-right">` +
             (elapsed ? `<span class="agy-inline-elapsed">${(0, types_1.esc)(elapsed)}</span>` : '') +
-            `<span class="agy-inline-chevron">${expanded ? '▾' : '▸'}</span>` +
+            `${renderChevronIcon()}` +
+            `</span>` +
             `</button>`;
         if (!expanded)
             return header;
@@ -11520,6 +11700,7 @@ function createLiveMotion(options = {}) {
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.CAPSULE_METRIC_OPTIONS = exports.ARCHITECTURE_MODE_OPTIONS = exports.METRIC_RANGE_OPTIONS = exports.HUD_FREE_BLUEPRINTS = void 0;
 exports.parseHudFreeBatchKeys = parseHudFreeBatchKeys;
+exports.hudProviderMatchesFreeBlueprint = hudProviderMatchesFreeBlueprint;
 exports.activeRoutingTier = activeRoutingTier;
 exports.resolveSessionSwarmSettings = resolveSessionSwarmSettings;
 exports.renderRoutingStrip = renderRoutingStrip;
@@ -11565,7 +11746,10 @@ function parseHudFreeBatchKeys(rawText) {
         const line = rawLine.trim();
         if (!line || line.startsWith('#') || line.startsWith('//'))
             continue;
-        const sepMatch = /^([^=:,\t]+?)\s*[=:,\t]\s*(.+)$/.exec(line);
+        const sepMatch = /^([^=,\t]+?)\s*=\s*(.+)$/.exec(line) ||
+            /^([^=,\t]+)\s*:\s*(.+)$/.exec(line) ||
+            /^([^,]+?)\s*,\s*(.+)$/.exec(line) ||
+            /^([^\t]+?)\t\s*(.+)$/.exec(line);
         if (!sepMatch) {
             unmatched.push(line.slice(0, 32));
             continue;
@@ -11613,6 +11797,47 @@ exports.HUD_FREE_BLUEPRINTS = [
     { id: 'opencode_go', label: 'OpenCode Go', apiFormat: 'openai', baseUrl: 'https://opencode.ai/inference/go/v1', defaultModel: 'opencode-go-default' },
     { id: 'freeai_free', label: 'FreeAI.com (Free)', apiFormat: 'openai', baseUrl: 'https://www.freeai.com/api/v1', defaultModel: 'auto/coding:free' },
 ];
+const HUD_FREE_PROVIDER_ALIASES = {
+    opencode_go: 'opencode_go',
+    openrouter: 'openrouter_free',
+    groq: 'groq_free',
+    cerebras: 'cerebras_free',
+    sambanova: 'sambanova_free',
+    github: 'github_models',
+    cloudflare: 'cloudflare_workers_ai',
+    huggingface: 'huggingface_router',
+    hf: 'huggingface_router',
+    mistral: 'mistral_free',
+    siliconflow: 'siliconflow_free',
+    zai: 'zai_anthropic',
+    z_ai: 'zai_anthropic',
+    modelscope: 'modelscope_free',
+    kilo: 'kilo_gateway',
+    vercel: 'vercel_ai_gateway',
+    meganova: 'meganova_free',
+    ovh: 'ovh_ai_endpoints',
+    freeai: 'freeai_free',
+    google: 'google_gemini',
+    gemini: 'google_gemini',
+    nvidia: 'nvidia_nim',
+    nim: 'nvidia_nim',
+};
+function normalizeHudFreeId(value) {
+    return String(value || '').trim().toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+}
+/** Match an existing provider id to a free blueprint (aliases/normalized ids incl. opencode-go). */
+function hudProviderMatchesFreeBlueprint(blueprintId, providerId) {
+    const bpNorm = normalizeHudFreeId(blueprintId);
+    const provNorm = normalizeHudFreeId(providerId);
+    if (!bpNorm || !provNorm)
+        return false;
+    if (bpNorm === provNorm)
+        return true;
+    if (HUD_FREE_PROVIDER_ALIASES[provNorm] === bpNorm)
+        return true;
+    const bp = exports.HUD_FREE_BLUEPRINTS.find((entry) => normalizeHudFreeId(entry.id) === bpNorm);
+    return Boolean(bp && normalizeHudFreeId(bp.label) === provNorm);
+}
 const CATEGORY_LABELS = {
     official: 'Official API',
     cli: 'Agent CLI',
@@ -13068,7 +13293,7 @@ function renderProviderRows(deps) {
         `<div style="margin-top:6px;display:flex;flex-wrap:wrap;gap:4px;">` +
         freeCatalogItems
             .map((bp) => {
-            const added = configuredIds.has(bp.id);
+            const added = configuredIds.has(bp.id) || providers.some((p) => hudProviderMatchesFreeBlueprint(bp.id, p.id));
             return (`<span style="display:inline-flex;align-items:center;gap:2px;">` +
                 `<button type="button" class="agy-hub-btn agy-hub-btn--sm${added ? ' agy-hub-active' : ''}" ` +
                 `data-agy-hub-control="pick-free-blueprint" data-agy-hub-value="${(0, types_1.esc)(bp.id)}" ` +
@@ -13090,6 +13315,8 @@ function renderProviderRows(deps) {
         `placeholder="groq_free=gsk_...&#10;openrouter_free=sk-or-...&#10;google_gemini=AIza...&#10;nvidia_nim=nvapi-..." ` +
         `style="width:100%;font-size:10px;font-family:monospace;resize:vertical;padding:4px 6px;"></textarea>` +
         `<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-top:4px;">` +
+        `<button type="button" class="agy-hub-btn agy-hub-btn--sm" data-agy-hub-control="auto-onboard-free" ` +
+        `title="Discover, verify, and enroll free providers from Hub config, environment variables, or pasted keys">Auto-Onboard</button>` +
         `<button type="button" class="agy-hub-btn agy-hub-btn--sm agy-hub-btn--primary" data-agy-hub-control="batch-import-free-keys">Import All &amp; Add to free-pool</button>` +
         (deps.freeBatchStatus ? `<span style="font-size:10px;opacity:0.88;" data-agy-free-batch-status="true">${(0, types_1.esc)(deps.freeBatchStatus)}</span>` : '') +
         `</div>` +
@@ -14531,7 +14758,7 @@ function renderProviderHeader(deps, provider) {
         ? ''
         : `<button type="button" class="agy-hub-btn agy-hub-btn--sm${active ? ' agy-hub-active' : ''}" ` +
             `data-agy-hub-control="set-active-subagent" data-agy-hub-value="${(0, types_1.esc)(provider.id)}" ` +
-            `title="Set Active" aria-label="Set Active">Set Active</button>`;
+            `title="Set preferred provider (does not lock routing)" aria-label="Set Active">Set Active</button>`;
     const pinBtn = `<button type="button" class="agy-hub-pin-btn${isPinned ? ' agy-hub-active' : ''}" ` +
         `data-agy-hub-control="pin" data-agy-hub-value="${(0, types_1.esc)(provider.id)}" ` +
         `title="${isPinned ? 'Unpin' : 'Pin'}" aria-label="${isPinned ? 'Unpin' : 'Pin'}">\u2605</button>`;
@@ -14656,7 +14883,34 @@ function renderThinkingSelect(provider, selected, control) {
 function renderControlCard(deps, provider) {
     const settings = deps.snapshot?.state?.providerSettings?.[provider.id] || {};
     const selectedModel = settings.selectedModel || provider.models?.[0]?.id || '';
-    const thinking = settings.thinkingLevel || 'off';
+    const thinking = settings.thinkingLevel || provider.defaultThinkingLevel || 'off';
+    const whitelist = Array.isArray(settings.modelWhitelist) ? settings.modelWhitelist : [];
+    const whitelistLower = new Set(whitelist.map((m) => String(m).trim().toLowerCase()));
+    const models = provider.models || [];
+    const whitelistHtml = models.length > 0
+        ? `<details class="agy-hub-whitelist-box" data-agy-whitelist-provider="${(0, types_1.esc)(provider.id)}" style="margin-top:8px;">` +
+            `<summary class="agy-hub-ctrl-label" style="cursor:pointer;display:flex;justify-content:space-between;align-items:center;">` +
+            `<span>Model Whitelist (${whitelist.length > 0 ? `${whitelist.length} allowed` : 'All available'})</span>` +
+            `</summary>` +
+            (whitelist.length > 0
+                ? `<button type="button" class="agy-hub-btn agy-hub-btn--sm" data-agy-hub-control="provider-model-whitelist-clear" data-agy-hub-value="${(0, types_1.esc)(provider.id)}">Allow All</button>`
+                : '') +
+            `<div class="agy-hub-whitelist-list" style="display:flex;flex-wrap:wrap;gap:4px;margin-top:4px;">` +
+            models
+                .map((m) => {
+                const ext = m;
+                const unavailable = ext.available === false;
+                const checked = whitelistLower.has(m.id.trim().toLowerCase());
+                return (`<button type="button" class="agy-hub-btn agy-hub-btn--sm${checked ? ' agy-hub-btn--primary' : ''}" ` +
+                    `data-agy-hub-control="provider-model-whitelist-toggle" ` +
+                    `data-agy-hub-value="${(0, types_1.esc)(`${provider.id}::${m.id}`)}" ` +
+                    `${unavailable ? 'disabled ' : ''}` +
+                    `title="${unavailable ? (0, types_1.esc)(ext.unavailableReason || 'Unavailable') : checked ? 'Remove from whitelist' : 'Add to whitelist'}">` +
+                    `${checked ? '\u2713 ' : ''}${(0, types_1.esc)(m.id)}${unavailable ? ' [Unavailable]' : ''}</button>`);
+            })
+                .join('') +
+            `</div></details>`
+        : '';
     return (`<div class="agy-hub-card agy-hub-ctrl-card">` +
         `<div class="agy-hub-card-title">Model &amp; Thinking</div>` +
         `<div class="agy-hub-ctrl-grid">` +
@@ -14667,6 +14921,7 @@ function renderControlCard(deps, provider) {
         renderThinkingSelect(provider, thinking, 'provider-thinking') +
         `</label>` +
         `</div>` +
+        whitelistHtml +
         `</div>`);
 }
 function renderBalanceHero(deps, provider) {
@@ -14922,6 +15177,27 @@ function renderConnectionCard(deps, provider) {
             `</div>`);
     }
     const keyPlaceholder = provider.hasApiKey ? '\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022 (saved)' : 'Enter API key';
+    const extraSlots = Array.isArray(provider.apiKeySlots) ? provider.apiKeySlots : [];
+    const slotsListHtml = extraSlots.length > 0
+        ? `<div class="agy-hub-apikey-slots" style="margin-top:8px;display:flex;flex-direction:column;gap:4px;">` +
+            extraSlots
+                .map((slot) => `<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:11px;">` +
+                `<span>${(0, types_1.esc)(slot.label || slot.id)}${slot.enabled ? '' : ' (disabled)'}</span>` +
+                `<span style="display:flex;gap:4px;">` +
+                `<button type="button" class="agy-hub-btn agy-hub-btn--sm" data-agy-hub-control="provider-toggle-api-key" data-agy-hub-value="${(0, types_1.esc)(`${provider.id}::${slot.id}::${slot.enabled ? '1' : '0'}`)}">${slot.enabled ? 'Disable' : 'Enable'}</button>` +
+                `<button type="button" class="agy-hub-btn agy-hub-btn--sm agy-hub-btn--danger" data-agy-hub-control="provider-remove-api-key" data-agy-hub-value="${(0, types_1.esc)(`${provider.id}::${slot.id}`)}">Remove</button>` +
+                `</span></div>`)
+                .join('') +
+            `</div>`
+        : '';
+    const addSlotHtml = `<div class="agy-hub-apikey-add" style="margin-top:8px;">` +
+        `<div class="agy-hub-ctrl-label">Multi-API Key Pool (${extraSlots.length + (provider.hasApiKey ? 1 : 0)} configured)</div>` +
+        slotsListHtml +
+        `<div style="display:flex;gap:4px;margin-top:6px;">` +
+        `<input class="agy-hub-input" type="text" data-agy-hub-input="provider-extra-key-label" data-agy-hub-provider="${id}" placeholder="Label (e.g. backup)" style="max-width:110px;" />` +
+        `<input class="agy-hub-input" type="password" autocomplete="off" data-agy-hub-input="provider-extra-key-value" data-agy-hub-provider="${id}" placeholder="Additional API key" />` +
+        `<button type="button" class="agy-hub-btn agy-hub-btn--sm" data-agy-hub-control="provider-add-api-key" data-agy-hub-value="${id}">+ Add Key</button>` +
+        `</div></div>`;
     return (`<div class="agy-hub-card agy-hub-connection-card" data-agy-provider-kind="api" data-agy-has-api-key="${provider.hasApiKey ? 'true' : 'false'}">` +
         `<div class="agy-hub-card-title">Connection</div>` +
         `<div class="agy-hub-ctrl-grid">` +
@@ -14933,6 +15209,7 @@ function renderConnectionCard(deps, provider) {
         `data-agy-original-base-url="${(0, types_1.esc)(baseUrlVal)}" placeholder="https://api.example.com" value="${(0, types_1.esc)(baseUrlVal)}" /></label>` +
         `</div>` +
         `<div class="agy-hub-conn-actions">${saveBtn}</div>` +
+        addSlotHtml +
         `</div>`);
 }
 function renderProviderMetricsCard(deps, provider) {
@@ -15814,9 +16091,11 @@ function renderCapabilityCard(deps, taskDrawerHtml) {
         ? `<div class="${wbLoginStatusClass}" role="status" aria-live="polite" data-agy-wb-login-status="${wbLoginStatusAttr}" data-agy-hub-source-id="${wbSourceId}">${(0, types_1.esc)(wbLoginStatus)}</div>`
         : '';
     const isIdeWorker = provider.id === 'trae_local' || provider.driver === 'ide';
+    const fallbackDual = !isWorkbuddy && !isIdeWorker ? resolveDualRegionCliPair(provider.id, deps.snapshot?.providers || []) : null;
     return (renderProviderHeader(deps, provider) +
         `<div class="agy-hub-panel-body"${isWorkbuddy ? ' data-agy-cli-template="true"' : ''}>` +
         (isWorkbuddy && wbView ? renderWorkbuddySourceSwitch(wbView.sourceId) : '') +
+        (fallbackDual ? renderCliRegionSwitch(fallbackDual.family, provider.id, fallbackDual.cnId, fallbackDual.globalId) : '') +
         wbLoginStatusBanner +
         renderDisabledBanner(deps, provider.id) +
         (isIdeWorker ? (0, overviewPanel_1.renderTraeWorkerPanel)(deps) : '') +
@@ -17304,37 +17583,42 @@ const HUD_COMPONENT_CSS = [
     '.agy-hub-provider-unavail-title{font-weight:600;color:#dc2626;}',
     '.agy-hub-provider-unavail-desc{color:var(--agy-muted);font-size:10.5px;}',
     '.agy-hub-provider-unavail-eta{margin-top:3px;font-size:10.5px;font-weight:600;color:#b45309;}',
-    '.agy-inline-subagent{margin:3px 0 5px 14px;border-left:2px solid var(--agy-border);border-radius:0 6px 6px 0;background:var(--agy-surface);color:var(--agy-text);font:500 11px/1.35 system-ui,sans-serif;overflow:hidden;}',
-    '.agy-inline-subagent--live{border-left-color:var(--agy-accent);}',
-    '.agy-inline-head{display:flex;align-items:center;gap:6px;width:100%;padding:4px 8px;border:none;background:transparent;color:var(--agy-text);text-align:left;cursor:pointer;font:inherit;}',
-    '.agy-inline-head:hover{background:var(--agy-surface-hover);}',
-    '.agy-inline-dot{flex:none;width:7px;height:7px;border-radius:999px;background:var(--agy-muted);}',
-    '.agy-inline-dot--running{background:var(--agy-accent);box-shadow:0 0 0 3px rgba(59,130,246,.22);animation:agy-inline-pulse 1.6s ease-in-out infinite;}',
-    '@keyframes agy-inline-pulse{0%,100%{opacity:1;transform:scale(1);}50%{opacity:.55;transform:scale(.85);}}',
-    '.agy-inline-dot--done{background:#10b981;}',
-    '.agy-inline-dot--failed{background:#dc2626;}',
-    '.agy-inline-dot--muted{background:var(--agy-muted);}',
-    '.agy-inline-badge{flex:none;padding:1px 5px;border-radius:5px;border:1px solid var(--agy-hairline);font-size:9.5px;font-weight:700;letter-spacing:.02em;color:var(--agy-muted);text-transform:uppercase;}',
-    '.agy-inline-title{flex:0 1 auto;min-width:0;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:220px;}',
-    '.agy-inline-pill{flex:none;padding:1px 6px;border-radius:999px;background:var(--agy-surface-hover);border:1px solid var(--agy-hairline);font-size:9.5px;color:var(--agy-muted);white-space:nowrap;}',
-    '.agy-inline-snippet{flex:1 1 auto;min-width:0;color:var(--agy-muted);font-size:10.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}',
-    '.agy-inline-elapsed{flex:none;font-size:10px;color:var(--agy-muted);font-variant-numeric:tabular-nums;}',
-    '.agy-inline-chevron{flex:none;font-size:10px;color:var(--agy-muted);}',
-    '.agy-inline-body{border-top:1px solid var(--agy-hairline);padding:6px 8px;display:flex;flex-direction:column;gap:6px;}',
-    '.agy-inline-thinking{margin:0;padding:6px 8px;border-radius:6px;background:rgba(0,0,0,.06);color:var(--agy-muted);font:400 10.5px/1.45 ui-monospace,SFMono-Regular,Consolas,monospace;white-space:pre-wrap;word-break:break-word;max-height:180px;overflow:auto;}',
+    '.agy-inline-subagent{margin:2px 0;color:var(--foreground,var(--agy-text));font:400 12px/1.4 inherit;overflow:visible;}',
+    '.agy-inline-subagent--live{}',
+    '.agy-inline-head{display:flex;align-items:center;gap:6px;width:100%;padding:4px 6px;border:0;border-radius:6px;background:transparent;color:var(--foreground,var(--agy-text));text-align:left;cursor:pointer;font:inherit;transition:background-color 120ms ease,color 120ms ease;}',
+    '.agy-inline-head:hover{background:color-mix(in srgb,var(--secondary,var(--agy-surface-hover)) 70%,transparent);}',
+    '.agy-inline-head:focus-visible{outline:none;box-shadow:0 0 0 1px var(--ring,var(--agy-accent));}',
+    '.agy-inline-icon{flex:none;display:inline-flex;align-items:center;justify-content:center;width:14px;height:14px;color:var(--muted-foreground,var(--agy-muted));}',
+    '.agy-inline-icon--running{color:var(--foreground,var(--agy-accent));}',
+    '.agy-inline-icon--done{color:var(--muted-foreground,var(--agy-muted));}',
+    '.agy-inline-icon--failed{color:var(--destructive,#dc2626);}',
+    '.agy-inline-icon--muted{color:var(--muted-foreground,var(--agy-muted));opacity:.7;}',
+    '.agy-inline-spinner{animation:agy-inline-spin .9s linear infinite;}',
+    '@keyframes agy-inline-spin{from{transform:rotate(0deg);}to{transform:rotate(360deg);}}',
+    '.agy-inline-kind{flex:none;font-size:11px;font-weight:500;color:var(--muted-foreground,var(--agy-muted));}',
+    '.agy-inline-title{flex:0 1 auto;min-width:0;font-weight:500;color:var(--foreground,var(--agy-text));white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:260px;}',
+    '.agy-inline-meta{flex:0 1 auto;min-width:0;font-size:11.5px;color:var(--muted-foreground,var(--agy-muted));white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}',
+    '.agy-inline-snippet{flex:1 1 auto;min-width:0;font-size:11.5px;color:var(--muted-foreground,var(--agy-muted));opacity:.85;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}',
+    '.agy-inline-right{margin-left:auto;flex:none;display:inline-flex;align-items:center;gap:4px;}',
+    '.agy-inline-elapsed{flex:none;font-size:11px;color:var(--muted-foreground,var(--agy-muted));font-variant-numeric:tabular-nums;opacity:.85;}',
+    '.agy-inline-chevron{flex:none;display:inline-flex;align-items:center;justify-content:center;color:var(--muted-foreground,var(--agy-muted));opacity:.7;transition:transform 150ms ease,opacity 150ms ease;}',
+    '.agy-inline-head[aria-expanded="true"] .agy-inline-chevron{transform:rotate(90deg);opacity:1;}',
+    '.agy-inline-body{margin:2px 0 6px 12px;padding:4px 0 4px 12px;border-left:1px solid var(--border,var(--agy-hairline));display:flex;flex-direction:column;gap:6px;}',
+    '.agy-inline-thinking{margin:0;padding:6px 8px;border-radius:6px;background:color-mix(in srgb,var(--secondary,var(--agy-surface)) 45%,transparent);color:var(--muted-foreground,var(--agy-muted));font:400 11px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace;white-space:pre-wrap;word-break:break-word;max-height:180px;overflow:auto;}',
     '.agy-inline-messages{display:flex;flex-direction:column;gap:4px;max-height:160px;overflow:auto;}',
-    '.agy-inline-msg{display:flex;align-items:flex-start;gap:6px;padding:4px 6px;border-radius:6px;background:rgba(0,0,0,.04);font-size:10.5px;line-height:1.35;}',
-    '.agy-inline-msg-role{flex:none;font-size:9.5px;font-weight:700;text-transform:uppercase;color:var(--agy-accent);}',
-    '.agy-inline-msg-text{flex:1 1 auto;min-width:0;color:var(--agy-text);white-space:pre-wrap;word-break:break-word;}',
-    '.agy-inline-empty{font-size:10.5px;color:var(--agy-muted);font-style:italic;}',
-    '.agy-inline-progress{height:4px;border-radius:999px;background:var(--agy-hairline);overflow:hidden;}',
-    '.agy-inline-progress-bar{height:100%;background:var(--agy-accent);transition:width .2s ease;}',
-    '.agy-inline-meta-row{display:flex;flex-wrap:wrap;gap:8px;font-size:10.5px;color:var(--agy-muted);}',
-    '.agy-inline-actions{display:flex;align-items:center;gap:6px;justify-content:flex-end;}',
-    '.agy-inline-btn{padding:3px 8px;border-radius:6px;border:1px solid var(--agy-border);background:transparent;color:var(--agy-text);font:600 10px/1.2 system-ui,sans-serif;cursor:pointer;}',
-    '.agy-inline-btn:hover{background:var(--agy-surface-hover);border-color:var(--agy-accent);}',
-    '.agy-inline-btn--danger{color:#dc2626;border-color:rgba(220,38,38,.4);}',
-    '.agy-inline-btn--danger:hover{background:rgba(220,38,38,.12);border-color:#dc2626;}',
+    '.agy-inline-msg{display:flex;align-items:flex-start;gap:6px;padding:3px 6px;border-radius:6px;background:transparent;font-size:11.5px;line-height:1.4;}',
+    '.agy-inline-msg-role{flex:none;font-size:10.5px;font-weight:500;color:var(--muted-foreground,var(--agy-muted));text-transform:capitalize;}',
+    '.agy-inline-msg-text{flex:1 1 auto;min-width:0;color:var(--foreground,var(--agy-text));white-space:pre-wrap;word-break:break-word;}',
+    '.agy-inline-empty{font-size:11.5px;color:var(--muted-foreground,var(--agy-muted));}',
+    '.agy-inline-progress{height:3px;border-radius:999px;background:var(--border,var(--agy-hairline));overflow:hidden;}',
+    '.agy-inline-progress-bar{height:100%;background:var(--primary,var(--agy-accent));transition:width .2s ease;}',
+    '.agy-inline-meta-row{display:flex;flex-wrap:wrap;gap:10px;font-size:11px;color:var(--muted-foreground,var(--agy-muted));}',
+    '.agy-inline-actions{display:flex;align-items:center;gap:4px;justify-content:flex-start;}',
+    '.agy-inline-btn{padding:3px 8px;border-radius:6px;border:1px solid var(--border,var(--agy-hairline));background:transparent;color:var(--muted-foreground,var(--agy-muted));font:500 11px/1.2 inherit;cursor:pointer;transition:background-color 120ms ease,color 120ms ease,border-color 120ms ease;}',
+    '.agy-inline-btn:hover{background:color-mix(in srgb,var(--secondary,var(--agy-surface-hover)) 75%,transparent);color:var(--foreground,var(--agy-text));}',
+    '.agy-inline-btn--danger{color:var(--destructive,#dc2626);border-color:color-mix(in srgb,var(--destructive,#dc2626) 35%,transparent);}',
+    '.agy-inline-btn--danger:hover{background:color-mix(in srgb,var(--destructive,#dc2626) 12%,transparent);border-color:var(--destructive,#dc2626);color:var(--destructive,#dc2626);}',
+    '@media (prefers-reduced-motion:reduce){.agy-inline-spinner{animation:none;}.agy-inline-chevron,.agy-inline-head,.agy-inline-btn{transition:none;}}',
 ].join('');
 exports.HUD_CSS = stylesBase_1.HUD_BASE_CSS + HUD_COMPONENT_CSS;
 const STYLE_ID = 'agy-deepseek-hud-style';
@@ -18574,17 +18858,46 @@ function resolveHudActiveWorkbuddySource(snapshot, selectedProviderId, explicitA
 function collapseHudWorkbuddyOverviewProviders(providers, selectedProviderId, activeWorkbuddySourceId, snapshot) {
     const list = (providers || []).filter((p) => Boolean(p && p.id));
     const hasPerSource = list.some((p) => p.id === exports.WORKBUDDY_SOURCE_CN || p.id === exports.WORKBUDDY_SOURCE_INTL);
-    if (!hasPerSource) {
-        return list.map((provider) => ({ provider, unifiedWorkbuddy: false }));
+    const activeWbSource = hasPerSource
+        ? resolveHudActiveWorkbuddySource(snapshot, selectedProviderId, activeWorkbuddySourceId)
+        : undefined;
+    const activeWbProvider = hasPerSource
+        ? list.find((p) => hudProviderIdsMatch(p.id, activeWbSource)) ??
+            list.find((p) => isWorkbuddyProviderId(p.id)) ??
+            list[0]
+        : undefined;
+    // REQ-050 — collapse dual-region CLI families (qoder CN/Global, trae CN/Global)
+    // only when 2+ entries of the same family are present.
+    const dualFamilyCounts = new Map();
+    for (const provider of list) {
+        if (isWorkbuddyProviderId(provider.id))
+            continue;
+        const family = hudDualRegionFamilyOf(provider.id);
+        if (!family)
+            continue;
+        dualFamilyCounts.set(family, (dualFamilyCounts.get(family) ?? 0) + 1);
     }
-    const activeWbSource = resolveHudActiveWorkbuddySource(snapshot, selectedProviderId, activeWorkbuddySourceId);
-    const activeWbProvider = list.find((p) => hudProviderIdsMatch(p.id, activeWbSource)) ??
-        list.find((p) => isWorkbuddyProviderId(p.id)) ??
-        list[0];
+    const rawDisabled = snapshot?.state?.disabledProviders;
+    const disabledProviders = Array.isArray(rawDisabled)
+        ? rawDisabled.filter((entry) => typeof entry === 'string')
+        : [];
+    const dualRepresentatives = new Map();
+    for (const [family, count] of dualFamilyCounts.entries()) {
+        if (count < 2)
+            continue;
+        const members = list.filter((p) => !isWorkbuddyProviderId(p.id) && hudDualRegionFamilyOf(p.id) === family);
+        const representative = members.find((p) => hudDualRegionFamilyMatch(p.id, selectedProviderId)) ??
+            members.find((p) => snapshot?.providerCheckins?.[p.id]?.loggedIn === true) ??
+            members.find((p) => !disabledProviders.includes(p.id)) ??
+            members[0];
+        if (representative)
+            dualRepresentatives.set(family, representative);
+    }
     const entries = [];
     let emittedWorkbuddy = false;
+    const emittedDualFamilies = new Set();
     for (const provider of list) {
-        if (isWorkbuddyProviderId(provider.id)) {
+        if (hasPerSource && isWorkbuddyProviderId(provider.id)) {
             if (emittedWorkbuddy)
                 continue;
             emittedWorkbuddy = true;
@@ -18592,6 +18905,22 @@ function collapseHudWorkbuddyOverviewProviders(providers, selectedProviderId, ac
                 provider: activeWbProvider ?? provider,
                 unifiedWorkbuddy: true,
                 unifiedWorkbuddySource: activeWbSource,
+            });
+            continue;
+        }
+        const family = hudDualRegionFamilyOf(provider.id);
+        const dualRepresentative = family ? dualRepresentatives.get(family) : undefined;
+        if (family && dualRepresentative) {
+            if (emittedDualFamilies.has(family))
+                continue;
+            emittedDualFamilies.add(family);
+            entries.push({
+                provider: {
+                    ...dualRepresentative,
+                    label: family === 'qoder' ? 'Qoder' : 'Trae',
+                },
+                unifiedWorkbuddy: false,
+                unifiedDualFamily: family,
             });
             continue;
         }

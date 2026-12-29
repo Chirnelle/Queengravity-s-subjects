@@ -199,12 +199,14 @@ function launchWorkbuddyCliInstall() {
             child?.unref?.();
         }
         else {
-            const child = (0, node_child_process_1.spawn)('npm', ['install', '-g', '@tencent-ai/codebuddy-code'], {
+            const unixCmd = 'npm install -g @tencent-ai/codebuddy-code || npm install --prefix "$HOME/.local" -g @tencent-ai/codebuddy-code';
+            const child = (0, node_child_process_1.spawn)('sh', ['-lc', unixCmd], {
                 detached: true,
                 stdio: 'ignore',
-                env: { ...process.env },
+                env: process.env,
             });
-            child?.unref?.();
+            child.unref();
+            return { launched: true, command: unixCmd };
         }
         return { launched: true, command: installCmd };
     }
@@ -946,12 +948,19 @@ function registerCustomModelHandlers(hubOrGetter) {
         const hub = getHub();
         if (!hub)
             return hubUnavailable;
-        const { providerId, modelId, thinkingLevel, lockRouting } = input ?? {};
+        const { providerId, modelId, thinkingLevel, lockRouting, sessionId } = input ?? {};
         if (!providerId)
             return { success: false, error: 'providerId is required', hint: 'Pass a provider id to switch active subagent.' };
         if (lockRouting === false) {
             try {
-                hub.store.setRouting({ allowAgentPickEngine: true, lockedTarget: 'auto' });
+                if (sessionId) {
+                    hub.store.setSessionSettings(sessionId, {
+                        routing: { allowAgentPickEngine: true, lockedTarget: 'auto' },
+                    });
+                }
+                else {
+                    hub.store.setRouting({ allowAgentPickEngine: true, lockedTarget: 'auto' });
+                }
             }
             catch (error) {
                 const routeError = error;
@@ -966,10 +975,17 @@ function registerCustomModelHandlers(hubOrGetter) {
         else if (lockRouting === true) {
             const lockedTarget = modelId ? `${providerId}:${modelId}` : providerId;
             try {
-                hub.store.setRouting({
-                    lockedTarget,
-                    allowAgentPickEngine: false,
-                });
+                if (sessionId) {
+                    hub.store.setSessionSettings(sessionId, {
+                        routing: { lockedTarget, allowAgentPickEngine: false },
+                    });
+                }
+                else {
+                    hub.store.setRouting({
+                        lockedTarget,
+                        allowAgentPickEngine: false,
+                    });
+                }
             }
             catch (error) {
                 const routeError = error;
@@ -1333,11 +1349,17 @@ function registerCustomModelHandlers(hubOrGetter) {
                                 : '';
             patch = {
                 ...(obj.apiKey !== undefined ? { apiKey: obj.apiKey } : {}),
+                ...(obj.apiKeys !== undefined ? { apiKeys: obj.apiKeys } : {}),
+                ...(obj.addApiKey !== undefined ? { addApiKey: obj.addApiKey } : {}),
+                ...(obj.removeApiKeyId !== undefined ? { removeApiKeyId: obj.removeApiKeyId } : {}),
+                ...(obj.setApiKeyEnabled !== undefined ? { setApiKeyEnabled: obj.setApiKeyEnabled } : {}),
                 ...(obj.baseUrl !== undefined ? { baseUrl: obj.baseUrl } : {}),
                 ...(obj.apiFormat !== undefined ? { apiFormat: obj.apiFormat } : {}),
                 ...(obj.models !== undefined ? { models: obj.models } : {}),
                 ...(obj.mergeMode !== undefined ? { mergeMode: obj.mergeMode } : {}),
                 ...(obj.pricing !== undefined ? { pricing: obj.pricing } : {}),
+                ...(obj.thinkingLevel !== undefined ? { thinkingLevel: obj.thinkingLevel } : {}),
+                ...(obj.thinkingMapping !== undefined ? { thinkingMapping: obj.thinkingMapping } : {}),
             };
         }
         if (!providerId)
@@ -1372,6 +1394,105 @@ function registerCustomModelHandlers(hubOrGetter) {
         const hub = getHub();
         if (!hub)
             return hubUnavailable;
+        if (input && (input.autoOnboardFreeProviders === true || input.onboardFreeProviders === true)) {
+            return (async () => {
+                let onboarding;
+                try {
+                    onboarding = require('./hub/freeProviderOnboarding');
+                }
+                catch {
+                    return { success: false, ok: false, error: 'free_onboarding_unavailable' };
+                }
+                const rawIds = input.providerIds !== undefined ? input.providerIds : input.providerId;
+                let providerIds;
+                if (rawIds !== undefined) {
+                    const list = Array.isArray(rawIds)
+                        ? rawIds
+                        : typeof rawIds === 'string'
+                            ? rawIds.split(',')
+                            : [];
+                    providerIds = list
+                        .filter((value) => typeof value === 'string')
+                        .map((value) => value.trim())
+                        .filter(Boolean);
+                    if (providerIds.length === 0) {
+                        return { success: false, ok: false, error: 'invalid_provider_ids' };
+                    }
+                }
+                const rawInput = input.input;
+                if (rawInput !== undefined && typeof rawInput !== 'string' && !Array.isArray(rawInput)) {
+                    return { success: false, ok: false, error: 'invalid_input' };
+                }
+                const group = typeof input.group === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(input.group.trim())
+                    ? input.group.trim()
+                    : undefined;
+                let addToGroup;
+                if (typeof input.addToGroup === 'boolean')
+                    addToGroup = input.addToGroup;
+                else if (typeof input.addToGroup === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(input.addToGroup.trim())) {
+                    addToGroup = input.addToGroup.trim();
+                }
+                const bool = (key) => typeof input[key] === 'boolean' ? input[key] : undefined;
+                const startAuth = bool('startAuth') ?? bool('startOAuth');
+                const hubAny = hub;
+                try {
+                    const report = await onboarding.runFreeProviderAutoOnboard({
+                        ...(providerIds ? { providerIds } : {}),
+                        ...(rawInput !== undefined
+                            ? { input: rawInput }
+                            : {}),
+                        ...(bool('dryRun') !== undefined ? { dryRun: bool('dryRun') } : {}),
+                        ...(bool('verify') !== undefined ? { verify: bool('verify') } : {}),
+                        ...(startAuth !== undefined ? { startAuth } : {}),
+                        ...(bool('useEnv') !== undefined ? { useEnv: bool('useEnv') } : {}),
+                        ...(bool('useExisting') !== undefined ? { useExisting: bool('useExisting') } : {}),
+                        ...(bool('enable') !== undefined ? { enable: bool('enable') } : {}),
+                        ...(bool('clearCooldowns') !== undefined ? { clearCooldowns: bool('clearCooldowns') } : {}),
+                        ...(addToGroup !== undefined ? { addToGroup } : {}),
+                        ...(group ? { group } : {}),
+                    }, {
+                        store: hub.store,
+                        ...(hubAny.env ? { env: hubAny.env } : { env: process.env }),
+                        providerDiscoveryDeps: {
+                            ...(hub.providerDiscoveryDeps ?? {}),
+                            ...(hubAny.providerAccounts ? { providerAccounts: hubAny.providerAccounts } : {}),
+                        },
+                        ...(hubAny.freeProviderAuth !== undefined ? { freeProviderAuth: hubAny.freeProviderAuth } : {}),
+                        ...(typeof hub.broadcastState === 'function'
+                            ? { broadcastState: () => hub.broadcastState(true) }
+                            : {}),
+                    });
+                    const importedIds = report.items
+                        .filter((item) => item.status === 'enrolled' || item.status === 'updated')
+                        .map((item) => item.configProviderId || item.existingProviderId || item.providerId);
+                    const updatedIds = report.items
+                        .filter((item) => item.status === 'updated')
+                        .map((item) => item.configProviderId || item.existingProviderId || item.providerId);
+                    const failed = report.items
+                        .filter((item) => item.status === 'failed')
+                        .map((item) => ({
+                        id: item.configProviderId || item.existingProviderId || item.providerId,
+                        reason: item.errorMessage || item.errorCode || 'failed',
+                    }));
+                    const snapshot = typeof hub.getPublicSnapshot === 'function'
+                        ? hub.getPublicSnapshot()
+                        : hub.store.getPublicSnapshot();
+                    return {
+                        success: report.ok,
+                        ok: report.ok,
+                        report,
+                        summary: report.summary,
+                        importedIds,
+                        updatedIds,
+                        failed,
+                        snapshot,
+                    };
+                }
+                catch {
+                    return { success: false, ok: false, error: 'free_onboard_failed' };
+                }
+            })();
+        }
         if (input && input.batchFreeImport === true && Array.isArray(input.items)) {
             const existingIds = new Set(hub.store.getVisibleProviders().map((p) => p.id));
             const importedIds = [];
@@ -1391,7 +1512,7 @@ function registerCustomModelHandlers(hubOrGetter) {
                         const defaultModel = typeof rawItem.defaultModel === 'string' ? rawItem.defaultModel.trim() : '';
                         hub.store.addProvider({
                             id,
-                            name: typeof rawItem.label === 'string' && rawItem.label.trim() ? rawItem.label.trim() : id,
+                            label: typeof rawItem.label === 'string' && rawItem.label.trim() ? rawItem.label.trim() : id,
                             kind: 'api',
                             baseUrl: typeof rawItem.baseUrl === 'string' ? rawItem.baseUrl.trim() : '',
                             apiFormat: typeof rawItem.apiFormat === 'string' ? rawItem.apiFormat.trim() : 'openai',

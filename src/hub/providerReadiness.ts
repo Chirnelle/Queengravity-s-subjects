@@ -31,12 +31,21 @@ export function evaluateProviderReadiness(input: {
     apiKey?: string;
     apiKeyEnc?: string;
     api_key_ref?: string;
+    apiKeys?: Array<{
+      api_key?: string;
+      apiKey?: string;
+      apiKeyEnc?: string;
+      api_key_ref?: string;
+      enabled?: boolean;
+    }>;
     models?: Array<{ id: string; available?: boolean; is_free?: boolean }>;
   };
   disabledProviders?: readonly string[];
   availability?: Record<string, { status?: string; recoverAt?: string | null }>;
   workbuddySources?: Record<string, { loggedIn?: boolean; enabled?: boolean; auth?: { state?: string } }>;
+  providerCheckins?: Record<string, { loggedIn?: boolean; loginStatus?: string }>;
   cooldowns?: Record<string, { until?: string | number; expiresAt?: string | number }>;
+  modelWhitelist?: readonly string[];
   nowMs?: number;
 }): ProviderReadinessResult {
   const provider = input?.provider;
@@ -99,10 +108,38 @@ export function evaluateProviderReadiness(input: {
     }
   }
 
-  // 4. Model list checks.
-  const models = Array.isArray(provider.models) ? provider.models.filter((model) => Boolean(model)) : [];
-  if (models.length === 0) {
+  // 3b. Qoder / Trae CLI login gate (treat unauthenticated CLI providers as disconnected/disabled).
+  if (
+    normId === 'qoder-cn' ||
+    normId === 'qoder-global' ||
+    normId === 'trae-cn' ||
+    normId === 'trae-global'
+  ) {
+    const checkin = input.providerCheckins?.[normId] ?? input.providerCheckins?.[providerId];
+    if (checkin && checkin.loggedIn !== true) {
+      return block(
+        'not_logged_in',
+        `${providerId} is not logged in (${checkin.loginStatus || 'missing'})`,
+      );
+    }
+  }
+
+  // 4. Model list checks (respecting explicit per-provider model whitelist).
+  const allModels = Array.isArray(provider.models) ? provider.models.filter((model) => Boolean(model)) : [];
+  if (allModels.length === 0) {
     return block('no_models', `${providerId} has no configured models`);
+  }
+  const whitelistSet = new Set(
+    (Array.isArray(input.modelWhitelist) ? input.modelWhitelist : [])
+      .filter((entry): entry is string => typeof entry === 'string' && entry.trim().length > 0)
+      .map((entry) => entry.trim().toLowerCase()),
+  );
+  const models =
+    whitelistSet.size > 0
+      ? allModels.filter((model) => whitelistSet.has(String(model.id ?? '').trim().toLowerCase()))
+      : allModels;
+  if (models.length === 0) {
+    return block('all_models_unavailable', `${providerId} has no models matching its model whitelist`);
   }
   if (models.every((model) => model.available === false)) {
     return block('all_models_unavailable', `${providerId} has no available models (all models are marked unavailable)`);
@@ -145,7 +182,26 @@ export function evaluateProviderReadiness(input: {
         ? provider.apiKeyEnc.trim()
         : '';
     const keyRef = typeof provider.api_key_ref === 'string' ? provider.api_key_ref.trim() : '';
-    const hasApiKey = Boolean((rawApiKey && !explicitKeyless) || encryptedKey || keyRef);
+    const hasPoolApiKey = Array.isArray(provider.apiKeys)
+      ? provider.apiKeys.some((slot) => {
+          if (!slot || slot.enabled === false) return false;
+          const sRaw =
+            typeof slot.api_key === 'string'
+              ? slot.api_key.trim()
+              : typeof slot.apiKey === 'string'
+                ? slot.apiKey.trim()
+                : '';
+          const sEnc =
+            typeof slot.apiKeyEnc === 'string' &&
+            slot.apiKeyEnc.trim() &&
+            !slot.apiKeyEnc.trim().startsWith('DECRYPTION_FAILED')
+              ? slot.apiKeyEnc.trim()
+              : '';
+          const sRef = typeof slot.api_key_ref === 'string' ? slot.api_key_ref.trim() : '';
+          return Boolean((sRaw && sRaw !== 'none' && sRaw !== 'keyless') || sEnc || sRef);
+        })
+      : false;
+    const hasApiKey = Boolean((rawApiKey && !explicitKeyless) || encryptedKey || keyRef || hasPoolApiKey);
     const localOrKeyless =
       explicitKeyless ||
       isLocalEndpoint(provider.base_url ?? (provider as { baseUrl?: string }).baseUrl) ||

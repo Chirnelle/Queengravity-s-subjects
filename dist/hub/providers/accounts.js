@@ -72,7 +72,7 @@ class ProviderAccountError extends Error {
 exports.ProviderAccountError = ProviderAccountError;
 const ACCOUNT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/;
 function isManagedProvider(id) {
-    return typeof id === 'string' && types_1.SCHEDULED_PROVIDER_IDS.includes(id);
+    return typeof id === 'string' && types_1.PROVIDER_IDS.includes(id);
 }
 function sanitizeLabel(label, fallback) {
     if (typeof label !== 'string')
@@ -124,7 +124,7 @@ function parseProviderAccountKey(raw) {
     if (parts.length < 2 || parts.length > 3)
         return null;
     const [family, regionToken, accountId = 'default'] = parts;
-    if (family !== 'trae' && family !== 'qoder')
+    if (family !== 'trae' && family !== 'qoder' && family !== 'workbuddy')
         return null;
     let region;
     if (regionToken === 'cn')
@@ -135,7 +135,11 @@ function parseProviderAccountKey(raw) {
         return null;
     if (!ACCOUNT_ID_RE.test(accountId))
         return null;
-    const providerId = `${family}-${region}`;
+    const providerId = (family === 'workbuddy'
+        ? region === 'cn'
+            ? 'workbuddy-cn'
+            : 'workbuddy-intl'
+        : `${family}-${region}`);
     return {
         family,
         region,
@@ -160,6 +164,14 @@ function buildProviderLaunchDescriptor(account, hubDir) {
         providerId: account.providerId,
         profileDir,
     };
+    if (account.family === 'workbuddy') {
+        return {
+            ...base,
+            commandHint: 'workbuddy',
+            args: [],
+            env: { WORKBUDDY_HOME: profileDir },
+        };
+    }
     if (account.family === 'qoder') {
         return {
             ...base,
@@ -284,9 +296,13 @@ class ProviderAccountStore {
         const found = this.state.accounts.find((a) => a.providerId === providerId && a.accountId === accountId);
         return found ? { ...found } : null;
     }
+    isAllowedProvider(providerId) {
+        return (typeof providerId === 'string' &&
+            this.managedProviderIds.includes(providerId));
+    }
     addAccount(input) {
         const { providerId, accountId } = input;
-        if (!isManagedProvider(providerId)) {
+        if (!this.isAllowedProvider(providerId)) {
             throw new ProviderAccountError('INVALID_PROVIDER', `Unsupported provider: ${String(providerId)}`);
         }
         if (typeof accountId !== 'string' || !ACCOUNT_ID_RE.test(accountId)) {
@@ -317,7 +333,7 @@ class ProviderAccountStore {
         return { ...record };
     }
     setActive(providerId, accountId) {
-        if (!isManagedProvider(providerId)) {
+        if (!this.isAllowedProvider(providerId)) {
             throw new ProviderAccountError('INVALID_PROVIDER', `Unsupported provider: ${String(providerId)}`);
         }
         const found = this.state.accounts.find((a) => a.providerId === providerId && a.accountId === accountId);

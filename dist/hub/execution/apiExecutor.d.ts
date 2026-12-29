@@ -4,6 +4,8 @@ import { type AuthBrowserManager } from '../browser/authBrowserManager';
 import type { LocalToolWebBridge } from '../drivers/apiAgentTools';
 import type { HubStateStore } from '../stateStore';
 import { type CandidateAttemptOutcome, type CandidateExecutionContext } from './fallbackGuard';
+/** Placeholder API key used for local no-auth providers (no key required). */
+export declare const LOCAL_NO_AUTH_PLACEHOLDER = "local";
 export declare function resolveRunWebBridge(params: {
     webAccess?: boolean;
     webMode?: 'fetch' | 'browser' | 'auth_browser';

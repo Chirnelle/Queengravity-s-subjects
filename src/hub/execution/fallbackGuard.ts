@@ -1869,7 +1869,16 @@ export function augmentVisibleProviderIdsWithManagedCliAccounts(params: {
     for (const provider of providers) {
       if (!isQoderTraeProviderId(provider.id)) continue;
       if (visibleProviderIds.has(provider.id)) continue;
-      if (managedAccounts.some((account) => account.providerId === provider.id)) {
+      const pid = provider.id as Parameters<ProviderAccountStore['resolveAccountCliEnv']>[0];
+      const hasRealLogin = managedAccounts.some((account) => {
+        if (account.providerId !== provider.id) return false;
+        try {
+          return providerAccounts.resolveAccountCliEnv(pid, account.accountKey).hasProfileAuth === true;
+        } catch {
+          return false;
+        }
+      });
+      if (hasRealLogin) {
         visibleProviderIds.add(provider.id);
       }
     }

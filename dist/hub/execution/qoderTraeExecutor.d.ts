@@ -6,6 +6,11 @@ export declare function acquireIdleCliAccountSlot(params: {
     providerAccounts?: ProviderAccountStore;
     providerId: string;
     taskId: string;
+    cooldowns?: Record<string, {
+        until?: string;
+    }>;
+    nowMs?: number;
+    excludeAccountKeys?: ReadonlySet<string>;
 }): {
     ok: true;
     lease: WorkbuddyProfileLease;

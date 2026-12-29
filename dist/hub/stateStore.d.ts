@@ -13,6 +13,7 @@ export interface HubStateStoreOptions {
     /** Profile-aware CLI capability projection (Trae/Qoder binary readiness). */
     resolveAccountCliEnv?: ResolveDeps['resolveAccountCliEnv'];
     resolveCliBinary?: ResolveDeps['resolveCliBinary'];
+    isCliLoggedIn?: ResolveDeps['isCliLoggedIn'];
     watch?: boolean;
     /** Contract UI v3.6 §1 — optional runtime compaction overrides. */
     compaction?: Partial<ContextCompactionConfig>;
@@ -41,6 +42,7 @@ export declare class HubStateStore {
     private readonly env?;
     private readonly resolveAccountCliEnv?;
     private readonly resolveCliBinary?;
+    private isCliLoggedIn?;
     private cliReady;
     private state;
     private configs;
@@ -64,6 +66,7 @@ export declare class HubStateStore {
     /** Coalesce bursty per-line task log writes into a single atomic disk flush. */
     private schedulePersist;
     private flushPendingPersist;
+    setCliLoginChecker(checker: ResolveDeps['isCliLoggedIn']): void;
     private computeVisible;
     private commit;
     /** Emit state + schema-dirty notifications synchronously to all listeners. */
@@ -124,6 +127,7 @@ export declare class HubStateStore {
         selectedModel?: string;
         thinkingLevel?: ThinkingLevel;
         enabledFreeModels?: string[];
+        modelWhitelist?: string[];
     }): HubState;
     setPinnedSlots(slots: string[]): HubState;
     setCapsuleMetric(metric: CapsuleMetricId | string): HubState;
@@ -203,6 +207,18 @@ export declare class HubStateStore {
     }): import('./types').ProviderAvailabilityRecord | null;
     /** Mark a provider available again (called on task success, login recovery, or recheck). */
     markProviderAvailable(providerId: string): boolean;
+    /**
+     * Learned per-provider concurrency cap (from `providerConcurrencyCaps`), if any.
+     * Returns a sanitized integer >= 1, or undefined when no cap was ever learned.
+     */
+    getLearnedMaxConcurrency(providerId: string): number | undefined;
+    /**
+     * Record a concurrency-induced error for a provider and lower the learned cap by one step.
+     * Never raises an existing cap and never drops below 1. Returns the new cap.
+     */
+    recordProviderConcurrencyError(providerId: string, currentConcurrency: number, reason?: string): number;
+    /** Record a successful run at the learned concurrency cap (resets the reduction streak counter upward). */
+    recordProviderConcurrencySuccess(providerId: string): void;
     /** Acknowledge unavailable-provider HUD alerts (clears capsule badge + yellow banner, keeps provider detail notice). */
     acknowledgeProviderAlerts(providerIds?: string[]): {
         ok: true;

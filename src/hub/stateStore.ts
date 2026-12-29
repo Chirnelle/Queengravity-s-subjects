@@ -175,6 +175,7 @@ export interface HubStateStoreOptions {
   /** Profile-aware CLI capability projection (Trae/Qoder binary readiness). */
   resolveAccountCliEnv?: ResolveDeps['resolveAccountCliEnv'];
   resolveCliBinary?: ResolveDeps['resolveCliBinary'];
+  isCliLoggedIn?: ResolveDeps['isCliLoggedIn'];
   watch?: boolean;
   /** Contract UI v3.6 §1 — optional runtime compaction overrides. */
   compaction?: Partial<ContextCompactionConfig>;
@@ -264,6 +265,7 @@ export class HubStateStore {
   private readonly env?: NodeJS.ProcessEnv;
   private readonly resolveAccountCliEnv?: ResolveDeps['resolveAccountCliEnv'];
   private readonly resolveCliBinary?: ResolveDeps['resolveCliBinary'];
+  private isCliLoggedIn?: ResolveDeps['isCliLoggedIn'];
   private cliReady: boolean;
   private state: HubState;
   private configs: {
@@ -294,6 +296,7 @@ export class HubStateStore {
     this.env = options.env;
     this.resolveAccountCliEnv = options.resolveAccountCliEnv;
     this.resolveCliBinary = options.resolveCliBinary;
+    this.isCliLoggedIn = options.isCliLoggedIn;
     this.cliReady = options.cliReady === true;
     this.compactionOverride = options.compaction;
     ensureHubConfigFiles(this.hubDir);
@@ -369,6 +372,11 @@ export class HubStateStore {
     }
   }
 
+  setCliLoginChecker(checker: ResolveDeps['isCliLoggedIn']): void {
+    this.isCliLoggedIn = checker;
+    this.visible = this.computeVisible();
+  }
+
   private computeVisible(): VisibleProviderSummary[] {
     return getVisibleProviders(this.configs.providers, {
       env: this.env,
@@ -376,6 +384,7 @@ export class HubStateStore {
       cliReady: this.cliReady,
       ...(this.resolveAccountCliEnv ? { resolveAccountCliEnv: this.resolveAccountCliEnv } : {}),
       ...(this.resolveCliBinary ? { resolveCliBinary: this.resolveCliBinary } : {}),
+      ...(this.isCliLoggedIn ? { isCliLoggedIn: this.isCliLoggedIn } : {}),
     });
   }
 
@@ -645,11 +654,28 @@ export class HubStateStore {
 
   setProviderSetting(
     providerId: string,
-    patch: { selectedModel?: string; thinkingLevel?: ThinkingLevel; enabledFreeModels?: string[] },
+    patch: {
+      selectedModel?: string;
+      thinkingLevel?: ThinkingLevel;
+      enabledFreeModels?: string[];
+      modelWhitelist?: string[];
+    },
   ): HubState {
     return this.commit((state) => {
       const current = state.providerSettings[providerId] ?? {};
-      state.providerSettings[providerId] = { ...current, ...patch };
+      const next = { ...current, ...patch };
+      if (Array.isArray(patch.modelWhitelist)) {
+        const cleaned = Array.from(
+          new Set(
+            patch.modelWhitelist
+              .filter((m): m is string => typeof m === 'string' && m.trim().length > 0)
+              .map((m) => m.trim()),
+          ),
+        );
+        if (cleaned.length > 0) next.modelWhitelist = cleaned;
+        else delete next.modelWhitelist;
+      }
+      state.providerSettings[providerId] = next;
     });
   }
 
@@ -867,6 +893,66 @@ export class HubStateStore {
       }
     });
     return cleared;
+  }
+
+  /**
+   * Learned per-provider concurrency cap (from `providerConcurrencyCaps`), if any.
+   * Returns a sanitized integer >= 1, or undefined when no cap was ever learned.
+   */
+  getLearnedMaxConcurrency(providerId: string): number | undefined {
+    const key = normalizeProviderKey(providerId);
+    if (!key) return undefined;
+    const rec = this.state.providerConcurrencyCaps?.[key];
+    if (!rec) return undefined;
+    const raw = rec.maxConcurrency;
+    if (typeof raw !== 'number' || !Number.isFinite(raw)) return undefined;
+    return Math.max(1, Math.floor(raw));
+  }
+
+  /**
+   * Record a concurrency-induced error for a provider and lower the learned cap by one step.
+   * Never raises an existing cap and never drops below 1. Returns the new cap.
+   */
+  recordProviderConcurrencyError(
+    providerId: string,
+    currentConcurrency: number,
+    reason?: string,
+  ): number {
+    const key = normalizeProviderKey(providerId);
+    const observedRaw = typeof currentConcurrency === 'number' && Number.isFinite(currentConcurrency)
+      ? Math.floor(currentConcurrency)
+      : 1;
+    const observed = Math.max(1, observedRaw);
+    const existing = key ? this.getLearnedMaxConcurrency(key) : undefined;
+    const nextCap = Math.max(1, Math.min(existing ?? observed, observed) - 1);
+    if (!key) return nextCap;
+    const lastReducedAt = this.now();
+    const trimmedReason = reason ? String(reason).slice(0, 120) : '';
+    this.commit((draft) => {
+      if (!draft.providerConcurrencyCaps) draft.providerConcurrencyCaps = {};
+      draft.providerConcurrencyCaps[key] = {
+        maxConcurrency: nextCap,
+        lastReducedAt,
+        ...(trimmedReason ? { reason: trimmedReason } : {}),
+        consecutiveSuccesses: 0,
+      };
+    });
+    return nextCap;
+  }
+
+  /** Record a successful run at the learned concurrency cap (resets the reduction streak counter upward). */
+  recordProviderConcurrencySuccess(providerId: string): void {
+    const key = normalizeProviderKey(providerId);
+    if (!key) return;
+    if (!this.state.providerConcurrencyCaps?.[key]) return;
+    this.commit((draft) => {
+      const rec = draft.providerConcurrencyCaps?.[key];
+      if (!rec) return;
+      const prior = typeof rec.consecutiveSuccesses === 'number' && Number.isFinite(rec.consecutiveSuccesses)
+        ? rec.consecutiveSuccesses
+        : 0;
+      rec.consecutiveSuccesses = prior + 1;
+    });
   }
 
   /** Acknowledge unavailable-provider HUD alerts (clears capsule badge + yellow banner, keeps provider detail notice). */

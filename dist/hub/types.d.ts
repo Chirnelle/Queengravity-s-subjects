@@ -52,6 +52,26 @@ export interface ProviderModelSpec {
 }
 export type ProviderDriver = 'api_agent' | 'cli_subagent' | 'ide';
 export type QuotaDriver = 'balance_api' | 'rate_limit' | 'local_ledger' | 'oauth_credits';
+export interface ProviderApiKeySlot {
+    /** Stable slot identifier within the provider (e.g. "key-1", "work", "backup"). */
+    id: string;
+    /** Optional user-friendly label (never contains the secret). */
+    label?: string;
+    /** Legacy/plaintext API key (auto-migrated to apiKeyEnc when safeStorage is available). */
+    apiKey?: string;
+    /** DPAPI/safeStorage encrypted API key ("dpapi:<base64>"). */
+    apiKeyEnc?: string;
+    /** Reference string ("inline:...", "env:...", "custom_model:..."). */
+    api_key_ref?: string;
+    /** Default true; set false to temporarily disable this key slot without deleting it. */
+    enabled?: boolean;
+}
+export interface ProviderApiKeySlotPublic {
+    id: string;
+    label: string;
+    enabled: boolean;
+    configured: boolean;
+}
 export interface ProviderConfig {
     id: string;
     label?: string;
@@ -64,7 +84,11 @@ export interface ProviderConfig {
     apiKey?: string;
     /** Contract UI v3.7 §1 — DPAPI/safeStorage encrypted API key ("dpapi:<base64>"). */
     apiKeyEnc?: string;
+    /** Multi-API key pool for the same provider (concurrent/failover key slots). */
+    apiKeys?: ProviderApiKeySlot[];
     thinking_mapping?: ThinkingMapping;
+    /** Default thinking level for this provider (editable in providers.json; overridden by request/HUD). */
+    thinking_level?: ThinkingLevel;
     cli_command?: string;
     dynamic_models?: boolean;
     category?: ProviderCategory;
@@ -611,6 +635,12 @@ export interface ProviderAvailabilityRecord {
     lastTaskId?: string;
     acknowledgedByUserAt?: string | null;
 }
+export interface ProviderConcurrencyMemoryRecord {
+    maxConcurrency: number;
+    lastReducedAt: number;
+    reason?: string;
+    consecutiveSuccesses?: number;
+}
 export interface HubState {
     version: 1;
     updatedAt: string;
@@ -634,6 +664,8 @@ export interface HubState {
         selectedModel?: string;
         thinkingLevel?: ThinkingLevel;
         enabledFreeModels?: string[];
+        /** Explicit per-provider model whitelist; when non-empty, only listed models may be routed. */
+        modelWhitelist?: string[];
     }>;
     cooldowns: Record<string, CooldownEntry>;
     quotas: Record<string, ProviderQuotaSnapshot>;
@@ -664,6 +696,8 @@ export interface HubState {
     agentAutoTune?: AgentAutoTuneState;
     /** Temporary provider unavailability ledger (auto-recovers on expiry, events, or passive probe). */
     providerAvailability?: Record<string, ProviderAvailabilityRecord>;
+    /** Learned per-provider concurrency caps persisted after concurrent errors. */
+    providerConcurrencyCaps?: Record<string, ProviderConcurrencyMemoryRecord>;
     /** REQ-029 — per-session architecture/routing overrides; global values remain fallback. */
     sessionSettings?: Record<string, SessionOverrideSettings>;
     /** REQ-036 — AI-managed provider groups for free-quota concurrent dispatch (no raw keys). */
@@ -688,11 +722,15 @@ export interface VisibleProviderSummary {
     configured: boolean;
     models: ProviderModelSpec[];
     thinkingKinds: 'none' | 'model_switch' | 'field';
+    /** Default thinking level configured in providers.json (if set). */
+    defaultThinkingLevel?: ThinkingLevel;
     category?: ProviderCategory;
     /** REQ-056 — IDE worker adapter type (`trae` for CDP + MCP callback worker). */
     ideType?: string;
     endpoint?: string;
     hasApiKey: boolean;
+    /** Sanitized multi-API key slot metadata (never contains raw keys). */
+    apiKeySlots?: ProviderApiKeySlotPublic[];
     baseUrl?: string;
     workbuddySource?: 'cn' | 'intl';
     resetTimezone?: string;
@@ -1156,4 +1194,8 @@ export declare const THINKING_LEVELS: readonly ThinkingLevel[];
 export declare function isThinkingLevel(value: unknown): value is ThinkingLevel;
 /** True when the user has explicitly disabled `providerId` in HubState. */
 export declare function isProviderDisabled(state: HubState, providerId: string): boolean;
+/** Resolve effective model whitelist for a provider (empty array = allow all available models). */
+export declare function getProviderModelWhitelist(state: HubState | undefined, providerId: string): string[];
+/** True when `modelId` is permitted by the provider's model whitelist (always true if whitelist is empty). */
+export declare function isModelAllowedByWhitelist(state: HubState | undefined, providerId: string, modelId: string): boolean;
 //# sourceMappingURL=types.d.ts.map

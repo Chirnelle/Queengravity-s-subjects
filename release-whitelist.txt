@@ -838,3 +838,6 @@ dist/hub/state/cooldownState.js
 dist/hub/state/mainAgentState.js
 dist/hub/state/taskHistoryState.js
 dist/hub/state/workbuddyState.js
+
+# added by trace_runtime.py
+dist/hub/freeProviderOnboarding.js

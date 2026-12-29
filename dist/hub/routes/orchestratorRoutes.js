@@ -343,7 +343,7 @@ async function handleOrchestratorPostRoutes(ctx, body) {
             });
             return;
         }
-        const created = await (0, routeContext_1.getOrchestratorService)(options).createRun(body);
+        const created = await (0, routeContext_1.getOrchestratorService)(options).createRun(body, routingSessionId);
         (0, routeContext_1.getAutoMode)(options).noteDag(routingSessionId, (0, autoMode_1.countDagWriteTasks)(body));
         (0, routeContext_1.sendJson)(res, 200, created);
         return;

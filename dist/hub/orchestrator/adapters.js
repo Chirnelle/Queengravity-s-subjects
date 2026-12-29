@@ -54,6 +54,7 @@ exports.createOrchestratorService = createOrchestratorService;
  */
 const fs = __importStar(require("node:fs"));
 const path = __importStar(require("node:path"));
+const types_1 = require("../types");
 const providerReadiness_1 = require("../providerReadiness");
 const contractV1_1 = require("../contractV1");
 const routingPlan_1 = require("../routingPlan");
@@ -70,7 +71,7 @@ const evidence_1 = require("./evidence");
 const checkpoint_1 = require("./checkpoint");
 const verify_1 = require("../verify");
 const store_1 = require("./store");
-const types_1 = require("./types");
+const types_2 = require("./types");
 function abortError() {
     const error = new Error('ABORTED');
     error.name = 'AbortError';
@@ -596,8 +597,24 @@ function accountKeysForProvider(provider, sourceId, options) {
         candidates = runtimeProvider.accountKeys;
     }
     else if (Array.isArray(runtimeProvider.apiKeys) && runtimeProvider.apiKeys.length > 0) {
-        // Never copy raw key values into slot metadata; use stable index labels.
-        candidates = runtimeProvider.apiKeys.map((_key, index) => `key-${index + 1}`);
+        // Never copy raw key values into slot metadata; use stable slot ids/labels.
+        const slotKeys = [];
+        if (provider.apiKeyEnc || provider.apiKey || provider.api_key_ref) {
+            slotKeys.push('default');
+        }
+        runtimeProvider.apiKeys.forEach((slot, index) => {
+            if (typeof slot === 'string') {
+                slotKeys.push(`key-${index + 1}`);
+                return;
+            }
+            if (slot && typeof slot === 'object') {
+                const s = slot;
+                if (s.enabled === false)
+                    return;
+                slotKeys.push(typeof s.id === 'string' && s.id.trim() ? s.id.trim() : `key-${index + 1}`);
+            }
+        });
+        candidates = slotKeys;
     }
     const keys = [];
     const seen = new Set();
@@ -664,6 +681,7 @@ function readinessProviderInput(provider, canonicalId) {
         apiKey: provider.apiKey,
         apiKeyEnc: provider.apiKeyEnc,
         api_key_ref: provider.api_key_ref,
+        ...(Array.isArray(provider.apiKeys) ? { apiKeys: provider.apiKeys } : {}),
         models: provider.models,
     };
 }
@@ -720,7 +738,9 @@ function partitionWorkerSlotsByReadiness(workers, input) {
                 disabledProviders: input.state.disabledProviders,
                 availability: input.state.providerAvailability,
                 workbuddySources: input.state.workbuddySources,
+                providerCheckins: input.providerCheckins,
                 cooldowns,
+                modelWhitelist: (0, types_1.getProviderModelWhitelist)(input.state, canonical),
                 nowMs: input.nowMs,
             });
             if (!readiness.ready) {
@@ -773,7 +793,9 @@ function nonRoutableWorkersFromProviders(input) {
             disabledProviders: input.state.disabledProviders,
             availability: input.state.providerAvailability,
             workbuddySources: input.state.workbuddySources,
+            providerCheckins: input.providerCheckins,
             cooldowns,
+            modelWhitelist: (0, types_1.getProviderModelWhitelist)(input.state, canonical),
             nowMs: input.nowMs,
         });
         if (readiness.ready)
@@ -806,7 +828,9 @@ function nonRoutableWorkersFromProviders(input) {
  *  - DeepSeek is opt-in only (default forbidden as a subagent provider).
  */
 function buildOrchestratorWorkerSlots(options) {
-    const state = options.store.getState();
+    const state = options.sessionId
+        ? options.store.getEffectiveState(options.sessionId)
+        : options.store.getState();
     const configs = options.store.getConfigs();
     const now = options.now ?? Date.now();
     let visibleProviderIds;
@@ -855,7 +879,11 @@ function buildOrchestratorWorkerSlots(options) {
         rankIndex += 1;
         const local = isLocalProvider(provider);
         const accountKeys = accountKeysForProvider(provider, sourceId, options);
-        const perSlotConcurrency = sourceId ? 1 : local ? 1 : maxConcurrency;
+        const baseSlotConcurrency = sourceId ? 1 : local ? 1 : maxConcurrency;
+        const learnedCap = options.store.getLearnedMaxConcurrency?.(provider.id);
+        const perSlotConcurrency = typeof learnedCap === 'number' && Number.isFinite(learnedCap)
+            ? Math.max(1, Math.min(baseSlotConcurrency, learnedCap))
+            : baseSlotConcurrency;
         const multiAccount = accountKeys.length > 1;
         for (const accountKey of accountKeys) {
             const slotProviderId = sourceId
@@ -887,7 +915,7 @@ function buildOrchestratorWorkerSlots(options) {
             }
             const safeProvider = String(slotProviderId).replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 64);
             const safeAccount = accountKey.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 32);
-            for (const tier of types_1.WORKER_TIERS) {
+            for (const tier of types_2.WORKER_TIERS) {
                 slots.push({
                     workerId: `w${priority}-${safeProvider}-${safeAccount}-${tier}`,
                     providerId: slotProviderId,
@@ -1178,6 +1206,7 @@ class OrchestratorService {
         this.workerSlotsOption = options.workerSlots;
         this.executorOption = options.executor;
         this.providerAccounts = options.providerAccounts;
+        this.providerCheckins = options.providerCheckins;
         this.allowDeepseekWorker = options.allowDeepseekWorker;
         this.accountKeysByProvider = options.accountKeysByProvider;
         this.verify = options.verify ?? createRunVerifier(new verify_1.ProjectVerifier(options.hubDir));
@@ -1256,7 +1285,7 @@ class OrchestratorService {
         }
         return { mode };
     }
-    currentWorkerSlots() {
+    currentWorkerSlots(sessionId) {
         if (typeof this.workerSlotsOption === 'function')
             return this.workerSlotsOption();
         if (Array.isArray(this.workerSlotsOption))
@@ -1267,6 +1296,7 @@ class OrchestratorService {
             profileLock: this.profileLock,
             cliReady: typeof this.cliReady === 'function' ? this.cliReady() : this.cliReady,
             now: this.now(),
+            ...(sessionId ? { sessionId } : {}),
             ...(this.providerAccounts ? { providerAccounts: this.providerAccounts } : {}),
             ...(this.allowDeepseekWorker === true ? { allowDeepseekWorker: true } : {}),
             ...(this.accountKeysByProvider ? { accountKeysByProvider: this.accountKeysByProvider } : {}),
@@ -1281,29 +1311,29 @@ class OrchestratorService {
     }
     requireRunTask(runId, taskId) {
         if (!isSafeRunOrTaskId(runId)) {
-            throw serviceError(types_1.ORCH_RUN_NOT_FOUND, `Run not found: ${runId}`, 404);
+            throw serviceError(types_2.ORCH_RUN_NOT_FOUND, `Run not found: ${runId}`, 404);
         }
         if (!isSafeRunOrTaskId(taskId)) {
             throw serviceError('ORCH_TASK_NOT_FOUND', `Task not found: ${taskId}`, 404);
         }
         const record = this.store.loadRun(runId);
         if (!record)
-            throw serviceError(types_1.ORCH_RUN_NOT_FOUND, `Run not found: ${runId}`, 404);
+            throw serviceError(types_2.ORCH_RUN_NOT_FOUND, `Run not found: ${runId}`, 404);
         const tasks = Array.isArray(record.dag?.tasks) ? record.dag.tasks : [];
         const task = tasks.find((item) => item.taskId === taskId);
         if (!task)
             throw serviceError('ORCH_TASK_NOT_FOUND', `Task not found: ${taskId}`, 404);
         return { record, task };
     }
-    async createRun(input) {
-        const arch = this.assertArchitectureAllowsDispatch();
+    async createRun(input, sessionId) {
+        const arch = this.assertArchitectureAllowsDispatch(sessionId);
         if (!input || typeof input !== 'object' || Array.isArray(input)) {
-            throw new types_1.OrchestratorValidationError(types_1.ORCH_TASK_SPEC_INVALID, 'Run input must be an object');
+            throw new types_2.OrchestratorValidationError(types_2.ORCH_TASK_SPEC_INVALID, 'Run input must be an object');
         }
         let rawDag;
         if (input.dag !== undefined) {
             if (!input.dag || typeof input.dag !== 'object' || Array.isArray(input.dag)) {
-                throw new types_1.OrchestratorValidationError(types_1.ORCH_TASK_SPEC_INVALID, 'dag must be an object');
+                throw new types_2.OrchestratorValidationError(types_2.ORCH_TASK_SPEC_INVALID, 'dag must be an object');
             }
             rawDag = {
                 ...input.dag,
@@ -1324,20 +1354,20 @@ class OrchestratorService {
         const normalized = (0, dag_1.validateDagSpec)(rawDag);
         const candidateRunId = input.runId ?? normalized.runId ?? undefined;
         if (candidateRunId !== undefined && !isSafeRunOrTaskId(candidateRunId)) {
-            throw new types_1.OrchestratorValidationError(types_1.ORCH_TASK_SPEC_INVALID, 'runId must match [A-Za-z0-9][A-Za-z0-9._-]{0,127}');
+            throw new types_2.OrchestratorValidationError(types_2.ORCH_TASK_SPEC_INVALID, 'runId must match [A-Za-z0-9][A-Za-z0-9._-]{0,127}');
         }
         const runId = candidateRunId ?? makeRunId();
         if (this.runs.has(runId) || this.store.loadRun(runId)) {
             throw serviceError('ORCH_RUN_EXISTS', `Run already exists: ${runId}`, 409);
         }
         const dagForRun = { ...normalized, runId };
-        return this.launch(runId, arch.mode, (dispatcher, options) => dispatcher.run(dagForRun, { ...options, runId }));
+        return this.launch(runId, arch.mode, (dispatcher, options) => dispatcher.run(dagForRun, { ...options, runId }), sessionId);
     }
     /** Start a dispatcher for `runId` in the background and register it as the live run. */
-    launch(runId, architectureMode, start) {
-        const state = this.hubStore.getState();
+    launch(runId, architectureMode, start, sessionId) {
+        const state = sessionId ? this.hubStore.getEffectiveState(sessionId) : this.hubStore.getState();
         const controller = new AbortController();
-        const workers = this.currentWorkerSlots();
+        const workers = this.currentWorkerSlots(sessionId);
         const active = {
             runId,
             controller,
@@ -1419,7 +1449,7 @@ class OrchestratorService {
     async resumeRun(runId) {
         const arch = this.assertArchitectureAllowsDispatch();
         if (!isSafeRunOrTaskId(runId)) {
-            throw serviceError(types_1.ORCH_RUN_NOT_FOUND, `Run not found: ${runId}`, 404);
+            throw serviceError(types_2.ORCH_RUN_NOT_FOUND, `Run not found: ${runId}`, 404);
         }
         const current = this.runs.get(runId);
         const refuseIfExecuting = (run) => {
@@ -1446,7 +1476,7 @@ class OrchestratorService {
             refuseIfExecuting(this.runs.get(runId));
         const existing = this.store.loadRun(runId);
         if (!existing) {
-            throw serviceError(types_1.ORCH_RUN_NOT_FOUND, `Run not found: ${runId}`, 404);
+            throw serviceError(types_2.ORCH_RUN_NOT_FOUND, `Run not found: ${runId}`, 404);
         }
         (0, dag_1.validateDagSpec)(existing.dag);
         const created = this.launch(runId, arch.mode, (dispatcher, options) => dispatcher.resume(runId, options));
@@ -1471,19 +1501,19 @@ class OrchestratorService {
     saveCheckpoint(runId, taskId, input) {
         this.requireRunTask(runId, taskId);
         if (!input || typeof input !== 'object' || Array.isArray(input)) {
-            throw serviceError(types_1.ORCH_RESUME_INVALID, 'Checkpoint input must be an object', 400);
+            throw serviceError(types_2.ORCH_RESUME_INVALID, 'Checkpoint input must be an object', 400);
         }
         const hasMessages = input.messages !== undefined;
         const hasHandoff = input.handoff !== undefined;
         const hasHandoffText = input.handoffText !== undefined;
         if (!hasMessages && !hasHandoff && !hasHandoffText) {
-            throw serviceError(types_1.ORCH_RESUME_INVALID, 'Checkpoint input requires messages, handoff, or handoffText', 400);
+            throw serviceError(types_2.ORCH_RESUME_INVALID, 'Checkpoint input requires messages, handoff, or handoffText', 400);
         }
         if (hasMessages && !Array.isArray(input.messages)) {
-            throw serviceError(types_1.ORCH_RESUME_INVALID, 'messages must be an array', 400);
+            throw serviceError(types_2.ORCH_RESUME_INVALID, 'messages must be an array', 400);
         }
         if (hasHandoffText && typeof input.handoffText !== 'string') {
-            throw serviceError(types_1.ORCH_RESUME_INVALID, 'handoffText must be a string', 400);
+            throw serviceError(types_2.ORCH_RESUME_INVALID, 'handoffText must be a string', 400);
         }
         let parsedHandoff = null;
         if (hasHandoffText || hasHandoff) {
@@ -1493,7 +1523,7 @@ class OrchestratorService {
             else {
                 const rawHandoff = input.handoff;
                 if (!rawHandoff || typeof rawHandoff !== 'object' || Array.isArray(rawHandoff)) {
-                    throw serviceError(types_1.ORCH_RESUME_INVALID, 'handoff must be an object', 400);
+                    throw serviceError(types_2.ORCH_RESUME_INVALID, 'handoff must be an object', 400);
                 }
                 const fields = rawHandoff;
                 const complete = typeof fields.done === 'string' &&
@@ -1503,13 +1533,13 @@ class OrchestratorService {
                     typeof fields.next === 'string' &&
                     fields.next.trim() !== '';
                 if (!complete) {
-                    throw serviceError(types_1.ORCH_RESUME_INVALID, 'handoff requires non-empty done, blocker, and next strings', 400);
+                    throw serviceError(types_2.ORCH_RESUME_INVALID, 'handoff requires non-empty done, blocker, and next strings', 400);
                 }
                 parsedHandoff = (0, checkpoint_1.parseHandoff)((0, checkpoint_1.renderHandoff)(fields));
             }
             if (!parsedHandoff || !parsedHandoff.ok || !parsedHandoff.handoff) {
                 const issues = parsedHandoff?.issues ?? [];
-                throw serviceError(types_1.ORCH_RESUME_INVALID, `Invalid handoff: ${issues.map((issue) => issue.message).join('; ') || 'parse failed'}`, 400, { issues });
+                throw serviceError(types_2.ORCH_RESUME_INVALID, `Invalid handoff: ${issues.map((issue) => issue.message).join('; ') || 'parse failed'}`, 400, { issues });
             }
         }
         const checkpoint = this.checkpointStore();
@@ -1572,9 +1602,9 @@ class OrchestratorService {
     buildWaitResponse(active, record, sinceSeq, timedOut) {
         const terminal = isTerminalOutcome(record.status);
         const status = record.status;
-        const rawStats = record.stats ?? (0, types_1.createEmptyRunStats)(record.dag?.tasks?.length ?? 0);
+        const rawStats = record.stats ?? (0, types_2.createEmptyRunStats)(record.dag?.tasks?.length ?? 0);
         const statsBase = {
-            ...(0, types_1.createEmptyRunStats)(record.dag?.tasks?.length ?? 0),
+            ...(0, types_2.createEmptyRunStats)(record.dag?.tasks?.length ?? 0),
             ...rawStats,
         };
         if (active) {
@@ -1667,11 +1697,11 @@ class OrchestratorService {
     }
     async waitForRun(runId, options = {}) {
         if (!isSafeRunOrTaskId(runId)) {
-            throw serviceError(types_1.ORCH_RUN_NOT_FOUND, `Run not found: ${runId}`, 404);
+            throw serviceError(types_2.ORCH_RUN_NOT_FOUND, `Run not found: ${runId}`, 404);
         }
         const active = this.runs.get(runId);
         if (!active && !this.store.loadRun(runId)) {
-            throw serviceError(types_1.ORCH_RUN_NOT_FOUND, `Run not found: ${runId}`, 404);
+            throw serviceError(types_2.ORCH_RUN_NOT_FOUND, `Run not found: ${runId}`, 404);
         }
         const sinceSeq = typeof options.sinceSeq === 'number' && Number.isFinite(options.sinceSeq)
             ? Math.max(0, Math.floor(options.sinceSeq))
@@ -1700,7 +1730,7 @@ class OrchestratorService {
                     await this.waitForChange(active, Math.min(remaining, 50), options.signal);
                     continue;
                 }
-                throw serviceError(types_1.ORCH_RUN_NOT_FOUND, `Run not found: ${runId}`, 404);
+                throw serviceError(types_2.ORCH_RUN_NOT_FOUND, `Run not found: ${runId}`, 404);
             }
             const terminal = isTerminalOutcome(record.status);
             if (terminal || active?.done) {
@@ -1726,7 +1756,7 @@ class OrchestratorService {
         if (!record) {
             if (finalActive?.error)
                 throw finalActive.error;
-            throw serviceError(types_1.ORCH_RUN_NOT_FOUND, `Run not found: ${runId}`, 404);
+            throw serviceError(types_2.ORCH_RUN_NOT_FOUND, `Run not found: ${runId}`, 404);
         }
         const response = this.buildWaitResponse(finalActive, record, sinceSeq, timedOut);
         if (response.done &&
@@ -1765,13 +1795,13 @@ class OrchestratorService {
     }
     async abortRun(runId) {
         if (!isSafeRunOrTaskId(runId)) {
-            throw serviceError(types_1.ORCH_RUN_NOT_FOUND, `Run not found: ${runId}`, 404);
+            throw serviceError(types_2.ORCH_RUN_NOT_FOUND, `Run not found: ${runId}`, 404);
         }
         const active = this.runs.get(runId);
         if (!active) {
             const record = this.store.loadRun(runId);
             if (!record)
-                throw serviceError(types_1.ORCH_RUN_NOT_FOUND, `Run not found: ${runId}`, 404);
+                throw serviceError(types_2.ORCH_RUN_NOT_FOUND, `Run not found: ${runId}`, 404);
             if (isTerminalOutcome(record.status)) {
                 return { ok: true, runId, status: record.status, outcome: record.status };
             }
@@ -1839,7 +1869,7 @@ class OrchestratorService {
                 else if (taskStatus === 'ESCALATED')
                     counts.escalated += 1;
             }
-            const baseStats = record?.stats ?? (0, types_1.createEmptyRunStats)(dagTasks.length);
+            const baseStats = record?.stats ?? (0, types_2.createEmptyRunStats)(dagTasks.length);
             const stats = {
                 ...baseStats,
                 savedTokensEst: Math.max(baseStats.savedTokensEst ?? 0, active.savedTokensEst ?? 0),
@@ -1893,7 +1923,7 @@ class OrchestratorService {
             blocked = true;
             reason = error instanceof Error ? error.message : String(error);
         }
-        const slots = this.currentWorkerSlots();
+        const slots = this.currentWorkerSlots(sessionId);
         const nowMs = this.now();
         let providers = [];
         let visibleProviders = [];
@@ -1913,7 +1943,19 @@ class OrchestratorService {
         catch {
             visibleProviders = [];
         }
-        const partition = partitionWorkerSlotsByReadiness(slots, { state, providers, nowMs });
+        let checkins;
+        try {
+            checkins = this.providerCheckins?.();
+        }
+        catch {
+            checkins = undefined;
+        }
+        const partition = partitionWorkerSlotsByReadiness(slots, {
+            state,
+            providers,
+            ...(checkins ? { providerCheckins: checkins } : {}),
+            nowMs,
+        });
         const explicitSlots = this.workerSlotsOption !== undefined;
         const representedProviderIds = new Set();
         for (const worker of [...partition.workers, ...partition.nonRoutableWorkers]) {
@@ -1930,6 +1972,7 @@ class OrchestratorService {
                 state,
                 providers,
                 visibleProviders,
+                ...(checkins ? { providerCheckins: checkins } : {}),
                 representedProviderIds,
                 nowMs,
             });
@@ -1962,14 +2005,14 @@ class OrchestratorService {
     }
     readManifest(runId, taskId) {
         if (!isSafeRunOrTaskId(runId)) {
-            throw serviceError(types_1.ORCH_RUN_NOT_FOUND, `Run not found: ${runId}`, 404);
+            throw serviceError(types_2.ORCH_RUN_NOT_FOUND, `Run not found: ${runId}`, 404);
         }
         if (!isSafeRunOrTaskId(taskId)) {
             throw serviceError('ORCH_TASK_NOT_FOUND', `Task not found: ${taskId}`, 404);
         }
         const record = this.store.loadRun(runId);
         if (!record)
-            throw serviceError(types_1.ORCH_RUN_NOT_FOUND, `Run not found: ${runId}`, 404);
+            throw serviceError(types_2.ORCH_RUN_NOT_FOUND, `Run not found: ${runId}`, 404);
         const exists = Array.isArray(record.dag?.tasks) && record.dag.tasks.some((t) => t.taskId === taskId);
         if (!exists)
             throw serviceError('ORCH_TASK_NOT_FOUND', `Task not found: ${taskId}`, 404);

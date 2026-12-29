@@ -11,6 +11,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { createHash } from 'node:crypto';
 import {
+  PROVIDER_IDS,
   SCHEDULED_PROVIDER_IDS,
   accountKeyForProvider,
   providerFamilyOf,
@@ -78,7 +79,7 @@ interface ProviderAccountsFile {
 const ACCOUNT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/;
 
 function isManagedProvider(id: unknown): id is ProviderId {
-  return typeof id === 'string' && (SCHEDULED_PROVIDER_IDS as readonly string[]).includes(id);
+  return typeof id === 'string' && (PROVIDER_IDS as readonly string[]).includes(id);
 }
 
 function sanitizeLabel(label: unknown, fallback: string): string {
@@ -139,13 +140,19 @@ export function parseProviderAccountKey(raw: unknown): {
   const parts = raw.trim().split(':').map((p) => p.trim());
   if (parts.length < 2 || parts.length > 3) return null;
   const [family, regionToken, accountId = 'default'] = parts;
-  if (family !== 'trae' && family !== 'qoder') return null;
+  if (family !== 'trae' && family !== 'qoder' && family !== 'workbuddy') return null;
   let region: ProviderRegion;
   if (regionToken === 'cn') region = 'cn';
   else if (regionToken === 'global' || regionToken === 'intl') region = 'global';
   else return null;
   if (!ACCOUNT_ID_RE.test(accountId)) return null;
-  const providerId = `${family}-${region}` as ProviderId;
+  const providerId = (
+    family === 'workbuddy'
+      ? region === 'cn'
+        ? 'workbuddy-cn'
+        : 'workbuddy-intl'
+      : `${family}-${region}`
+  ) as ProviderId;
   return {
     family,
     region,
@@ -192,6 +199,14 @@ export function buildProviderLaunchDescriptor(
     providerId: account.providerId,
     profileDir,
   };
+  if (account.family === 'workbuddy') {
+    return {
+      ...base,
+      commandHint: 'workbuddy',
+      args: [],
+      env: { WORKBUDDY_HOME: profileDir },
+    };
+  }
   if (account.family === 'qoder') {
     return {
       ...base,
@@ -327,13 +342,20 @@ export class ProviderAccountStore {
     return found ? { ...found } : null;
   }
 
+  private isAllowedProvider(providerId: unknown): providerId is ProviderId {
+    return (
+      typeof providerId === 'string' &&
+      (this.managedProviderIds as readonly string[]).includes(providerId)
+    );
+  }
+
   addAccount(input: {
     providerId: ProviderId;
     accountId: string;
     label?: string;
   }): ProviderAccountRecord {
     const { providerId, accountId } = input;
-    if (!isManagedProvider(providerId)) {
+    if (!this.isAllowedProvider(providerId)) {
       throw new ProviderAccountError('INVALID_PROVIDER', `Unsupported provider: ${String(providerId)}`);
     }
     if (typeof accountId !== 'string' || !ACCOUNT_ID_RE.test(accountId)) {
@@ -365,7 +387,7 @@ export class ProviderAccountStore {
   }
 
   setActive(providerId: ProviderId, accountId: string): ProviderAccountRecord {
-    if (!isManagedProvider(providerId)) {
+    if (!this.isAllowedProvider(providerId)) {
       throw new ProviderAccountError('INVALID_PROVIDER', `Unsupported provider: ${String(providerId)}`);
     }
     const found = this.state.accounts.find(

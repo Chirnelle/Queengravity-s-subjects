@@ -496,6 +496,25 @@ function resolveCliBinary(options = {}) {
             }
         }
     }
+    // 3b. Non-Windows user-local bin directories
+    // (~/.local/bin, ~/.npm-global/bin, $npm_config_prefix/bin) — commonly NOT on
+    // PATH for GUI-launched processes (Electron/macOS Finder, launchd, systemd).
+    if (platform !== 'win32') {
+        const unixHome = env.HOME || os.homedir();
+        const userBinDirs = [
+            path.join(unixHome, '.local', 'bin'),
+            path.join(unixHome, '.npm-global', 'bin'),
+            ...(env.npm_config_prefix ? [path.join(env.npm_config_prefix, 'bin')] : []),
+        ];
+        for (const dir of userBinDirs) {
+            for (const name of binNames) {
+                const candidate = path.join(dir, name);
+                if (safeExists(existsSync, candidate) && isRunnableCliCandidate(candidate, existsSync)) {
+                    return finalizeResolved(candidate, 'path', platform, existsSync, readFileSync, env);
+                }
+            }
+        }
+    }
     // 4. Windows %APPDATA%\npm global package fallback
     if (platform === 'win32' && env.APPDATA) {
         const base = path.join(env.APPDATA, 'npm', 'node_modules', '@tencent-ai', 'codebuddy-code', 'bin', 'codebuddy');

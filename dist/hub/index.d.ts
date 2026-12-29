@@ -73,6 +73,8 @@ export interface HubRuntimeOptions {
     /** Optional pricing catalog / dependency overrides for automatic pricing refresh. */
     pricingCatalog?: import('./pricingCatalog').PricingCatalog;
     providerPricingDeps?: import('./providerPricing').ProviderPricingDeps;
+    /** Optional model-discovery dependency overrides (tests / free-provider onboarding). */
+    providerDiscoveryDeps?: import('./providerDiscovery').ProviderDiscoveryDeps;
     /** Set false to disable automatic pricing refresh at startup/discovery (tests). */
     autoPricingRefresh?: boolean;
     /** REQ-056 — optional TRAE IDE worker dependency/timing overrides (tests). */
@@ -149,6 +151,8 @@ export interface HubRuntime {
     readonly hubDir: string;
     readonly pricingCatalog?: import('./pricingCatalog').PricingCatalog;
     readonly providerPricingDeps?: import('./providerPricing').ProviderPricingDeps;
+    readonly providerDiscoveryDeps?: import('./providerDiscovery').ProviderDiscoveryDeps;
+    readonly env?: NodeJS.ProcessEnv;
     readonly workbuddyModelsBySource: Record<WorkbuddySourceId, WorkbuddyModelsManager>;
     readonly server: http.Server;
     readonly advisorCoordinator: AdvisorCoordinator;

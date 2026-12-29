@@ -131,6 +131,8 @@ export declare const HUD_FREE_BLUEPRINTS: ReadonlyArray<{
     baseUrl: string;
     defaultModel: string;
 }>;
+/** Match an existing provider id to a free blueprint (aliases/normalized ids incl. opencode-go). */
+export declare function hudProviderMatchesFreeBlueprint(blueprintId: string, providerId: string): boolean;
 export type RoutingTierId = 'free_first' | 'cheap_workhorse';
 /** Resolve the active routing tier (legacy `workbuddy_cli` maps to `cheap_workhorse`). */
 export declare function activeRoutingTier(snapshot: HubPublicSnapshot | null): RoutingTierId | null;

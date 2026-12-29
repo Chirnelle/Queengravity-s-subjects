@@ -12,26 +12,44 @@ const fallbackRouter_1 = require("../fallbackRouter");
 const workspaceLock_1 = require("../workspaceLock");
 const fallbackGuard_1 = require("./fallbackGuard");
 function acquireIdleCliAccountSlot(params) {
-    const { profileLock, providerAccounts, providerId, taskId } = params;
+    const { profileLock, providerAccounts, providerId, taskId, cooldowns, nowMs = Date.now(), excludeAccountKeys } = params;
     const slots = [];
+    const isAccountCoolingDown = (accountKey) => {
+        if (!cooldowns)
+            return false;
+        const entry = cooldowns[`${providerId}:account:${accountKey}`] ?? cooldowns[`${providerId}:${accountKey}`];
+        if (!entry || typeof entry.until !== 'string')
+            return false;
+        const until = Date.parse(entry.until);
+        return Number.isFinite(until) && until > nowMs;
+    };
     if (providerAccounts) {
         const pid = providerId;
         const active = providerAccounts.getActiveAccount(pid);
         const all = providerAccounts.listAccounts().filter((a) => a.providerId === pid);
         const ordered = active ? [active, ...all.filter((a) => a.accountKey !== active.accountKey)] : all;
+        const healthySlots = [];
+        const coolingSlots = [];
         for (const acc of ordered) {
+            if (excludeAccountKeys?.has(acc.accountKey))
+                continue;
             const env = providerAccounts.resolveAccountCliEnv(pid, acc.accountKey);
             if (env.hasProfileAuth) {
-                slots.push({
+                const slot = {
                     lockKey: (0, workspaceLock_1.cliAccountLockKey)({ providerId, accountKey: acc.accountKey }),
                     accountKey: acc.accountKey,
                     ...(env.configDir ? { configDir: env.configDir } : {}),
                     ...(env.traeHome ? { traeHome: env.traeHome } : {}),
-                });
+                };
+                if (isAccountCoolingDown(acc.accountKey))
+                    coolingSlots.push(slot);
+                else
+                    healthySlots.push(slot);
             }
         }
+        slots.push(...healthySlots, ...coolingSlots);
     }
-    if (slots.length === 0) {
+    if (slots.length === 0 && (!excludeAccountKeys || excludeAccountKeys.size === 0)) {
         slots.push({ lockKey: (0, workspaceLock_1.cliAccountLockKey)({ providerId }) });
     }
     let lastHolder = 'unknown';
@@ -77,6 +95,8 @@ async function runQoderTraeCandidate(ctx) {
         providerAccounts: ctx.providerAccounts,
         providerId: freshProvider.id,
         taskId: task.taskId,
+        cooldowns: ctx.freshState?.cooldowns,
+        nowMs: ctx.now(),
     });
     if (!slotAcquire.ok) {
         const busySlot = slotAcquire;
@@ -209,12 +229,25 @@ async function runQoderTraeCandidate(ctx) {
         }
         const modelUnavailable = (0, fallbackRouter_1.isModelUnavailableError)(error);
         const effectiveKind = modelUnavailable ? '503' : kind;
-        if (ctx.explicitSingleTarget || !(0, fallbackGuard_1.shouldFallback)(effectiveKind, ctx.fallbackOn))
+        const authFailover = kind === 'auth_error';
+        if (authFailover) {
+            try {
+                ctx.store.recordProviderFailure(freshProvider.id, error, {
+                    fallbackKind: 'auth',
+                    taskId: task.taskId,
+                });
+            }
+            catch {
+                /* best-effort availability ledger update */
+            }
+            loop.failedProvidersInTask.add(freshProvider.id);
+        }
+        if (ctx.explicitSingleTarget || (!authFailover && !(0, fallbackGuard_1.shouldFallback)(effectiveKind, ctx.fallbackOn)))
             throw error;
         loop.lastError = error;
         loop.fallbackFailuresInTask += 1;
         loop.lastFailedKey = nodeKey;
-        const { cooldownSec, consecutiveFailures } = ctx.recordFailureCooldown(nodeKey, effectiveKind, modelUnavailable ? fallbackRouter_1.MODEL_QUARANTINE_COOLDOWN_SEC : undefined);
+        const { cooldownSec, consecutiveFailures } = ctx.recordFailureCooldown(nodeKey, effectiveKind, modelUnavailable ? fallbackRouter_1.MODEL_QUARANTINE_COOLDOWN_SEC : authFailover ? 3600 : undefined, authFailover ? freshProvider.id : undefined);
         ctx.log(task.taskId, `cooldown: ${nodeKey} (${effectiveKind}, ${cooldownSec}s, streak=${consecutiveFailures})`);
         ctx.telemetry?.updateActivity(ctx.activityId, { retryIncrement: 1 });
         if (ctx.candidates[ctx.index + 1] && !signal.aborted)
