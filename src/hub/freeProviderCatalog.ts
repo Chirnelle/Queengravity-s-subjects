@@ -153,7 +153,7 @@ export const FREE_PROVIDER_BLUEPRINTS: readonly FreeProviderBlueprint[] = [
     tierKind: 'permanent_free',
     noCardRequired: true,
     defaultModels: [
-      { id: 'gemini-3.5-flash-lite', contextWindow: 1048576, isFree: true },
+      { id: 'gemini-2.5-flash', contextWindow: 1048576, isFree: true },
       { id: 'gemini-2.5-pro', contextWindow: 1048576, isFree: true },
     ],
     authSpec: {
@@ -393,6 +393,120 @@ export const FREE_PROVIDER_BLUEPRINTS: readonly FreeProviderBlueprint[] = [
   },
 ];
 
+/**
+ * REQ-026 (Phase 4) — High-value / free high-cost-performance channel blueprints.
+ *
+ * Kept in a dedicated array so the original 19-entry `FREE_PROVIDER_BLUEPRINTS`
+ * (and its env-var mapping / onboarding enumeration) stays 100% backward
+ * compatible. These blueprints are still fully discoverable through
+ * `findFreeProviderBlueprint`, `listBlueprintsByTier`, and `buildSafePoolSummary`.
+ */
+export const CHEAP_PROVIDER_BLUEPRINTS: readonly FreeProviderBlueprint[] = [
+  {
+    id: 'zhipu_bigmodel',
+    label: 'Zhipu BigModel (GLM)',
+    protocol: 'openai_compatible',
+    apiFormat: 'openai',
+    baseUrl: 'https://open.bigmodel.cn/api/paas/v4',
+    defaultGroup: 'free-pool',
+    tierKind: 'permanent_free',
+    noCardRequired: true,
+    defaultModels: [
+      { id: 'glm-4.5-flash', contextWindow: 128000, isFree: true },
+      { id: 'glm-4-flash', contextWindow: 128000, isFree: true },
+    ],
+    notes: 'Zhipu BigModel OpenAI-compatible endpoint with permanently free GLM flash models.',
+    authSpec: {
+      kind: 'guided_console',
+      consoleUrl: 'https://open.bigmodel.cn/usercenter/apikeys',
+      steps: ['Open the Zhipu BigModel console and sign in', 'Create or copy an API key on the API keys page', 'Return here and paste the key to verify and add to the pool'],
+    },
+  },
+  {
+    id: 'qwen_dashscope',
+    label: 'Qwen DashScope (Alibaba Bailian)',
+    protocol: 'openai_compatible',
+    apiFormat: 'openai',
+    baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+    defaultGroup: 'free-pool',
+    tierKind: 'renewing_credits',
+    noCardRequired: true,
+    defaultModels: [
+      { id: 'qwen-coder-plus', contextWindow: 128000, isFree: true },
+      { id: 'qwen-plus', contextWindow: 1000000, isFree: true },
+    ],
+    notes: 'Alibaba Cloud Bailian (DashScope) OpenAI-compatible endpoint with renewing free quotas.',
+    authSpec: {
+      kind: 'guided_console',
+      consoleUrl: 'https://bailian.console.aliyun.com/',
+      steps: ['Open the Alibaba Cloud Bailian (DashScope) console and sign in', 'Create or copy an API key on the API-KEY page', 'Return here and paste the key to verify and add to the pool'],
+    },
+  },
+  {
+    id: 'moonshot_kimi',
+    label: 'Moonshot / Kimi (Open Platform)',
+    protocol: 'openai_compatible',
+    apiFormat: 'openai',
+    baseUrl: 'https://api.moonshot.cn/v1',
+    defaultGroup: 'free-pool',
+    tierKind: 'trial_credits',
+    noCardRequired: true,
+    defaultModels: [
+      { id: 'kimi-k2-0905-preview', contextWindow: 262144, isFree: true },
+      { id: 'moonshot-v1-128k', contextWindow: 131072, isFree: true },
+    ],
+    notes: 'Moonshot AI (Kimi) open platform with trial credits on sign-up.',
+    authSpec: {
+      kind: 'guided_console',
+      consoleUrl: 'https://platform.moonshot.cn/console/api-keys',
+      steps: ['Open the Moonshot AI open platform and sign in', 'Create or copy an API key', 'Return here and paste the key to verify and add to the pool'],
+    },
+  },
+  {
+    id: 'deepseek_direct',
+    label: 'DeepSeek (Official Direct)',
+    protocol: 'openai_compatible',
+    apiFormat: 'openai',
+    baseUrl: 'https://api.deepseek.com/v1',
+    defaultGroup: 'cheap-pool',
+    tierKind: 'trial_credits',
+    noCardRequired: false,
+    defaultModels: [
+      { id: 'deepseek-chat', contextWindow: 65536, isFree: false },
+      { id: 'deepseek-reasoner', contextWindow: 65536, isFree: false },
+    ],
+    notes: 'DeepSeek official low-price direct API (OpenAI compatible); top-up required.',
+    authSpec: {
+      kind: 'guided_console',
+      consoleUrl: 'https://platform.deepseek.com/api_keys',
+      steps: ['Open the DeepSeek platform and sign in', 'Create or copy an API key', 'Return here and paste the key to verify and add to the pool'],
+    },
+  },
+  {
+    id: 'chutes_free',
+    label: 'Chutes AI (Free)',
+    protocol: 'openai_compatible',
+    apiFormat: 'openai',
+    baseUrl: 'https://llm.chutes.ai/v1',
+    defaultGroup: 'free-pool',
+    tierKind: 'permanent_free',
+    noCardRequired: true,
+    defaultModels: [{ id: 'deepseek-ai/DeepSeek-V3-0324', contextWindow: 131072, isFree: true }],
+    notes: 'Chutes AI open-source free / ultra-low-cost inference gateway.',
+    authSpec: {
+      kind: 'guided_console',
+      consoleUrl: 'https://chutes.ai/app/api',
+      steps: ['Open the Chutes AI console and sign in', 'Create or copy an API key', 'Return here and paste the key to verify and add to the pool'],
+    },
+  },
+];
+
+/** Combined blueprint pool: the original 19 free blueprints plus the added cheap/high-value channels. */
+export const ALL_FREE_PROVIDER_BLUEPRINTS: readonly FreeProviderBlueprint[] = [
+  ...FREE_PROVIDER_BLUEPRINTS,
+  ...CHEAP_PROVIDER_BLUEPRINTS,
+];
+
 function normalizeBlueprintLookupKey(value: string): string {
   return String(value ?? '')
     .trim()
@@ -449,6 +563,25 @@ const FREE_PROVIDER_ALIASES: Record<string, string> = {
   ovh: 'ovh_ai_endpoints',
   ovh_ai: 'ovh_ai_endpoints',
   ovh_endpoints: 'ovh_ai_endpoints',
+  // Phase 4 — high-value / free channel aliases.
+  zhipu: 'zhipu_bigmodel',
+  zhipuai: 'zhipu_bigmodel',
+  bigmodel: 'zhipu_bigmodel',
+  glm_bigmodel: 'zhipu_bigmodel',
+  dashscope: 'qwen_dashscope',
+  qwen: 'qwen_dashscope',
+  aliyun: 'qwen_dashscope',
+  bailian: 'qwen_dashscope',
+  moonshot: 'moonshot_kimi',
+  moonshot_ai: 'moonshot_kimi',
+  kimi: 'moonshot_kimi',
+  kimi_open_platform: 'moonshot_kimi',
+  deepseek: 'deepseek_direct',
+  deepseek_api: 'deepseek_direct',
+  deepseek_official: 'deepseek_direct',
+  deepseek_com: 'deepseek_direct',
+  chutes: 'chutes_free',
+  chutes_ai: 'chutes_free',
 };
 
 export function findFreeProviderBlueprint(id: string): FreeProviderBlueprint | undefined {
@@ -460,7 +593,7 @@ export function findFreeProviderBlueprint(id: string): FreeProviderBlueprint | u
     candidates.add(aliased);
     candidates.add(normalizeBlueprintLookupKey(aliased));
   }
-  const direct = FREE_PROVIDER_BLUEPRINTS.find(
+  const direct = ALL_FREE_PROVIDER_BLUEPRINTS.find(
     (b) =>
       candidates.has(b.id) ||
       candidates.has(normalizeBlueprintLookupKey(b.id)) ||
@@ -469,9 +602,39 @@ export function findFreeProviderBlueprint(id: string): FreeProviderBlueprint | u
   if (direct) return direct;
   const byAlias = FREE_PROVIDER_ALIASES[normalizeBlueprintLookupKey(raw)];
   if (byAlias) {
-    return FREE_PROVIDER_BLUEPRINTS.find((b) => b.id === byAlias);
+    return ALL_FREE_PROVIDER_BLUEPRINTS.find((b) => b.id === byAlias);
   }
   return undefined;
+}
+
+const TIER_KIND_RANK: Record<FreeProviderBlueprint['tierKind'], number> = {
+  permanent_free: 0,
+  renewing_credits: 1,
+  trial_credits: 2,
+};
+
+/**
+ * Return the blueprint pool ordered by value tier:
+ * no-card permanent-free > renewing credits > trial / low-cost.
+ *
+ * @param filter optional narrowing by `tierKind`, `noCardRequired`, and/or `defaultGroup`.
+ */
+export function listBlueprintsByTier(filter?: {
+  tierKind?: string;
+  noCardRequired?: boolean;
+  group?: string;
+}): FreeProviderBlueprint[] {
+  const selected = ALL_FREE_PROVIDER_BLUEPRINTS.filter((bp) => {
+    if (filter?.tierKind && bp.tierKind !== filter.tierKind) return false;
+    if (filter?.noCardRequired !== undefined && bp.noCardRequired !== filter.noCardRequired) return false;
+    if (filter?.group && bp.defaultGroup !== filter.group) return false;
+    return true;
+  });
+  return [...selected].sort((a, b) => {
+    const tierDelta = TIER_KIND_RANK[a.tierKind] - TIER_KIND_RANK[b.tierKind];
+    if (tierDelta !== 0) return tierDelta;
+    return Number(b.noCardRequired) - Number(a.noCardRequired);
+  });
 }
 
 export interface BatchImportRow {

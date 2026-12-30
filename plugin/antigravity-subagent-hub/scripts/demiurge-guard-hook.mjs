@@ -248,7 +248,7 @@ function evaluateStrictTool({ payload, mode, autoLevel, sessionKey, dataDir, now
   if (!name) return ALLOW;
 
   if (mode === 'orchestrator' || mode === 'boss') {
-    if (!isDirectIoTool(name)) return ALLOW;
+    if (!isDirectIoTool(name) || (name === 'run_command' && mode !== 'boss')) return ALLOW;
     if (mode === 'boss') {
       return deny(
         `Boss mode: direct I/O (${toolName}) is blocked; dispatch all recon/read/edit/test work ` +
@@ -264,6 +264,7 @@ function evaluateStrictTool({ payload, mode, autoLevel, sessionKey, dataDir, now
 
   const demiurgeActive = mode === 'demiurge' || (mode === 'auto' && autoLevel === 'project');
   if (!demiurgeActive) return ALLOW;
+  if (name === 'run_command') return ALLOW;
 
   const isWriteTool = WRITE_TOOLS.has(name);
   if (isWriteTool && !String(targetPath || '').toLowerCase().endsWith('.md')) {

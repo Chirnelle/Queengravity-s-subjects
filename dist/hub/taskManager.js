@@ -158,7 +158,16 @@ class TaskManager {
             : undefined;
         const task = {
             taskId: (0, node_crypto_1.randomUUID)(),
-            title: (0, taskMetadata_1.deriveTaskTitle)({ prompt: request.prompt }),
+            title: (0, taskMetadata_1.deriveTaskTitle)({
+                explicitTitle: (typeof request.toolSummary === 'string' &&
+                    request.toolSummary.trim()) ||
+                    (typeof request.title === 'string' &&
+                        request.title.trim()) ||
+                    (typeof request.packet?.title === 'string' &&
+                        request.packet.title.trim()) ||
+                    undefined,
+                prompt: request.prompt,
+            }),
             tool,
             status: 'queued',
             startedAt: now,

@@ -31,6 +31,7 @@ import {
   type WorkbuddySilentLoginOptions,
   type WorkbuddySilentLoginResult,
 } from './drivers/cliSubagent';
+import { SingleFlightMap } from './quota/rateLimit';
 
 /* -------------------------------------------------------------------------- */
 /* Exported types                                                              */
@@ -1871,6 +1872,7 @@ async function authLogout(
 
 export class WorkbuddyAuthService {
   private readonly options: WorkbuddyAuthServiceOptions;
+  private readonly probeSingleFlight = new SingleFlightMap<WorkbuddyProbeResult>();
 
   constructor(options: WorkbuddyAuthServiceOptions) {
     this.options = options;
@@ -1884,7 +1886,10 @@ export class WorkbuddyAuthService {
     sourceId: string | WorkbuddySourceId,
     opts?: { timeoutMs?: number; binary?: ResolvedCliBinary },
   ): Promise<WorkbuddyProbeResult> {
-    return authProbe(this.options, sourceId, opts);
+    const key = normalizeWorkbuddySourceId(sourceId) ?? String(sourceId);
+    return this.probeSingleFlight.run(key, () =>
+      authProbe(this.options, sourceId, opts),
+    );
   }
 
   login(

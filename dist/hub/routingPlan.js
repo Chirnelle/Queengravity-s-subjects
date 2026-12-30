@@ -5,6 +5,7 @@ exports.canonicalProviderId = canonicalProviderId;
 exports.getWorkbuddySourceOrder = getWorkbuddySourceOrder;
 exports.computeContextBudget = computeContextBudget;
 exports.isUnsupportedSubagentModel = isUnsupportedSubagentModel;
+exports.computeRecentModelHealthPenalty = computeRecentModelHealthPenalty;
 exports.rankCandidatesWithBreakdown = rankCandidatesWithBreakdown;
 exports.rankCandidates = rankCandidates;
 exports.rankFreeThenCheapNodes = rankFreeThenCheapNodes;
@@ -12,11 +13,17 @@ exports.diagnoseProviderPriority = diagnoseProviderPriority;
 exports.getProviderPriorityEffectiveStatus = getProviderPriorityEffectiveStatus;
 exports.resolveRoutingPlan = resolveRoutingPlan;
 exports.buildPlanCandidates = buildPlanCandidates;
+const circuitBreaker_1 = require("./state/circuitBreaker");
+const rateLimit_1 = require("./quota/rateLimit");
+const preflight_1 = require("./quota/preflight");
 const types_1 = require("./types");
 const costRouter_1 = require("./costRouter");
 const workbuddyProfiles_1 = require("./workbuddyProfiles");
 const contractV1_1 = require("./contractV1");
 const qoderTraeCli_1 = require("./drivers/qoderTraeCli");
+const taskClassifier_1 = require("./routing/taskClassifier");
+const costScorer_1 = require("./routing/costScorer");
+const cacheMetrics_1 = require("./quota/cacheMetrics");
 const providerAvailability_1 = require("./providerAvailability");
 exports.DEFAULT_COST_REF = 1;
 exports.DEFAULT_WEIGHT_PROFILES = {
@@ -149,6 +156,8 @@ function isUnsupportedSubagentModel(providerId, model) {
     return null;
 }
 const SCORE_TIE_EPSILON = 1e-6;
+/** Max absolute task-fit contribution; keeps the bonus bounded vs. base weights. */
+const MAX_TASK_FIT_BONUS = 12;
 const RANKING_FEATURE_KEYS = [
     'preferApi',
     'preferCli',
@@ -172,6 +181,32 @@ function resolveWeightProfileKey(strategy) {
 function isWebCapableApiDriver(driver) {
     return driver !== 'cli_subagent' && driver !== 'ide_cdp' && driver !== 'ide';
 }
+function computeRecentModelHealthPenalty(state, providerId, modelId) {
+    const tasks = Array.isArray(state?.tasks) ? state.tasks : [];
+    if (tasks.length === 0 || !providerId || !modelId)
+        return 0;
+    const targetProvider = canonicalProviderId(providerId);
+    let total = 0;
+    let failed = 0;
+    for (let i = tasks.length - 1; i >= 0 && total < 10; i -= 1) {
+        const t = tasks[i];
+        if (!t || (t.status !== 'completed' && t.status !== 'failed'))
+            continue;
+        if (canonicalProviderId(String(t.provider ?? '')) !== targetProvider)
+            continue;
+        if (String(t.model ?? '') !== modelId)
+            continue;
+        total += 1;
+        if (t.status === 'failed')
+            failed += 1;
+    }
+    if (total < 3)
+        return 0;
+    const failRate = failed / total;
+    if (failRate < 0.6)
+        return 0;
+    return -Math.round(45 * failRate);
+}
 function rankCandidatesWithBreakdown(nodes, strategy, state, options = {}) {
     const profileKey = resolveWeightProfileKey(strategy);
     const profile = {
@@ -183,6 +218,11 @@ function rankCandidatesWithBreakdown(nodes, strategy, state, options = {}) {
         : exports.DEFAULT_COST_REF;
     const rankMap = buildPriorityRankMap(state);
     const paidFamilyOrder = state.routing?.paidFamilyOrder ?? 'workbuddy_first';
+    const incidentMode = circuitBreaker_1.sharedNodeCircuitBreaker.isIncidentMode((nodes || []).map((n) => n.nodeKey));
+    const taskProfile = options.taskProfile ??
+        (typeof options.prompt === 'string' && options.prompt.trim().length > 0
+            ? (0, taskClassifier_1.classifyTaskProfile)({ prompt: options.prompt, webAccess: options.webAccess === true })
+            : null);
     const scored = (nodes || []).map((node) => {
         const driver = String(node.provider.driver ?? '');
         const canonical = canonicalProviderId(node.provider.id);
@@ -191,13 +231,28 @@ function rankCandidatesWithBreakdown(nodes, strategy, state, options = {}) {
             ? node.costFamily === 'api'
             : node.costFamily === 'workbuddy';
         const rawCost = node.nativeCost > 0 ? node.nativeCost : 0;
+        // Phase 2C — cache-adjusted effective cost; untouched unless the shared
+        // tracker has a non-zero hit rate for this provider.
+        const cacheHitRate = cacheMetrics_1.sharedPromptCacheTracker.getProviderMetrics(canonical).hitRate;
+        const priceIn = node.model?.price_per_1m_in;
+        const priceOut = node.model?.price_per_1m_out;
+        const hasPricing = (typeof priceIn === 'number' && Number.isFinite(priceIn) && priceIn > 0) ||
+            (typeof priceOut === 'number' && Number.isFinite(priceOut) && priceOut > 0);
+        const effectiveCost = cacheHitRate > 0 && node.bucket !== 0 && hasPricing
+            ? (0, costScorer_1.computeEffectiveBlendedCost)({
+                pricePer1mIn: priceIn,
+                pricePer1mOut: priceOut,
+                cacheHitRate,
+                isFree: node.model?.is_free === true,
+            })
+            : rawCost;
         const raw = {
             preferApi: options.webAccess === true && isWebCapableApiDriver(driver) ? 1 : 0,
             preferCli: options.requiresLocalFiles === true && driver === 'cli_subagent' ? 1 : 0,
             isFree: node.bucket === 0 ? 1 : 0,
             isExpiring: node.bucket === 1 ? 1 : 0,
             providerPriority: priorityRank === undefined ? 0 : 1 / (1 + 0.5 * priorityRank),
-            costScore: 1 / (1 + Math.log1p(rawCost / costRef)),
+            costScore: 1 / (1 + Math.log1p(effectiveCost / costRef)),
             paidFamilyPenalty: node.bucket === 2 && !familyMatches ? -1 : 0,
         };
         const features = {};
@@ -207,6 +262,36 @@ function rankCandidatesWithBreakdown(nodes, strategy, state, options = {}) {
             const contribution = raw[key] * weight;
             features[key] = { raw: raw[key], weight, contribution };
             totalScore += contribution;
+        }
+        const healthPenalty = computeRecentModelHealthPenalty(state, canonical, node.model.id);
+        if (healthPenalty < 0) {
+            features.recentHealthPenalty = { raw: healthPenalty, weight: 1, contribution: healthPenalty };
+            totalScore += healthPenalty;
+        }
+        if (incidentMode && circuitBreaker_1.sharedNodeCircuitBreaker.getState(node.nodeKey) === 'HALF_OPEN') {
+            features.incidentHalfOpenPenalty = { raw: -30, weight: 1, contribution: -30 };
+            totalScore -= 30;
+        }
+        const quotaSnap = state.quotas?.[canonical];
+        if (quotaSnap) {
+            const pf = (0, preflight_1.evaluateQuotaPreflight)({
+                snapshot: quotaSnap,
+                limiter: rateLimit_1.sharedAdaptiveRateLimiter,
+                key: canonical,
+                freeOrRollingReset: node.bucket <= 1,
+            });
+            if (pf.decision === 'warn') {
+                features.quotaPreflightPenalty = { raw: -12, weight: 1, contribution: -12 };
+                totalScore -= 12;
+            }
+            if (pf.resetUrgencyBonus > 0) {
+                features.resetUrgencyBonus = {
+                    raw: pf.resetUrgencyBonus,
+                    weight: 1,
+                    contribution: pf.resetUrgencyBonus,
+                };
+                totalScore += pf.resetUrgencyBonus;
+            }
         }
         const breakdown = {
             profileKey,
@@ -1748,6 +1833,24 @@ function gateNode(raw, scope, request, state, now, maxContextPct, skipped, skipp
     }
     else if ((0, costRouter_1.isNodeCoolingDown)(state, provider.id, key, now)) {
         return addSkipped('cooldown');
+    }
+    if (circuitBreaker_1.sharedNodeCircuitBreaker.getState(key, now) === 'OPEN') {
+        return addSkipped('cooldown');
+    }
+    if (!scope.isExplicitLock && !scope.isExplicitSingleTarget) {
+        const quotaSnap = state.quotas?.[provider.id];
+        if (quotaSnap) {
+            const preflight = (0, preflight_1.evaluateQuotaPreflight)({
+                snapshot: quotaSnap,
+                limiter: rateLimit_1.sharedAdaptiveRateLimiter,
+                key: provider.id,
+                now,
+                freeOrRollingReset: bucket <= 1,
+            });
+            if (preflight.decision === 'skip') {
+                return addSkipped('cooldown');
+            }
+        }
     }
     // 6b. Unsupported / paid-in-free / non-tool-calling model filter
     const explicitModelPinned = (scope.isExplicitSingleTarget || scope.isExplicitLock) &&

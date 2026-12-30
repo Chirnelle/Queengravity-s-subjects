@@ -137,6 +137,7 @@ export declare function cleanupStaleLoginStagingDirs(hubDir: string, sourceId: s
 export declare function cancelActiveWorkbuddyAuthLogin(): boolean;
 export declare class WorkbuddyAuthService {
     private readonly options;
+    private readonly probeSingleFlight;
     constructor(options: WorkbuddyAuthServiceOptions);
     getAuth(sourceId: string | WorkbuddySourceId): WorkbuddyAuthInfo | undefined;
     probe(sourceId: string | WorkbuddySourceId, opts?: {

@@ -312,6 +312,9 @@ function freeQuotaCandidateDirs(options: FreeQuotaProbeOptions = {}): string[] {
       path.join(snapshotDir, '.workbuddy'),
       path.join(snapshotDir, 'AppData', 'Roaming', 'WorkBuddy AI'),
       path.join(snapshotDir, 'AppData', 'Local', 'CodeBuddyExtension'),
+      path.join(snapshotDir, '.config', 'WorkBuddy AI'),
+      path.join(snapshotDir, '.local', 'share', 'CodeBuddyExtension'),
+      path.join(snapshotDir, 'Library', 'Application Support', 'CodeBuddyExtension'),
     ];
   }
   if (typeof options.profileDir === 'string' && options.profileDir.trim()) {
@@ -321,6 +324,9 @@ function freeQuotaCandidateDirs(options: FreeQuotaProbeOptions = {}): string[] {
       path.join(profileDir, '.workbuddy'),
       path.join(profileDir, 'AppData', 'Roaming', 'WorkBuddy AI'),
       path.join(profileDir, 'AppData', 'Local', 'CodeBuddyExtension'),
+      path.join(profileDir, '.config', 'WorkBuddy AI'),
+      path.join(profileDir, '.local', 'share', 'CodeBuddyExtension'),
+      path.join(profileDir, 'Library', 'Application Support', 'CodeBuddyExtension'),
     ];
   }
   const env = options.env ?? process.env;
@@ -328,11 +334,16 @@ function freeQuotaCandidateDirs(options: FreeQuotaProbeOptions = {}): string[] {
   const appData = options.appDataDir ?? env.APPDATA ?? path.join(home, 'AppData', 'Roaming');
   const localAppData =
     options.localAppDataDir ?? env.LOCALAPPDATA ?? path.join(home, 'AppData', 'Local');
+  const xdgConfig = env.XDG_CONFIG_HOME || path.join(home, '.config');
+  const xdgData = env.XDG_DATA_HOME || path.join(home, '.local', 'share');
   const dirs = [
     path.join(home, '.codebuddy'),
     path.join(home, '.workbuddy'),
     path.join(appData, 'WorkBuddy AI'),
     path.join(localAppData, 'CodeBuddyExtension'),
+    path.join(xdgConfig, 'WorkBuddy AI'),
+    path.join(xdgData, 'CodeBuddyExtension'),
+    path.join(home, 'Library', 'Application Support', 'CodeBuddyExtension'),
   ];
   return [...new Set(dirs)];
 }

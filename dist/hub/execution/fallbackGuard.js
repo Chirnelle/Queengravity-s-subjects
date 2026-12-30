@@ -38,6 +38,7 @@ exports.iso = iso;
 exports.fingerprintAllowedPath = fingerprintAllowedPath;
 exports.captureAllowedPathsBaseline = captureAllowedPathsBaseline;
 exports.computeDirtyPathDiff = computeDirtyPathDiff;
+exports.tryRollbackDirtyAllowedPaths = tryRollbackDirtyAllowedPaths;
 exports.captureCandidateBaseline = captureCandidateBaseline;
 exports.guardDirtyWriteBeforeFallback = guardDirtyWriteBeforeFallback;
 exports.pickThinking = pickThinking;
@@ -75,7 +76,9 @@ exports.buildMultiAccountCliPlanState = buildMultiAccountCliPlanState;
  *   back to `candidates[index + 1]`, compare the current on-disk snapshot of the
  *   task's `allowedPaths` against the snapshot captured right before the attempt.
  *   Any real change aborts the fallback with `DIRTY_WRITE_ABORTED` and locks
- *   `dirtyTargets` so a second provider never blindly overwrites partial work.
+ *   `dirtyTargets` so a second provider never blindly overwrites partial work —
+ *   unless the caller opts into `autoRollback`, which first restores the captured
+ *   baseline snapshot and then continues the fallback on a clean workspace.
  * - Error classification, cooldown, candidate-list and failure-finalization helpers
  *   shared by TaskManager and the four execution driver modules.
  */
@@ -110,7 +113,7 @@ function iso(ms) {
 }
 // ───────────────────────────── Dirty-write snapshot guard ─────────────────────────────
 const DIRTY_FINGERPRINT_MAX_BYTES = 2 * 1024 * 1024; // 2 MiB
-function fingerprintAllowedPath(cwd, rawPath) {
+function fingerprintAllowedPath(cwd, rawPath, options = {}) {
     try {
         const absPath = path.isAbsolute(rawPath) ? rawPath : path.resolve(cwd, rawPath);
         if (!fs.existsSync(absPath)) {
@@ -125,7 +128,10 @@ function fingerprintAllowedPath(cwd, rawPath) {
         }
         const buf = fs.readFileSync(absPath);
         const sha256 = (0, node_crypto_1.createHash)('sha256').update(buf).digest('hex');
-        return { exists: true, size: stat.size, sha256 };
+        if (!options.captureContent) {
+            return { exists: true, size: stat.size, sha256 };
+        }
+        return { exists: true, size: stat.size, sha256, contentSnapshot: buf };
     }
     catch {
         return { exists: false, size: 0, sha256: '' };
@@ -134,7 +140,7 @@ function fingerprintAllowedPath(cwd, rawPath) {
 function captureAllowedPathsBaseline(cwd, allowedPaths) {
     const baseline = new Map();
     for (const p of allowedPaths) {
-        baseline.set(p, fingerprintAllowedPath(cwd, p));
+        baseline.set(p, fingerprintAllowedPath(cwd, p, { captureContent: true }));
     }
     return baseline;
 }
@@ -162,6 +168,114 @@ function computeDirtyPathDiff(cwd, allowedPaths, baseline) {
     const actualDiffHash = (0, node_crypto_1.createHash)('sha256').update(hashInput, 'utf8').digest('hex');
     return { actualChangedPaths, actualDiffHash };
 }
+/** Write `content` via a sibling temp file + rename so readers never see a partial file. */
+function atomicWriteFileSync(absPath, content) {
+    const dir = path.dirname(absPath);
+    fs.mkdirSync(dir, { recursive: true });
+    let mode;
+    try {
+        mode = fs.statSync(absPath).mode;
+    }
+    catch {
+        mode = undefined;
+    }
+    const tmpPath = path.join(dir, `.${path.basename(absPath)}.rollback-${process.pid}-${Date.now().toString(36)}-${Math.random()
+        .toString(36)
+        .slice(2, 8)}.tmp`);
+    try {
+        fs.writeFileSync(tmpPath, content, mode === undefined ? undefined : { mode });
+        fs.renameSync(tmpPath, absPath);
+    }
+    finally {
+        try {
+            if (fs.existsSync(tmpPath))
+                fs.unlinkSync(tmpPath);
+        }
+        catch {
+            /* temp cleanup is best-effort */
+        }
+    }
+}
+/**
+ * Restore every dirty allowed path to its pre-attempt baseline.
+ *
+ * - Baseline files with a `contentSnapshot` are rewritten atomically.
+ * - Paths that did not exist before the attempt (created by the failed candidate) are deleted.
+ * - Nothing is touched unless *all* dirty paths are restorable, so a failed rollback never
+ *   leaves a mixed half-restored workspace (the caller keeps the 409 protection instead).
+ * - After writing, each path is re-fingerprinted and compared with the baseline SHA-256.
+ */
+function tryRollbackDirtyAllowedPaths(cwd, allowedPaths, baseline) {
+    const { actualChangedPaths } = computeDirtyPathDiff(cwd, allowedPaths, baseline);
+    if (actualChangedPaths.length === 0) {
+        return { ok: true, rolledBackPaths: [], unrestorablePaths: [] };
+    }
+    const plan = [];
+    const unrestorablePaths = [];
+    for (const rawPath of actualChangedPaths) {
+        const before = baseline.get(rawPath);
+        const absPath = path.isAbsolute(rawPath) ? rawPath : path.resolve(cwd, rawPath);
+        if (!before) {
+            unrestorablePaths.push(rawPath);
+            continue;
+        }
+        if (before.exists) {
+            if (!before.contentSnapshot) {
+                // Oversize or non-regular file: no restorable snapshot was captured.
+                unrestorablePaths.push(rawPath);
+                continue;
+            }
+        }
+        else {
+            let isDirectory = false;
+            try {
+                isDirectory = fs.statSync(absPath).isDirectory();
+            }
+            catch {
+                isDirectory = false;
+            }
+            if (isDirectory) {
+                unrestorablePaths.push(rawPath);
+                continue;
+            }
+        }
+        plan.push({ rawPath, absPath, baseline: before });
+    }
+    if (unrestorablePaths.length > 0) {
+        return { ok: false, rolledBackPaths: [], unrestorablePaths, reason: 'snapshot_unavailable' };
+    }
+    const rolledBackPaths = [];
+    for (const item of plan) {
+        try {
+            if (item.baseline.exists) {
+                atomicWriteFileSync(item.absPath, item.baseline.contentSnapshot);
+            }
+            else if (fs.existsSync(item.absPath)) {
+                fs.unlinkSync(item.absPath);
+            }
+        }
+        catch {
+            return {
+                ok: false,
+                rolledBackPaths,
+                unrestorablePaths: [item.rawPath],
+                reason: 'write_failed',
+            };
+        }
+        rolledBackPaths.push(item.rawPath);
+    }
+    const mismatchedPaths = [];
+    for (const item of plan) {
+        const after = fingerprintAllowedPath(cwd, item.rawPath);
+        if (after.exists !== item.baseline.exists || after.sha256 !== item.baseline.sha256) {
+            mismatchedPaths.push(item.rawPath);
+        }
+    }
+    if (mismatchedPaths.length > 0) {
+        return { ok: false, rolledBackPaths, unrestorablePaths: mismatchedPaths, reason: 'sha256_mismatch' };
+    }
+    return { ok: true, rolledBackPaths, unrestorablePaths: [] };
+}
 /** Capture the pre-attempt target-file snapshot for a candidate attempt. */
 function captureCandidateBaseline(isWriteTask, cwd, allowedPaths) {
     if (!isWriteTask || !cwd || allowedPaths.length === 0)
@@ -169,19 +283,32 @@ function captureCandidateBaseline(isWriteTask, cwd, allowedPaths) {
     return captureAllowedPathsBaseline(cwd, allowedPaths);
 }
 /**
- * Intercept fallback after a failed write candidate. Throws `DIRTY_WRITE_ABORTED`
- * (status 409) and locks `dirtyTargets` when any allowed path actually changed on
- * disk since the pre-attempt snapshot. Returns silently when 0 files changed so
- * the caller can cool down and fall back normally.
+ * Intercept fallback after a failed write candidate.
+ *
+ * - 0 changed files: returns silently so the caller can cool down and fall back.
+ * - `autoRollback` enabled and every dirty path restorable: restores the baseline
+ *   (deleting files the candidate created) and returns `{ rolledBackPaths }` so the
+ *   next candidate starts from a clean workspace — no `DIRTY_WRITE_ABORTED`.
+ * - Otherwise throws `DIRTY_WRITE_ABORTED` (status 409) and locks `dirtyTargets`.
  */
 function guardDirtyWriteBeforeFallback(params) {
-    const { isWriteTask, cwd, allowedPaths, baseline, inflightKey, taskId, nodeKey, dirtyTargets, log, now, } = params;
+    const { isWriteTask, cwd, allowedPaths, baseline, inflightKey, taskId, nodeKey, dirtyTargets, autoRollback, log, now, } = params;
     if (!isWriteTask || !cwd || !baseline || allowedPaths.length === 0)
-        return;
+        return undefined;
     const { actualChangedPaths, actualDiffHash } = computeDirtyPathDiff(cwd, allowedPaths, baseline);
     const dirtyPaths = actualChangedPaths;
     if (dirtyPaths.length === 0)
-        return;
+        return undefined;
+    let rollbackFailure;
+    if (autoRollback) {
+        const rollback = tryRollbackDirtyAllowedPaths(cwd, allowedPaths, baseline);
+        if (rollback.ok) {
+            log(`rolled_back_dirty_writes: candidate_safe_failover (${rollback.rolledBackPaths.join(', ') || 'none'})`);
+            return { rolledBackPaths: [...rollback.rolledBackPaths] };
+        }
+        rollbackFailure = rollback;
+        log(`rollback_failed_keep_409: ${rollback.reason ?? 'unknown'} (${rollback.unrestorablePaths.join(', ') || 'none'})`);
+    }
     if (inflightKey) {
         dirtyTargets.set(inflightKey, { taskId, dirtyPaths: [...dirtyPaths], at: now() });
     }
@@ -194,6 +321,13 @@ function guardDirtyWriteBeforeFallback(params) {
             actualDiffHash,
             partialWriteState: 'dirty_modified',
             failed_candidate: nodeKey,
+            ...(rollbackFailure
+                ? {
+                    autoRollbackAttempted: true,
+                    rollbackFailureReason: rollbackFailure.reason ?? 'unknown',
+                    unrestorablePaths: rollbackFailure.unrestorablePaths,
+                }
+                : {}),
         },
     });
 }

@@ -36,6 +36,8 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.ApiAgentError = void 0;
 exports.applyThinkingLevel = applyThinkingLevel;
 exports.packContextFiles = packContextFiles;
+exports.parseFallbackTextToolCalls = parseFallbackTextToolCalls;
+exports.parseToolArgumentsJson = parseToolArgumentsJson;
 exports.runApiAgentTask = runApiAgentTask;
 /**
  * API agent driver: thinking-level mapping, context packing, and a single
@@ -47,6 +49,7 @@ const path = __importStar(require("node:path"));
 const requestOptions_1 = require("../../proxy/requestOptions");
 const config_1 = require("../config");
 const apiAgentTools_1 = require("./apiAgentTools");
+const apiCompat_1 = require("./apiCompat");
 const contextCompactor_1 = require("../contextCompactor");
 class ApiAgentError extends Error {
     constructor(code, message, options = {}) {
@@ -465,6 +468,163 @@ function classifyStatus(status) {
         return 'context';
     return 'http';
 }
+const DSML_INVOKE_RE = /<[|｜]DSML[|｜]\s*invoke\s+name="([^"]+)"[^>]*>([\s\S]*?)<\/[|｜]DSML[|｜]\s*invoke>/g;
+const DSML_PARAM_RE = /<[|｜]DSML[|｜]\s*parameter\s+name="([^"]+)"(?:\s+string="(true|false)")?[^>]*>([\s\S]*?)<\/[|｜]DSML[|｜]\s*parameter>/g;
+const DSML_CALLS_RE = /<[|｜]DSML[|｜]\s*(?:function_)?calls>[\s\S]*?<\/[|｜]DSML[|｜]\s*(?:function_)?calls>/g;
+const DSML_STRAY_INVOKE_RE = /<[|｜]DSML[|｜]\s*invoke\b[^>]*>[\s\S]*?<\/[|｜]DSML[|｜]\s*invoke>/g;
+const TEXT_TOOL_CALL_RE = /<tool_call>\s*([\s\S]*?)\s*<\/tool_call>/g;
+/**
+ * Parse tool calls that a model emitted as plain text instead of structured
+ * `tool_calls`. Supports DeepSeek DSML invoke blocks and `<tool_call>{...}</tool_call>`
+ * JSON payloads. Returns OpenAI-shaped tool calls plus the text with those
+ * blocks removed.
+ */
+function parseFallbackTextToolCalls(text) {
+    const toolCalls = [];
+    const makeCall = (name, argsObj, idx) => ({
+        id: `fallback_tc_${idx}`,
+        type: 'function',
+        function: { name, arguments: JSON.stringify(argsObj ?? {}) },
+    });
+    // 1) DeepSeek DSML invoke blocks.
+    for (const invokeMatch of text.matchAll(DSML_INVOKE_RE)) {
+        const name = invokeMatch[1];
+        const body = invokeMatch[2] ?? '';
+        const argsObj = {};
+        for (const paramMatch of body.matchAll(DSML_PARAM_RE)) {
+            const paramName = paramMatch[1];
+            const stringFlag = paramMatch[2];
+            const rawVal = paramMatch[3] ?? '';
+            if (stringFlag === 'false') {
+                try {
+                    argsObj[paramName] = JSON.parse(rawVal.trim());
+                }
+                catch {
+                    argsObj[paramName] = rawVal;
+                }
+            }
+            else {
+                argsObj[paramName] = rawVal;
+            }
+        }
+        toolCalls.push(makeCall(name, argsObj, toolCalls.length));
+    }
+    if (toolCalls.length > 0) {
+        const strippedText = text
+            .replace(DSML_CALLS_RE, '')
+            .replace(DSML_STRAY_INVOKE_RE, '')
+            .trim();
+        return { toolCalls, strippedText };
+    }
+    // 2) `<tool_call>{ "name": ..., "arguments": ... }</tool_call>` blocks.
+    const strippedParts = [];
+    let lastIndex = 0;
+    for (const blockMatch of text.matchAll(TEXT_TOOL_CALL_RE)) {
+        const start = blockMatch.index ?? 0;
+        strippedParts.push(text.slice(lastIndex, start));
+        lastIndex = start + blockMatch[0].length;
+        const payload = (blockMatch[1] ?? '').trim();
+        if (!payload)
+            continue;
+        try {
+            const parsed = JSON.parse(payload);
+            const fn = (parsed.function && typeof parsed.function === 'object'
+                ? parsed.function
+                : parsed);
+            const name = typeof fn.name === 'string' ? fn.name : '';
+            if (!name)
+                continue;
+            let argsObj = {};
+            const rawArgs = fn.arguments ?? fn.parameters;
+            if (typeof rawArgs === 'string') {
+                try {
+                    const parsedArgs = JSON.parse(rawArgs);
+                    if (parsedArgs && typeof parsedArgs === 'object' && !Array.isArray(parsedArgs)) {
+                        argsObj = parsedArgs;
+                    }
+                }
+                catch {
+                    argsObj = {};
+                }
+            }
+            else if (rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)) {
+                argsObj = rawArgs;
+            }
+            toolCalls.push(makeCall(name, argsObj, toolCalls.length));
+        }
+        catch {
+            /* ignore malformed payload */
+        }
+    }
+    if (toolCalls.length > 0) {
+        strippedParts.push(text.slice(lastIndex));
+        return { toolCalls, strippedText: strippedParts.join('').trim() };
+    }
+    return { toolCalls, strippedText: text };
+}
+/**
+ * Tolerant JSON parser for tool-call arguments. Accepts already-parsed objects,
+ * empty/undefined input, strict JSON and JSON with trailing commas.
+ */
+function parseToolArgumentsJson(raw) {
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+        return { ok: true, args: raw };
+    }
+    if (typeof raw !== 'string' || !raw.trim()) {
+        return { ok: true, args: {} };
+    }
+    let parsed;
+    try {
+        parsed = JSON.parse(raw);
+    }
+    catch (firstError) {
+        try {
+            parsed = JSON.parse(raw.replace(/,\s*([}\]])/g, '$1'));
+        }
+        catch {
+            const err = firstError;
+            return { ok: false, error: err instanceof Error ? err.message : String(err) };
+        }
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return { ok: false, error: 'arguments must be a JSON object' };
+    }
+    return { ok: true, args: parsed };
+}
+/** Structured tool calls carried by a successful response (incl. text fallbacks). */
+function responseToolCalls(format, json, text) {
+    if (format === 'anthropic') {
+        const blocks = Array.isArray(json.content) ? json.content : [];
+        return blocks.filter((block) => block && block.type === 'tool_use');
+    }
+    if (format === 'google') {
+        const candidates = Array.isArray(json.candidates) ? json.candidates : [];
+        const parts = candidates[0]?.content?.parts;
+        if (!Array.isArray(parts))
+            return [];
+        return parts.filter((part) => part && part.functionCall);
+    }
+    const choices = Array.isArray(json.choices) ? json.choices : [];
+    const message = (choices[0]?.message ?? {});
+    if (Array.isArray(message.tool_calls) && message.tool_calls.length > 0)
+        return message.tool_calls;
+    if (text.trim().length > 0)
+        return parseFallbackTextToolCalls(text).toolCalls;
+    return [];
+}
+const EMPTY_TURN_NUDGE = 'Your previous response was empty. Answer the task now, or call a tool if you need to act on the workspace.';
+/** Append a single lightweight nudge so an empty turn can be retried in place. */
+function nudgeEmptyTurnBody(body, format) {
+    if (format === 'google') {
+        const contents = Array.isArray(body.contents) ? body.contents : undefined;
+        if (contents)
+            contents.push({ role: 'user', parts: [{ text: EMPTY_TURN_NUDGE }] });
+        return;
+    }
+    const messages = Array.isArray(body.messages) ? body.messages : undefined;
+    if (messages)
+        messages.push({ role: 'user', content: EMPTY_TURN_NUDGE });
+}
 /** Run a single API-agent completion. Never includes the API key in errors. */
 async function runApiAgentTask(options) {
     const { provider, model, apiKey, prompt, context, thinkingLevel, signal } = options;
@@ -535,7 +695,8 @@ async function runApiAgentTask(options) {
             : {};
         if (options.responseJsonSchema && !options.enableLocalTools) {
             genCfg.responseMimeType = 'application/json';
-            genCfg.responseSchema = options.responseJsonSchema;
+            // Google rejects $defs / additionalProperties / $ref — coerce to its subset.
+            genCfg.responseSchema = (0, apiCompat_1.coerceToolSchemaForFormat)(options.responseJsonSchema, 'google');
             body.generationConfig = genCfg;
             googleExtensionsApplied = true;
         }
@@ -587,7 +748,18 @@ async function runApiAgentTask(options) {
                 : sysNote;
         }
         else if (format === 'google') {
-            body.tools = (0, apiAgentTools_1.getGoogleToolSchemas)(allowShell, toolOpts);
+            body.tools = (0, apiAgentTools_1.getGoogleToolSchemas)(allowShell, toolOpts).map((tool) => {
+                const declarations = Array.isArray(tool.functionDeclarations) ? tool.functionDeclarations : undefined;
+                if (!declarations)
+                    return tool;
+                return {
+                    ...tool,
+                    functionDeclarations: declarations.map((declaration) => {
+                        const record = (declaration ?? {});
+                        return { ...record, parameters: (0, apiCompat_1.coerceToolSchemaForFormat)(record.parameters, 'google') };
+                    }),
+                };
+            });
             body.systemInstruction = { parts: [{ text: sysNote }] };
         }
         else {
@@ -616,7 +788,16 @@ async function runApiAgentTask(options) {
     let lastNonEmptyText = '';
     let maxTurnsReached = false;
     const executedToolCalls = [];
+    let zeroWriteNudges = 0;
+    // Track C: cross-provider compatibility / self-healing state for this run.
+    const providerHint = `${provider.id || ''} ${provider.base_url || ''}`.trim();
+    const promptCacheEnabled = options.promptCacheEnabled !== false;
+    let lastRateLimitInfo;
+    let reasoningText = '';
+    let emptyTurnRetries = 0;
+    let contextOverflowRetried = false;
     for (let turn = 0; turn < maxToolTurns; turn += 1) {
+        options.onProgress?.();
         const controller = new AbortController();
         const onAbort = () => controller.abort();
         if (signal) {
@@ -626,6 +807,12 @@ async function runApiAgentTask(options) {
         }
         const timer = options.timeoutMs ? setTimeout(() => controller.abort(), options.timeoutMs) : undefined;
         timer?.unref?.();
+        // Track C: re-normalize history every turn (provider quirks may 400 otherwise)
+        // and keep prompt-cache breakpoints on the stable prefix + last tool.
+        if (format !== 'anthropic' && format !== 'google' && Array.isArray(body.messages)) {
+            body.messages = (0, apiCompat_1.normalizeOpenAIMessagesForProvider)(body.messages, providerHint);
+        }
+        body = (0, apiCompat_1.injectPromptCacheControl)(body, format, providerHint, { enabled: promptCacheEnabled });
         let response;
         try {
             response = await doFetch(endpointFor(provider, format, effectiveModel), {
@@ -685,12 +872,45 @@ async function runApiAgentTask(options) {
                 turn -= 1;
                 continue;
             }
+            if ((0, apiCompat_1.isContextOverflowError)(response.status, detail)) {
+                // Track C: shrink the oldest tool outputs once and retry on the same node.
+                if (!contextOverflowRetried) {
+                    contextOverflowRetried = true;
+                    const shrunk = (0, apiCompat_1.shrinkPayloadForContextOverflow)(body, format);
+                    if (shrunk.changed) {
+                        body = shrunk.payload;
+                        turn -= 1;
+                        continue;
+                    }
+                }
+                throw new ApiAgentError('context', `Context length exceeded (HTTP ${response.status})${detail ? `: ${detail}` : ''}`, { status: response.status, ...(retryAfterSec > 0 ? { retryAfterSec } : {}) });
+            }
             throw new ApiAgentError(classifyStatus(response.status), `HTTP ${response.status}${detail ? `: ${detail}` : ''}`, {
                 status: response.status,
                 ...(retryAfterSec > 0 ? { retryAfterSec } : {}),
             });
         }
-        lastRateLimit = collectRateLimit(response.headers) ?? lastRateLimit;
+        // Track C: keep the raw header map for compatibility and expose a numeric
+        // snapshot (limit/remaining/resetAt/retryAfterSec) for adaptive pacing.
+        const rateLimitHeaders = collectRateLimit(response.headers);
+        const retryAfterHeader = response.headers.get('retry-after');
+        if (rateLimitHeaders || retryAfterHeader) {
+            if (rateLimitHeaders)
+                lastRateLimit = rateLimitHeaders;
+            const info = (0, apiCompat_1.parseRateLimitInfo)({
+                ...(rateLimitHeaders ?? {}),
+                ...(retryAfterHeader ? { 'retry-after': retryAfterHeader } : {}),
+            });
+            if (info) {
+                lastRateLimitInfo = info;
+                try {
+                    options.onRateLimitHeaders?.(info);
+                }
+                catch {
+                    /* a faulty listener must never break the run */
+                }
+            }
+        }
         let json;
         try {
             json = (await response.json());
@@ -698,11 +918,30 @@ async function runApiAgentTask(options) {
         catch {
             throw new ApiAgentError('http', 'Invalid JSON response from provider.', { status: response.status });
         }
+        options.onProgress?.();
         mergeUsage(parseUsage(format, json));
-        const turnText = extractText(format, json);
+        // Track C: strip <think>/<antThinking>/<internal_thought> wrappers so the
+        // returned text (and fallback tool parsing) never sees raw reasoning.
+        const extracted = (0, apiCompat_1.extractAndStripThinkTags)(extractText(format, json));
+        const turnText = extracted.text;
+        if (extracted.thinking) {
+            reasoningText = reasoningText ? `${reasoningText}\n\n${extracted.thinking}` : extracted.thinking;
+        }
         finalText = turnText;
         if (turnText.trim().length > 0) {
             lastNonEmptyText = turnText;
+        }
+        // Track C: an HTTP 200 with no content and no tool calls is a failure, not a
+        // silent success. Retry the node once, then surface empty_content so the
+        // outer router can switch providers.
+        if ((0, apiCompat_1.isEmptyAssistantTurn)(turnText, responseToolCalls(format, json, turnText))) {
+            if (emptyTurnRetries < 1) {
+                emptyTurnRetries += 1;
+                nudgeEmptyTurnBody(body, format);
+                turn -= 1;
+                continue;
+            }
+            throw new ApiAgentError('empty_content', `Empty response from ${provider.id}: HTTP ${response.status} carried no assistant content and no tool calls.`);
         }
         if (!localToolsActive || !toolCtx)
             break;
@@ -719,6 +958,7 @@ async function runApiAgentTask(options) {
             for (const tu of toolUses) {
                 const res = await (0, apiAgentTools_1.executeLocalToolCall)({ name: String(tu.name), args: (tu.input && typeof tu.input === 'object' ? tu.input : {}) }, toolCtx);
                 executedToolCalls.push({ name: String(tu.name), ok: res.ok });
+                options.onProgress?.();
                 toolResults.push({
                     type: 'tool_result',
                     tool_use_id: String(tu.id || ''),
@@ -745,6 +985,7 @@ async function runApiAgentTask(options) {
                 const name = String(fc.name || '');
                 const res = await (0, apiAgentTools_1.executeLocalToolCall)({ name, args: (fc.args && typeof fc.args === 'object' ? fc.args : {}) }, toolCtx);
                 executedToolCalls.push({ name, ok: res.ok });
+                options.onProgress?.();
                 respParts.push({ functionResponse: { name, response: { output: res.output, ok: res.ok } } });
             }
             contents.push({ role: 'user', parts: respParts });
@@ -754,38 +995,75 @@ async function runApiAgentTask(options) {
             // OpenAI / OpenAI-compatible tool_calls loop
             const choices = Array.isArray(json.choices) ? json.choices : [];
             const msg = (choices[0]?.message ?? {});
-            const toolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
-            if (toolCalls.length === 0)
+            let toolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
+            // Use the think-stripped text so reasoning never leaks into history or parsing.
+            let assistantContent = typeof msg.content === 'string' ? turnText || null : null;
+            if (toolCalls.length === 0 && turnText.trim().length > 0) {
+                const parsed = parseFallbackTextToolCalls(turnText);
+                if (parsed.toolCalls.length > 0) {
+                    toolCalls = parsed.toolCalls;
+                    assistantContent = parsed.strippedText.trim() || null;
+                }
+            }
+            if (toolCalls.length === 0) {
+                const msgs = Array.isArray(body.messages) ? body.messages : [];
+                if (executedToolCalls.length > 0 &&
+                    localToolsWriteMode &&
+                    toolCtx &&
+                    toolCtx.modifiedFiles.size === 0 &&
+                    zeroWriteNudges < 1 &&
+                    turn < maxToolTurns - 1) {
+                    zeroWriteNudges += 1;
+                    msgs.push({ role: 'assistant', content: assistantContent ?? '' });
+                    msgs.push({
+                        role: 'user',
+                        content: 'You have not modified any workspace file yet. Apply the required edits now using edit_file or write_file before finishing.',
+                    });
+                    body.messages = msgs;
+                    continue;
+                }
                 break;
+            }
             hadToolCalls = true;
             const msgs = Array.isArray(body.messages) ? body.messages : [];
             msgs.push({
                 role: 'assistant',
-                content: typeof msg.content === 'string' ? msg.content : null,
+                content: assistantContent,
                 tool_calls: toolCalls,
+                ...(typeof msg.reasoning_content === 'string' ? { reasoning_content: msg.reasoning_content } : {}),
+                ...(typeof msg.reasoning === 'string' ? { reasoning: msg.reasoning } : {}),
             });
             for (const tc of toolCalls) {
                 const fn = (tc.function ?? {});
                 const name = String(fn.name || '');
-                let parsedArgs = {};
-                if (typeof fn.arguments === 'string' && fn.arguments.trim()) {
-                    try {
-                        parsedArgs = JSON.parse(fn.arguments);
-                    }
-                    catch {
-                        parsedArgs = {};
-                    }
+                const parsedArgs = parseToolArgumentsJson(fn.arguments);
+                if (parsedArgs.ok === false) {
+                    msgs.push({
+                        role: 'tool',
+                        tool_call_id: String(tc.id || ''),
+                        content: `Error: invalid JSON arguments for ${name}: ${parsedArgs.error}. Please retry with valid JSON.`,
+                    });
+                    executedToolCalls.push({ name, ok: false });
+                    options.onProgress?.();
+                    continue;
                 }
-                else if (fn.arguments && typeof fn.arguments === 'object') {
-                    parsedArgs = fn.arguments;
-                }
-                const res = await (0, apiAgentTools_1.executeLocalToolCall)({ name, args: parsedArgs }, toolCtx);
+                const res = await (0, apiAgentTools_1.executeLocalToolCall)({ name, args: parsedArgs.args }, toolCtx);
                 executedToolCalls.push({ name, ok: res.ok });
+                options.onProgress?.();
                 msgs.push({
                     role: 'tool',
                     tool_call_id: String(tc.id || ''),
                     content: res.output,
                 });
+            }
+            if (localToolsWriteMode && toolCtx && toolCtx.modifiedFiles.size === 0) {
+                const remaining = maxToolTurns - 1 - turn;
+                if (remaining > 0 && remaining <= 2) {
+                    const lastTool = [...msgs].reverse().find((m) => m && m.role === 'tool');
+                    if (lastTool && typeof lastTool.content === 'string') {
+                        lastTool.content += `\n[Budget notice: only ${remaining} turn(s) remaining and 0 files modified yet. Apply your edit_file/write_file now instead of reading more files.]`;
+                    }
+                }
             }
             body.messages = msgs;
         }
@@ -831,6 +1109,8 @@ async function runApiAgentTask(options) {
         model: effectiveModel,
         ...(hasUsage ? { usage: totalUsage } : {}),
         ...(lastRateLimit ? { rateLimit: lastRateLimit } : {}),
+        ...(lastRateLimitInfo ? { rateLimitInfo: lastRateLimitInfo } : {}),
+        ...(reasoningText ? { thinking: reasoningText } : {}),
         ...(modifiedFiles.length > 0 ? { modifiedFiles } : {}),
         ...(maxTurnsReached ? { maxTurnsReached: true } : {}),
         ...(unsupportedToolsNotice ? { unsupportedTools: true } : {}),

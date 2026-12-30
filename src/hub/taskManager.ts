@@ -444,7 +444,17 @@ export class TaskManager {
       : undefined;
     const task: TaskSnapshot = {
       taskId: randomUUID(),
-      title: deriveTaskTitle({ prompt: request.prompt }),
+      title: deriveTaskTitle({
+        explicitTitle:
+          (typeof (request as { toolSummary?: unknown }).toolSummary === 'string' &&
+            (request as { toolSummary: string }).toolSummary.trim()) ||
+          (typeof (request as { title?: unknown }).title === 'string' &&
+            (request as { title: string }).title.trim()) ||
+          (typeof (request as { packet?: { title?: unknown } }).packet?.title === 'string' &&
+            (request as { packet: { title: string } }).packet.title.trim()) ||
+          undefined,
+        prompt: request.prompt,
+      }),
       tool,
       status: 'queued',
       startedAt: now,

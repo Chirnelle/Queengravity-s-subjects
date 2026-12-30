@@ -61,6 +61,11 @@ import {
 import { formatModelPriceShort } from './pricingFormat';
 import { renderProviderCheckinSection } from './providerCheckinCards';
 import { formatShortSessionId, type HudScopeMode } from './sessionBinding';
+import {
+  buildResilienceBadgeViewModel,
+  renderResilienceBadgeHtml,
+  type ResilienceBadgeInput,
+} from './resilienceBadge';
 
 export interface ProviderCardDeps {
   stats: Stats | null;
@@ -2725,6 +2730,34 @@ export function renderSwarmModal(deps: ProviderCardDeps): string {
 }
 
 /** Full Overview panel body (header is rendered separately by the popover). */
+/**
+ * Phase 3D — HUD lightweight resilience pill.
+ *
+ * Thin glue over `buildResilienceBadgeViewModel` + `renderResilienceBadgeHtml`:
+ * it only maps the (already desensitized) hub snapshot fields onto the badge
+ * input, so the view-model/render logic stays in `resilienceBadge.ts`.
+ */
+export function renderOverviewResilienceBadge(deps: ProviderCardDeps): string {
+  const snapshot = deps?.snapshot as
+    | (HubPublicSnapshot & {
+        circuitBreaker?: ResilienceBadgeInput['circuitBreaker'];
+        promptCache?: ResilienceBadgeInput['promptCache'];
+        alerts?: ResilienceBadgeInput['alerts'];
+        readinessAlerts?: ResilienceBadgeInput['alerts'];
+        providerStats?: ResilienceBadgeInput['providerStats'];
+      })
+    | null
+    | undefined;
+
+  const input: ResilienceBadgeInput = {
+    circuitBreaker: snapshot?.circuitBreaker ?? null,
+    promptCache: snapshot?.promptCache ?? null,
+    alerts: snapshot?.readinessAlerts ?? snapshot?.alerts ?? null,
+    providerStats: snapshot?.providerStats ?? null,
+  };
+  return renderResilienceBadgeHtml(buildResilienceBadgeViewModel(input));
+}
+
 export function renderOverviewPanel(deps: ProviderCardDeps): string {
   const activities = deps.snapshot?.activeSubagents || [];
   const drawer =
@@ -2737,6 +2770,7 @@ export function renderOverviewPanel(deps: ProviderCardDeps): string {
   return (
     `<div class="agy-hub-overview" data-agy-hub-card="overview">` +
     renderAnomalies(activities) +
+    renderOverviewResilienceBadge(deps) +
     renderArchitectureBar(deps) +
     renderBossManagerCard(deps) +
     renderOverviewMetricsCard(deps) +

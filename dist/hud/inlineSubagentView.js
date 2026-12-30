@@ -18,13 +18,14 @@ const taskDrawer_1 = require("./taskDrawer");
 const CONVERSATION_ROOT_SELECTOR = '[data-testid="conversation-view"], [data-testid="cascade-view"], [data-testid="autoscroll-viewport"], [role="log"], main';
 const COMPOSER_ANCHOR_SELECTOR = '[data-testid="agent-input-box"], .no-focus-agent-input, [role="combobox"][contenteditable="true"][aria-label="Message input"]';
 const IGNORED_ANCESTOR_SELECTOR = '.agy-hub-root, #agy-deepseek-hud, #agy-deepseek-popover, [data-agy-inline-subagent]';
+const THINKING_TRIGGER_SELECTOR = '[data-testid="thinking-collapsible-trigger"]';
 const SUBAGENT_TOOL_RE = /\b(?:mcp_subagent-hub_)?(offload_fast_task|delegate_heavy_subagent|submit_and_wait|swarm_control)\b/i;
-const THINKING_ANCHOR_RE = /\b(Worked for|Working|Thought for|Thinking|Explored|Executed|Ran)\b/i;
+const THINKING_ANCHOR_RE = /(?:\b(?:Worked for|Working|Thought for|Thinking|Explored|Executed|Ran)\b|已思考|思考中|正在思考|思考过程|已工作|工作中|已执行|正在执行|已探索|子智能体|子代理)/i;
 const SUBAGENT_META_TASK_RE = /\[subagent_meta:[^\]]*task_id=["']([^"']+)["']/i;
 const TASK_ID_INLINE_RE = /\btask_id["'\s:=]+([a-z0-9_-]{6,64})/i;
 const RUN_ID_INLINE_RE = /\brun_id["'\s:=]+([a-z0-9_-]{6,64})/i;
 const MAX_STEP_TEXT_LEN = 2400;
-const TITLE_MATCH_MIN_LEN = 10;
+const TITLE_MATCH_MIN_LEN = 6;
 const TITLE_MATCH_MAX_LEN = 260;
 const LIVE_LINGER_MS = 180000;
 const DEFAULT_DEBOUNCE_MS = 150;
@@ -102,6 +103,9 @@ function titlesMatchText(stepText, candidateTitle) {
         return false;
     if (normStep.includes(normTitle))
         return true;
+    // Prefix match for summaries truncated in the UI (CJK/English).
+    if (normTitle.length >= 8 && normStep.includes(normTitle.slice(0, Math.min(14, normTitle.length))))
+        return true;
     const titleTokens = normTitle.split(' ').filter((t) => t.length >= 3);
     if (titleTokens.length < 2)
         return false;
@@ -166,6 +170,14 @@ function findTitleMatchedStepCandidates(root, tasks, claimedTaskIds, claimedHost
     return out;
 }
 function findLatestThinkingAnchor(root) {
+    // Preferred: the explicit thinking collapsible trigger (stable test hook).
+    const triggers = root.querySelectorAll(THINKING_TRIGGER_SELECTOR);
+    for (let i = triggers.length - 1; i >= 0; i -= 1) {
+        const trigger = triggers[i];
+        if (trigger.closest?.(IGNORED_ANCESTOR_SELECTOR) || trigger.closest?.(COMPOSER_ANCHOR_SELECTOR))
+            continue;
+        return trigger;
+    }
     const all = root.querySelectorAll('div, section, article, li, details, summary, button');
     let best = null;
     for (let i = all.length - 1; i >= 0; i -= 1) {
@@ -198,7 +210,7 @@ function extractTextHint(text) {
 function findStepCandidates(root) {
     const out = [];
     const seen = new Set();
-    const all = root.querySelectorAll('div, section, article, li, details');
+    const all = root.querySelectorAll('div, section, article, li, details, button, summary');
     for (let i = 0; i < all.length; i += 1) {
         const el = all[i];
         if (el.closest?.(IGNORED_ANCESTOR_SELECTOR))
@@ -576,6 +588,7 @@ function createInlineSubagentView(deps) {
             card.className = 'agy-inline-subagent';
             card.setAttribute('data-agy-inline-subagent', '1');
             card.setAttribute('data-agy-inline-tier', String(tier));
+            card.setAttribute('data-agy-inline-replaces', '1');
             card.setAttribute('data-agy-inline-key', binding.key);
             if (binding.task)
                 card.setAttribute('data-agy-task-id', binding.task.taskId);

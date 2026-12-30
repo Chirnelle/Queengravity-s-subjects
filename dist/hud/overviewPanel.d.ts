@@ -245,6 +245,14 @@ export declare function renderSwarmCard(deps: ProviderCardDeps): string;
 /** REQ-059 — Scrollable Swarm List modal showing active/recent runs and what each subagent is doing. */
 export declare function renderSwarmModal(deps: ProviderCardDeps): string;
 /** Full Overview panel body (header is rendered separately by the popover). */
+/**
+ * Phase 3D — HUD lightweight resilience pill.
+ *
+ * Thin glue over `buildResilienceBadgeViewModel` + `renderResilienceBadgeHtml`:
+ * it only maps the (already desensitized) hub snapshot fields onto the badge
+ * input, so the view-model/render logic stays in `resilienceBadge.ts`.
+ */
+export declare function renderOverviewResilienceBadge(deps: ProviderCardDeps): string;
 export declare function renderOverviewPanel(deps: ProviderCardDeps): string;
 /** REQ-052 — pure renderer for the guided free-provider one-click auth modal. */
 export declare function renderFreeAuthModal(deps: ProviderCardDeps): string;

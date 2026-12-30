@@ -141,11 +141,36 @@ export interface ProviderTelemetryStats {
     tokensPerSec: number;
     cacheHitRate?: number;
     activeCount: number;
+    /** Rolling p50 request latency (ms) over the recent fixed-size window. */
+    p50LatencyMs?: number;
+    /** Rolling p95 request latency (ms) over the recent fixed-size window. */
+    p95LatencyMs?: number;
+    /** Recent-window success rate in [0,1] (completed vs all observed calls). */
+    recentSuccessRate?: number;
+}
+/** Rolling latency/success projection for a provider or provider+model. */
+export interface LatencyHealthStats {
+    sampleCount: number;
+    p50Ms: number;
+    p95Ms: number;
+    stdDevMs: number;
+    recentSuccessRate: number;
 }
 export interface ProviderDailyStatsLike {
     todayTokens: number;
     cacheHitRate?: number;
 }
+/**
+ * Linear-interpolated percentile over a numeric sample. Non-finite values are
+ * ignored; empty input yields 0. `p` is clamped to [0,1]. Pure: never mutates
+ * the caller's array.
+ */
+export declare function computePercentile(values: readonly number[], p: number): number;
+/**
+ * Population standard deviation (mean of squared deviations, divided by n).
+ * Non-finite values are ignored; fewer than one valid sample yields 0.
+ */
+export declare function computeStdDev(values: readonly number[]): number;
 /**
  * Fixed-capacity FIFO ring buffer backed by two Float64Arrays (timestamps +
  * values). Pushing after capacity overwrites the oldest sample; pruning
@@ -211,6 +236,8 @@ export declare class SubagentTelemetry {
     private readonly activities;
     /** Sliding-window request timestamps keyed by `providerId:modelId` (fixed ring). */
     private readonly requestWindows;
+    /** Rolling latency + outcome windows keyed by providerId and `providerId:modelId`. */
+    private readonly latencyWindows;
     /** Sliding-window token deltas for aggregate consumption speed (fixed ring). */
     private readonly tokenSpeedSamples;
     private lastSessionTopBurn?;
@@ -234,6 +261,9 @@ export declare class SubagentTelemetry {
     private windowKey;
     private trackRequest;
     private recordTokenSample;
+    private latencyWindow;
+    private pushLatencySample;
+    private latencyStatsForKey;
     private providerAccumulator;
     private pushProviderSpeedSample;
     private syncProviderActivity;
@@ -243,6 +273,15 @@ export declare class SubagentTelemetry {
     recordProviderError(id: string, error: ProviderErrorInput): SubagentActivity | undefined;
     endActivity(id: string, outcome: EndActivityOutcome): SubagentActivity | undefined;
     checkHanging(now?: number): boolean;
+    /**
+     * Record one provider call's latency (ms) and outcome. Feeds both the
+     * provider-level and `providerId:modelId`-level rolling windows so health can
+     * be queried at either granularity without unbounded memory growth. Invalid
+     * (non-finite / negative) durations are ignored.
+     */
+    recordLatency(providerId: string, modelId: string, durationMs: number, ok: boolean): void;
+    /** Rolling p50/p95/stdDev latency and recent success rate for a provider or model. */
+    getLatencyHealthStats(providerId: string, modelId?: string): LatencyHealthStats;
     abortActivity(id: string): {
         ok: boolean;
         status?: string;

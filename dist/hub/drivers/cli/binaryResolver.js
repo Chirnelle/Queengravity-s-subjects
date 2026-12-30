@@ -974,6 +974,35 @@ function launchWorkbuddySilentLogin(edition = 'cn', options = {}) {
             spawnEnv.BROWSER = browserCandidate;
         }
     }
+    else {
+        // Ensure #!/usr/bin/env node finds node when Antigravity is launched from a desktop menu without ~/.local/bin in PATH.
+        const extraPathDirs = [];
+        if (rawCommand && path.isAbsolute(rawCommand)) {
+            extraPathDirs.push(path.dirname(rawCommand));
+        }
+        const realHome = (options.env ?? process.env).HOME || os.homedir();
+        if (realHome) {
+            extraPathDirs.push(path.join(realHome, '.local', 'bin'));
+        }
+        const currentPath = spawnEnv.PATH || '';
+        const existingParts = new Set(currentPath.split(path.delimiter).filter(Boolean));
+        const toPrepend = extraPathDirs.filter((d) => d && !existingParts.has(d));
+        if (toPrepend.length > 0) {
+            spawnEnv.PATH = currentPath
+                ? `${toPrepend.join(path.delimiter)}${path.delimiter}${currentPath}`
+                : toPrepend.join(path.delimiter);
+        }
+        // Mirror the win32 BROWSER suppression so codebuddy --acp does not self-open xdg-open under isolated HOME;
+        // the Hub opens _codebuddy.ai/authUrl cleanly in the real user desktop session via options.openExternal.
+        const noopBrowser = fs.existsSync('/usr/bin/true')
+            ? '/usr/bin/true'
+            : fs.existsSync('/bin/true')
+                ? '/bin/true'
+                : undefined;
+        if (noopBrowser) {
+            spawnEnv.BROWSER = noopBrowser;
+        }
+    }
     const spawnFn = options.spawnImpl ?? cp.spawn;
     const killTree = options.killProcessTreeImpl ?? killProcessTree;
     let child;

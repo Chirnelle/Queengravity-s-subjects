@@ -15,6 +15,12 @@ import {
   type HudVisualTelemetry,
 } from '../hudVisualState';
 import { buildHubHealthReport } from '../autoTune';
+import { sharedNodeCircuitBreaker } from '../state/circuitBreaker';
+import { sharedPromptCacheTracker } from '../quota/cacheMetrics';
+import { sharedAdaptiveRateLimiter } from '../quota/rateLimit';
+import { evaluateReadinessAlerts } from '../observability/readinessAlerts';
+import { buildPoolCoverageReport } from '../discovery/poolAuditor';
+import { ALL_FREE_PROVIDER_BLUEPRINTS } from '../freeProviderCatalog';
 import {
   buildFailureDiagnosticsReport,
   evaluateProviderPreflight,
@@ -67,7 +73,54 @@ export function handleHealthRoutes(ctx: HubRouteContext): boolean {
 
   if (method === 'GET' && pathname === '/_hub/health/report') {
     const report = buildHubHealthReport(options.store.getState(), options.store.getConfigs());
-    sendJson(res, 200, { ok: true, ...report });
+    const providerStats = readTelemetryProviderStats(options);
+    sendJson(res, 200, {
+      ok: true,
+      ...report,
+      circuitBreaker: sharedNodeCircuitBreaker.getSnapshot(),
+      promptCache: sharedPromptCacheTracker.getSnapshot(),
+      ...(providerStats ? { telemetry: { providerStats } } : {}),
+    });
+    return true;
+  }
+
+  if (method === 'GET' && pathname === '/_hub/resilience') {
+    const now = options.now ? options.now() : Date.now();
+    const circuitBreaker = sharedNodeCircuitBreaker.getSnapshot(now);
+    const providerStats = options.telemetry?.getSnapshot()?.providerStats ?? {};
+    const state = options.store.getState();
+    const readiness = evaluateReadinessAlerts({
+      state: {
+        quotas: state.quotas,
+        cooldowns: state.cooldowns,
+        ...(Array.isArray(state.disabledProviders) ? { disabledProviders: state.disabledProviders } : {}),
+      },
+      circuitBreaker,
+      providerTelemetry: providerStats as never,
+      limiter: sharedAdaptiveRateLimiter,
+      now,
+    });
+    // Lightweight pool coverage summary (Phase 4 / Track 4D). Pure + desensitized
+    // (ids / labels / tiers / console URLs only); never blocks the route on failure.
+    let poolCoverage: ReturnType<typeof buildPoolCoverageReport> | undefined;
+    try {
+      poolCoverage = buildPoolCoverageReport({
+        providers: options.store.getConfigs()?.providers?.providers ?? [],
+        state,
+        blueprints: ALL_FREE_PROVIDER_BLUEPRINTS,
+        now,
+      });
+    } catch {
+      poolCoverage = undefined;
+    }
+    sendJson(res, 200, {
+      ok: true,
+      circuitBreaker,
+      promptCache: sharedPromptCacheTracker.getSnapshot(),
+      providerStats,
+      readiness,
+      ...(poolCoverage ? { poolCoverage } : {}),
+    });
     return true;
   }
 
@@ -187,7 +240,41 @@ export async function handleHealthPostRoutes(
           sendJson(res, 200, { ok: true });
           return;
         }
+
+        if (pathname === '/_hub/resilience/reset') {
+          const key = str(body.key) ?? str(body.nodeKey);
+          sharedNodeCircuitBreaker.reset(key);
+          const now = options.now ? options.now() : Date.now();
+          return sendJson(res, 200, {
+            ok: true,
+            resetKey: key ?? 'all',
+            circuitBreaker: sharedNodeCircuitBreaker.getSnapshot(now),
+          });
+        }
   return false;
+}
+
+/** Best-effort (optional) projection of live telemetry provider stats. */
+function readTelemetryProviderStats(
+  options: HubRoutesOptions,
+): Record<string, unknown> | undefined {
+  try {
+    const telemetry = (
+      options as unknown as {
+        telemetry?: {
+          getProviderStats?: () => Record<string, unknown>;
+          getSnapshot?: () => { providerStats?: Record<string, unknown> };
+        };
+      }
+    ).telemetry;
+    if (!telemetry) return undefined;
+    const direct = telemetry.getProviderStats?.();
+    if (direct && typeof direct === 'object') return direct;
+    const snap = telemetry.getSnapshot?.();
+    return snap?.providerStats;
+  } catch {
+    return undefined;
+  }
 }
 
 function handleEvents(req: http.IncomingMessage, res: http.ServerResponse, options: HubRoutesOptions): void {

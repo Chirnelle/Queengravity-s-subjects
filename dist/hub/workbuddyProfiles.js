@@ -44,6 +44,7 @@ exports.getWorkbuddyProfileDir = getWorkbuddyProfileDir;
 exports.ensureWorkbuddyProfileDirs = ensureWorkbuddyProfileDirs;
 exports.buildWorkbuddyProfileEnv = buildWorkbuddyProfileEnv;
 exports.getWorkbuddyProfileAuthDir = getWorkbuddyProfileAuthDir;
+exports.getWorkbuddyProfileAuthCandidateDirs = getWorkbuddyProfileAuthCandidateDirs;
 exports.getWorkbuddyProfileAuthPath = getWorkbuddyProfileAuthPath;
 exports.inspectWorkbuddyLocalAuth = inspectWorkbuddyLocalAuth;
 exports.profileHasWorkbuddyAuth = profileHasWorkbuddyAuth;
@@ -145,6 +146,12 @@ function ensureWorkbuddyProfileDirs(hubDir, sourceId) {
     fs.mkdirSync(appDataRoaming, { recursive: true, mode: 0o700 });
     fs.mkdirSync(appDataLocal, { recursive: true, mode: 0o700 });
     fs.mkdirSync(codebuddyDir, { recursive: true, mode: 0o700 });
+    if (process.platform !== 'win32') {
+        // POSIX isolated profiles own their XDG roots so CLI/Electron state never leaks
+        // into the real user's ~/.config or ~/.local/share.
+        fs.mkdirSync(path.join(profileDir, '.config'), { recursive: true, mode: 0o700 });
+        fs.mkdirSync(path.join(profileDir, '.local', 'share'), { recursive: true, mode: 0o700 });
+    }
     return {
         profileDir,
         appDataRoaming,
@@ -162,6 +169,8 @@ function ensureWorkbuddyProfileDirs(hubDir, sourceId) {
  */
 function buildWorkbuddyProfileEnv(profileDir, edition, baseEnv = process.env) {
     const normalizedEdition = (0, types_1.normalizeWorkbuddyEdition)(edition);
+    // Real user's HOME must be captured before `HOME` is isolated to the profile dir.
+    const realHome = baseEnv.HOME || os.homedir();
     const env = {
         ...baseEnv,
         USERPROFILE: profileDir,
@@ -169,6 +178,19 @@ function buildWorkbuddyProfileEnv(profileDir, edition, baseEnv = process.env) {
         APPDATA: path.join(profileDir, 'AppData', 'Roaming'),
         LOCALAPPDATA: path.join(profileDir, 'AppData', 'Local'),
     };
+    if (process.platform !== 'win32') {
+        env.XDG_CONFIG_HOME = path.join(profileDir, '.config');
+        env.XDG_DATA_HOME = path.join(profileDir, '.local', 'share');
+        // Keep the real user's ~/.local/bin on PATH so `#!/usr/bin/env node`
+        // shebangs still resolve `node` inside isolated POSIX profiles.
+        const realLocalBin = path.join(realHome, '.local', 'bin');
+        const pathEntries = (env.PATH || '').split(path.delimiter).filter(Boolean);
+        if (!pathEntries.includes(realLocalBin)) {
+            env.PATH = pathEntries.length
+                ? `${realLocalBin}${path.delimiter}${env.PATH}`
+                : realLocalBin;
+        }
+    }
     if (normalizedEdition === 'intl') {
         delete env.CODEBUDDY_INTERNET_ENVIRONMENT;
         delete env.CODEBUDDY_COPILOT_INTERNET_ENVIRONMENT;
@@ -212,7 +234,22 @@ exports.WORKBUDDY_CLI_AUTH_FILENAME = 'Tencent-Cloud.coding-copilot.info';
 exports.WORKBUDDY_CLI_AUTH_RELATIVE_PATH = 'AppData/Local/CodeBuddyExtension/Data/Public/auth/' + exports.WORKBUDDY_CLI_AUTH_FILENAME;
 /** Directory holding profile-local CodeBuddy/WorkBuddy CLI auth `.info` files. */
 function getWorkbuddyProfileAuthDir(profileDir) {
-    return path.join(profileDir, 'AppData', 'Local', 'CodeBuddyExtension', 'Data', 'Public', 'auth');
+    if (process.platform === 'win32') {
+        return path.join(profileDir, 'AppData', 'Local', 'CodeBuddyExtension', 'Data', 'Public', 'auth');
+    }
+    if (process.platform === 'darwin') {
+        return path.join(profileDir, 'Library', 'Application Support', 'CodeBuddyExtension', 'Data', 'Public', 'auth');
+    }
+    return path.join(profileDir, '.local', 'share', 'CodeBuddyExtension', 'Data', 'Public', 'auth');
+}
+/**
+ * Candidate auth directories for a profile: the platform-native location first,
+ * then the Windows-style `AppData/Local` fallback (used by existing profiles and tests).
+ */
+function getWorkbuddyProfileAuthCandidateDirs(profileDir) {
+    const primary = getWorkbuddyProfileAuthDir(profileDir);
+    const legacy = path.join(profileDir, 'AppData', 'Local', 'CodeBuddyExtension', 'Data', 'Public', 'auth');
+    return primary === legacy ? [primary] : [primary, legacy];
 }
 /** Profile-local CodeBuddy/WorkBuddy CLI auth file path. */
 function getWorkbuddyProfileAuthPath(profileDir) {
@@ -346,13 +383,23 @@ function inspectWorkbuddyLocalAuth(profileDir) {
     if (typeof profileDir !== 'string' || !profileDir.trim()) {
         return { valid: false, reason: 'missing' };
     }
-    const authDir = getWorkbuddyProfileAuthDir(profileDir);
-    const mainPath = path.join(authDir, exports.WORKBUDDY_CLI_AUTH_FILENAME);
-    let mainStat;
-    try {
-        mainStat = fs.statSync(mainPath);
+    let authDir = null;
+    let mainPath = null;
+    let mainStat = null;
+    for (const candidateDir of getWorkbuddyProfileAuthCandidateDirs(profileDir)) {
+        const candidatePath = path.join(candidateDir, exports.WORKBUDDY_CLI_AUTH_FILENAME);
+        try {
+            const stat = fs.statSync(candidatePath);
+            authDir = candidateDir;
+            mainPath = candidatePath;
+            mainStat = stat;
+            break;
+        }
+        catch {
+            /* try next candidate */
+        }
     }
-    catch {
+    if (!authDir || !mainPath || !mainStat) {
         return { valid: false, reason: 'missing' };
     }
     if (!mainStat.isFile() || mainStat.size <= 0 || mainStat.size > PROFILE_SNAPSHOT_MAX_FILE_BYTES) {
@@ -528,14 +575,33 @@ function copyRegularFilesRecursive(srcDir, destDir, maxDepth = 5, depth = 0) {
     }
     return copied;
 }
+const AUTH_RELATIVE_SEGMENTS = ['CodeBuddyExtension', 'Data', 'Public', 'auth', exports.WORKBUDDY_CLI_AUTH_FILENAME];
 function resolveLegacyAppDataLocal(options) {
     if (typeof options.legacyAppDataLocal === 'string' && options.legacyAppDataLocal.trim()) {
         return options.legacyAppDataLocal;
     }
-    if (options.legacyHome !== undefined) {
-        return path.join(options.legacyHome, 'AppData', 'Local');
+    const home = options.legacyHome ?? os.homedir();
+    const appDataLocal = path.join(home, 'AppData', 'Local');
+    const hasNativeAuth = (baseDir) => fs.existsSync(path.join(baseDir, ...AUTH_RELATIVE_SEGMENTS));
+    if (process.platform === 'win32') {
+        return options.legacyHome !== undefined ? appDataLocal : (process.env.LOCALAPPDATA ?? appDataLocal);
     }
-    return process.env.LOCALAPPDATA ?? path.join(os.homedir(), 'AppData', 'Local');
+    if (process.platform === 'darwin') {
+        const primary = path.join(home, 'Library', 'Application Support');
+        if (hasNativeAuth(primary))
+            return primary;
+        if (hasNativeAuth(appDataLocal))
+            return appDataLocal;
+        return primary;
+    }
+    const primary = options.legacyHome !== undefined
+        ? path.join(home, '.local', 'share')
+        : (process.env.XDG_DATA_HOME || path.join(home, '.local', 'share'));
+    if (hasNativeAuth(primary))
+        return primary;
+    if (hasNativeAuth(appDataLocal))
+        return appDataLocal;
+    return primary;
 }
 function readMigrationMarker(markerPath) {
     try {
@@ -761,8 +827,11 @@ function snapshotWorkbuddyProfileCache(hubDir, sourceId) {
     }
     const roots = [
         path.join(profileDir, '.codebuddy'),
+        path.join(profileDir, '.config', 'WorkBuddy AI'),
         path.join(profileDir, 'AppData', 'Roaming', 'WorkBuddy AI'),
         path.join(profileDir, 'AppData', 'Local', 'CodeBuddyExtension'),
+        path.join(profileDir, '.local', 'share', 'CodeBuddyExtension'),
+        path.join(profileDir, 'Library', 'Application Support', 'CodeBuddyExtension'),
     ];
     const state = { copied: 0 };
     for (const root of roots) {

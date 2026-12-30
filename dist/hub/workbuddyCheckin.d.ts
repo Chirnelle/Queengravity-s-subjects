@@ -70,6 +70,14 @@ export interface WorkbuddyResourceSummary {
     code?: number;
     message?: string;
 }
+/**
+ * Candidate billing bases for the resource summary endpoint.
+ *
+ * The international edition may be served by either host: a `codebuddy.ai` login
+ * must try `www.codebuddy.ai` first, everything else keeps the canonical
+ * `www.workbuddy.ai` host first and falls back to `www.codebuddy.ai`.
+ */
+export declare function resolveResourceSummaryBases(region: WorkbuddyCheckinRegion, cred: WorkbuddyCheckinCredential): string[];
 /** Fetch the real WorkBuddy per-package resource summary (no `/v2` prefix). Never logs tokens. */
 export declare function fetchWorkbuddyResourceSummary(region: WorkbuddyCheckinRegion, cred: WorkbuddyCheckinCredential | null, fetchFn?: CheckinFetch, now?: number): Promise<WorkbuddyResourceSummary>;
 /** Resolve the isolated profile of a virtual source and fetch its resource summary. */

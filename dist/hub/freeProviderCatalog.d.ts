@@ -43,7 +43,29 @@ export interface FreeProviderBlueprint {
     authSpec?: FreeProviderAuthSpec;
 }
 export declare const FREE_PROVIDER_BLUEPRINTS: readonly FreeProviderBlueprint[];
+/**
+ * REQ-026 (Phase 4) — High-value / free high-cost-performance channel blueprints.
+ *
+ * Kept in a dedicated array so the original 19-entry `FREE_PROVIDER_BLUEPRINTS`
+ * (and its env-var mapping / onboarding enumeration) stays 100% backward
+ * compatible. These blueprints are still fully discoverable through
+ * `findFreeProviderBlueprint`, `listBlueprintsByTier`, and `buildSafePoolSummary`.
+ */
+export declare const CHEAP_PROVIDER_BLUEPRINTS: readonly FreeProviderBlueprint[];
+/** Combined blueprint pool: the original 19 free blueprints plus the added cheap/high-value channels. */
+export declare const ALL_FREE_PROVIDER_BLUEPRINTS: readonly FreeProviderBlueprint[];
 export declare function findFreeProviderBlueprint(id: string): FreeProviderBlueprint | undefined;
+/**
+ * Return the blueprint pool ordered by value tier:
+ * no-card permanent-free > renewing credits > trial / low-cost.
+ *
+ * @param filter optional narrowing by `tierKind`, `noCardRequired`, and/or `defaultGroup`.
+ */
+export declare function listBlueprintsByTier(filter?: {
+    tierKind?: string;
+    noCardRequired?: boolean;
+    group?: string;
+}): FreeProviderBlueprint[];
 export interface BatchImportRow {
     providerId: string;
     blueprintId?: string;

@@ -38,6 +38,7 @@ exports.readWorkbuddyCheckinCredential = readWorkbuddyCheckinCredential;
 exports.buildCheckinHeaders = buildCheckinHeaders;
 exports.performWorkbuddyCheckin = performWorkbuddyCheckin;
 exports.checkinWorkbuddySource = checkinWorkbuddySource;
+exports.resolveResourceSummaryBases = resolveResourceSummaryBases;
 exports.fetchWorkbuddyResourceSummary = fetchWorkbuddyResourceSummary;
 exports.fetchWorkbuddyResourceSummaryForSource = fetchWorkbuddyResourceSummaryForSource;
 const fs = __importStar(require("node:fs"));
@@ -116,8 +117,9 @@ function hasPositiveCheckinProof(data) {
     }
     return false;
 }
-async function post(fetchFn, region, pathName, cred, apiPrefix = exports.WORKBUDDY_CHECKIN_API_PREFIX) {
-    const url = `${exports.WORKBUDDY_CHECKIN_REGION_PROFILES[region].billingBase}${apiPrefix}/${pathName}`;
+async function post(fetchFn, region, pathName, cred, apiPrefix = exports.WORKBUDDY_CHECKIN_API_PREFIX, billingBaseOverride) {
+    const base = billingBaseOverride ?? exports.WORKBUDDY_CHECKIN_REGION_PROFILES[region].billingBase;
+    const url = `${base}${apiPrefix}/${pathName}`;
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), REQUEST_TIMEOUT_MS);
     try {
@@ -299,18 +301,58 @@ function emptyResourceSummary(region, outcome, message, code) {
         message,
     };
 }
+/**
+ * Candidate billing bases for the resource summary endpoint.
+ *
+ * The international edition may be served by either host: a `codebuddy.ai` login
+ * must try `www.codebuddy.ai` first, everything else keeps the canonical
+ * `www.workbuddy.ai` host first and falls back to `www.codebuddy.ai`.
+ */
+function resolveResourceSummaryBases(region, cred) {
+    if (region !== 'intl')
+        return [exports.WORKBUDDY_CHECKIN_REGION_PROFILES[region].billingBase];
+    const dom = (cred.domain || '').trim().toLowerCase();
+    if (dom.includes('codebuddy.ai'))
+        return ['https://www.codebuddy.ai', 'https://www.workbuddy.ai'];
+    return [exports.WORKBUDDY_CHECKIN_REGION_PROFILES.intl.billingBase, 'https://www.codebuddy.ai'];
+}
 /** Fetch the real WorkBuddy per-package resource summary (no `/v2` prefix). Never logs tokens. */
 async function fetchWorkbuddyResourceSummary(region, cred, fetchFn = (url, init) => fetch(url, init), now = Date.now()) {
     if (!cred || (Number.isFinite(cred.expiresAt) && cred.expiresAt <= now)) {
         return emptyResourceSummary(region, 'auth_required', 'WorkBuddy login required.');
     }
-    let env;
-    try {
-        env = await post(fetchFn, region, 'get-user-resource-summary', cred, '/billing/meter');
+    const bases = resolveResourceSummaryBases(region, cred);
+    let env = null;
+    let fallbackVerdict = null;
+    let succeeded = false;
+    for (const base of bases) {
+        let attempt;
+        try {
+            attempt = await post(fetchFn, region, 'get-user-resource-summary', cred, '/billing/meter', base);
+        }
+        catch {
+            // Generic message: never echo request headers/URLs that may carry credentials.
+            env = { httpStatus: 0, isJson: false, hasExplicitCode: false, explicitFailure: true, code: -1, message: '', hasData: false, data: {} };
+            continue;
+        }
+        env = attempt;
+        if (isOk(attempt) && attempt.hasExplicitCode && attempt.hasData) {
+            succeeded = true;
+            break;
+        }
+        // A token issued for one host can be rejected (401) by the sibling host — keep trying the others.
+        if (!fallbackVerdict && (isAuthFail(attempt) || attempt.httpStatus === 404 || attempt.httpStatus === 405)) {
+            fallbackVerdict = attempt;
+        }
     }
-    catch {
-        // Generic message: never echo request headers/URLs that may carry credentials.
+    if (!env) {
         return emptyResourceSummary(region, 'retryable', 'WorkBuddy resource summary request failed; please retry.');
+    }
+    if (!succeeded) {
+        // Report the last response, unless the last host was merely unreachable and an earlier host
+        // returned a definitive auth/unsupported verdict.
+        if (env.httpStatus === 0 && fallbackVerdict && fallbackVerdict !== env)
+            env = fallbackVerdict;
     }
     if (isAuthFail(env)) {
         return emptyResourceSummary(region, 'auth_required', 'WorkBuddy login required.', env.hasExplicitCode ? env.code : undefined);

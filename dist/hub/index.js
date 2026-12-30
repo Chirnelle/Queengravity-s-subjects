@@ -1125,6 +1125,9 @@ async function createHubRuntime(options) {
                 }
                 refreshWorkbuddySummaryAfterCheckin(sourceId);
             }
+            else if (result.outcome === 'unsupported') {
+                refreshWorkbuddySummaryAfterCheckin(sourceId);
+            }
             try {
                 emitImmediateState();
             }

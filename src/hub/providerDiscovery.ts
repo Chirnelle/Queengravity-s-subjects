@@ -17,6 +17,16 @@ import {
   probeQoderTraeCliModels,
   qoderTraeFamilyOf,
 } from './drivers/qoderTraeCli';
+import {
+  curateSubagentModels,
+  type CuratedModelSet,
+  type CurateModelSpec,
+  type ModelProbeResult,
+} from './discovery/freeModelCurator';
+import {
+  probeProviderModelsBatch,
+  type ProbeProviderModelsBatchResult,
+} from './discovery/capabilityProber';
 
 export interface ProviderDiscoveryDeps {
   env?: NodeJS.ProcessEnv;
@@ -41,6 +51,10 @@ export interface DiscoverProviderModelsParams {
   kind?: 'api' | 'local';
   allowLan?: boolean;
   providerHint?: string;
+  /** When true, run a capability probe batch over the discovered models. */
+  probeCapabilities?: boolean;
+  /** Cap on how many models get probed (default 8). */
+  maxProbeModels?: number;
 }
 
 export interface DiscoverProviderModelsResult {
@@ -50,7 +64,33 @@ export interface DiscoverProviderModelsResult {
   resolvedUrl?: string;
   hasPricing: boolean;
   warnings: string[];
+  /** Curated, ranked subagent whitelist for the discovered models. */
+  curated?: CuratedModelSet;
+  /** Present only when `probeCapabilities` was requested. */
+  probe?: ProbeProviderModelsBatchResult;
   error?: { code: string; message: string; status?: number };
+}
+
+/** Default cap on models probed per discovery call (keeps free-tier RPM safe). */
+export const DEFAULT_MAX_PROBE_MODELS = 8;
+
+/** Project discovered models into the curator's tolerant input shape. */
+function toCurateSpecs(models: ProviderDiscoveredModel[]): CurateModelSpec[] {
+  return models.map((m) => {
+    const raw = m as unknown as Record<string, unknown>;
+    const spec: CurateModelSpec = { id: String(m.id ?? '') };
+    if (typeof m.context_window === 'number') spec.context_window = m.context_window;
+    if (typeof raw.is_free === 'boolean') spec.is_free = raw.is_free;
+    if (typeof raw.price_per_1m_in === 'number') spec.price_per_1m_in = raw.price_per_1m_in;
+    if (typeof raw.price_per_1m_out === 'number') spec.price_per_1m_out = raw.price_per_1m_out;
+    return spec;
+  });
+}
+
+function normalizeMaxProbeModels(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0
+    ? Math.floor(value)
+    : DEFAULT_MAX_PROBE_MODELS;
 }
 
 function isApiFormat(value: unknown): value is ApiFormat {
@@ -166,6 +206,10 @@ export async function discoverProviderModelsForHub(
           resolvedFormat: 'cli',
           hasPricing: false,
           models: discoveredModels,
+          curated: curateSubagentModels({
+            providerId: provider.id,
+            models: toCurateSpecs(discoveredModels),
+          }),
           warnings: discoveredModels.length === 0 ? ['CLI responded but returned no parseable models'] : [],
           ...(discoveredModels.length === 0
             ? { error: { code: 'empty_model_list', message: `${qtFamily} CLI returned no models` } }
@@ -248,6 +292,46 @@ export async function discoverProviderModelsForHub(
   const models = rawId
     ? rawModels.filter((m) => !isUnsupportedSubagentModel(rawId, m))
     : rawModels;
+
+  const curateProviderId = providerHint ?? rawId ?? '';
+  const curateSpecs = toCurateSpecs(models);
+  let curated: CuratedModelSet = curateSubagentModels({
+    providerId: curateProviderId,
+    models: curateSpecs,
+  });
+  let probe: ProbeProviderModelsBatchResult | undefined;
+
+  if (params.probeCapabilities === true && models.length > 0) {
+    const maxProbe = normalizeMaxProbeModels(params.maxProbeModels);
+    // Prefer the curator's ranked survivors, falling back to raw discovery order.
+    const rankedIds = [...curated.recommended, ...curated.readOnlyCandidates].map((e) => e.id);
+    const targetIds = (rankedIds.length > 0 ? rankedIds : curateSpecs.map((s) => s.id)).slice(0, maxProbe);
+    if (targetIds.length > 0) {
+      try {
+        probe = await probeProviderModelsBatch({
+          models: targetIds,
+          baseUrl,
+          apiFormat,
+          ...(apiKey ? { apiKey } : {}),
+          ...(providerHint ? { providerHint } : {}),
+          ...(deps.now ? { now: deps.now } : {}),
+        });
+        curated = curateSubagentModels({
+          providerId: curateProviderId,
+          models: curateSpecs,
+          probeResults: probe.results as unknown as ModelProbeResult[],
+        });
+      } catch (err) {
+        warnings.push(
+          redactSecrets(
+            `capability probe failed: ${err instanceof Error ? err.message : String(err)}`,
+            secrets,
+          ),
+        );
+      }
+    }
+  }
+
   return {
     ok: true,
     models,
@@ -255,5 +339,7 @@ export async function discoverProviderModelsForHub(
     ...(result.resolvedUrl ? { resolvedUrl: result.resolvedUrl } : {}),
     hasPricing: result.hasPricing,
     warnings,
+    curated,
+    ...(probe ? { probe } : {}),
   };
 }

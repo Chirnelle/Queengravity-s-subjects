@@ -1283,6 +1283,8 @@ export async function createHubRuntime(options: HubRuntimeOptions): Promise<HubR
           /* local check-in marker is best-effort */
         }
         refreshWorkbuddySummaryAfterCheckin(sourceId);
+      } else if (result.outcome === 'unsupported') {
+        refreshWorkbuddySummaryAfterCheckin(sourceId);
       }
       try {
         emitImmediateState();

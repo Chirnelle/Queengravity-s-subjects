@@ -64,6 +64,31 @@ export function setCooldownInState(
   }
 }
 
+/**
+ * Like `setCooldownInState`, but never shortens an already-active, longer
+ * cooldown. When the node is already cooling down further into the future than
+ * the incoming entry, the existing deadline is preserved (the new entry is
+ * dropped). This keeps long provider locks (quota / account deactivation) from
+ * being overwritten by a shorter transient retry hint.
+ */
+export function setCooldownPreserveLonger(
+  state: HubState,
+  nodeKey: string,
+  entry: CooldownEntry,
+  nowMs: number,
+  onExpiredProviderCooldown?: (providerId: string) => void,
+): void {
+  const existing = state.cooldowns?.[nodeKey];
+  const existingUntil = cooldownUntilMs(existing);
+  const nextUntil = cooldownUntilMs(entry);
+  const existingStillActive = Number.isFinite(existingUntil) && existingUntil > nowMs;
+  if (existingStillActive && (!Number.isFinite(nextUntil) || nextUntil < existingUntil)) {
+    // Existing cooldown is longer and not yet expired — do not shorten it.
+    return;
+  }
+  setCooldownInState(state, nodeKey, entry, nowMs, onExpiredProviderCooldown);
+}
+
 export function clearCooldownsForProviderInState(state: HubState, providerId: string): boolean {
   const id = typeof providerId === 'string' ? providerId.trim() : '';
   if (!id) return false;

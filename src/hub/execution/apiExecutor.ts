@@ -17,7 +17,20 @@ import { createLocalBrowserBridge, type CdpBrowserManager } from '../browser/cdp
 import { createAuthBrowserBridge, type AuthBrowserManager } from '../browser/authBrowserManager';
 import type { LocalToolWebBridge } from '../drivers/apiAgentTools';
 import { createLocalWebBridge, type LocalWebBridge } from '../webTools';
-import { isProviderScopedFailure, isTransientInFlightBudgetError } from '../fallbackRouter';
+import {
+  isModelUnavailableError,
+  isProviderScopedFailure,
+  isTransientInFlightBudgetError,
+} from '../fallbackRouter';
+import { sharedNodeCircuitBreaker } from '../state/circuitBreaker';
+import { sharedPromptCacheTracker } from '../quota/cacheMetrics';
+import { sharedAdaptiveRateLimiter } from '../quota/rateLimit';
+import { findSiblingModelsInProvider } from './modelFamilyFallback';
+import {
+  buildDeterministicHandoff,
+  formatHandoffPromptBlock,
+  sharedContextHandoffStore,
+} from './contextHandoff';
 import { USD_TO_CNY, type HubAnalyticsStore } from '../analytics';
 import type { HubStateStore } from '../stateStore';
 import type { TaskResult } from '../taskManager';
@@ -157,6 +170,16 @@ export async function runApiCandidate(
   const loop = ctx.loop;
   const signal = controller.signal;
 
+  const breakerState = sharedNodeCircuitBreaker.getState(nodeKey, ctx.now());
+  let acquiredProbe = false;
+  if (breakerState === 'HALF_OPEN') {
+    if (!sharedNodeCircuitBreaker.tryAcquireProbe(nodeKey, ctx.now())) {
+      ctx.log(task.taskId, `circuit_probe_busy: ${nodeKey}`);
+      return { type: 'continue' };
+    }
+    acquiredProbe = true;
+  }
+
   loop.triedCandidates.push(nodeKey);
   ctx.log(task.taskId, `attempt: ${nodeKey}`);
   loop.chosenProviderId = freshProvider.id;
@@ -190,6 +213,19 @@ export async function runApiCandidate(
   };
   notifyLocalModelActivity('start');
   let candidateBaseline: Map<string, AllowedPathFingerprint> | undefined;
+  let lastLimiterKey: string | undefined;
+  const attemptStartedAt = ctx.now();
+  // Cross-provider context handoff: reuse a prior provider's deterministic
+  // handoff (when present) so this candidate resumes seamlessly, and key new
+  // handoffs by the session id (falling back to a per-task key).
+  const handoffKey = request.session_id ?? `task:${task.taskId}`;
+  const incomingHandoff = sharedContextHandoffStore.get(handoffKey);
+  const crossProviderHandoff =
+    incomingHandoff && incomingHandoff.fromProvider !== freshProvider.id ? incomingHandoff : undefined;
+  const handoffBlock = crossProviderHandoff ? formatHandoffPromptBlock(crossProviderHandoff) : undefined;
+  const effectiveContext = [ctx.context, handoffBlock]
+    .filter((part): part is string => typeof part === 'string' && part.trim().length > 0)
+    .join('\n\n');
   try {
     const allKeySlots = resolveProviderApiKeys(freshProvider, ctx.resolveDeps);
     const isLocalNoKey =
@@ -234,51 +270,75 @@ export async function runApiCandidate(
       if (orderedSlots.length > 1) {
         ctx.log(task.taskId, `api_key_slot: ${freshProvider.id} slot=${slot.id} (${slotIdx + 1}/${orderedSlots.length})`);
       }
+      const limiterKey = `${freshProvider.id}:${slot.id}`;
+      lastLimiterKey = limiterKey;
       candidateBaseline = captureCandidateBaseline(ctx.isWriteTask, request.cwd, ctx.allowedPaths);
       try {
-        apiResult = await runApiAgentTask({
-          provider: freshProvider,
-          model: candidate.model,
-          apiKey: slot.apiKey,
-          prompt: ctx.effectivePrompt,
-          ...(ctx.context ? { context: ctx.context } : {}),
-          ...(request.messages ? { messages: request.messages } : {}),
-          compaction: compactionConfig,
-          ...(ctx.summarize ? { summarize: ctx.summarize } : {}),
-          injectReturnDirective: true,
-          ...((): { thinkingLevel?: typeof request.thinking_level } => {
-            const resolved =
-              request.thinking_level ??
-              freshState.providerSettings?.[freshProvider.id]?.thinkingLevel ??
-              freshProvider.thinking_level;
-            return resolved ? { thinkingLevel: resolved } : {};
-          })(),
-          ...((ctx.tool === 'delegate_heavy_subagent' && request.cwd) || request.swarm
-            ? {
-                enableLocalTools: true,
-                cwd: request.cwd ?? process.cwd(),
-                permissionMode: request.permission_mode ?? 'acceptEdits',
-                ...(request.readOnly ? { readOnly: true } : {}),
-                ...(request.writeDomain ? { writeDomain: request.writeDomain } : {}),
-                ...(request.allowedPaths?.length ? { allowedWritePaths: request.allowedPaths } : {}),
-                ...(request.swarm ? { swarm: request.swarm } : {}),
-                ...(ctx.effectiveMaxTurns !== undefined ? { maxTurns: ctx.effectiveMaxTurns } : {}),
-              }
-            : {}),
+        const slotLease = await sharedAdaptiveRateLimiter.acquireSlot(limiterKey, {
+          maxWaitMs: 5000,
           signal,
-          ...(ctx.timeoutMs ? { timeoutMs: ctx.timeoutMs } : {}),
-          ...(ctx.webBridge ? { web: ctx.webBridge, readOnly: true } : {}),
-          fetch: ((...args: Parameters<typeof fetch>) => {
-            ctx.touchProgress();
-            return (ctx.fetchImpl ?? fetch)(...args);
-          }) as typeof fetch,
         });
+        if (slotLease.acquired === false) {
+          if (signal.aborted || slotLease.reason === 'aborted') {
+            throw new ApiAgentError('aborted', `Aborted while waiting for rate-limit slot on ${limiterKey}`);
+          }
+          throw new ApiAgentError('rate_limit', `Rate-limit queue wait exceeded for ${limiterKey}`, {
+            status: 429,
+            retryAfterSec: Math.max(1, Math.ceil(slotLease.retryAfterMs / 1000)),
+          });
+        }
+        try {
+          apiResult = await runApiAgentTask({
+            provider: freshProvider,
+            model: candidate.model,
+            apiKey: slot.apiKey,
+            prompt: ctx.effectivePrompt,
+            ...(effectiveContext ? { context: effectiveContext } : {}),
+            ...(request.messages ? { messages: request.messages } : {}),
+            compaction: compactionConfig,
+            ...(ctx.summarize ? { summarize: ctx.summarize } : {}),
+            injectReturnDirective: true,
+            onProgress: () => ctx.touchProgress(),
+            ...((): { thinkingLevel?: typeof request.thinking_level } => {
+              const resolved =
+                request.thinking_level ??
+                freshState.providerSettings?.[freshProvider.id]?.thinkingLevel ??
+                freshProvider.thinking_level;
+              return resolved ? { thinkingLevel: resolved } : {};
+            })(),
+            ...((ctx.tool === 'delegate_heavy_subagent' && request.cwd) || request.swarm
+              ? {
+                  enableLocalTools: true,
+                  cwd: request.cwd ?? process.cwd(),
+                  permissionMode: request.permission_mode ?? 'acceptEdits',
+                  ...(request.readOnly ? { readOnly: true } : {}),
+                  ...(request.writeDomain ? { writeDomain: request.writeDomain } : {}),
+                  ...(request.allowedPaths?.length ? { allowedWritePaths: request.allowedPaths } : {}),
+                  ...(request.swarm ? { swarm: request.swarm } : {}),
+                  ...(ctx.effectiveMaxTurns !== undefined ? { maxTurns: ctx.effectiveMaxTurns } : {}),
+                }
+              : {}),
+            signal,
+            ...(ctx.timeoutMs ? { timeoutMs: ctx.timeoutMs } : {}),
+            ...(ctx.webBridge ? { web: ctx.webBridge, readOnly: true } : {}),
+            fetch: ((...args: Parameters<typeof fetch>) => {
+              ctx.touchProgress();
+              return (ctx.fetchImpl ?? fetch)(...args);
+            }) as typeof fetch,
+          });
+        } finally {
+          slotLease.release();
+        }
+        if (apiResult.rateLimit) {
+          sharedAdaptiveRateLimiter.observeHeaders(limiterKey, apiResult.rateLimit, ctx.now());
+        }
         break;
       } catch (slotError) {
         lastSlotError = slotError;
         if (signal.aborted || slotIdx >= orderedSlots.length - 1) {
           throw slotError;
         }
+        const slotTerminal = classifyTerminalTaskError(slotError);
         guardDirtyWriteBeforeFallback({
           isWriteTask: ctx.isWriteTask,
           cwd: request.cwd,
@@ -290,6 +350,7 @@ export async function runApiCandidate(
           dirtyTargets: ctx.dirtyTargets,
           log: (line) => ctx.log(task.taskId, line),
           now: ctx.now,
+          autoRollback: !slotTerminal,
         });
         const { kind: slotKind, retryAfterSec: slotRetryAfter } = classifyFallbackError(slotError);
         const slotFailoverEligible =
@@ -318,6 +379,13 @@ export async function runApiCandidate(
     if (!apiResult) {
       throw lastSlotError ?? new ApiAgentError('config', `Provider ${freshProvider.id} failed across all API keys.`);
     }
+    sharedNodeCircuitBreaker.recordSuccess(nodeKey);
+    ctx.telemetry?.recordLatency(
+      freshProvider.id,
+      candidate.model.id,
+      Math.max(0, ctx.now() - attemptStartedAt),
+      true,
+    );
     if (apiResult.modifiedFiles?.length) {
       ctx.log(task.taskId, `modified_files: ${apiResult.modifiedFiles.join(', ')}`);
     }
@@ -344,6 +412,19 @@ export async function runApiCandidate(
     ctx.quota.recordUsage(freshProvider.id, candidate.model, usage.input, usage.output);
 
     const cacheHit = typeof usage.cached === 'number' ? usage.cached : undefined;
+    try {
+      sharedPromptCacheTracker.record({
+        providerId: freshProvider.id,
+        modelId: candidate.model.id,
+        inputTokens: usage.input,
+        cachedTokens: cacheHit ?? 0,
+        ...(candidate.model.price_per_1m_in !== undefined
+          ? { pricePer1mIn: candidate.model.price_per_1m_in }
+          : {}),
+      });
+    } catch {
+      /* cache savings ledger must never break task dispatch */
+    }
     const cacheMiss =
       cacheHit !== undefined ? Math.max(0, usage.input - cacheHit) : undefined;
     ctx.telemetry?.updateActivity(ctx.activityId, {
@@ -354,6 +435,8 @@ export async function runApiCandidate(
     });
 
     const sessionId = request.session_id ?? randomUUID();
+    // Clear any consumed handoff for this session now that a provider succeeded.
+    if (sharedContextHandoffStore.has(handoffKey)) sharedContextHandoffStore.delete(handoffKey);
     const compactionCount = Math.max(0, Math.floor(apiResult.compactionCount ?? 0));
     const savedTokensEst = Math.max(0, Math.floor(apiResult.savedTokensEst ?? 0));
     if (compactionCount > 0) {
@@ -396,15 +479,25 @@ export async function runApiCandidate(
     return { type: 'result', result: final };
   } catch (error) {
     loop.lastFailedKey = nodeKey;
+    ctx.telemetry?.recordLatency(
+      freshProvider.id,
+      candidate.model.id,
+      Math.max(0, ctx.now() - attemptStartedAt),
+      false,
+    );
     const status = errorStatus(error);
     ctx.telemetry?.recordProviderError(ctx.activityId, {
       ...(status !== undefined ? { status } : {}),
       message: error instanceof Error ? error.message : String(error),
       ...(isFatalError(error) ? { fatal: true } : {}),
     });
-    if (signal.aborted) throw error;
-    // P0 dirty-write guard: zero-change failures fall back normally; any real
-    // on-disk change aborts fallback immediately (DIRTY_WRITE_ABORTED, 409).
+    if (signal.aborted) {
+      if (acquiredProbe) sharedNodeCircuitBreaker.cancelProbe(nodeKey);
+      throw error;
+    }
+    const terminal = classifyTerminalTaskError(error);
+    // P0 dirty-write guard: auto-rollback partial writes when a restorable
+    // snapshot exists so failover stays seamless; otherwise abort with 409.
     guardDirtyWriteBeforeFallback({
       isWriteTask: ctx.isWriteTask,
       cwd: request.cwd,
@@ -416,8 +509,8 @@ export async function runApiCandidate(
       dirtyTargets: ctx.dirtyTargets,
       log: (line) => ctx.log(task.taskId, line),
       now: ctx.now,
+      autoRollback: !terminal,
     });
-    const terminal = classifyTerminalTaskError(error);
     if (terminal) {
       ctx.log(task.taskId, `fail-fast: ${terminal.kind} (${nodeKey})`);
       throw new TaskManagerError(terminal.code, terminal.message, {
@@ -504,29 +597,73 @@ export async function runApiCandidate(
     if (!apiWriteConvergence && !authOrMissingKey && !shouldFallback(kind, ctx.fallbackOn)) throw error;
     loop.lastError = error;
     loop.fallbackFailuresInTask += 1;
+    const skipCooldown = rawCode === 'API_MAX_TURNS_NO_CHANGES';
     const providerScoped = isProviderScopedFailure(error, kind);
     const explicitOverrideSec = providerScoped
       ? (retryAfterSec ?? (isTransientInFlightBudgetError(error) ? undefined : 900))
       : retryAfterSec;
-    const { cooldownSec: effectiveCooldownSec, consecutiveFailures } = ctx.recordFailureCooldown(
-      nodeKey,
-      kind,
-      explicitOverrideSec,
-      providerScoped ? freshProvider.id : undefined,
-    );
     const cooldownKey = providerScoped ? `${freshProvider.id}:*` : nodeKey;
-    if (providerScoped) {
-      loop.failedProvidersInTask.add(freshProvider.id);
+    if (skipCooldown) {
+      // Healthy provider: no cooldown, no cooldown flash. Still allow candidate fallback below.
+      if (acquiredProbe) sharedNodeCircuitBreaker.cancelProbe(nodeKey);
+      ctx.log(task.taskId, `skip-cooldown: ${nodeKey} (${rawCode})`);
+    } else {
+      if ((kind === '429' || kind === 'rate_limit') && lastLimiterKey) {
+        sharedAdaptiveRateLimiter.markRateLimited(
+          lastLimiterKey,
+          (retryAfterSec ?? 15) * 1000,
+          ctx.now(),
+        );
+      }
+      sharedNodeCircuitBreaker.recordFailure(nodeKey, kind, ctx.now());
+      const { cooldownSec: effectiveCooldownSec, consecutiveFailures } = ctx.recordFailureCooldown(
+        nodeKey,
+        kind,
+        explicitOverrideSec,
+        providerScoped ? freshProvider.id : undefined,
+      );
+      if (providerScoped) {
+        loop.failedProvidersInTask.add(freshProvider.id);
+      }
+      ctx.store.emitFlash({
+        kind: 'fallback',
+        text: `Cooling down ${cooldownKey} (${kind}, ${effectiveCooldownSec}s, #${consecutiveFailures})`,
+        provider: freshProvider.id,
+      });
+      ctx.log(task.taskId, `cooldown: ${cooldownKey} (${kind}, ${effectiveCooldownSec}s, streak=${consecutiveFailures})`);
+      ctx.telemetry?.updateActivity(ctx.activityId, { retryIncrement: 1 });
     }
-    ctx.store.emitFlash({
-      kind: 'fallback',
-      text: `Cooling down ${cooldownKey} (${kind}, ${effectiveCooldownSec}s, #${consecutiveFailures})`,
-      provider: freshProvider.id,
-    });
-    ctx.log(task.taskId, `cooldown: ${cooldownKey} (${kind}, ${effectiveCooldownSec}s, streak=${consecutiveFailures})`);
-    ctx.telemetry?.updateActivity(ctx.activityId, { retryIncrement: 1 });
+    if (isModelUnavailableError(error) && !ctx.pinnedMode) {
+      const siblings = findSiblingModelsInProvider(freshProvider, candidate.model.id);
+      const existingKeys = new Set([
+        ...loop.triedCandidates,
+        ...ctx.candidates.map((c) => c.nodeKey),
+      ]);
+      const sibling = siblings.find((m) => !existingKeys.has(`${freshProvider.id}:${m.id}`));
+      if (sibling) {
+        const siblingKey = `${freshProvider.id}:${sibling.id}`;
+        ctx.candidates.splice(ctx.index + 1, 0, {
+          ...candidate,
+          nodeKey: siblingKey,
+          model: sibling,
+        });
+        ctx.log(task.taskId, `model_family_fallback: ${nodeKey} -> ${siblingKey}`);
+      }
+    }
     const next = ctx.candidates.slice(ctx.index + 1).find((c) => !loop.failedProvidersInTask.has(c.provider.id));
     if (next && !signal.aborted) {
+      if (next.provider.id !== freshProvider.id) {
+        sharedContextHandoffStore.put(
+          buildDeterministicHandoff({
+            sessionId: handoffKey,
+            fromProvider: freshProvider.id,
+            fromModel: candidate.model.id,
+            reason: kind,
+            prompt: ctx.effectivePrompt,
+            messages: request.messages as unknown as Parameters<typeof buildDeterministicHandoff>[0]['messages'],
+          }),
+        );
+      }
       ctx.store.emitFlash({
         kind: 'fallback',
         text: `Fallback ${cooldownKey} -> ${next.nodeKey} (${kind})`,

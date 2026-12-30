@@ -30,13 +30,41 @@ export interface AllowedPathFingerprint {
     exists: boolean;
     size: number;
     sha256: string;
+    /**
+     * In-memory copy of the baseline content for regular files <= 2 MiB, so a
+     * dirty write can be rolled back before falling back to the next candidate.
+     */
+    contentSnapshot?: Buffer;
 }
-export declare function fingerprintAllowedPath(cwd: string, rawPath: string): AllowedPathFingerprint;
+export interface FingerprintOptions {
+    /** Keep a `contentSnapshot` for restorable regular files (baseline capture). */
+    captureContent?: boolean;
+}
+export declare function fingerprintAllowedPath(cwd: string, rawPath: string, options?: FingerprintOptions): AllowedPathFingerprint;
 export declare function captureAllowedPathsBaseline(cwd: string, allowedPaths: readonly string[]): Map<string, AllowedPathFingerprint>;
 export declare function computeDirtyPathDiff(cwd: string, allowedPaths: readonly string[], baseline: Map<string, AllowedPathFingerprint>): {
     actualChangedPaths: string[];
     actualDiffHash: string;
 };
+export interface DirtyRollbackOutcome {
+    /** True only when every dirty path was restored and re-verified against the baseline. */
+    ok: boolean;
+    /** Paths written back to (or deleted for) their baseline state, in diff order. */
+    rolledBackPaths: string[];
+    /** Paths that could not be restored (missing/oversize snapshot, write failure, hash mismatch). */
+    unrestorablePaths: string[];
+    reason?: 'snapshot_unavailable' | 'write_failed' | 'sha256_mismatch';
+}
+/**
+ * Restore every dirty allowed path to its pre-attempt baseline.
+ *
+ * - Baseline files with a `contentSnapshot` are rewritten atomically.
+ * - Paths that did not exist before the attempt (created by the failed candidate) are deleted.
+ * - Nothing is touched unless *all* dirty paths are restorable, so a failed rollback never
+ *   leaves a mixed half-restored workspace (the caller keeps the 409 protection instead).
+ * - After writing, each path is re-fingerprinted and compared with the baseline SHA-256.
+ */
+export declare function tryRollbackDirtyAllowedPaths(cwd: string, allowedPaths: readonly string[], baseline: Map<string, AllowedPathFingerprint>): DirtyRollbackOutcome;
 export interface DirtyTargetEntry {
     taskId: string;
     dirtyPaths: string[];
@@ -53,18 +81,30 @@ export interface DirtyWriteGuardParams {
     taskId: string;
     nodeKey: string;
     dirtyTargets: Map<string, DirtyTargetEntry>;
+    /**
+     * Opt-in safe failover: try to restore the dirty paths to their baseline first.
+     * Defaults to `false` so existing callers keep the hard 409 abort semantics.
+     */
+    autoRollback?: boolean;
     log: (line: string) => void;
     now: () => number;
 }
 /** Capture the pre-attempt target-file snapshot for a candidate attempt. */
 export declare function captureCandidateBaseline(isWriteTask: boolean, cwd: string | undefined, allowedPaths: readonly string[]): Map<string, AllowedPathFingerprint> | undefined;
+export interface DirtyWriteGuardOutcome {
+    /** Dirty paths restored to their baseline content; the caller may fail over seamlessly. */
+    rolledBackPaths?: string[];
+}
 /**
- * Intercept fallback after a failed write candidate. Throws `DIRTY_WRITE_ABORTED`
- * (status 409) and locks `dirtyTargets` when any allowed path actually changed on
- * disk since the pre-attempt snapshot. Returns silently when 0 files changed so
- * the caller can cool down and fall back normally.
+ * Intercept fallback after a failed write candidate.
+ *
+ * - 0 changed files: returns silently so the caller can cool down and fall back.
+ * - `autoRollback` enabled and every dirty path restorable: restores the baseline
+ *   (deleting files the candidate created) and returns `{ rolledBackPaths }` so the
+ *   next candidate starts from a clean workspace — no `DIRTY_WRITE_ABORTED`.
+ * - Otherwise throws `DIRTY_WRITE_ABORTED` (status 409) and locks `dirtyTargets`.
  */
-export declare function guardDirtyWriteBeforeFallback(params: DirtyWriteGuardParams): void;
+export declare function guardDirtyWriteBeforeFallback(params: DirtyWriteGuardParams): DirtyWriteGuardOutcome | undefined;
 export declare function pickThinking(source: unknown): string | undefined;
 export declare function metaFooter(result: TaskResult): string;
 export declare function formatSpent(provider: string, model: ProviderModelSpec, input: number, output: number): string;

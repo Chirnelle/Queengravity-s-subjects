@@ -41,6 +41,11 @@ export declare const WORKBUDDY_CLI_AUTH_FILENAME = "Tencent-Cloud.coding-copilot
 export declare const WORKBUDDY_CLI_AUTH_RELATIVE_PATH: string;
 /** Directory holding profile-local CodeBuddy/WorkBuddy CLI auth `.info` files. */
 export declare function getWorkbuddyProfileAuthDir(profileDir: string): string;
+/**
+ * Candidate auth directories for a profile: the platform-native location first,
+ * then the Windows-style `AppData/Local` fallback (used by existing profiles and tests).
+ */
+export declare function getWorkbuddyProfileAuthCandidateDirs(profileDir: string): string[];
 /** Profile-local CodeBuddy/WorkBuddy CLI auth file path. */
 export declare function getWorkbuddyProfileAuthPath(profileDir: string): string;
 export type WorkbuddyLocalAuthReason = 'ok' | 'missing' | 'invalid' | 'expired' | 'logout_marker';

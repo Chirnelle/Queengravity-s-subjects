@@ -39,6 +39,14 @@ export declare function estimateRequestTokens(prompt: string, context?: string, 
 export declare function selectCandidates(options: SelectOptions): Candidate[];
 /** Long node-level quarantine (6h) for retired, 404, or tool-unsupported models. */
 export declare const MODEL_QUARANTINE_COOLDOWN_SEC: number;
+/**
+ * Long lock (24h) for a deactivated/disabled account: retrying the same node is
+ * pointless until an operator restores it, so it is quarantined for far longer
+ * than a transient failure.
+ */
+export declare const ACCOUNT_DEACTIVATED_COOLDOWN_SEC: number;
+/** Minimum server-suggested wait (seconds) before it outranks local backoff. */
+export declare const MIN_SERVER_RETRY_HINT_SEC = 60;
 export declare function isModelUnavailableError(error: unknown): boolean;
 export declare function isTransientInFlightBudgetError(error: unknown): boolean;
 export declare function isProviderScopedFailure(error: unknown, kind: string): boolean;
@@ -46,6 +54,22 @@ export declare function classifyError(error: unknown): {
     kind: string;
     retryAfterSec?: number;
 };
+/** Outcome of reconciling a server retry hint against the local backoff ladder. */
+export interface RetryAfterResolution {
+    /** Cooldown to apply, in seconds. */
+    cooldownSec: number;
+    /** True when the adopted wait came from a server hint longer than the 60s floor. */
+    fromServerHint: boolean;
+    /** True when the caller should reset its local exponential backoff ladder. */
+    resetBackoff: boolean;
+}
+/**
+ * Reconcile a server-provided retry hint with the local exponential backoff.
+ * A hint is only adopted when it asks to wait longer than `MIN_SERVER_RETRY_HINT_SEC`
+ * (60s); otherwise the local `fallbackSec` is used. Adopting a server hint also
+ * signals that the caller may reset its backoff ladder (`resetBackoff`).
+ */
+export declare function resolveRetryAfterCooldownSec(headersRetryAfterSec: number | null | undefined, resetAtMs: number | null | undefined, nowMs: number, fallbackSec: number): RetryAfterResolution;
 export interface ExecuteOptions<T> {
     candidates: Candidate[];
     fallbackOn: string[];

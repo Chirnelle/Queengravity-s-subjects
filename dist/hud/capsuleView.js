@@ -103,8 +103,13 @@ function coreQuota(snapshot, providerId) {
         quota.status !== 'unconfigured' &&
         typeof quota.balance === 'number' &&
         Number.isFinite(quota.balance)) {
-        const sym = quota.currency === 'CNY' ? '\u00a5' : quota.currency === 'EUR' ? '\u20ac' : '$';
-        return `${sym}${quota.balance.toFixed(quota.balance >= 100 ? 0 : 2)}`;
+        const cur = (quota.currency || '').trim().toUpperCase();
+        const amt = quota.balance.toFixed(quota.balance >= 100 ? 0 : 2);
+        if (cur === 'CREDITS' || cur === 'CREDIT' || cur === 'PTS' || cur === 'POINTS') {
+            return `${amt} pts`;
+        }
+        const sym = cur === 'CNY' || cur === 'RMB' ? '\u00a5' : cur === 'EUR' ? '\u20ac' : '$';
+        return `${sym}${amt}`;
     }
     if (providerId === 'deepseek') {
         const live = resolveDeepseekLiveBalance(snapshot, null);

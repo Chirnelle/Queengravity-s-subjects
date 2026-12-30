@@ -600,6 +600,33 @@ async function runWorkbuddyCliCandidate(ctx) {
         });
         const terminal = (0, fallbackGuard_1.classifyTerminalTaskError)(error);
         if (terminal) {
+            if (terminal.kind === 'max_turns' &&
+                !ctx.explicitSingleTarget &&
+                !ctx.pinnedMode &&
+                !signal.aborted) {
+                const next = ctx.candidates[ctx.index + 1];
+                if (next) {
+                    const nextSource = (next.workbuddySource ? (0, workbuddyProfiles_1.normalizeWorkbuddySourceId)(next.workbuddySource) : undefined) ??
+                        ctx.resolveSourceIdForProvider(next.provider, next.provider.id);
+                    loop.lastError = error;
+                    ctx.log(task.taskId, `max-turns fallback: ${nodeKey} -> ${next.nodeKey} (no cooldown)`);
+                    ctx.store.emitFlash({
+                        kind: 'fallback',
+                        text: `Fallback ${nodeKey} -> ${next.nodeKey} (max_turns)`,
+                        provider: nextSource ?? next.provider.id,
+                        ...(nextSource
+                            ? {
+                                providerId: nextSource,
+                                sourceId: nextSource,
+                                edition: (0, workbuddyProfiles_1.editionForSourceId)(nextSource),
+                            }
+                            : {}),
+                        model: next.model.id,
+                    });
+                    ctx.telemetry?.updateActivity(ctx.activityId, { retryIncrement: 1 });
+                    return { type: 'continue' };
+                }
+            }
             ctx.log(task.taskId, `fail-fast: ${terminal.kind} (${nodeKey})`);
             throw new fallbackGuard_1.TaskManagerError(terminal.code, terminal.message, {
                 status: 422,

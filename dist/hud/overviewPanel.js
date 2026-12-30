@@ -37,6 +37,7 @@ exports.renderLocalModelIdleCard = renderLocalModelIdleCard;
 exports.renderTraeWorkerPanel = renderTraeWorkerPanel;
 exports.renderSwarmCard = renderSwarmCard;
 exports.renderSwarmModal = renderSwarmModal;
+exports.renderOverviewResilienceBadge = renderOverviewResilienceBadge;
 exports.renderOverviewPanel = renderOverviewPanel;
 exports.renderFreeAuthModal = renderFreeAuthModal;
 exports.renderProviderContextMenu = renderProviderContextMenu;
@@ -45,6 +46,7 @@ const sourceDock_1 = require("./sourceDock");
 const taskDrawer_1 = require("./taskDrawer");
 const pricingFormat_1 = require("./pricingFormat");
 const sessionBinding_1 = require("./sessionBinding");
+const resilienceBadge_1 = require("./resilienceBadge");
 function parseHudFreeBatchKeys(rawText) {
     const items = [];
     const unmatched = [];
@@ -2267,6 +2269,23 @@ function renderSwarmModal(deps) {
         `</div>`);
 }
 /** Full Overview panel body (header is rendered separately by the popover). */
+/**
+ * Phase 3D — HUD lightweight resilience pill.
+ *
+ * Thin glue over `buildResilienceBadgeViewModel` + `renderResilienceBadgeHtml`:
+ * it only maps the (already desensitized) hub snapshot fields onto the badge
+ * input, so the view-model/render logic stays in `resilienceBadge.ts`.
+ */
+function renderOverviewResilienceBadge(deps) {
+    const snapshot = deps?.snapshot;
+    const input = {
+        circuitBreaker: snapshot?.circuitBreaker ?? null,
+        promptCache: snapshot?.promptCache ?? null,
+        alerts: snapshot?.readinessAlerts ?? snapshot?.alerts ?? null,
+        providerStats: snapshot?.providerStats ?? null,
+    };
+    return (0, resilienceBadge_1.renderResilienceBadgeHtml)((0, resilienceBadge_1.buildResilienceBadgeViewModel)(input));
+}
 function renderOverviewPanel(deps) {
     const activities = deps.snapshot?.activeSubagents || [];
     const drawer = deps.taskDrawerHtml !== undefined
@@ -2276,6 +2295,7 @@ function renderOverviewPanel(deps) {
             : '';
     return (`<div class="agy-hub-overview" data-agy-hub-card="overview">` +
         renderAnomalies(activities) +
+        renderOverviewResilienceBadge(deps) +
         renderArchitectureBar(deps) +
         renderBossManagerCard(deps) +
         renderOverviewMetricsCard(deps) +

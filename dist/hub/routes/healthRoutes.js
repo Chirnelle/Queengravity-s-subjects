@@ -10,6 +10,12 @@ const nativeQuotaLedger_1 = require("../nativeQuotaLedger");
 const nativeSubagentExecutor_1 = require("../nativeSubagentExecutor");
 const hudVisualState_1 = require("../hudVisualState");
 const autoTune_1 = require("../autoTune");
+const circuitBreaker_1 = require("../state/circuitBreaker");
+const cacheMetrics_1 = require("../quota/cacheMetrics");
+const rateLimit_1 = require("../quota/rateLimit");
+const readinessAlerts_1 = require("../observability/readinessAlerts");
+const poolAuditor_1 = require("../discovery/poolAuditor");
+const freeProviderCatalog_1 = require("../freeProviderCatalog");
 const providerAvailability_1 = require("../providerAvailability");
 const contextCompactor_1 = require("../contextCompactor");
 const routeContext_1 = require("./routeContext");
@@ -21,7 +27,54 @@ function handleHealthRoutes(ctx) {
     }
     if (method === 'GET' && pathname === '/_hub/health/report') {
         const report = (0, autoTune_1.buildHubHealthReport)(options.store.getState(), options.store.getConfigs());
-        (0, routeContext_1.sendJson)(res, 200, { ok: true, ...report });
+        const providerStats = readTelemetryProviderStats(options);
+        (0, routeContext_1.sendJson)(res, 200, {
+            ok: true,
+            ...report,
+            circuitBreaker: circuitBreaker_1.sharedNodeCircuitBreaker.getSnapshot(),
+            promptCache: cacheMetrics_1.sharedPromptCacheTracker.getSnapshot(),
+            ...(providerStats ? { telemetry: { providerStats } } : {}),
+        });
+        return true;
+    }
+    if (method === 'GET' && pathname === '/_hub/resilience') {
+        const now = options.now ? options.now() : Date.now();
+        const circuitBreaker = circuitBreaker_1.sharedNodeCircuitBreaker.getSnapshot(now);
+        const providerStats = options.telemetry?.getSnapshot()?.providerStats ?? {};
+        const state = options.store.getState();
+        const readiness = (0, readinessAlerts_1.evaluateReadinessAlerts)({
+            state: {
+                quotas: state.quotas,
+                cooldowns: state.cooldowns,
+                ...(Array.isArray(state.disabledProviders) ? { disabledProviders: state.disabledProviders } : {}),
+            },
+            circuitBreaker,
+            providerTelemetry: providerStats,
+            limiter: rateLimit_1.sharedAdaptiveRateLimiter,
+            now,
+        });
+        // Lightweight pool coverage summary (Phase 4 / Track 4D). Pure + desensitized
+        // (ids / labels / tiers / console URLs only); never blocks the route on failure.
+        let poolCoverage;
+        try {
+            poolCoverage = (0, poolAuditor_1.buildPoolCoverageReport)({
+                providers: options.store.getConfigs()?.providers?.providers ?? [],
+                state,
+                blueprints: freeProviderCatalog_1.ALL_FREE_PROVIDER_BLUEPRINTS,
+                now,
+            });
+        }
+        catch {
+            poolCoverage = undefined;
+        }
+        (0, routeContext_1.sendJson)(res, 200, {
+            ok: true,
+            circuitBreaker,
+            promptCache: cacheMetrics_1.sharedPromptCacheTracker.getSnapshot(),
+            providerStats,
+            readiness,
+            ...(poolCoverage ? { poolCoverage } : {}),
+        });
         return true;
     }
     if (method === 'GET' && pathname === '/_hub/diagnostics/failures') {
@@ -131,7 +184,33 @@ async function handleHealthPostRoutes(ctx, body) {
         (0, routeContext_1.sendJson)(res, 200, { ok: true });
         return;
     }
+    if (pathname === '/_hub/resilience/reset') {
+        const key = (0, routeContext_1.str)(body.key) ?? (0, routeContext_1.str)(body.nodeKey);
+        circuitBreaker_1.sharedNodeCircuitBreaker.reset(key);
+        const now = options.now ? options.now() : Date.now();
+        return (0, routeContext_1.sendJson)(res, 200, {
+            ok: true,
+            resetKey: key ?? 'all',
+            circuitBreaker: circuitBreaker_1.sharedNodeCircuitBreaker.getSnapshot(now),
+        });
+    }
     return false;
+}
+/** Best-effort (optional) projection of live telemetry provider stats. */
+function readTelemetryProviderStats(options) {
+    try {
+        const telemetry = options.telemetry;
+        if (!telemetry)
+            return undefined;
+        const direct = telemetry.getProviderStats?.();
+        if (direct && typeof direct === 'object')
+            return direct;
+        const snap = telemetry.getSnapshot?.();
+        return snap?.providerStats;
+    }
+    catch {
+        return undefined;
+    }
 }
 function handleEvents(req, res, options) {
     res.writeHead(200, {

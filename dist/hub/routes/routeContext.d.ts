@@ -6,9 +6,12 @@ import * as http from 'node:http';
 import { NativeQuotaLedger } from '../nativeQuotaLedger';
 import type { HubStateStore } from '../stateStore';
 import type { WorkbuddyModelsManager } from '../workbuddyModels';
-import type { OrchestratorSummary } from '../telemetry';
+import type { OrchestratorSummary, ProviderTelemetryStats } from '../telemetry';
 import type { AnalyticsRange, HubPublicSnapshot } from '../types';
 import { type HudVisualStateTracker } from '../hudVisualState';
+import { type ReadinessAlert, type ReadinessAlertsSummary } from '../observability/readinessAlerts';
+import { type NodeCircuitBreakerSnapshot } from '../state/circuitBreaker';
+import { type PromptCacheSnapshot } from '../quota/cacheMetrics';
 import { type WorkbuddySourceId } from '../workbuddyProfiles';
 import { type ContextCompactionConfig } from '../contextCompactor';
 import { type SubagentReport } from '../contractV1';
@@ -82,9 +85,27 @@ export declare function workbuddySourceMeta(sourceId: WorkbuddySourceId): {
     edition: "cn" | "intl";
 };
 export declare function resolveCompactionConfig(options: HubRoutesOptions): ContextCompactionConfig;
+/**
+ * Phase 3 resilience projection surfaced on the public snapshot (optional —
+ * every field degrades to empty when no telemetry is available yet).
+ */
+export interface HubResilienceSnapshot {
+    circuitBreaker: NodeCircuitBreakerSnapshot;
+    promptCache: PromptCacheSnapshot;
+    alerts: ReadinessAlert[];
+    summary: ReadinessAlertsSummary;
+}
 export type HubPublicSnapshotWithOrchestrator = HubPublicSnapshot & {
     orchestratorSummary?: OrchestratorSummary;
+    resilience?: HubResilienceSnapshot;
 };
+/**
+ * Build the Phase 3 resilience projection (circuit breaker + prompt-cache
+ * savings + readiness alerts + summary). Best-effort by construction: any
+ * failure while reading a tracker collapses this to `undefined` so the snapshot
+ * contract never breaks.
+ */
+export declare function buildResilienceSnapshot(state: HubPublicSnapshot['state'] | undefined, providerStats: Record<string, ProviderTelemetryStats> | undefined, at: number): HubResilienceSnapshot | undefined;
 /**
  * Merge telemetry + HUD visual telemetry into a public snapshot
  * (Contract v2 §1, §5; Contract UI v3.2 §3).

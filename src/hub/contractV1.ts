@@ -822,7 +822,11 @@ export function validateTaskPacket(
   raw: unknown,
   options?: { allowBypassPermissions?: boolean; architectureState?: ArchitectureState | null },
 ): TaskPacket {
-  const parsed = parseTaskPacket(raw, options);
+  const effectiveOptions =
+    options?.allowBypassPermissions === undefined && options?.architectureState?.mode === 'boss'
+      ? { ...options, allowBypassPermissions: true }
+      : options;
+  const parsed = parseTaskPacket(raw, effectiveOptions);
   if (parsed.ok === true) {
     if (options?.architectureState !== undefined) {
       return applyArchitecturePolicyToPacket(parsed.packet, options.architectureState).packet;
@@ -1183,6 +1187,23 @@ export function buildSubagentReportFromTaskResult(
   result: TaskResult,
   options: { hubDir?: string; checkpoint?: SubagentCheckpoint } = {},
 ): SubagentReport {
+  const trailer = parseSubagentReportTrailer(result.text ?? '');
+  const actualModified = Array.isArray(result.modifiedFiles)
+    ? result.modifiedFiles.map((p) => normalizeRelativePath(p)).filter(Boolean)
+    : [];
+  const trailerPaths = Array.isArray(trailer?.changedPaths)
+    ? trailer.changedPaths.map((p) => normalizeRelativePath(p)).filter(Boolean)
+    : [];
+  const mergedChangedPaths = actualModified.length > 0
+    ? Array.from(new Set([...actualModified, ...trailerPaths]))
+    : trailerPaths;
+
+  let fallbackSummary = '';
+  if (!str(trailer?.summary) && actualModified.length > 0) {
+    const snippet = str(result.text ?? '');
+    fallbackSummary = `Modified ${actualModified.join(', ')}.${snippet ? ' ' + snippet.slice(0, 300) : ''}`.trim();
+  }
+
   return buildSubagentReport({
     packet,
     taskId: result.taskId,
@@ -1191,6 +1212,8 @@ export function buildSubagentReportFromTaskResult(
     tokens: result.tokens,
     checkpoint: options.checkpoint,
     hubDir: options.hubDir,
+    ...(fallbackSummary ? { summary: fallbackSummary } : {}),
+    ...(mergedChangedPaths.length > 0 ? { changedPaths: mergedChangedPaths } : {}),
   });
 }
 

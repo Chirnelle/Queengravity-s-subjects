@@ -17,7 +17,7 @@ import type { QuotaManager } from '../quota';
 import type { WorkbuddyModelsManager, WorkbuddyModelOverride } from '../workbuddyModels';
 import type { WorkbuddyAuthService } from '../workbuddyAuthService';
 import type { HubAnalyticsStore } from '../analytics';
-import type { OrchestratorSummary, SubagentTelemetry } from '../telemetry';
+import type { OrchestratorSummary, ProviderTelemetryStats, SubagentTelemetry } from '../telemetry';
 import { applyDeepseekStatsFallback, buildProviderStats } from '../telemetry';
 import type { AnalyticsRange, HubFlashEvent, HubPublicSnapshot, SessionArchitecturePatch, SessionRoutingPatch } from '../types';
 import { normalizeSessionId, validateRoutingTargetInput } from '../types';
@@ -34,6 +34,17 @@ import {
 } from '../hudVisualState';
 import { normalizeFreeQuotaUnit } from '../workbuddyFreeQuota';
 import { projectPublicWorkbuddyQuad } from '../quota/oauthCredits';
+import {
+  evaluateReadinessAlerts,
+  type ReadinessAlert,
+  type ReadinessAlertsSummary,
+} from '../observability/readinessAlerts';
+import { sharedNodeCircuitBreaker, type NodeCircuitBreakerSnapshot } from '../state/circuitBreaker';
+import {
+  sharedPromptCacheTracker,
+  type PromptCacheSnapshot,
+} from '../quota/cacheMetrics';
+import { sharedAdaptiveRateLimiter } from '../quota/rateLimit';
 import { checkinWorkbuddySource } from '../workbuddyCheckin';
 import {
   buildQoderTraeCliProbeEnv,
@@ -592,9 +603,52 @@ export function resolveCompactionConfig(options: HubRoutesOptions): ContextCompa
   return createDefaultCompactionConfig();
 }
 
+/**
+ * Phase 3 resilience projection surfaced on the public snapshot (optional —
+ * every field degrades to empty when no telemetry is available yet).
+ */
+export interface HubResilienceSnapshot {
+  circuitBreaker: NodeCircuitBreakerSnapshot;
+  promptCache: PromptCacheSnapshot;
+  alerts: ReadinessAlert[];
+  summary: ReadinessAlertsSummary;
+}
+
 export type HubPublicSnapshotWithOrchestrator = HubPublicSnapshot & {
   orchestratorSummary?: OrchestratorSummary;
+  resilience?: HubResilienceSnapshot;
 };
+
+/**
+ * Build the Phase 3 resilience projection (circuit breaker + prompt-cache
+ * savings + readiness alerts + summary). Best-effort by construction: any
+ * failure while reading a tracker collapses this to `undefined` so the snapshot
+ * contract never breaks.
+ */
+export function buildResilienceSnapshot(
+  state: HubPublicSnapshot['state'] | undefined,
+  providerStats: Record<string, ProviderTelemetryStats> | undefined,
+  at: number,
+): HubResilienceSnapshot | undefined {
+  try {
+    const circuitBreaker = sharedNodeCircuitBreaker.getSnapshot(at);
+    const promptCache = sharedPromptCacheTracker.getSnapshot();
+    const { alerts, summary } = evaluateReadinessAlerts({
+      state: {
+        quotas: state?.quotas,
+        cooldowns: state?.cooldowns,
+        disabledProviders: state?.disabledProviders,
+      },
+      circuitBreaker,
+      providerTelemetry: providerStats,
+      limiter: sharedAdaptiveRateLimiter,
+      now: at,
+    });
+    return { circuitBreaker, promptCache, alerts, summary };
+  } catch {
+    return undefined;
+  }
+}
 
 /**
  * Merge telemetry + HUD visual telemetry into a public snapshot
@@ -862,12 +916,14 @@ export function enrichSnapshot(
   } catch {
     /* orchestrator summary must not break snapshots */
   }
+  const resilience = buildResilienceSnapshot(enriched.state, telemetrySnapshot?.providerStats, at);
   return {
     ...enriched,
     compaction,
     ...(workbuddyQuad ? { workbuddyQuad } : {}),
     ...(workbuddyModelsSnapshot ? { workbuddyModels: workbuddyModelsSnapshot } : {}),
     ...(orchestratorSummary ? { orchestratorSummary } : {}),
+    ...(resilience ? { resilience } : {}),
     ...(options.traeWorker ? { traeWorker: options.traeWorker.getPublicStatus() } : {}),
     visualState,
   };

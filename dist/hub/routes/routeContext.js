@@ -57,6 +57,7 @@ exports.getActiveWorkbuddySource = getActiveWorkbuddySource;
 exports.resolveWorkbuddyRequestSource = resolveWorkbuddyRequestSource;
 exports.workbuddySourceMeta = workbuddySourceMeta;
 exports.resolveCompactionConfig = resolveCompactionConfig;
+exports.buildResilienceSnapshot = buildResilienceSnapshot;
 exports.enrichSnapshot = enrichSnapshot;
 exports.extractSessionIdFromRequest = extractSessionIdFromRequest;
 exports.harnessHubDir = harnessHubDir;
@@ -69,6 +70,10 @@ const telemetry_1 = require("../telemetry");
 const types_1 = require("../types");
 const hudVisualState_1 = require("../hudVisualState");
 const oauthCredits_1 = require("../quota/oauthCredits");
+const readinessAlerts_1 = require("../observability/readinessAlerts");
+const circuitBreaker_1 = require("../state/circuitBreaker");
+const cacheMetrics_1 = require("../quota/cacheMetrics");
+const rateLimit_1 = require("../quota/rateLimit");
 const providerGroupScheduler_1 = require("../providerGroupScheduler");
 const providerCheckinSnapshot_1 = require("../providers/providerCheckinSnapshot");
 const workbuddyProfiles_1 = require("../workbuddyProfiles");
@@ -500,6 +505,33 @@ function resolveCompactionConfig(options) {
     return (0, contextCompactor_1.createDefaultCompactionConfig)();
 }
 /**
+ * Build the Phase 3 resilience projection (circuit breaker + prompt-cache
+ * savings + readiness alerts + summary). Best-effort by construction: any
+ * failure while reading a tracker collapses this to `undefined` so the snapshot
+ * contract never breaks.
+ */
+function buildResilienceSnapshot(state, providerStats, at) {
+    try {
+        const circuitBreaker = circuitBreaker_1.sharedNodeCircuitBreaker.getSnapshot(at);
+        const promptCache = cacheMetrics_1.sharedPromptCacheTracker.getSnapshot();
+        const { alerts, summary } = (0, readinessAlerts_1.evaluateReadinessAlerts)({
+            state: {
+                quotas: state?.quotas,
+                cooldowns: state?.cooldowns,
+                disabledProviders: state?.disabledProviders,
+            },
+            circuitBreaker,
+            providerTelemetry: providerStats,
+            limiter: rateLimit_1.sharedAdaptiveRateLimiter,
+            now: at,
+        });
+        return { circuitBreaker, promptCache, alerts, summary };
+    }
+    catch {
+        return undefined;
+    }
+}
+/**
  * Merge telemetry + HUD visual telemetry into a public snapshot
  * (Contract v2 §1, §5; Contract UI v3.2 §3).
  */
@@ -752,12 +784,14 @@ function enrichSnapshot(snapshot, options, tracker) {
     catch {
         /* orchestrator summary must not break snapshots */
     }
+    const resilience = buildResilienceSnapshot(enriched.state, telemetrySnapshot?.providerStats, at);
     return {
         ...enriched,
         compaction,
         ...(workbuddyQuad ? { workbuddyQuad } : {}),
         ...(workbuddyModelsSnapshot ? { workbuddyModels: workbuddyModelsSnapshot } : {}),
         ...(orchestratorSummary ? { orchestratorSummary } : {}),
+        ...(resilience ? { resilience } : {}),
         ...(options.traeWorker ? { traeWorker: options.traeWorker.getPublicStatus() } : {}),
         visualState,
     };

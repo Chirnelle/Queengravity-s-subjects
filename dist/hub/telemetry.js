@@ -1,10 +1,60 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.SubagentTelemetry = exports.SnapshotFingerprint = exports.TimeValueRingBuffer = void 0;
+exports.computePercentile = computePercentile;
+exports.computeStdDev = computeStdDev;
 exports.buildProviderStats = buildProviderStats;
 exports.applyDeepseekStatsFallback = applyDeepseekStatsFallback;
 function roundCacheRate(rate) {
     return Math.round(Math.min(1, Math.max(0, rate)) * 10000) / 10000;
+}
+/**
+ * Linear-interpolated percentile over a numeric sample. Non-finite values are
+ * ignored; empty input yields 0. `p` is clamped to [0,1]. Pure: never mutates
+ * the caller's array.
+ */
+function computePercentile(values, p) {
+    const clean = [];
+    for (const value of values) {
+        if (Number.isFinite(value))
+            clean.push(value);
+    }
+    if (clean.length === 0)
+        return 0;
+    clean.sort((a, b) => a - b);
+    if (clean.length === 1)
+        return clean[0];
+    const clamped = Number.isFinite(p) ? Math.min(1, Math.max(0, p)) : 0;
+    const rank = clamped * (clean.length - 1);
+    const lower = Math.floor(rank);
+    const upper = Math.ceil(rank);
+    if (lower === upper)
+        return clean[lower];
+    const weight = rank - lower;
+    return clean[lower] * (1 - weight) + clean[upper] * weight;
+}
+/**
+ * Population standard deviation (mean of squared deviations, divided by n).
+ * Non-finite values are ignored; fewer than one valid sample yields 0.
+ */
+function computeStdDev(values) {
+    const clean = [];
+    for (const value of values) {
+        if (Number.isFinite(value))
+            clean.push(value);
+    }
+    if (clean.length === 0)
+        return 0;
+    let mean = 0;
+    for (const value of clean)
+        mean += value;
+    mean /= clean.length;
+    let sumSquares = 0;
+    for (const value of clean) {
+        const deviation = value - mean;
+        sumSquares += deviation * deviation;
+    }
+    return Math.sqrt(sumSquares / clean.length);
 }
 /**
  * Fixed-capacity FIFO ring buffer backed by two Float64Arrays (timestamps +
@@ -317,6 +367,8 @@ const LIVE_SPEED_FRESH_MS = 5000;
 const TOKEN_SPEED_SAMPLE_CAPACITY = 1024;
 const PROVIDER_SPEED_SAMPLE_CAPACITY = 512;
 const REQUEST_WINDOW_CAPACITY = 64;
+/** Fixed-size rolling window for per-provider / per-model latency samples. */
+const LATENCY_WINDOW_CAPACITY = 64;
 function cloneActivity(activity) {
     const out = {
         id: activity.id,
@@ -351,6 +403,8 @@ class SubagentTelemetry {
         this.activities = new Map();
         /** Sliding-window request timestamps keyed by `providerId:modelId` (fixed ring). */
         this.requestWindows = new Map();
+        /** Rolling latency + outcome windows keyed by providerId and `providerId:modelId`. */
+        this.latencyWindows = new Map();
         /** Sliding-window token deltas for aggregate consumption speed (fixed ring). */
         this.tokenSpeedSamples = new TimeValueRingBuffer(TOKEN_SPEED_SAMPLE_CAPACITY);
         /** Per-provider run totals, cache counters, and sliding speed samples. */
@@ -434,6 +488,40 @@ class SubagentTelemetry {
             return;
         this.tokenSpeedSamples.prune(at - TOKEN_SPEED_WINDOW_MS);
         this.tokenSpeedSamples.push(at, tokens);
+    }
+    latencyWindow(key) {
+        let window = this.latencyWindows.get(key);
+        if (!window) {
+            window = {
+                latencies: new TimeValueRingBuffer(LATENCY_WINDOW_CAPACITY),
+                outcomes: new TimeValueRingBuffer(LATENCY_WINDOW_CAPACITY),
+            };
+            this.latencyWindows.set(key, window);
+        }
+        return window;
+    }
+    pushLatencySample(key, at, durationMs, ok) {
+        const window = this.latencyWindow(key);
+        window.latencies.push(at, durationMs);
+        window.outcomes.push(at, ok ? 1 : 0);
+    }
+    latencyStatsForKey(key) {
+        const window = this.latencyWindows.get(key);
+        const count = window ? window.latencies.count : 0;
+        if (!window || count === 0) {
+            return { sampleCount: 0, p50Ms: 0, p95Ms: 0, stdDevMs: 0, recentSuccessRate: 1 };
+        }
+        const values = new Array(count);
+        for (let i = 0; i < count; i += 1)
+            values[i] = window.latencies.valueAt(i);
+        const successCount = window.outcomes.sumValues();
+        return {
+            sampleCount: count,
+            p50Ms: computePercentile(values, 0.5),
+            p95Ms: computePercentile(values, 0.95),
+            stdDevMs: computeStdDev(values),
+            recentSuccessRate: roundCacheRate(successCount / count),
+        };
     }
     providerAccumulator(providerId) {
         let acc = this.providerAccumulators.get(providerId);
@@ -718,6 +806,9 @@ class SubagentTelemetry {
         if (outcome.status === 'completed' || outcome.status === 'aborted') {
             activity.anomaly = undefined;
         }
+        // Auto-record this run's end-to-end latency and outcome (completed = ok) so
+        // p50/p95 latency and recent success rate stay live without extra wiring.
+        this.recordLatency(activity.providerId, activity.modelId, Math.max(0, at - activity.startedAt), outcome.status === 'completed');
         if (activity.totalTokens > 0 &&
             (!this.lastSessionTopBurn || activity.totalTokens > this.lastSessionTopBurn.totalTokens)) {
             this.lastSessionTopBurn = {
@@ -755,6 +846,27 @@ class SubagentTelemetry {
         if (changed)
             this.notify();
         return changed;
+    }
+    /**
+     * Record one provider call's latency (ms) and outcome. Feeds both the
+     * provider-level and `providerId:modelId`-level rolling windows so health can
+     * be queried at either granularity without unbounded memory growth. Invalid
+     * (non-finite / negative) durations are ignored.
+     */
+    recordLatency(providerId, modelId, durationMs, ok) {
+        if (!providerId)
+            return;
+        if (!Number.isFinite(durationMs) || durationMs < 0)
+            return;
+        const at = this.now();
+        this.pushLatencySample(providerId, at, durationMs, ok);
+        if (modelId)
+            this.pushLatencySample(this.windowKey(providerId, modelId), at, durationMs, ok);
+    }
+    /** Rolling p50/p95/stdDev latency and recent success rate for a provider or model. */
+    getLatencyHealthStats(providerId, modelId) {
+        const key = modelId ? this.windowKey(providerId, modelId) : providerId;
+        return this.latencyStatsForKey(key);
     }
     abortActivity(id) {
         const activity = this.activities.get(id);
@@ -997,6 +1109,12 @@ class SubagentTelemetry {
             const cacheDenom = acc.cacheHitTokens + acc.cacheMissTokens;
             if (cacheDenom > 0) {
                 stat.cacheHitRate = roundCacheRate(acc.cacheHitTokens / cacheDenom);
+            }
+            const latency = this.latencyStatsForKey(providerId);
+            if (latency.sampleCount > 0) {
+                stat.p50LatencyMs = latency.p50Ms;
+                stat.p95LatencyMs = latency.p95Ms;
+                stat.recentSuccessRate = latency.recentSuccessRate;
             }
             providerStats[providerId] = stat;
         }

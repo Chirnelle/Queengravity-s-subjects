@@ -96,6 +96,30 @@ const TRANSIENT_IN_FLIGHT_BUDGET_RE =
 /** Long node-level quarantine (6h) for retired, 404, or tool-unsupported models. */
 export const MODEL_QUARANTINE_COOLDOWN_SEC = 6 * 60 * 60;
 
+/**
+ * Long lock (24h) for a deactivated/disabled account: retrying the same node is
+ * pointless until an operator restores it, so it is quarantined for far longer
+ * than a transient failure.
+ */
+export const ACCOUNT_DEACTIVATED_COOLDOWN_SEC = 24 * 60 * 60;
+
+/** Minimum server-suggested wait (seconds) before it outranks local backoff. */
+export const MIN_SERVER_RETRY_HINT_SEC = 60;
+
+// ── Text-first error signals (finest-grained, outrank raw status codes) ─────────
+
+/** Deactivated / disabled / suspended account — a long node-level lock. */
+const ACCOUNT_DEACTIVATED_RE =
+  /(?:account|user)\s+(?:is\s+|has\s+been\s+)?(?:deactivated|disabled|suspended|banned|blocked|terminated)|(?:deactivated|disabled|suspended|banned|blocked|terminated)\s+(?:account|user)|account[_\s-]*(?:deactivated|disabled|suspended|banned|blocked)|封号|封禁|(?:账号|帐号|账户)(?:已)?(?:停用|禁用|被封|冻结)/i;
+
+/** Invalid/expired OAuth credential — recoverable by refresh, not permanently dead. */
+const OAUTH_INVALID_TOKEN_RE =
+  /invalid[_\s-]*(?:access[_\s-]*)?token|invalid[_\s-]*grant|invalid[_\s-]*client|invalid[_\s-]*api[_\s-]*key|(?:access[_\s-]*)?token[_\s-]*(?:expired|invalid|revoked)|expired[_\s-]*(?:access[_\s-]*)?token|refresh[_\s-]*token|oauth[_\s-]*(?:token|error|grant|invalid|expired|failed)|\bunauthorized\b|(?:令牌|token)(?:无效|过期|已过期|失效)|(?:鉴权|授权)(?:失败|过期|失效)/i;
+
+/** Empty upstream response — safe to retry rather than locking the node. */
+const EMPTY_CONTENT_RE =
+  /empty[_\s-]*(?:response|content|completion|message|body|result|output|payload)|(?:no|without)\s+(?:content|response|message|body|output)|content[_\s-]*(?:is\s+)?empty|blank[_\s-]*(?:response|content|message)|空响应|空内容|响应为空|内容为空|返回为空/i;
+
 const PERMANENT_MODEL_UNAVAILABLE_RE =
   /no longer available|unavailable for free|function calling is not enabled|function calling (?:is\s+)?not\s+supported|does not support (?:tools?|function calling|tool use|tool calls?)|(?:tools?|tool use|tool calls?|function calling)\s+(?:is|are)?\s*not\s+(?:supported|enabled|allowed)|model\s+[`'"]?[^`'"\s]+[`'"]?\s+(?:is\s+|was\s+)?(?:not\s+(?:found|supported|available)|unavailable)|model\s+(?:is\s+)?not\s+(?:found|supported|available)|model[_ ]?not[_ ]?found|invalid[_ ]?model|unknown[_ ]?model|unsupported[_ ]?model|metadata could not be resolved|models\/[^\s]+\s+(?:is|was)\s+not\s+found|(?:unsupported|invalid)\s+endpoint|endpoint\s+(?:not found|unavailable|does not exist)|(?:http\s*)?404\s+not\s+found|http\s*404\b/i;
 
@@ -200,6 +224,23 @@ export function classifyError(error: unknown): { kind: string; retryAfterSec?: n
   const message = typeof e.message === 'string' ? e.message : '';
   const retryAfterSec = typeof e.retryAfterSec === 'number' ? e.retryAfterSec : undefined;
 
+  // Text-first: an explicit account / credential / empty-response signal outranks
+  // the raw status code (e.g. an HTTP 429 carrying a "deactivated" body).
+  const signalText = collectErrorSignals(error)
+    .map((signal) => [signal.code, signal.name, signal.message].filter((part): part is string => Boolean(part)).join(' '))
+    .join(' ');
+  const text = `${message} ${code} ${signalText}`;
+
+  if (ACCOUNT_DEACTIVATED_RE.test(text)) {
+    return { kind: 'account_deactivated', retryAfterSec: ACCOUNT_DEACTIVATED_COOLDOWN_SEC };
+  }
+  if (OAUTH_INVALID_TOKEN_RE.test(text)) {
+    return { kind: 'oauth_invalid_token', retryAfterSec };
+  }
+  if (EMPTY_CONTENT_RE.test(text)) {
+    return { kind: 'empty_content', retryAfterSec };
+  }
+
   if (isModelUnavailableError(error)) {
     return { kind: '503', retryAfterSec: MODEL_QUARANTINE_COOLDOWN_SEC };
   }
@@ -221,6 +262,57 @@ export function classifyError(error: unknown): { kind: string; retryAfterSec?: n
     return { kind: 'context', retryAfterSec };
   if (status !== undefined && status >= 500) return { kind: '503', retryAfterSec };
   return { kind: 'error', retryAfterSec };
+}
+
+/** Outcome of reconciling a server retry hint against the local backoff ladder. */
+export interface RetryAfterResolution {
+  /** Cooldown to apply, in seconds. */
+  cooldownSec: number;
+  /** True when the adopted wait came from a server hint longer than the 60s floor. */
+  fromServerHint: boolean;
+  /** True when the caller should reset its local exponential backoff ladder. */
+  resetBackoff: boolean;
+}
+
+/**
+ * Normalize a header/reset value into an absolute epoch-ms deadline. Accepts
+ * relative seconds, epoch seconds, and epoch milliseconds:
+ *   - ≥ 1e12 → already milliseconds;
+ *   - ≥ 1e9  → epoch seconds;
+ *   - else   → seconds relative to `nowMs`.
+ */
+function normalizeRetryTimestampToEpochMs(value: number | null | undefined, nowMs: number): number | undefined {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return undefined;
+  if (value >= 1e12) return value;
+  if (value >= 1e9) return value * 1000;
+  return nowMs + value * 1000;
+}
+
+/**
+ * Reconcile a server-provided retry hint with the local exponential backoff.
+ * A hint is only adopted when it asks to wait longer than `MIN_SERVER_RETRY_HINT_SEC`
+ * (60s); otherwise the local `fallbackSec` is used. Adopting a server hint also
+ * signals that the caller may reset its backoff ladder (`resetBackoff`).
+ */
+export function resolveRetryAfterCooldownSec(
+  headersRetryAfterSec: number | null | undefined,
+  resetAtMs: number | null | undefined,
+  nowMs: number,
+  fallbackSec: number,
+): RetryAfterResolution {
+  const now = Number.isFinite(nowMs) ? nowMs : Date.now();
+  const waits: number[] = [];
+  const headerDeadline = normalizeRetryTimestampToEpochMs(headersRetryAfterSec, now);
+  if (headerDeadline !== undefined) waits.push((headerDeadline - now) / 1000);
+  const resetDeadline = normalizeRetryTimestampToEpochMs(resetAtMs, now);
+  if (resetDeadline !== undefined) waits.push((resetDeadline - now) / 1000);
+
+  const serverWaitSec = waits.length > 0 ? Math.max(...waits) : 0;
+  if (Number.isFinite(serverWaitSec) && serverWaitSec > MIN_SERVER_RETRY_HINT_SEC) {
+    return { cooldownSec: Math.ceil(serverWaitSec), fromServerHint: true, resetBackoff: true };
+  }
+  const safeFallbackSec = Number.isFinite(fallbackSec) && fallbackSec > 0 ? fallbackSec : 0;
+  return { cooldownSec: safeFallbackSec, fromServerHint: false, resetBackoff: false };
 }
 
 /**
@@ -260,6 +352,17 @@ function shouldFallback(kind: string, fallbackOn: string[]): boolean {
   if (normalized.includes(canonicalKind)) return true;
   // `quota_exhausted` and `429` are commonly grouped.
   if (canonicalKind === 'quota_exhausted' && normalized.includes('429')) return true;
+  // Enhanced kinds map onto the nearest existing bucket so standard tier
+  // policies still fail over instead of surfacing the raw error.
+  if (
+    canonicalKind === 'account_deactivated' ||
+    canonicalKind === 'oauth_invalid_token'
+  ) {
+    return normalized.includes('quota_exhausted') || normalized.includes('429') || normalized.includes('503');
+  }
+  if (canonicalKind === 'empty_content') {
+    return normalized.includes('503') || normalized.includes('429') || normalized.includes('timeout');
+  }
   return false;
 }
 

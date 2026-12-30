@@ -1,7 +1,8 @@
 import type { ApiFormat, ProviderConfig, ProviderModelSpec, ThinkingLevel, ThinkingMapping } from '../types';
 import { type LocalToolWebBridge } from './apiAgentTools';
+import { type RateLimitInfo } from './apiCompat';
 import { type ContextCompactionConfig, type ContextMessage, type SemanticSummarizer } from '../contextCompactor';
-export type ApiAgentErrorCode = 'rate_limit' | 'quota_exhausted' | 'timeout' | 'context' | 'http' | 'network' | 'config' | 'aborted' | 'API_MAX_TURNS_NO_CHANGES' | 'TOOLS_UNSUPPORTED';
+export type ApiAgentErrorCode = 'rate_limit' | 'quota_exhausted' | 'timeout' | 'context' | 'empty_content' | 'http' | 'network' | 'config' | 'aborted' | 'API_MAX_TURNS_NO_CHANGES' | 'TOOLS_UNSUPPORTED';
 export declare class ApiAgentError extends Error {
     readonly code: ApiAgentErrorCode;
     readonly status?: number;
@@ -47,6 +48,8 @@ export interface ApiAgentResult {
     model: string;
     usage?: ApiAgentUsage;
     rateLimit?: Record<string, string>;
+    /** Track C: parsed rate-limit snapshot (limit/remaining/resetAt/retryAfterSec). */
+    rateLimitInfo?: RateLimitInfo;
     /** Contract UI v3.6 §1 — compaction observability. */
     compactionCount?: number;
     savedTokensEst?: number;
@@ -97,7 +100,34 @@ export interface RunApiAgentOptions {
     swarm?: import('./apiAgentTools').LocalToolSwarmBridge;
     /** L1 web bridge; presence forces read-only isolation and exposes web_search/web_fetch. */
     web?: LocalToolWebBridge;
+    /** Optional liveness callback invoked at the start of each turn, after each response body and after each tool call. */
+    onProgress?: () => void;
+    /** Track C: parsed rate-limit headers, forwarded to the outer adaptive pacing module. */
+    onRateLimitHeaders?: (info: RateLimitInfo) => void;
+    /** Track C: inject prompt-cache_control breakpoints (default true; set false to disable). */
+    promptCacheEnabled?: boolean;
 }
+/**
+ * Parse tool calls that a model emitted as plain text instead of structured
+ * `tool_calls`. Supports DeepSeek DSML invoke blocks and `<tool_call>{...}</tool_call>`
+ * JSON payloads. Returns OpenAI-shaped tool calls plus the text with those
+ * blocks removed.
+ */
+export declare function parseFallbackTextToolCalls(text: string): {
+    toolCalls: Array<Record<string, unknown>>;
+    strippedText: string;
+};
+/**
+ * Tolerant JSON parser for tool-call arguments. Accepts already-parsed objects,
+ * empty/undefined input, strict JSON and JSON with trailing commas.
+ */
+export declare function parseToolArgumentsJson(raw: unknown): {
+    ok: true;
+    args: Record<string, unknown>;
+} | {
+    ok: false;
+    error: string;
+};
 /** Run a single API-agent completion. Never includes the API key in errors. */
 export declare function runApiAgentTask(options: RunApiAgentOptions): Promise<ApiAgentResult>;
 //# sourceMappingURL=apiAgent.d.ts.map

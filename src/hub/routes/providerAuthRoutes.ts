@@ -30,6 +30,10 @@ import { ProviderGroupSchedulerError, type GroupDispatchRequest } from '../provi
 import { parseProviderId, type ProviderRegistry } from '../providers/types';
 import { deleteProviderForHub } from '../providerDelete';
 import { discoverProviderModelsForHub } from '../providerDiscovery';
+import { resolveProviderApiKey } from '../config';
+import { probeProviderModelsBatch } from '../discovery/capabilityProber';
+import { curateSubagentModels } from '../discovery/freeModelCurator';
+import { buildPoolCoverageReport, diffCuratedWhitelist } from '../discovery/poolAuditor';
 import { autoRefreshProviderPricingForHub, refreshProviderPricingForHub } from '../providerPricing';
 import {
   WORKBUDDY_SOURCE_CN,
@@ -222,6 +226,20 @@ export function handleProviderAuthRoutes(ctx: HubRouteContext): boolean {
       busyChannels,
     );
     sendJson(res, 200, { ok: true, pool: summary });
+    return true;
+  }
+
+  if (method === 'GET' && pathname === '/_hub/pool/coverage') {
+    try {
+      const report = buildPoolCoverageReport({
+        providers: options.store.getConfigs().providers.providers,
+        state: options.store.getState(),
+        blueprints: FREE_PROVIDER_BLUEPRINTS,
+      });
+      sendJson(res, 200, { ok: true, ...report });
+    } catch {
+      sendJson(res, 500, { ok: false, error: 'pool_coverage_failed' });
+    }
     return true;
   }
 
@@ -1461,6 +1479,105 @@ export async function handleProviderAuthPostRoutes(
           }
           const result = options.store.recheckProviderAvailability(pid);
           return sendJson(res, 200, result);
+        }
+
+        const probeModelsMatch = /^\/_hub\/providers\/([^/]+)\/probe-models$/.exec(pathname);
+        if (probeModelsMatch) {
+          let providerId = '';
+          try {
+            providerId = decodeURIComponent(probeModelsMatch[1]);
+          } catch {
+            providerId = '';
+          }
+          if (!providerId || providerId.includes('/')) {
+            return sendJson(res, 400, { ok: false, error: 'INVALID_PROVIDER', code: 'INVALID_PROVIDER' });
+          }
+          const providers = options.store.getConfigs().providers.providers;
+          const provider = providers.find((entry) => entry.id === providerId);
+          if (!provider) {
+            return sendJson(res, 404, {
+              ok: false,
+              error: 'PROVIDER_NOT_FOUND',
+              code: 'PROVIDER_NOT_FOUND',
+            });
+          }
+          const apiKey = resolveProviderApiKey(provider, options.env ? { env: options.env } : {});
+          const modelIds = (Array.isArray(provider.models) ? provider.models : [])
+            .map((model) =>
+              typeof model === 'string'
+                ? model
+                : String(
+                    (model as { id?: unknown }).id ??
+                      (model as { name?: unknown }).name ??
+                      '',
+                  ),
+            )
+            .filter((id) => id.length > 0);
+          const concurrency =
+            typeof body.concurrency === 'number' && Number.isFinite(body.concurrency)
+              ? Math.max(1, Math.min(Math.floor(body.concurrency), 8))
+              : undefined;
+          const totalBudgetMs =
+            typeof body.totalBudgetMs === 'number' && Number.isFinite(body.totalBudgetMs)
+              ? Math.max(1000, Math.min(body.totalBudgetMs, 120_000))
+              : undefined;
+          const batch = await probeProviderModelsBatch({
+            providerId,
+            apiKey,
+            models: modelIds,
+            ...(concurrency !== undefined ? { concurrency } : {}),
+            ...(totalBudgetMs !== undefined ? { totalBudgetMs } : {}),
+          } as unknown as Parameters<typeof probeProviderModelsBatch>[0]);
+          const curated = curateSubagentModels({
+            providerId,
+            models: modelIds,
+            freeOnly: body.freeOnly === true,
+          } as unknown as Parameters<typeof curateSubagentModels>[0]);
+          const curatedIds = (
+            Array.isArray((curated as { recommended?: unknown }).recommended)
+              ? (curated as { recommended: Array<unknown> }).recommended
+              : []
+          )
+            .map((entry) =>
+              typeof entry === 'string'
+                ? entry
+                : String(
+                    (entry as { id?: unknown }).id ??
+                      (entry as { modelId?: unknown }).modelId ??
+                      '',
+                  ),
+            )
+            .filter((id) => id.length > 0);
+          const existingWhitelistRaw =
+            (provider as { modelWhitelist?: unknown }).modelWhitelist ??
+            (provider as { whitelist?: unknown }).whitelist ??
+            body.existingWhitelist;
+          const existingWhitelist = Array.isArray(existingWhitelistRaw)
+            ? existingWhitelistRaw.filter((value): value is string => typeof value === 'string')
+            : [];
+          const failedIds = (
+            Array.isArray((batch as { failedModels?: unknown }).failedModels)
+              ? (batch as { failedModels: Array<unknown> }).failedModels
+              : []
+          )
+            .map((entry) =>
+              typeof entry === 'string'
+                ? entry
+                : String(
+                    (entry as { modelId?: unknown }).modelId ??
+                      (entry as { model?: unknown }).model ??
+                      '',
+                  ),
+            )
+            .filter((id) => id.length > 0);
+          const whitelistDiff = diffCuratedWhitelist(existingWhitelist, curatedIds, { failedIds });
+          return sendJson(res, 200, {
+            ok: true,
+            providerId,
+            probe: batch,
+            curated,
+            whitelistDiff,
+          });
         }
   return false;
 }

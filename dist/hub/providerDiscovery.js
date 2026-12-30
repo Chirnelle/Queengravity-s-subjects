@@ -1,10 +1,36 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
+exports.DEFAULT_MAX_PROBE_MODELS = void 0;
 exports.discoverProviderModelsForHub = discoverProviderModelsForHub;
 const config_1 = require("./config");
 const routingPlan_1 = require("./routingPlan");
 const modelDiscovery_1 = require("../shared/modelDiscovery");
 const qoderTraeCli_1 = require("./drivers/qoderTraeCli");
+const freeModelCurator_1 = require("./discovery/freeModelCurator");
+const capabilityProber_1 = require("./discovery/capabilityProber");
+/** Default cap on models probed per discovery call (keeps free-tier RPM safe). */
+exports.DEFAULT_MAX_PROBE_MODELS = 8;
+/** Project discovered models into the curator's tolerant input shape. */
+function toCurateSpecs(models) {
+    return models.map((m) => {
+        const raw = m;
+        const spec = { id: String(m.id ?? '') };
+        if (typeof m.context_window === 'number')
+            spec.context_window = m.context_window;
+        if (typeof raw.is_free === 'boolean')
+            spec.is_free = raw.is_free;
+        if (typeof raw.price_per_1m_in === 'number')
+            spec.price_per_1m_in = raw.price_per_1m_in;
+        if (typeof raw.price_per_1m_out === 'number')
+            spec.price_per_1m_out = raw.price_per_1m_out;
+        return spec;
+    });
+}
+function normalizeMaxProbeModels(value) {
+    return typeof value === 'number' && Number.isFinite(value) && value > 0
+        ? Math.floor(value)
+        : exports.DEFAULT_MAX_PROBE_MODELS;
+}
 function isApiFormat(value) {
     return value === 'openai' || value === 'anthropic' || value === 'google' || value === 'ollama' || value === 'auto';
 }
@@ -98,6 +124,10 @@ async function discoverProviderModelsForHub(params, deps = {}) {
                     resolvedFormat: 'cli',
                     hasPricing: false,
                     models: discoveredModels,
+                    curated: (0, freeModelCurator_1.curateSubagentModels)({
+                        providerId: provider.id,
+                        models: toCurateSpecs(discoveredModels),
+                    }),
                     warnings: discoveredModels.length === 0 ? ['CLI responded but returned no parseable models'] : [],
                     ...(discoveredModels.length === 0
                         ? { error: { code: 'empty_model_list', message: `${qtFamily} CLI returned no models` } }
@@ -178,6 +208,39 @@ async function discoverProviderModelsForHub(params, deps = {}) {
     const models = rawId
         ? rawModels.filter((m) => !(0, routingPlan_1.isUnsupportedSubagentModel)(rawId, m))
         : rawModels;
+    const curateProviderId = providerHint ?? rawId ?? '';
+    const curateSpecs = toCurateSpecs(models);
+    let curated = (0, freeModelCurator_1.curateSubagentModels)({
+        providerId: curateProviderId,
+        models: curateSpecs,
+    });
+    let probe;
+    if (params.probeCapabilities === true && models.length > 0) {
+        const maxProbe = normalizeMaxProbeModels(params.maxProbeModels);
+        // Prefer the curator's ranked survivors, falling back to raw discovery order.
+        const rankedIds = [...curated.recommended, ...curated.readOnlyCandidates].map((e) => e.id);
+        const targetIds = (rankedIds.length > 0 ? rankedIds : curateSpecs.map((s) => s.id)).slice(0, maxProbe);
+        if (targetIds.length > 0) {
+            try {
+                probe = await (0, capabilityProber_1.probeProviderModelsBatch)({
+                    models: targetIds,
+                    baseUrl,
+                    apiFormat,
+                    ...(apiKey ? { apiKey } : {}),
+                    ...(providerHint ? { providerHint } : {}),
+                    ...(deps.now ? { now: deps.now } : {}),
+                });
+                curated = (0, freeModelCurator_1.curateSubagentModels)({
+                    providerId: curateProviderId,
+                    models: curateSpecs,
+                    probeResults: probe.results,
+                });
+            }
+            catch (err) {
+                warnings.push((0, modelDiscovery_1.redactSecrets)(`capability probe failed: ${err instanceof Error ? err.message : String(err)}`, secrets));
+            }
+        }
+    }
     return {
         ok: true,
         models,
@@ -185,6 +248,8 @@ async function discoverProviderModelsForHub(params, deps = {}) {
         ...(result.resolvedUrl ? { resolvedUrl: result.resolvedUrl } : {}),
         hasPricing: result.hasPricing,
         warnings,
+        curated,
+        ...(probe ? { probe } : {}),
     };
 }
 //# sourceMappingURL=providerDiscovery.js.map

@@ -841,3 +841,17 @@ dist/hub/state/workbuddyState.js
 
 # added by trace_runtime.py
 dist/hub/freeProviderOnboarding.js
+
+# added by trace_runtime.py
+dist/hub/discovery/capabilityProber.js
+dist/hub/discovery/freeModelCurator.js
+dist/hub/discovery/poolAuditor.js
+dist/hub/drivers/apiCompat.js
+dist/hub/execution/contextHandoff.js
+dist/hub/execution/modelFamilyFallback.js
+dist/hub/observability/readinessAlerts.js
+dist/hub/quota/cacheMetrics.js
+dist/hub/quota/preflight.js
+dist/hub/routing/costScorer.js
+dist/hub/routing/taskClassifier.js
+dist/hub/state/circuitBreaker.js

@@ -48,6 +48,7 @@ const node_crypto_1 = require("node:crypto");
 const types_1 = require("./types");
 const workbuddyProfiles_1 = require("./workbuddyProfiles");
 const cliSubagent_1 = require("./drivers/cliSubagent");
+const rateLimit_1 = require("./quota/rateLimit");
 /* -------------------------------------------------------------------------- */
 /* Shared internal helpers (PART 2 will call these by name)                    */
 /* -------------------------------------------------------------------------- */
@@ -1694,13 +1695,15 @@ async function authLogout(options, sourceId = workbuddyProfiles_1.WORKBUDDY_SOUR
 }
 class WorkbuddyAuthService {
     constructor(options) {
+        this.probeSingleFlight = new rateLimit_1.SingleFlightMap();
         this.options = options;
     }
     getAuth(sourceId) {
         return authGetForSource(this.options, sourceId);
     }
     probe(sourceId, opts) {
-        return authProbe(this.options, sourceId, opts);
+        const key = (0, workbuddyProfiles_1.normalizeWorkbuddySourceId)(sourceId) ?? String(sourceId);
+        return this.probeSingleFlight.run(key, () => authProbe(this.options, sourceId, opts));
     }
     login(sourceId, opts = {}) {
         return authLogin(this.options, sourceId, opts);

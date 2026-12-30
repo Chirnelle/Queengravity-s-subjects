@@ -9,6 +9,7 @@
  */
 import type { HubState, HubToolName, PolicyDecision, ProviderConfig, ProviderModelSpec, ProvidersConfigFile, ThinkingLevel, TiersConfigFile, WorkbuddySourceId } from './types';
 import { type WorkbuddyRoutingModelsInput } from './costRouter';
+import { type TaskProfile } from './routing/taskClassifier';
 export interface RoutingConfigs {
     providers: ProvidersConfigFile;
     tiers: TiersConfigFile;
@@ -143,6 +144,10 @@ export interface RankCandidatesOptions {
     webAccess?: boolean;
     weights?: Partial<WeightProfile>;
     costRef?: number;
+    /** Phase 2A — pre-classified task profile driving the bounded task-fit bonus. */
+    taskProfile?: TaskProfile;
+    /** Phase 2A — raw prompt; classified on the fly when no taskProfile is given. */
+    prompt?: string;
 }
 export interface BuildPlanCandidatesResult {
     scope: ScopeDecision;
@@ -168,6 +173,7 @@ export declare function computeContextBudget(model: ProviderModelSpec, driver: P
  * - Non-text / non-tool-calling models (TTS, image, transcribe, robotics, audio/non-tool, preview)
  */
 export declare function isUnsupportedSubagentModel(providerId: string, model: Pick<ProviderModelSpec, 'id' | 'is_free' | 'price_per_1m_in' | 'price_per_1m_out'>): string | null;
+export declare function computeRecentModelHealthPenalty(state: HubState, providerId: string, modelId: string): number;
 export declare function rankCandidatesWithBreakdown(nodes: EligibleNode[], strategy: RoutingStrategy | 'geminiTeam', state: HubState, options?: RankCandidatesOptions): ScoredCandidate[];
 export declare function rankCandidates(nodes: EligibleNode[], strategy: RoutingStrategy, state: HubState, options?: RankCandidatesOptions): RankedCandidate[];
 /** Legacy-compatible free_then_cheap node ranking entry point. */

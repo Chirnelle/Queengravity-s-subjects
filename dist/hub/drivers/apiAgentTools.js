@@ -128,12 +128,105 @@ function assertPathPolicyAllowed(ctx, rel, abs, op) {
         }
     }
 }
+/**
+ * Coerce a model-supplied line number (number or numeric string) into a positive
+ * integer. Returns `fallback` when the value is absent, empty, NaN, or < 1.
+ * Never returns NaN.
+ */
+function coercePositiveInt(value, fallback) {
+    if (typeof value === 'number') {
+        if (!Number.isFinite(value))
+            return fallback;
+        const n = Math.floor(value);
+        return n >= 1 ? n : fallback;
+    }
+    if (typeof value === 'string') {
+        const trimmed = value.trim();
+        if (!trimmed)
+            return fallback;
+        const parsed = Number(trimmed);
+        if (!Number.isFinite(parsed))
+            return fallback;
+        const n = Math.floor(parsed);
+        return n >= 1 ? n : fallback;
+    }
+    return fallback;
+}
+const COPIED_LINE_PREFIX_RE = /^\s*\d+\s*[:|]\s?/;
+/** Detect dominant EOL so edits round-trip CRLF files byte-identically. */
+function detectEol(text) {
+    return text.includes('\r\n') ? '\r\n' : '\n';
+}
+function normalizeEol(text) {
+    return text.replace(/\r\n/g, '\n');
+}
+/**
+ * Strip leading "12: " / "12|" line-number prefixes that models copy from
+ * `read_file` output. Only strips when a majority of non-empty lines are
+ * prefixed so legitimate content like shell labels is left alone.
+ */
+function stripCopiedLineNumbers(text) {
+    const lines = text.split('\n');
+    const nonEmpty = lines.filter((l) => l.trim().length > 0);
+    if (nonEmpty.length === 0)
+        return text;
+    const prefixed = nonEmpty.filter((l) => COPIED_LINE_PREFIX_RE.test(l)).length;
+    if (prefixed * 2 < nonEmpty.length)
+        return text;
+    return lines.map((l) => l.replace(COPIED_LINE_PREFIX_RE, '')).join('\n');
+}
+/** 0-based start indices where the trimmed target lines appear consecutively. */
+function findTrimmedLineMatches(lines, targetLines) {
+    const starts = [];
+    const n = targetLines.length;
+    if (n === 0 || n > lines.length)
+        return starts;
+    for (let i = 0; i + n <= lines.length; i += 1) {
+        let allMatch = true;
+        for (let j = 0; j < n; j += 1) {
+            if (lines[i + j].trim() !== targetLines[j].trim()) {
+                allMatch = false;
+                break;
+            }
+        }
+        if (allMatch)
+            starts.push(i);
+    }
+    return starts;
+}
+/** Nearest lines that partially match the target, for actionable not-found errors. */
+function findNearestMatchingLines(lines, target, max = 3) {
+    const needles = target
+        .split('\n')
+        .map((l) => l.trim())
+        .filter((l) => l.length >= 3)
+        .slice(0, 8);
+    if (needles.length === 0)
+        return [];
+    const scored = [];
+    for (let i = 0; i < lines.length; i += 1) {
+        const candidate = lines[i];
+        let score = 0;
+        for (const needle of needles) {
+            if (candidate.includes(needle))
+                score += 1;
+        }
+        if (score > 0)
+            scored.push({ lineNo: i + 1, text: candidate, score });
+    }
+    scored.sort((a, b) => b.score - a.score || a.lineNo - b.lineNo);
+    return scored.slice(0, max).map((s) => `  ${s.lineNo}: ${s.text.trim().slice(0, 200)}`);
+}
 /** Resolve `targetPath` strictly inside `cwd`; throws on traversal outside `cwd` or symlink escape. */
 function resolveSafeWorkspacePath(cwd, targetPath) {
     const root = path.resolve(cwd);
-    const cleaned = (targetPath || '.').trim();
+    let cleaned = (targetPath || '.').trim();
     if (cleaned.includes('\0'))
         throw new Error(`Invalid path "${targetPath}".`);
+    // Models frequently emit Windows-style separators even on POSIX hosts; normalize
+    // backslashes to forward slashes so path.resolve treats them as separators.
+    if (process.platform !== 'win32')
+        cleaned = cleaned.replace(/\\/g, '/');
     const abs = path.isAbsolute(cleaned) ? path.resolve(cleaned) : path.resolve(root, cleaned);
     const rel = path.relative(root, abs);
     if (rel.startsWith('..') || path.isAbsolute(rel)) {
@@ -738,21 +831,43 @@ async function executeLocalToolCall(call, ctx) {
                 }
                 const raw = fs.readFileSync(abs, 'utf8');
                 const allLines = raw.split(/\r?\n/);
-                const start = Math.max(1, typeof args.startLine === 'number' ? Math.floor(args.startLine) : 1);
-                const reqEnd = typeof args.endLine === 'number' ? Math.floor(args.endLine) : start + MAX_READ_LINES - 1;
-                const end = Math.min(allLines.length, Math.max(start, Math.min(reqEnd, start + MAX_READ_LINES - 1)));
-                const slice = allLines
-                    .slice(start - 1, end)
-                    .map((line, i) => `${start + i}: ${line}`)
-                    .join('\n')
-                    .slice(0, MAX_READ_BYTES);
-                const pagingHint = allLines.length > MAX_READ_LINES
-                    ? `\n[hint: this file has ${allLines.length} total lines (max ${MAX_READ_LINES} lines per read). ` +
+                const totalLines = allLines.length;
+                const start = coercePositiveInt(args.startLine, 1);
+                const maxEnd = start + MAX_READ_LINES - 1;
+                const reqEnd = coercePositiveInt(args.endLine, maxEnd);
+                let end = Math.min(totalLines, Math.max(start, Math.min(reqEnd, maxEnd)));
+                if (start > totalLines) {
+                    return {
+                        ok: false,
+                        output: `Error: startLine ${start} is beyond end of file (${rel} has ${totalLines} lines).`,
+                    };
+                }
+                // Truncate at a whole-line boundary within the byte budget so the reported
+                // lines=X-Y header stays accurate (no half lines, no silent mismatch).
+                const rendered = [];
+                let bytes = 0;
+                for (let lineNo = start; lineNo <= end; lineNo += 1) {
+                    const piece = `${lineNo}: ${allLines[lineNo - 1]}`;
+                    const pieceBytes = Buffer.byteLength(piece, 'utf8') + (rendered.length > 0 ? 1 : 0);
+                    if (bytes + pieceBytes > MAX_READ_BYTES) {
+                        if (rendered.length === 0) {
+                            rendered.push(truncateUtf8ToBytes(piece, MAX_READ_BYTES));
+                            bytes += Buffer.byteLength(rendered[0], 'utf8');
+                        }
+                        end = lineNo - 1;
+                        break;
+                    }
+                    rendered.push(piece);
+                    bytes += pieceBytes;
+                }
+                const slice = rendered.join('\n');
+                const pagingHint = totalLines > MAX_READ_LINES
+                    ? `\n[hint: this file has ${totalLines} total lines (max ${MAX_READ_LINES} lines per read). ` +
                         'Use search_text to locate matches, or pass startLine+endLine to read a narrower range.]'
                     : '';
                 return {
                     ok: true,
-                    output: `file=${rel} lines=${start}-${end}/${allLines.length}${pagingHint}\n${slice}`,
+                    output: `file=${rel} lines=${start}-${end}/${totalLines}${pagingHint}\n${slice}`,
                 };
             }
             case 'search_text': {
@@ -779,19 +894,63 @@ async function executeLocalToolCall(call, ctx) {
                     };
                 }
                 const before = fs.readFileSync(abs, 'utf8');
-                const firstIdx = before.indexOf(target);
-                if (firstIdx < 0) {
-                    return { ok: false, output: `Error: target text not found in ${rel}. Read the file first and match exact text.` };
+                const eol = detectEol(before);
+                const beforeLf = normalizeEol(before);
+                const replacementLf = normalizeEol(replacement);
+                const allLines = beforeLf.split('\n');
+                const targetLf = normalizeEol(target);
+                const candidateTargets = [targetLf];
+                const strippedTarget = stripCopiedLineNumbers(targetLf);
+                if (strippedTarget !== targetLf)
+                    candidateTargets.push(strippedTarget);
+                let windowStart = 0;
+                let windowEnd = allLines.length;
+                const hasRange = args.startLine !== undefined || args.endLine !== undefined;
+                if (hasRange) {
+                    const startLine = coercePositiveInt(args.startLine, 1);
+                    const endLine = coercePositiveInt(args.endLine, allLines.length);
+                    windowStart = Math.min(startLine - 1, allLines.length);
+                    windowEnd = Math.max(windowStart, Math.min(endLine, allLines.length));
                 }
-                if (!replaceAll && before.indexOf(target, firstIdx + target.length) >= 0) {
+                const windowLines = allLines.slice(windowStart, windowEnd);
+                const windowText = windowLines.join('\n');
+                let afterLf = null;
+                for (const candidate of candidateTargets) {
+                    const firstIdx = windowText.indexOf(candidate);
+                    if (firstIdx >= 0) {
+                        if (!replaceAll && windowText.indexOf(candidate, firstIdx + candidate.length) >= 0) {
+                            return {
+                                ok: false,
+                                output: `Error: target text appears multiple times in ${rel}. Include more surrounding context, narrow startLine/endLine, or set replaceAll=true.`,
+                            };
+                        }
+                        const nextWindow = replaceAll
+                            ? windowText.split(candidate).join(replacementLf)
+                            : windowText.slice(0, firstIdx) + replacementLf + windowText.slice(firstIdx + candidate.length);
+                        afterLf = [...allLines.slice(0, windowStart), ...nextWindow.split('\n'), ...allLines.slice(windowEnd)].join('\n');
+                        break;
+                    }
+                    if (!replaceAll) {
+                        const candidateLines = candidate.split('\n');
+                        const matches = findTrimmedLineMatches(windowLines, candidateLines);
+                        if (matches.length === 1) {
+                            const lineStart = windowStart + matches[0];
+                            const lineEnd = lineStart + candidateLines.length;
+                            afterLf = [...allLines.slice(0, lineStart), ...replacementLf.split('\n'), ...allLines.slice(lineEnd)].join('\n');
+                            break;
+                        }
+                    }
+                }
+                if (afterLf === null) {
+                    const nearest = findNearestMatchingLines(allLines, candidateTargets[0], 5);
+                    const hint = nearest.length ? `\nNearest matching lines:\n${nearest.join('\n')}` : '';
+                    const scope = hasRange ? ` within lines ${windowStart + 1}-${windowEnd}` : '';
                     return {
                         ok: false,
-                        output: `Error: target text appears multiple times in ${rel}. Include more surrounding context or set replaceAll=true.`,
+                        output: `Error: target text not found in ${rel}${scope}. Read the file first and match exact text.${hint}`,
                     };
                 }
-                const after = replaceAll
-                    ? before.split(target).join(replacement)
-                    : before.slice(0, firstIdx) + replacement + before.slice(firstIdx + target.length);
+                const after = eol === '\r\n' ? afterLf.replace(/\n/g, '\r\n') : afterLf;
                 fs.writeFileSync(abs, after, 'utf8');
                 ctx.modifiedFiles.add(rel);
                 return {
