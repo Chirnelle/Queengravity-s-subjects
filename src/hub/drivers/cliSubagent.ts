@@ -123,7 +123,10 @@ function hasOverlongLine(text: string, maxLineLength: number): boolean {
  */
 export function foldInboundCliPrompt(
   text: string,
-  opts: FoldToolOutputOptions & { compaction?: Partial<ContextCompactionConfig> } = {},
+  opts: FoldToolOutputOptions & {
+    compaction?: Partial<ContextCompactionConfig>;
+    foldPlainText?: boolean;
+  } = {},
 ): FoldInboundCliPromptResult {
   if (typeof text !== 'string' || !text) {
     return { text: text ?? '', foldedCount: 0, savedTokensEst: 0, changed: false };
@@ -166,7 +169,7 @@ export function foldInboundCliPrompt(
     return `${openTag}${folded}${match.slice(closeIdx)}`;
   });
 
-  if (shouldFold(result)) {
+  if (opts.foldPlainText !== false && shouldFold(result)) {
     const beforeTokens = estimateTokens(result);
     const folded = foldToolOutput(result, { maxChars, maxLines, maxLineLength });
     if (folded !== result) {
@@ -351,6 +354,13 @@ function runSingleCliSegment(seg: RunSingleCliSegmentOptions): Promise<CliSubage
   if (seg.model) args.push('--model', seg.model);
   args.push('--max-turns', String(Math.max(1, Math.min(100, Math.floor(seg.maxTurns)))));
   if (seg.resumeSessionId) args.push('--resume', seg.resumeSessionId);
+  if (
+    seg.permissionMode !== 'bypassPermissions' &&
+    seg.permissionMode !== 'auto' &&
+    seg.permissionMode !== 'dontAsk'
+  ) {
+    args.push('--disallowedTools', 'Bash,PowerShell');
+  }
 
   const existsSync = seg.existsSync ?? fs.existsSync;
   const cmdBase = seg.bin.command ? path.basename(seg.bin.command).toLowerCase() : '';
@@ -835,7 +845,10 @@ export async function runCliSubagentTask(options: CliSubagentTaskOptions): Promi
       }
     }
     if (foldedPrompt) {
-      const folded = foldInboundCliPrompt(foldedPrompt, { compaction: config });
+      const folded = foldInboundCliPrompt(foldedPrompt, {
+        compaction: config,
+        foldPlainText: false,
+      });
       if (folded.foldedCount > 0) {
         foldedPrompt = folded.text;
         compactionCount += folded.foldedCount;

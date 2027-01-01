@@ -70,6 +70,8 @@ export interface HubRoutesOptions {
     swarm?: import('./swarm/coordinator').SwarmService;
     providerPricingDeps?: import('./providerPricing').ProviderPricingDeps;
     freeProviderAuth?: FreeProviderAuthManager | null;
+    /** Closed-loop SQLite router memory, telemetry, and routing card middleware. */
+    routerMemory?: import('./memory/middleware').RouterMemoryMiddleware;
     now?: () => number;
 }
 export { renderWorkbuddyLocalUiHtml };

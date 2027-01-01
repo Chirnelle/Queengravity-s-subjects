@@ -1022,6 +1022,7 @@ exports.HUB_CHANNELS = {
     addProvider: 'hub:add-provider',
     deleteProvider: 'hub:delete-provider',
     discoverProviderModels: 'hub:discover-provider-models',
+    testProviderConnection: 'hub:test-provider-connection',
     refreshProviderPricing: 'hub:refresh-provider-pricing',
     setLocalModelIdle: 'hub:set-local-model-idle',
     setWebAccess: 'hub:set-web-access',

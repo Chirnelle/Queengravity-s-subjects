@@ -856,7 +856,20 @@ function buildOrchestratorWorkerSlots(options) {
     let candidates = [];
     try {
         const built = (0, routingPlan_1.buildPlanCandidates)(request, state, configs);
-        candidates = (0, routingPlan_1.rankCandidates)(built.candidates, 'free_then_cheap', state);
+        const memoryScorer = options.routerMemory
+            ? (node) => options.routerMemory.scoreCandidate({
+                provider: node.provider,
+                model: node.model,
+                taskType: 'general',
+                complexity: 'medium',
+                estInputTokens: 1000,
+                fileCount: 0,
+                isWriteTask: false,
+                requiresWeb: false,
+                strategy: state.routing?.lockedTarget === 'free_first' ? 'free_first' : 'balanced',
+            })
+            : undefined;
+        candidates = (0, routingPlan_1.rankCandidates)(built.candidates, 'free_then_cheap', state, memoryScorer ? { memoryScorer } : undefined);
     }
     catch {
         candidates = [];
@@ -1209,6 +1222,7 @@ class OrchestratorService {
         this.providerCheckins = options.providerCheckins;
         this.allowDeepseekWorker = options.allowDeepseekWorker;
         this.accountKeysByProvider = options.accountKeysByProvider;
+        this.routerMemory = options.routerMemory;
         this.verify = options.verify ?? createRunVerifier(new verify_1.ProjectVerifier(options.hubDir));
         this.telemetry = options.telemetry;
         if (this.telemetry) {
@@ -1300,6 +1314,7 @@ class OrchestratorService {
             ...(this.providerAccounts ? { providerAccounts: this.providerAccounts } : {}),
             ...(this.allowDeepseekWorker === true ? { allowDeepseekWorker: true } : {}),
             ...(this.accountKeysByProvider ? { accountKeysByProvider: this.accountKeysByProvider } : {}),
+            ...(this.routerMemory ? { routerMemory: this.routerMemory } : {}),
         });
     }
     checkpointStore() {
@@ -1984,6 +1999,19 @@ class OrchestratorService {
         };
         for (const worker of workers)
             tiers[worker.tier] += 1;
+        let routingCard;
+        if (this.hubDir) {
+            try {
+                const raw = fs.readFileSync(path.join(this.hubDir, 'routing-card-cache.json'), 'utf8');
+                const parsed = JSON.parse(raw);
+                if (typeof parsed?.text === 'string' && parsed.text.trim()) {
+                    routingCard = parsed.text.trim();
+                }
+            }
+            catch {
+                /* routing card cache is optional */
+            }
+        }
         return {
             ok: true,
             architecture: { mode, blocked, ...(reason ? { reason } : {}) },
@@ -2001,6 +2029,7 @@ class OrchestratorService {
             ],
             tiers,
             workerCount: workers.length,
+            ...(routingCard ? { routingCard } : {}),
         };
     }
     readManifest(runId, taskId) {

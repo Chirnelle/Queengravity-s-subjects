@@ -56,6 +56,7 @@ const authBrowserManager_1 = require("./browser/authBrowserManager");
 const workspaceLock_1 = require("./workspaceLock");
 const localModelLifecycle_1 = require("./localModelLifecycle");
 const httpRoutes_1 = require("./httpRoutes");
+const middleware_1 = require("./memory/middleware");
 const freeProviderAuth_1 = require("./freeProviderAuth");
 const freeProviderCatalog_1 = require("./freeProviderCatalog");
 const freeProviderOnboarding_1 = require("./freeProviderOnboarding");
@@ -1400,6 +1401,19 @@ async function createHubRuntime(options) {
         },
     });
     localModelLifecycle.registerManagedStopper('browser_auth', () => authBrowser.stop(), 'ide');
+    const routerMemory = new middleware_1.RouterMemoryMiddleware({ hubDir });
+    try {
+        const initialCfg = store.getConfigs();
+        const initialHubState = store.getState();
+        routerMemory.refreshRoutingCardCache({
+            providers: initialCfg.providers.providers,
+            disabledProviders: initialHubState.disabledProviders,
+            modeLabel: initialHubState.architecture?.mode ?? 'orchestrator',
+        });
+    }
+    catch {
+        /* initial routing card cache refresh is best-effort */
+    }
     const tasks = new taskManager_1.TaskManager({
         store,
         quota,
@@ -1408,6 +1422,7 @@ async function createHubRuntime(options) {
         hubDir,
         telemetry,
         analytics,
+        routerMemory,
         profileLock: workbuddyProfileLock,
         providerAccounts: providerAccountStore,
         traeWorker,
@@ -1677,6 +1692,7 @@ async function createHubRuntime(options) {
         advisorCoordinator,
         telemetry,
         analytics,
+        routerMemory,
         onTelemetryReport,
         visualTracker,
         getHudSignals: buildHudSignals,
@@ -2301,6 +2317,12 @@ async function createHubRuntime(options) {
             }
             catch {
                 /* TRAE worker bridge shutdown is best-effort */
+            }
+            try {
+                routerMemory.close();
+            }
+            catch {
+                /* best-effort router memory sqlite close */
             }
             await cdpBrowser.stop().catch(() => undefined);
             await authBrowser.stop().catch(() => undefined);

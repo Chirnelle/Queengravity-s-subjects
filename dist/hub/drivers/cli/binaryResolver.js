@@ -685,6 +685,22 @@ function hasLocalStorageUpdated(before, dir) {
 }
 const activeSilentLogins = new Map();
 let activeSilentLoginCancel = null;
+/** Separator between the source slot key and the account discriminator. */
+const SILENT_LOGIN_SLOT_SEP = '::';
+const SILENT_LOGIN_DEFAULT_ACCOUNT = 'default';
+/**
+ * Build the composite in-flight silent-login slot key.
+ * Backwards-compatible shape: `<sourceId>::<profileDir | accountId | default>`,
+ * so two isolated WorkBuddy accounts never collide on the same source slot.
+ */
+function buildSilentLoginSlotKey(sourceId, options, resolvedProfileDir) {
+    const discriminator = options.profileDir || options.accountId || resolvedProfileDir || SILENT_LOGIN_DEFAULT_ACCOUNT;
+    return `${sourceId}${SILENT_LOGIN_SLOT_SEP}${discriminator}`;
+}
+/** True when `key` belongs to `sourceId` (composite key or legacy bare key). */
+function silentLoginKeyMatchesSource(key, sourceId) {
+    return key === sourceId || key.startsWith(`${sourceId}${SILENT_LOGIN_SLOT_SEP}`);
+}
 /** Cancel in-flight background WorkBuddy silent login process(es).
  * With no selector cancels all sources (including legacy global slot); with a
  * source selector cancels only that source's login child. */
@@ -721,9 +737,23 @@ function cancelActiveWorkbuddySilentLogin(selector) {
         cancelEntry(legacyCancel);
         return;
     }
-    const cancel = activeSilentLogins.get(canonical);
-    activeSilentLogins.delete(canonical);
-    cancelEntry(cancel);
+    const objectSelector = typeof selector === 'string' ? undefined : selector;
+    const discriminator = objectSelector?.profileDir || objectSelector?.accountId;
+    if (discriminator) {
+        // Targeted cancel for a single isolated account slot.
+        const exactKey = `${canonical}${SILENT_LOGIN_SLOT_SEP}${discriminator}`;
+        const exact = activeSilentLogins.get(exactKey);
+        activeSilentLogins.delete(exactKey);
+        cancelEntry(exact);
+        return;
+    }
+    // Cancel every composite slot (and any legacy bare key) for this source.
+    for (const [key, cancel] of [...activeSilentLogins.entries()]) {
+        if (!silentLoginKeyMatchesSource(key, canonical))
+            continue;
+        activeSilentLogins.delete(key);
+        cancelEntry(cancel);
+    }
 }
 /** Extract the first OAuth/login `https://` URL from CLI output, skipping docs/issue links. */
 function extractWorkbuddyAuthUrl(chunk) {
@@ -824,10 +854,15 @@ function launchWorkbuddySilentLogin(edition = 'cn', options = {}) {
         (resolvedProfileDir
             ? path.join(resolvedProfileDir, '.codebuddy', 'local_storage')
             : path.join(os.homedir(), '.codebuddy', 'local_storage'));
-    // Dedupe against an in-flight login for the same slot. This precheck runs
-    // first, before any binary resolution/fallback (S2 §1).
-    const activeSlotCancel = isolatedProfile && resolvedSourceId
-        ? activeSilentLogins.get(resolvedSourceId)
+    // Dedupe against an in-flight login for the same composite slot
+    // (`<sourceId>::<profileDir | accountId | default>`), so isolated accounts
+    // never block or dedupe each other. Runs first, before binary resolution.
+    const silentLoginSlotKey = isolatedProfile && resolvedSourceId
+        ? buildSilentLoginSlotKey(resolvedSourceId, options, resolvedProfileDir)
+        : undefined;
+    const activeSlotCancel = silentLoginSlotKey
+        ? activeSilentLogins.get(silentLoginSlotKey) ??
+            activeSilentLogins.get(resolvedSourceId)
         : activeSilentLoginCancel;
     if (activeSlotCancel) {
         return {
@@ -1038,9 +1073,9 @@ function launchWorkbuddySilentLogin(edition = 'cn', options = {}) {
             clearTimeout(graceExitTimer);
             graceExitTimer = undefined;
         }
-        if (isolatedProfile && resolvedSourceId) {
-            if (activeSilentLogins.get(resolvedSourceId) === cancel) {
-                activeSilentLogins.delete(resolvedSourceId);
+        if (silentLoginSlotKey) {
+            if (activeSilentLogins.get(silentLoginSlotKey) === cancel) {
+                activeSilentLogins.delete(silentLoginSlotKey);
             }
         }
         else if (activeSilentLoginCancel === cancel) {
@@ -1068,8 +1103,8 @@ function launchWorkbuddySilentLogin(edition = 'cn', options = {}) {
         cleanup();
         terminateChild();
     };
-    if (isolatedProfile && resolvedSourceId) {
-        activeSilentLogins.set(resolvedSourceId, cancel);
+    if (silentLoginSlotKey) {
+        activeSilentLogins.set(silentLoginSlotKey, cancel);
     }
     else {
         activeSilentLoginCancel = cancel;

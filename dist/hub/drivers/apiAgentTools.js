@@ -58,6 +58,7 @@ const node_child_process_1 = require("node:child_process");
 const fs = __importStar(require("node:fs"));
 const path = __importStar(require("node:path"));
 const contractV1_1 = require("../contractV1");
+const contextCompactor_1 = require("../contextCompactor");
 const MAX_READ_BYTES = 32 * 1024;
 const MAX_READ_FILE_BYTES = 2 * 1024 * 1024;
 const MAX_READ_LINES = 400;
@@ -722,6 +723,15 @@ function searchTextInWorkspace(ctx, args) {
     return { ok: true, output };
 }
 async function executeLocalToolCall(call, ctx) {
+    const raw = await executeLocalToolCallInner(call, ctx);
+    const cap = ctx.maxToolOutputChars;
+    if (typeof cap === 'number' && Number.isFinite(cap) && cap >= 400 && raw.output.length > cap) {
+        const folded = (0, contextCompactor_1.foldToolOutput)(raw.output, { maxChars: Math.floor(cap) });
+        return { ...raw, output: folded, truncated: true };
+    }
+    return raw;
+}
+async function executeLocalToolCallInner(call, ctx) {
     const args = call.args && typeof call.args === 'object' ? call.args : {};
     try {
         if ((ctx.readOnly === true || ctx.web !== undefined) &&

@@ -15,6 +15,7 @@ import { execFile } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { isChangedPathAllowed } from '../contractV1';
+import { foldToolOutput } from '../contextCompactor';
 
 export interface LocalToolSwarmBridge {
   runId: string;
@@ -68,6 +69,8 @@ export interface LocalToolContext {
   denyPath?: (rel: string, abs: string, op: 'read' | 'write') => boolean;
   /** REQ-059: Active Swarm board bridge (only present when Swarm is enabled for this run). */
   swarm?: LocalToolSwarmBridge;
+  /** Dynamic per-tool output character ceiling computed from remaining context headroom. */
+  maxToolOutputChars?: number;
 }
 
 export interface LocalToolSpecOptions {
@@ -87,6 +90,8 @@ export interface LocalToolResult {
   ok: boolean;
   output: string;
   modifiedPath?: string;
+  /** True when the output was folded/truncated to respect `maxToolOutputChars`. */
+  truncated?: boolean;
 }
 
 const MAX_READ_BYTES = 32 * 1024;
@@ -794,6 +799,19 @@ function searchTextInWorkspace(ctx: LocalToolContext, args: Record<string, unkno
 }
 
 export async function executeLocalToolCall(
+  call: LocalToolCall,
+  ctx: LocalToolContext,
+): Promise<LocalToolResult> {
+  const raw = await executeLocalToolCallInner(call, ctx);
+  const cap = ctx.maxToolOutputChars;
+  if (typeof cap === 'number' && Number.isFinite(cap) && cap >= 400 && raw.output.length > cap) {
+    const folded = foldToolOutput(raw.output, { maxChars: Math.floor(cap) });
+    return { ...raw, output: folded, truncated: true };
+  }
+  return raw;
+}
+
+async function executeLocalToolCallInner(
   call: LocalToolCall,
   ctx: LocalToolContext,
 ): Promise<LocalToolResult> {

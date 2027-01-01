@@ -95,6 +95,13 @@ export async function attemptGooglePoolFailover(
   const pool = resolveGoogleFailoverPool(options.loadCustomModels(), reqBody);
   const body = parsedRequest(reqBody);
   if (!pool || !body || typeof body.model !== 'string') return false;
+  // Compliance guard: Agy Official must NEVER enter multi-account Google Pool failover.
+  if (
+    body.model.trim().toLowerCase() === 'agy_official' ||
+    String(req.headers['x-agy-provider'] || '').trim().toLowerCase() === 'agy_official'
+  ) {
+    return false;
+  }
   const upstreamModel = body.model.replace(/^models\//, '');
   const originalToken = String(req.headers.authorization || '')
     .replace(/^Bearer\s+/i, '')

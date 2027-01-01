@@ -254,6 +254,7 @@ async function runApiCandidate(ctx) {
                                 ...(request.allowedPaths?.length ? { allowedWritePaths: request.allowedPaths } : {}),
                                 ...(request.swarm ? { swarm: request.swarm } : {}),
                                 ...(ctx.effectiveMaxTurns !== undefined ? { maxTurns: ctx.effectiveMaxTurns } : {}),
+                                ...(ctx.maxToolOutputChars !== undefined ? { maxToolOutputChars: ctx.maxToolOutputChars } : {}),
                             }
                             : {}),
                         signal,
@@ -319,6 +320,17 @@ async function runApiCandidate(ctx) {
         const usage = apiResult.usage ?? { input: 0, output: 0 };
         loop.lastUsage = usage;
         loop.lastThinking = (0, fallbackGuard_1.pickThinking)(apiResult);
+        loop.initialInputTokens = apiResult.initialInputTokens ?? usage.input;
+        loop.peakContextTokens = apiResult.peakContextTokens ?? usage.input;
+        loop.turnsUsed = apiResult.turnsUsed ?? 1;
+        loop.toolCallsCount = apiResult.executedToolCallsCount ?? 0;
+        loop.toolErrorCount = apiResult.toolErrorCount ?? 0;
+        loop.toolSchemaErrorCount = apiResult.toolSchemaErrorCount ?? 0;
+        loop.emptySearchCount = apiResult.emptySearchCount ?? 0;
+        loop.repeatedCallCount = apiResult.repeatedCallCount ?? 0;
+        loop.compactionCount = apiResult.compactionCount ?? 0;
+        loop.toolTruncationCount = apiResult.toolTruncationCount ?? 0;
+        loop.modifiedFilesCount = apiResult.modifiedFiles?.length ?? 0;
         const spent = (0, fallbackGuard_1.formatSpent)(freshProvider.id, candidate.model, usage.input, usage.output);
         const rawCostUsd = ((candidate.model.price_per_1m_in ?? 0) * usage.input +
             (candidate.model.price_per_1m_out ?? 0) * usage.output) /

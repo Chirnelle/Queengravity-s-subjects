@@ -39,6 +39,7 @@ import {
   type FreeQuotaUnit,
   type HubPublicSnapshot,
   type MergedWorkbuddyModel,
+  type ProviderAccountPublic,
   type ProviderModelSpec,
   type ProviderQuotaSnapshot,
   type SubagentConfig,
@@ -118,6 +119,11 @@ export type WorkbuddyCardDeps = ProviderCardDeps & {
   wbModelDropdownOpen?: boolean;
   wbEditingModelId?: string | null;
   wbLoginModalOpen?: boolean;
+  /** Unified per-provider live connection test status for HUD feedback. */
+  providerConnectionTests?: Record<
+    string,
+    { status: 'pending' | 'ok' | 'error'; summary: string; detail?: string }
+  >;
   wbLoginStatus?: string | null;
   wbLoginStatusKind?: 'pending' | 'success' | 'error' | null;
 };
@@ -1083,9 +1089,100 @@ function providerMetrics(deps: ProviderCardDeps, provider: VisibleProviderSummar
   return { runTokens: 0, todayTokens: 0, tokensPerSec: 0, cacheText: '\u2014' };
 }
 
+function renderTestConnectionBtn(providerId: string): string {
+  const id = esc(providerId);
+  return (
+    `<button type="button" class="agy-hub-btn agy-hub-btn--sm" ` +
+    `data-agy-hub-control="test-provider-connection" data-agy-hub-value="${id}" ` +
+    `title="Run real connection & capability check">Test connection</button>`
+  );
+}
+
+function renderTestConnectionFeedback(deps: ProviderCardDeps, providerId: string): string {
+  const tests = (deps as WorkbuddyCardDeps).providerConnectionTests;
+  const entry = tests?.[providerId];
+  if (!entry || !entry.summary) return '';
+  const cls =
+    entry.status === 'ok'
+      ? 'agy-hub-provider-status agy-hub-conn-logged-in'
+      : entry.status === 'error'
+        ? 'agy-hub-provider-status agy-hub-error'
+        : 'agy-hub-provider-status';
+  const detailHtml = entry.detail ? ` <span class="agy-hub-muted">(${esc(entry.detail)})</span>` : '';
+  return `<div class="${cls}" data-agy-test-result="${esc(providerId)}" data-agy-test-status="${entry.status}">${esc(entry.summary)}${detailHtml}</div>`;
+}
+
+/**
+ * Isolated CLI Accounts section: lists every isolated CLI profile for a CLI
+ * provider (label + Active/Authorized/Pending login badges + Use/Login/Rename/
+ * Delete controls) and lets the user create + log in a brand new profile.
+ */
+function renderIsolatedCliAccountsSection(
+  providerId: string,
+  accounts: ProviderAccountPublic[],
+  editionAttr: string,
+  sourceAttrs: string,
+): string {
+  const pv = esc(providerId);
+  const rowsHtml =
+    accounts.length > 0
+      ? `<div class="agy-hub-key-list agy-hub-cli-accounts" data-agy-cli-accounts="${pv}" style="margin-top:6px;display:flex;flex-direction:column;gap:6px;">` +
+        accounts
+          .map((acc) => {
+            const target = esc(`${providerId}::${acc.accountKey}`);
+            const displayName = acc.label || acc.accountId;
+            const badges =
+              (acc.active
+                ? `<span class="agy-hub-badge agy-hub-badge--active" data-agy-cli-acct-badge="active">Active</span>`
+                : '') +
+              (acc.hasAuth === undefined
+                ? ''
+                : acc.hasAuth
+                  ? `<span class="agy-hub-badge" data-agy-cli-acct-badge="authorized">Authorized</span>`
+                  : `<span class="agy-hub-badge agy-hub-muted" data-agy-cli-acct-badge="pending">Pending login</span>`);
+            const activateBtn = acc.active
+              ? ''
+              : `<button type="button" class="agy-hub-btn agy-hub-btn--xs" data-agy-hub-control="cli-account-activate" data-agy-hub-value="${target}" title="Use this CLI account">Use</button>`;
+            const removeBtn =
+              acc.accountId === 'default'
+                ? ''
+                : `<button type="button" class="agy-hub-btn agy-hub-btn--xs agy-hub-btn--danger" data-agy-hub-control="cli-account-remove" data-agy-hub-value="${target}" title="Delete this CLI account">Delete</button>`;
+            return (
+              `<div class="agy-hub-kv agy-hub-apikey-row agy-hub-cli-account-row" data-agy-cli-account="${target}" style="display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:11px;">` +
+              `<span style="display:flex;align-items:center;gap:6px;min-width:0;flex:1;overflow:hidden;">` +
+              `<span class="agy-hub-cli-account-name" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(displayName)}</span>` +
+              badges +
+              `</span>` +
+              `<span style="display:flex;gap:4px;flex-shrink:0;">` +
+              activateBtn +
+              `<button type="button" class="agy-hub-btn agy-hub-btn--xs" data-agy-hub-control="cli-account-login" data-agy-hub-value="${target}"${editionAttr}${sourceAttrs} title="Log in this isolated CLI account">Login</button>` +
+              `<button type="button" class="agy-hub-btn agy-hub-btn--xs" data-agy-hub-control="cli-account-rename" data-agy-hub-value="${target}" data-agy-hub-label="${esc(displayName)}" title="Rename this CLI account">Rename</button>` +
+              removeBtn +
+              `</span></div>`
+            );
+          })
+          .join('') +
+        `</div>`
+      : `<div class="agy-hub-muted" style="margin-top:6px;font-size:11px;">No isolated CLI accounts yet.</div>`;
+  const addRowHtml =
+    `<div class="agy-hub-cli-account-add" style="margin-top:8px;display:flex;align-items:center;gap:6px;">` +
+    `<input type="text" class="agy-hub-input" data-agy-hub-input="cli-new-account-label" data-agy-hub-provider="${pv}" placeholder="New account name (optional)" maxlength="48" style="flex:1;min-width:0;padding:2px 6px;font-size:11px;" aria-label="New CLI account name" />` +
+    `<button type="button" class="agy-hub-btn agy-hub-btn--sm" data-agy-hub-control="cli-login-new-account" data-agy-hub-value="${pv}"${editionAttr}${sourceAttrs} title="Create an isolated CLI profile and log in a new account">+ Login New Account</button>` +
+    `</div>`;
+  return (
+    `<div class="agy-hub-card-subsection agy-hub-cli-accounts-section" data-agy-cli-accounts-section="${pv}" style="margin-top:10px;">` +
+    `<div class="agy-hub-ctrl-label">Isolated CLI Accounts</div>` +
+    rowsHtml +
+    addRowHtml +
+    `</div>`
+  );
+}
+
 function renderConnectionCard(deps: ProviderCardDeps, provider: VisibleProviderSummary): string {
   const kind = providerKind(provider);
   const id = esc(provider.id);
+  const testBtn = renderTestConnectionBtn(provider.id);
+  const testFeedback = renderTestConnectionFeedback(deps, provider.id);
   if (kind === 'ide') {
     const worker = deps.snapshot?.traeWorker;
     const stateText = worker ? `${worker.state}${worker.listening ? ' · MCP listening' : ''}` : 'IDE worker';
@@ -1101,6 +1198,8 @@ function renderConnectionCard(deps: ProviderCardDeps, provider: VisibleProviderS
       `<div class="agy-hub-ctrl-field"><span class="agy-hub-ctrl-label">Callback Bridge</span>` +
       `<span class="agy-hub-connection-val">${esc(worker?.bridgeUrl || 'not reported')}</span></div>` +
       `</div>` +
+      `<div class="agy-hub-conn-actions">${testBtn}</div>` +
+      testFeedback +
       `<div class="agy-hub-provider-status">IDE providers are driven by desktop CDP + local MCP callback. Manage config in the TRAE IDE Worker card on Overview.</div>` +
       `</div>`
     );
@@ -1146,7 +1245,10 @@ function renderConnectionCard(deps: ProviderCardDeps, provider: VisibleProviderS
         `</div>` +
         `<div class="agy-hub-conn-actions">` +
         `<button type="button" class="agy-hub-btn agy-hub-btn--sm" data-agy-hub-control="open-login" data-agy-hub-value="${id}" title="One-click authorization" aria-label="Authorize">${loginLabel}</button>` +
+        testBtn +
         `</div>` +
+        testFeedback +
+        renderIsolatedCliAccountsSection(provider.id, acctList ?? [], '', '') +
         `</div>`
       );
     }
@@ -1187,6 +1289,16 @@ function renderConnectionCard(deps: ProviderCardDeps, provider: VisibleProviderS
       `<span class="agy-hub-connection-val${authVerified ? ' agy-hub-conn-logged-in' : ''}" data-agy-wb-auth-state="${authState}" data-agy-wb-logged-in="${loggedIn ? 'true' : 'false'}">` +
       `${authVerified ? '\u2713 ' : ''}${esc(accountDisplay)}</span>`;
     const loginLabel = loggedIn ? 'Switch Account \u2197' : 'Login \u2197';
+    const cliBillingTag = provider.billing?.userBillingTag ?? 'unknown';
+    const cliBillingField =
+      `<label class="agy-hub-ctrl-field agy-hub-ctrl-field--full">` +
+      `<span class="agy-hub-ctrl-label">Billing Status (Real Spend)${cliBillingTag === 'unknown' ? ' · Unverified' : ''}</span>` +
+      `<select class="agy-hub-input" data-agy-hub-control="set-provider-billing" data-agy-hub-value="${id}">` +
+      `<option value="unknown"${cliBillingTag === 'unknown' ? ' selected' : ''}>Unverified (Default)</option>` +
+      `<option value="free_verified"${cliBillingTag === 'free_verified' ? ' selected' : ''}>Verified Free (No Real Spend)</option>` +
+      `<option value="paid_subscription"${cliBillingTag === 'paid_subscription' ? ' selected' : ''}>Paid Subscription (Pro/Team Plan)</option>` +
+      `<option value="paid_payg"${cliBillingTag === 'paid_payg' ? ' selected' : ''}>Paid Pay-As-You-Go (Recharged)</option>` +
+      `</select></label>`;
     return (
       `<div class="agy-hub-card agy-hub-connection-card" data-agy-provider-kind="cli"${sourceAttrs}>` +
       `<div class="agy-hub-card-title">Connection</div>` +
@@ -1197,11 +1309,20 @@ function renderConnectionCard(deps: ProviderCardDeps, provider: VisibleProviderS
       `${accountVal}</div>` +
       `<div class="agy-hub-ctrl-field"><span class="agy-hub-ctrl-label">Quota Source</span>` +
       `<span class="agy-hub-connection-val">${esc(source)}</span></div>` +
+      cliBillingField +
       `</div>` +
       `<div class="agy-hub-conn-actions">` +
       installBtn +
       `<button type="button" class="agy-hub-btn agy-hub-btn--sm" data-agy-hub-control="open-login" data-agy-hub-value="${id}" data-agy-hub-edition="${edition}"${sourceAttrs} title="Open official login page" aria-label="Login">${loginLabel}</button>` +
+      testBtn +
       `</div>` +
+      testFeedback +
+      renderIsolatedCliAccountsSection(
+        provider.id,
+        acctList ?? [],
+        ` data-agy-hub-edition="${esc(edition)}"`,
+        sourceAttrs,
+      ) +
       `</div>`
     );
   }
@@ -1220,51 +1341,72 @@ function renderConnectionCard(deps: ProviderCardDeps, provider: VisibleProviderS
       `<input class="agy-hub-input" type="url" data-agy-hub-input="provider-base-url" data-agy-hub-provider="${id}" ` +
       `data-agy-original-base-url="${esc(baseUrlVal)}" placeholder="http://localhost:11434" value="${esc(baseUrlVal)}" /></label>` +
       `</div>` +
-      `<div class="agy-hub-conn-actions">${saveBtn}</div>` +
+      `<div class="agy-hub-conn-actions">${saveBtn}${testBtn}</div>` +
+      testFeedback +
       `</div>`
     );
   }
 
-  const keyPlaceholder = provider.hasApiKey ? '\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022 (saved)' : 'Enter API key';
-  const extraSlots = Array.isArray(provider.apiKeySlots) ? provider.apiKeySlots : [];
+  const importedSlots = Array.isArray(provider.apiKeySlots) ? provider.apiKeySlots : [];
+  const nextDefaultLabel = `API #${importedSlots.length + 1}`;
   const slotsListHtml =
-    extraSlots.length > 0
-      ? `<div class="agy-hub-apikey-slots" style="margin-top:8px;display:flex;flex-direction:column;gap:4px;">` +
-        extraSlots
+    importedSlots.length > 0
+      ? `<div class="agy-hub-apikey-slots" data-agy-imported-keys="${id}" style="margin-top:8px;display:flex;flex-direction:column;gap:6px;">` +
+        importedSlots
           .map(
             (slot) =>
-              `<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:11px;">` +
-              `<span>${esc(slot.label || slot.id)}${slot.enabled ? '' : ' (disabled)'}</span>` +
-              `<span style="display:flex;gap:4px;">` +
-              `<button type="button" class="agy-hub-btn agy-hub-btn--sm" data-agy-hub-control="provider-toggle-api-key" data-agy-hub-value="${esc(`${provider.id}::${slot.id}::${slot.enabled ? '1' : '0'}`)}">${slot.enabled ? 'Disable' : 'Enable'}</button>` +
-              `<button type="button" class="agy-hub-btn agy-hub-btn--sm agy-hub-btn--danger" data-agy-hub-control="provider-remove-api-key" data-agy-hub-value="${esc(`${provider.id}::${slot.id}`)}">Remove</button>` +
+              `<div class="agy-hub-apikey-row" data-agy-key-slot-id="${esc(slot.id)}" style="display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:11px;">` +
+              `<span style="display:flex;align-items:center;gap:6px;min-width:0;flex:1;">` +
+              `<input class="agy-hub-input" type="text" data-agy-hub-input="provider-slot-label" data-agy-hub-provider="${id}" data-agy-slot-id="${esc(slot.id)}" value="${esc(slot.label)}" style="max-width:110px;padding:2px 6px;font-size:11px;" aria-label="API Key Name" />` +
+              `<code class="agy-hub-masked-key" data-agy-masked-key="${esc(slot.id)}">${esc(slot.maskedKey || '••••')}</code>` +
+              `${slot.enabled ? '' : '<span class="agy-hub-muted">(disabled)</span>'}` +
+              `</span>` +
+              `<span style="display:flex;gap:4px;flex-shrink:0;">` +
+              `<button type="button" class="agy-hub-btn agy-hub-btn--xs" data-agy-hub-control="provider-rename-api-key" data-agy-hub-value="${esc(`${provider.id}::${slot.id}`)}">Rename</button>` +
+              `${
+                slot.isPrimary
+                  ? ''
+                  : `<button type="button" class="agy-hub-btn agy-hub-btn--xs" data-agy-hub-control="provider-toggle-api-key" data-agy-hub-value="${esc(`${provider.id}::${slot.id}::${slot.enabled ? '1' : '0'}`)}">${slot.enabled ? 'Disable' : 'Enable'}</button>`
+              }` +
+              `<button type="button" class="agy-hub-btn agy-hub-btn--xs agy-hub-btn--danger" data-agy-hub-control="provider-remove-api-key" data-agy-hub-value="${esc(`${provider.id}::${slot.id}`)}">Delete</button>` +
               `</span></div>`,
           )
           .join('') +
         `</div>`
-      : '';
-  const addSlotHtml =
-    `<div class="agy-hub-apikey-add" style="margin-top:8px;">` +
-    `<div class="agy-hub-ctrl-label">Multi-API Key Pool (${extraSlots.length + (provider.hasApiKey ? 1 : 0)} configured)</div>` +
+      : `<div class="agy-hub-muted" style="margin-top:6px;font-size:11px;">No API keys imported yet.</div>`;
+  const importedSectionHtml =
+    `<div class="agy-hub-apikey-add" style="margin-top:10px;">` +
+    `<div class="agy-hub-ctrl-label">Imported API Keys (${importedSlots.length})</div>` +
     slotsListHtml +
-    `<div style="display:flex;gap:4px;margin-top:6px;">` +
-    `<input class="agy-hub-input" type="text" data-agy-hub-input="provider-extra-key-label" data-agy-hub-provider="${id}" placeholder="Label (e.g. backup)" style="max-width:110px;" />` +
-    `<input class="agy-hub-input" type="password" autocomplete="off" data-agy-hub-input="provider-extra-key-value" data-agy-hub-provider="${id}" placeholder="Additional API key" />` +
-    `<button type="button" class="agy-hub-btn agy-hub-btn--sm" data-agy-hub-control="provider-add-api-key" data-agy-hub-value="${id}">+ Add Key</button>` +
-    `</div></div>`;
+    `</div>`;
+  const apiBillingTag = provider.billing?.userBillingTag ?? 'unknown';
+  const apiBillingField =
+    `<label class="agy-hub-ctrl-field agy-hub-ctrl-field--full">` +
+    `<span class="agy-hub-ctrl-label">Billing Status (Real Spend)${apiBillingTag === 'unknown' ? ' · Unverified' : ''}</span>` +
+    `<select class="agy-hub-input" data-agy-hub-control="set-provider-billing" data-agy-hub-value="${id}">` +
+    `<option value="unknown"${apiBillingTag === 'unknown' ? ' selected' : ''}>Unverified (Default)</option>` +
+    `<option value="free_verified"${apiBillingTag === 'free_verified' ? ' selected' : ''}>Verified Free (No Real Spend)</option>` +
+    `<option value="paid_subscription"${apiBillingTag === 'paid_subscription' ? ' selected' : ''}>Paid Subscription (Pro/Team Plan)</option>` +
+    `<option value="paid_payg"${apiBillingTag === 'paid_payg' ? ' selected' : ''}>Paid Pay-As-You-Go (Recharged)</option>` +
+    `</select></label>`;
   return (
-    `<div class="agy-hub-card agy-hub-connection-card" data-agy-provider-kind="api" data-agy-has-api-key="${provider.hasApiKey ? 'true' : 'false'}">` +
+    `<div class="agy-hub-card agy-hub-connection-card" data-agy-provider-kind="api" data-agy-has-api-key="${provider.hasApiKey || importedSlots.length > 0 ? 'true' : 'false'}">` +
     `<div class="agy-hub-card-title">Connection</div>` +
     `<div class="agy-hub-ctrl-grid">` +
-    `<label class="agy-hub-ctrl-field"><span class="agy-hub-ctrl-label">API Key</span>` +
+    `<label class="agy-hub-ctrl-field"><span class="agy-hub-ctrl-label">API Key Name (optional)</span>` +
+    `<input class="agy-hub-input" type="text" data-agy-hub-input="provider-api-key-label" ` +
+    `data-agy-hub-provider="${id}" placeholder="${esc(nextDefaultLabel)}" /></label>` +
+    `<label class="agy-hub-ctrl-field"><span class="agy-hub-ctrl-label">Import API Key</span>` +
     `<input class="agy-hub-input" type="password" autocomplete="off" data-agy-hub-input="provider-api-key" ` +
-    `data-agy-hub-provider="${id}" placeholder="${esc(keyPlaceholder)}" /></label>` +
-    `<label class="agy-hub-ctrl-field"><span class="agy-hub-ctrl-label">Base URL (optional)</span>` +
+    `data-agy-hub-provider="${id}" placeholder="Enter API key to add to list" /></label>` +
+    `<label class="agy-hub-ctrl-field agy-hub-ctrl-field--full"><span class="agy-hub-ctrl-label">Base URL (optional)</span>` +
     `<input class="agy-hub-input" type="url" data-agy-hub-input="provider-base-url" data-agy-hub-provider="${id}" ` +
     `data-agy-original-base-url="${esc(baseUrlVal)}" placeholder="https://api.example.com" value="${esc(baseUrlVal)}" /></label>` +
+    apiBillingField +
     `</div>` +
-    `<div class="agy-hub-conn-actions">${saveBtn}</div>` +
-    addSlotHtml +
+    `<div class="agy-hub-conn-actions">${saveBtn}${testBtn}</div>` +
+    testFeedback +
+    importedSectionHtml +
     `</div>`
   );
 }
@@ -1988,6 +2130,69 @@ function renderCliAccountCard(deps: ProviderCardDeps, provider: VisibleProviderS
 }
 
 /** Generic single-provider card (API / CLI / relay / local). */
+export function renderAgyOfficialCard(deps: WorkbuddyCardDeps): string {
+  const provider = findProvider(deps, 'agy_official');
+  const agyState = (deps.snapshot?.state as unknown as {
+    agyOfficial?: {
+      enabled?: boolean;
+      selectionMode?: 'auto_highest' | 'pinned';
+      pinnedModelSlug?: string;
+      maxInputTokens?: number;
+      maxPerSession?: number;
+      maxPerDay?: number;
+      resolvedPreviewModel?: string;
+      discoveredModels?: Array<{ slug: string; displayName?: string }>;
+      activeGrant?: { grantId: string; userAuthorizationQuote: string } | null;
+    };
+  })?.agyOfficial;
+  const enabled = agyState?.enabled === true;
+  const selectionMode = agyState?.selectionMode === 'pinned' ? 'pinned' : 'auto_highest';
+  const discovered = Array.isArray(agyState?.discoveredModels) ? agyState.discoveredModels : [];
+  const maxInputTokens = agyState?.maxInputTokens ?? 3000;
+  const maxPerSession = agyState?.maxPerSession ?? 2;
+  const maxPerDay = agyState?.maxPerDay ?? 5;
+  const previewModel = agyState?.resolvedPreviewModel || (discovered[0]?.slug ?? 'Dynamic (refresh to discover)');
+  const optionsHtml = [
+    `<option value=""${selectionMode === 'auto_highest' ? ' selected' : ''}>Auto Highest Official Model (Dynamic)</option>`,
+    ...discovered.map((m) => {
+      const sel = selectionMode === 'pinned' && agyState?.pinnedModelSlug === m.slug ? ' selected' : '';
+      const label = esc(m.displayName ? `${m.displayName} (${m.slug})` : m.slug);
+      return `<option value="${esc(m.slug)}"${sel}>${label}</option>`;
+    }),
+  ].join('');
+  const badgeText = enabled ? 'Escalation Only' : 'Disabled · Saving Quota';
+  const grantBanner = agyState?.activeGrant
+    ? `<div class="agy-hub-banner agy-hub-banner--warn">Active Verbal Grant (${esc(agyState.activeGrant.grantId)}) <button type="button" class="agy-hub-btn agy-hub-btn--xs" data-action="agy-official-revoke">Revoke</button></div>`
+    : '';
+  return (
+    `<div class="agy-hub-panel-head">` +
+    `<div class="agy-hub-panel-title"><strong>${esc(provider?.label || 'Agy Official')}</strong> <span class="agy-hub-badge">${badgeText}</span></div>` +
+    `<div class="agy-hub-panel-sub">Official native path only · Zero token extraction · Zero multi-account pool</div>` +
+    `</div>` +
+    `<div class="agy-hub-panel-body">` +
+    grantBanner +
+    `<div class="agy-hub-card">` +
+    `<div class="agy-hub-row"><span>Enable for Loop-Deadlock Escalation (default OFF)</span>` +
+    `<button type="button" class="agy-hub-btn agy-hub-btn--sm" data-action="agy-official-toggle" data-enabled="${enabled ? 'false' : 'true'}">${enabled ? 'Disable' : 'Enable'}</button></div>` +
+    `<div class="agy-hub-note">Never joins auto / free_first pools. Unlocks only when main agent + faithful cheap subagents hit a loop, or on explicit user verbal authorization.</div>` +
+    `</div>` +
+    `<div class="agy-hub-card">` +
+    `<div class="agy-hub-row"><label>High-End Advisor Slot (Dynamic)</label>` +
+    `<button type="button" class="agy-hub-btn agy-hub-btn--xs" data-action="agy-official-refresh">Refresh Models</button></div>` +
+    `<select class="agy-hub-select" data-action="agy-official-model-select">${optionsHtml}</select>` +
+    `<div class="agy-hub-note">Resolved target: <code>${esc(previewModel)}</code> (no hardcoded codenames).</div>` +
+    `</div>` +
+    `<div class="agy-hub-card">` +
+    `<div class="agy-hub-row"><span>Minimal-Context Advisory Budget</span><code>&le; ${maxInputTokens} input tokens</code></div>` +
+    `<div class="agy-hub-row"><span>Quota Guardrails</span><code>concurrency=1 · session=${maxPerSession} · day=${maxPerDay}</code></div>` +
+    `<div class="agy-hub-row"><span>Emergency Kill Switch</span><button type="button" class="agy-hub-btn agy-hub-btn--xs agy-hub-btn--danger" data-action="agy-official-emergency-stop">Emergency Stop</button></div>` +
+    `<div class="agy-hub-conn-actions">${renderTestConnectionBtn('agy_official')}</div>` +
+    renderTestConnectionFeedback(deps, 'agy_official') +
+    `</div>` +
+    `</div>`
+  );
+}
+
 export function renderCapabilityCard(deps: WorkbuddyCardDeps, taskDrawerHtml?: string): string {
   if (deps.selectedProviderId === 'overview') {
     return (
@@ -1998,6 +2203,7 @@ export function renderCapabilityCard(deps: WorkbuddyCardDeps, taskDrawerHtml?: s
     );
   }
   if (deps.selectedProviderId === 'deepseek') return renderDeepseekCard(deps);
+  if (deps.selectedProviderId === 'agy_official') return renderAgyOfficialCard(deps);
 
   const selectedId = deps.selectedProviderId;
   const isWbSelection = isWorkbuddyProviderId(selectedId);
@@ -2376,6 +2582,8 @@ export function renderProviderList(deps: ProviderCardDeps): string {
       } else if (p.id === 'deepseek') {
         const b = balanceText(deps.stats?.balance ?? null);
         status = b !== '--' ? b : p.configured ? 'ready' : 'unconfigured';
+      } else if (p.id === 'agy_official') {
+        status = p.configured ? 'escalation-only' : 'disabled (saving quota)';
       } else status = p.configured ? 'ready' : 'unconfigured';
       const valueId = unifiedWorkbuddy ? (unifiedWorkbuddySource ?? WORKBUDDY_SOURCE_CN) : p.id;
       const label = unifiedWorkbuddy ? 'WorkBuddy' : p.label || p.id;
@@ -2430,6 +2638,9 @@ export function renderHubPanel(deps: WorkbuddyCardDeps, taskDrawerHtml?: string)
   }
   if (selected === 'deepseek') {
     return renderDeepseekCard(deps) + renderFreeAuthModal(deps as unknown as ProviderCardDeps);
+  }
+  if (selected === 'agy_official') {
+    return renderAgyOfficialCard(deps) + renderFreeAuthModal(deps as unknown as ProviderCardDeps);
   }
   return renderCapabilityCard(deps, taskDrawerHtml) + renderFreeAuthModal(deps as unknown as ProviderCardDeps);
 }

@@ -18,6 +18,7 @@ exports.runQoderTraeCliTask = runQoderTraeCliTask;
 exports.parseQoderTraeModelList = parseQoderTraeModelList;
 exports.probeQoderTraeCliModels = probeQoderTraeCliModels;
 exports.prepareQoderRegionConfigDir = prepareQoderRegionConfigDir;
+exports.quoteWinCmdArg = quoteWinCmdArg;
 exports.launchQoderTraeOneClickAuth = launchQoderTraeOneClickAuth;
 /**
  * REQ-025 — Real non-interactive CLI subagent driver for Qoder (`qodercli`)
@@ -515,7 +516,9 @@ async function runQoderTraeCliTask(options) {
         catch {
             safeCwd = process.cwd();
         }
-        const child = (0, node_child_process_1.spawn)(bin.command, [...bin.argsPrefix, ...args], {
+        const spawnCommand = useShell ? quoteWinCmdArg(bin.command) : bin.command;
+        const spawnArgs = useShell ? [...bin.argsPrefix, ...args].map(quoteWinCmdArg) : [...bin.argsPrefix, ...args];
+        const child = (0, node_child_process_1.spawn)(spawnCommand, spawnArgs, {
             cwd: safeCwd,
             env,
             shell: useShell,
@@ -736,7 +739,9 @@ function probeQoderTraeCliModels(family, env = process.env, override, providerId
     const useShell = process.platform === 'win32' && /\.(?:cmd|bat)$/i.test(bin.command);
     let sawSuccessfulCommand = false;
     for (const args of probeCommands) {
-        const res = (0, node_child_process_1.spawnSync)(bin.command, args, {
+        const probeCommand = useShell ? quoteWinCmdArg(bin.command) : bin.command;
+        const probeArgs = useShell ? args.map(quoteWinCmdArg) : args;
+        const res = (0, node_child_process_1.spawnSync)(probeCommand, probeArgs, {
             encoding: 'utf8',
             timeout: 8000,
             windowsHide: true,
@@ -746,13 +751,15 @@ function probeQoderTraeCliModels(family, env = process.env, override, providerId
         if (res.error || res.status !== 0 || !res.stdout)
             continue;
         sawSuccessfulCommand = true;
-        const parsed = parseQoderTraeModelList(res.stdout, { helpOutputOnly: args.includes('--help') });
+        const helpOnly = args.includes('--help');
+        const parsed = parseQoderTraeModelList(res.stdout, { helpOutputOnly: helpOnly });
         if (parsed.length > 0) {
             return {
                 available: true,
                 binaryPath: bin.command,
                 models: parsed.map((m) => m.id),
                 modelDetails: parsed,
+                ...(helpOnly ? { helpOnlyFallback: true } : {}),
             };
         }
     }
@@ -824,14 +831,25 @@ function sanitizeMessage(value, fallback) {
         .trim();
     return (cleaned || fallback).slice(0, 240);
 }
+/** Quote an argument for Windows cmd.exe when spawning .cmd/.bat shims with shell:true. */
+function quoteWinCmdArg(arg) {
+    if (arg.length === 0)
+        return '""';
+    if (/^".*"$/.test(arg))
+        return arg;
+    if (!/[\s"&|<>^()%!]/.test(arg))
+        return arg;
+    return `"${arg.replace(/"/g, '""')}"`;
+}
 function needsShell(cmd) {
     return process.platform === 'win32' && /\.(cmd|bat)$/i.test(cmd);
 }
 function defaultProbeCliLoginHelp(cmd, env) {
     try {
-        const res = (0, node_child_process_1.spawnSync)(cmd, ['--help'], {
+        const useShell = needsShell(cmd);
+        const res = (0, node_child_process_1.spawnSync)(useShell ? quoteWinCmdArg(cmd) : cmd, useShell ? ['--help'].map(quoteWinCmdArg) : ['--help'], {
             env,
-            shell: needsShell(cmd),
+            shell: useShell,
             windowsHide: true,
             timeout: 8000,
             encoding: 'utf8',
@@ -923,6 +941,20 @@ async function launchQoderTraeOneClickAuth(input, deps) {
     const region = providerId.endsWith('-global') ? 'global' : 'cn';
     const label = `${family === 'trae' ? 'Trae' : 'Qoder'} ${region === 'global' ? 'Global' : 'CN'}`;
     const env = deps.env ?? process.env;
+    // Isolated (multi-account) authorization directory. Qoder uses its config
+    // dir, Trae uses its home dir; both fall back to the generic profileDir.
+    const isolatedDirRaw = family === 'qoder'
+        ? input?.configDir || input?.profileDir
+        : input?.traeHome || input?.profileDir;
+    const isolatedDir = typeof isolatedDirRaw === 'string' ? isolatedDirRaw.trim() || undefined : undefined;
+    if (isolatedDir) {
+        try {
+            node_fs_1.default.mkdirSync(isolatedDir, { recursive: true, mode: 0o700 });
+        }
+        catch {
+            /* best-effort: surface failures through the spawn/login path */
+        }
+    }
     const resolveBinaryImpl = deps.resolveBinary ?? resolveQoderTraeCliBinary;
     const spawnLoginImpl = deps.spawnLogin ?? defaultSpawnLogin;
     const probeHelp = deps.probeCliLoginHelp ?? defaultProbeCliLoginHelp;
@@ -944,6 +976,25 @@ async function launchQoderTraeOneClickAuth(input, deps) {
         }
     };
     const readCredential = async () => {
+        if (isolatedDir) {
+            // Isolated account: inspect ONLY the isolated directory. Falling back to
+            // the default (global) credential check would report a brand new
+            // isolated account as already logged in because the global credential is
+            // unrelated to it.
+            try {
+                const present = family === 'qoder'
+                    ? node_fs_1.default.existsSync(node_path_1.default.join(isolatedDir, '.auth', 'user')) ||
+                        node_fs_1.default.existsSync(node_path_1.default.join(isolatedDir, 'auth.v1.dat'))
+                    : node_fs_1.default.existsSync(node_path_1.default.join(isolatedDir, 'auth.json')) ||
+                        node_fs_1.default.existsSync(node_path_1.default.join(isolatedDir, 'globalStorage', 'storage.json'));
+                return present
+                    ? { loggedIn: true, status: 'valid' }
+                    : { loggedIn: false, status: 'missing' };
+            }
+            catch {
+                return { loggedIn: false, status: 'missing' };
+            }
+        }
         if (typeof deps.checkCredential !== 'function')
             return { loggedIn: false, status: 'missing' };
         try {
@@ -1000,17 +1051,20 @@ async function launchQoderTraeOneClickAuth(input, deps) {
     let qoderConfigDir = null;
     let qoderSpawnEnv = env;
     if (family === 'qoder' && cliSupportsLogin) {
-        qoderConfigDir = prepareQoderRegionConfigDir(region, env);
+        // Isolated accounts must not touch the default region config dir, so the
+        // isolated directory replaces it as both env and --config-dir target.
+        qoderConfigDir = isolatedDir ?? prepareQoderRegionConfigDir(region, env);
         qoderSpawnEnv = { ...env, QODER_CONFIG_DIR: qoderConfigDir };
     }
     // Region-isolated Trae login: CN and Global must never share TRAE_HOME so a
     // `trae-cn` login cannot be reused by `trae-global` (and vice versa).
     const home = env.USERPROFILE || env.HOME || node_os_1.default.homedir();
-    const traeHomeDir = env.TRAE_HOME?.trim() || node_path_1.default.join(home, region === 'cn' ? '.trae-cn' : '.trae');
+    const traeDefaultHome = env.TRAE_HOME?.trim() || node_path_1.default.join(home, region === 'cn' ? '.trae-cn' : '.trae');
+    const traeHomeDir = isolatedDir ?? traeDefaultHome;
     const traeSpawnEnv = {
         ...env,
         TRAE_HOME: traeHomeDir,
-        TRAECLI_HOME: env.TRAECLI_HOME?.trim() || traeHomeDir,
+        TRAECLI_HOME: isolatedDir ?? (env.TRAECLI_HOME?.trim() || traeHomeDir),
     };
     const loginSpawnEnv = family === 'qoder' && qoderConfigDir ? qoderSpawnEnv : family === 'trae' ? traeSpawnEnv : env;
     try {
@@ -1023,8 +1077,11 @@ async function launchQoderTraeOneClickAuth(input, deps) {
                         ...(qoderConfigDir ? ['--config-dir', qoderConfigDir] : []),
                         'logout',
                     ];
-                    const logout = spawnLoginImpl(binary.command, args, {
-                        shell: needsShell(binary.command),
+                    const useShell = needsShell(binary.command);
+                    const spawnCommand = useShell ? quoteWinCmdArg(binary.command) : binary.command;
+                    const spawnArgs = useShell ? args.map(quoteWinCmdArg) : args;
+                    const logout = spawnLoginImpl(spawnCommand, spawnArgs, {
+                        shell: useShell,
                         env: loginSpawnEnv,
                     });
                     if (logout && logout.ok) {
@@ -1046,12 +1103,16 @@ async function launchQoderTraeOneClickAuth(input, deps) {
         }
         if (requestedMode !== 'browser' && cliSupportsLogin) {
             try {
-                const res = spawnLoginImpl(binary.command, [
+                const loginArgs = [
                     ...(binary?.argsPrefix ?? []),
                     ...(qoderConfigDir ? ['--config-dir', qoderConfigDir] : []),
                     'login',
-                ], {
-                    shell: needsShell(binary.command),
+                ];
+                const useShell = needsShell(binary.command);
+                const spawnCommand = useShell ? quoteWinCmdArg(binary.command) : binary.command;
+                const spawnArgs = useShell ? loginArgs.map(quoteWinCmdArg) : loginArgs;
+                const res = spawnLoginImpl(spawnCommand, spawnArgs, {
+                    shell: useShell,
                     env: loginSpawnEnv,
                 });
                 if (res && res.ok) {

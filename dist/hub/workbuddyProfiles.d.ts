@@ -18,8 +18,17 @@ export declare function sourceIdForEdition(edition?: WorkbuddyEdition | string |
 export declare function editionForSourceId(sourceId?: WorkbuddySourceId | string | null): 'cn' | 'intl';
 /** Display label for a WorkBuddy virtual source (legacy aliases resolve to CN). */
 export declare function labelForWorkbuddySource(id?: WorkbuddySourceId | string | null): string;
-/** `<hubDir>/profiles/wb-cn` or `<hubDir>/profiles/wb-intl`. */
-export declare function getWorkbuddyProfileDir(hubDir: string, sourceId?: WorkbuddySourceId | string | null): string;
+/** Legacy (default-account) profile directory names per WorkBuddy virtual source. */
+export declare const WORKBUDDY_PROFILE_DIR_NAMES: Record<string, string>;
+/** Map a WorkBuddy source/provider id (or legacy alias) to its isolated edition (`cn` | `intl`). */
+export declare function editionForWorkbuddySource(sourceId?: WorkbuddySourceId | string | null): 'cn' | 'intl';
+/**
+ * Profile directory for a WorkBuddy source + optional isolated account.
+ *
+ * - `default`/empty/omitted accountId → legacy `<hubDir>/profiles/wb-cn` (or `wb-intl`)
+ * - any other accountId → `<hubDir>/profiles/<sourceId>/<safeAccountId>`
+ */
+export declare function getWorkbuddyProfileDir(hubDir: string, sourceId?: WorkbuddySourceId | string | null, accountId?: string): string;
 export interface WorkbuddyProfileDirs {
     profileDir: string;
     appDataRoaming: string;
@@ -29,7 +38,9 @@ export interface WorkbuddyProfileDirs {
     appDataLocalDir: string;
 }
 /** Create the isolated profile directory tree and return the directory paths. */
-export declare function ensureWorkbuddyProfileDirs(hubDir: string, sourceId?: WorkbuddySourceId | string | null): WorkbuddyProfileDirs;
+export declare function ensureWorkbuddyProfileDirs(hubDir: string, sourceId?: WorkbuddySourceId | string | null, accountId?: string): WorkbuddyProfileDirs;
+/** Create the isolated profile directory tree for an already-resolved profile directory. */
+export declare function ensureWorkbuddyProfileDirsForProfile(profileDir: string): WorkbuddyProfileDirs;
 /**
  * Build an isolated environment for a WorkBuddy profile without mutating `baseEnv`.
  * CN keeps both internet env vars as `internal`; INTL must spawn with neither
@@ -60,6 +71,8 @@ export interface WorkbuddyLocalAuthInspection {
  * are ignored. Never logs token values.
  */
 export declare function inspectWorkbuddyLocalAuth(profileDir: string): WorkbuddyLocalAuthInspection;
+/** Cheap change-detection stamp for the strict main auth file (mtime+size only; no token read). */
+export declare function getWorkbuddyLocalAuthStamp(profileDir: string): string | undefined;
 /**
  * Check whether a profile has real WorkBuddy auth credentials in its exact
  * profile-local main CLI auth `.info` file. Rotated/backup `.info` files and

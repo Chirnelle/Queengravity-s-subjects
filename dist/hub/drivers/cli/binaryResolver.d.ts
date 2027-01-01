@@ -107,6 +107,8 @@ export interface CliSubagentProfileOptions {
     edition?: WorkbuddyEdition | string;
     /** Explicit isolated profile directory (defaults to `<hubDir>/profiles/wb-*`). */
     profileDir?: string;
+    /** Optional logical WorkBuddy account identifier used to isolate concurrent silent logins. */
+    accountId?: string;
     /** Explicit isolated environment (never mutates `process.env`). */
     profileEnv?: NodeJS.ProcessEnv;
     /** Hub directory used to resolve per-source profile dirs when profileDir is omitted. */
@@ -154,6 +156,12 @@ export interface WorkbuddySilentLoginOptions {
     hubDir?: string;
     /** Explicit isolated profile directory (wins over hubDir-derived profile). */
     profileDir?: string;
+    /**
+     * Optional logical WorkBuddy account identifier. Combined with `sourceId`
+     * into a composite in-flight login slot key so multiple isolated WorkBuddy
+     * accounts can run silent login concurrently without deduping each other.
+     */
+    accountId?: string;
     /** Explicit isolated environment base (never mutates process.env). */
     profileEnv?: NodeJS.ProcessEnv;
     /** Optional reset timezone metadata for callers. */
@@ -186,6 +194,9 @@ export interface WorkbuddySilentLoginResult {
 export type WorkbuddySilentLoginCancelSelector = WorkbuddySourceId | string | {
     sourceId?: WorkbuddySourceId | string | null;
     providerId?: WorkbuddySourceId | string | null;
+    /** Optional discriminator matching an isolated account slot. */
+    profileDir?: string;
+    accountId?: string;
 };
 /** Cancel in-flight background WorkBuddy silent login process(es).
  * With no selector cancels all sources (including legacy global slot); with a

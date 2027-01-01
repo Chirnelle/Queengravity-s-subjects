@@ -91,7 +91,7 @@ describe('Demiurge architecture policy', () => {
       requiresPacket: false,
       requiresPacketForWrite: true,
       maxAllowedPaths: 3,
-      maxTurnsCap: 10,
+      maxTurnsCap: 20,
       maxDeadlineMs: 180_000,
       requireVerifyCriteria: true,
       allowWildcardWrite: false,
@@ -139,7 +139,7 @@ describe('Demiurge architecture policy', () => {
     expect(String(broad.details?.splitHint)).toContain('2 packets');
   });
 
-  it('requires explicit verification criteria, maxTurns <= 10 and deadlineMs <= 180000', () => {
+  it('requires explicit verification criteria, maxTurns <= 20 and deadlineMs <= 180000', () => {
     const noVerify = violation(() =>
       applyArchitecturePolicyToPacket(
         parse({ acceptanceCriteria: undefined, verify: undefined }),
@@ -154,10 +154,10 @@ describe('Demiurge architecture policy', () => {
     );
 
     expect(
-      violation(() => applyArchitecturePolicyToPacket(parse({ maxTurns: 11 }), DEMIURGE)).code,
+      violation(() => applyArchitecturePolicyToPacket(parse({ maxTurns: 21 }), DEMIURGE)).code,
     ).toBe('MAX_TURNS_EXCEEDED');
-    expect(applyArchitecturePolicyToPacket(parse({ maxTurns: 10 }), DEMIURGE).packet.maxTurns).toBe(
-      10,
+    expect(applyArchitecturePolicyToPacket(parse({ maxTurns: 20 }), DEMIURGE).packet.maxTurns).toBe(
+      20,
     );
 
     expect(

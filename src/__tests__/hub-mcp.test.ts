@@ -260,6 +260,11 @@ describe('hub runtime discovery', () => {
     const linked = directory();
     fs.symlinkSync(path.join(dataDirectory, 'hub'), path.join(linked, 'hub'), process.platform === 'win32' ? 'junction' : 'dir');
     expect(() => readRuntime(linked)).toThrow('Linked hub runtime state');
+    const realRoot = directory();
+    writeRuntime(realRoot);
+    const linkedRoot = path.join(directory(), 'antigravity-link');
+    fs.symlinkSync(realRoot, linkedRoot, process.platform === 'win32' ? 'junction' : 'dir');
+    expect(readRuntime(linkedRoot).version).toBe(1);
   });
 
   it('reports a missing runtime file as a not-running hub', () => {

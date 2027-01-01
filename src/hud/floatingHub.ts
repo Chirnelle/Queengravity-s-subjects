@@ -442,6 +442,10 @@ export function createFloatingHub(deps: FloatingHubDeps): FloatingHub {
   let lowPrivacyStatus = '';
   let traeWorkerBusy = false;
   let traeWorkerStatusText = '';
+  let providerConnectionTests: Record<
+    string,
+    { status: 'pending' | 'ok' | 'error'; summary: string; detail?: string }
+  > = {};
 
   function activeWorkbuddySourceId(): WorkbuddySourceId {
     return resolveHudActiveWorkbuddySource(snapshot, selectedProviderId);
@@ -2853,6 +2857,7 @@ export function createFloatingHub(deps: FloatingHubDeps): FloatingHub {
       lowPrivacyStatus,
       traeWorkerBusy,
       traeWorkerStatusText,
+      providerConnectionTests,
     };
     let freshDockHtml = '';
     let freshPanelHtml = '';
@@ -4394,10 +4399,79 @@ export function createFloatingHub(deps: FloatingHubDeps): FloatingHub {
     value: string,
     rawValue?: string,
     sourceAttr?: string,
+    controlElement?: Element | null,
   ): Promise<void> {
     const id = rawValue ?? value;
     const sourceAttrSource = normalizeHudWorkbuddySourceId(sourceAttr);
     const wbSourceFor = (): WorkbuddySourceId => sourceAttrSource ?? activeWorkbuddySourceId();
+    const resolveControlEl = (): Element | null => {
+      if (controlElement) return controlElement;
+      if (!id) return null;
+      try {
+        return popover?.querySelector(`[data-agy-hub-control="${control}"][data-agy-hub-value="${id}"]`) ?? null;
+      } catch {
+        return null;
+      }
+    };
+    const controlAttr = (name: string): string | undefined => {
+      const raw = resolveControlEl()?.getAttribute(name) ?? '';
+      const trimmed = raw.trim();
+      return trimmed ? trimmed : undefined;
+    };
+    const parseCliAccountValue = (): { providerId: string; accountKey: string } | null => {
+      const raw = controlAttr('data-agy-hub-value') ?? id.trim();
+      const sep = raw.indexOf('::');
+      if (sep <= 0) return null;
+      const providerId = raw.slice(0, sep).trim();
+      const accountKey = raw.slice(sep + 2).trim();
+      return providerId && accountKey ? { providerId, accountKey } : null;
+    };
+    const findCliAccountLabelInput = (
+      inputName: string,
+      providerId: string,
+      accountKey?: string,
+    ): HTMLInputElement | null => {
+      try {
+        if (accountKey === undefined) {
+          const direct = popover?.querySelector<HTMLInputElement>(
+            `input[data-agy-hub-input="${inputName}"][data-agy-hub-provider="${providerId}"]`,
+          );
+          if (direct) return direct;
+        }
+      } catch {
+        /* fall through to attribute scan */
+      }
+      const inputs = Array.from(
+        popover?.querySelectorAll<HTMLInputElement>(`input[data-agy-hub-input="${inputName}"]`) ?? [],
+      );
+      return (
+        inputs.find((input) => {
+          if ((input.getAttribute('data-agy-hub-provider') ?? '') !== providerId) return false;
+          if (accountKey === undefined) return true;
+          const acct =
+            input.getAttribute('data-agy-account-key') ??
+            input.getAttribute('data-agy-slot-id') ??
+            input.getAttribute('data-agy-hub-value') ??
+            '';
+          return acct === accountKey;
+        }) ?? null
+      );
+    };
+    const refreshCliAccountState = async (sourceId?: string): Promise<void> => {
+      try {
+        await pullHubState(true);
+      } catch {
+        /* state refresh is best-effort */
+      }
+      if (isWorkbuddyProviderId(sourceId ?? '') && (sourceId === 'workbuddy-cn' || sourceId === 'workbuddy-intl')) {
+        try {
+          await loadWorkbuddySnapshot(sourceId);
+        } catch {
+          /* snapshot refresh is best-effort */
+        }
+      }
+      renderPopover();
+    };
     try {
       switch (control) {
         case 'wb-source-switch': {
@@ -5658,22 +5732,49 @@ export function createFloatingHub(deps: FloatingHubDeps): FloatingHub {
           blurPopoverFocus();
           break;
         }
+        case 'set-provider-billing': {
+          const targetProviderId = String(id || '').trim();
+          const billingTag = String(value || 'unknown').trim();
+          if (!targetProviderId) break;
+          const billingRes = await ipc.invoke(hubIpcChannel('update-provider-config'), targetProviderId, {
+            billing: { userBillingTag: billingTag },
+          });
+          if (billingRes && billingRes.success !== false) {
+            if (billingRes.snapshot) applySnapshot(billingRes.snapshot);
+            else void pullHubState(true);
+            renderPopover();
+          }
+          break;
+        }
         case 'save-provider-config': {
           const apiKeyEl = popover?.querySelector<HTMLInputElement>(
             '[data-agy-hub-input="provider-api-key"]',
           );
+          const apiKeyLabelEl = popover?.querySelector<HTMLInputElement>(
+            '[data-agy-hub-input="provider-api-key-label"]',
+          );
           const apiKey = apiKeyEl ? apiKeyEl.value.trim() : '';
+          const apiKeyLabel = apiKeyLabelEl ? apiKeyLabelEl.value.trim() : '';
           const baseUrlEl = popover?.querySelector<HTMLInputElement>('[data-agy-hub-input="provider-base-url"]');
           const baseUrl = baseUrlEl ? baseUrlEl.value.trim() : '';
           const originalBaseUrl = baseUrlEl ? (baseUrlEl.dataset.agyOriginalBaseUrl || '').trim() : '';
           const patch: Record<string, unknown> = {};
-          if (apiKey) patch.apiKey = apiKey;
+          if (apiKey) {
+            patch.addApiKey = { ...(apiKeyLabel ? { label: apiKeyLabel } : {}), apiKey };
+          }
           if (baseUrl && baseUrl !== originalBaseUrl) patch.baseUrl = baseUrl;
           if (Object.keys(patch).length === 0) {
             if (!baseUrl) return;
             patch.baseUrl = baseUrl;
           }
-          await ipc.invoke(hubIpcChannel('update-provider-config'), id, patch);
+          const saveRes = await ipc.invoke(hubIpcChannel('update-provider-config'), id, patch);
+          if (saveRes && saveRes.success !== false) {
+            if (apiKeyEl) apiKeyEl.value = '';
+            if (apiKeyLabelEl) apiKeyLabelEl.value = '';
+            if (saveRes.snapshot) applySnapshot(saveRes.snapshot);
+            else void pullHubState(true);
+            renderPopover();
+          }
           // Match the old full-panel re-render: clear the secret field and
           // restore the base URL input to the value currently configured.
           if (apiKeyEl) apiKeyEl.value = '';
@@ -5848,6 +5949,25 @@ export function createFloatingHub(deps: FloatingHubDeps): FloatingHub {
           const res = await ipc.invoke(hubIpcChannel('update-provider-config'), {
             providerId: pid,
             setApiKeyEnabled: { id: slotId, enabled: !wasEnabled },
+          });
+          if (res?.snapshot) applySnapshot(res.snapshot);
+          else void pullHubState(true);
+          renderPopover();
+          return;
+        }
+        case 'provider-rename-api-key': {
+          const sep = id.indexOf('::');
+          const pid = sep > 0 ? id.slice(0, sep).trim() : '';
+          const slotId = sep > 0 ? id.slice(sep + 2).trim() : '';
+          if (!pid || !slotId) return;
+          const labelInput = popover?.querySelector<HTMLInputElement>(
+            `[data-agy-hub-input="provider-slot-label"][data-agy-slot-id="${slotId}"]`,
+          );
+          const nextLabel = labelInput?.value.trim() || '';
+          if (!nextLabel) return;
+          const res = await ipc.invoke(hubIpcChannel('update-provider-config'), {
+            providerId: pid,
+            renameApiKey: { id: slotId, label: nextLabel },
           });
           if (res?.snapshot) applySnapshot(res.snapshot);
           else void pullHubState(true);
@@ -6159,14 +6279,83 @@ export function createFloatingHub(deps: FloatingHubDeps): FloatingHub {
           renderPopover();
           return;
         }
+        case 'test-provider-connection': {
+          const providerId = id || value || selectedProviderId;
+          if (!providerId) return;
+          const apiKeyEl = popover?.querySelector<HTMLInputElement>('[data-agy-hub-input="provider-api-key"]');
+          const baseUrlEl = popover?.querySelector<HTMLInputElement>('[data-agy-hub-input="provider-base-url"]');
+          const payload: Record<string, unknown> = { providerId };
+          if (apiKeyEl && apiKeyEl.dataset.agyHubProvider === providerId && apiKeyEl.value.trim()) {
+            payload.apiKey = apiKeyEl.value.trim();
+          }
+          if (baseUrlEl && baseUrlEl.dataset.agyHubProvider === providerId && baseUrlEl.value.trim()) {
+            payload.baseUrl = baseUrlEl.value.trim();
+          }
+          providerConnectionTests = {
+            ...providerConnectionTests,
+            [providerId]: { status: 'pending', summary: 'Testing connection…' },
+          };
+          renderPopover();
+          try {
+            const res = (await ipc.invoke(hubIpcChannel('test-provider-connection'), payload)) as
+              | { ok?: boolean; success?: boolean; summary?: string; error?: string; details?: { warning?: string } }
+              | undefined;
+            const ok = Boolean(res && res.ok === true && res.success !== false);
+            providerConnectionTests = {
+              ...providerConnectionTests,
+              [providerId]: {
+                status: ok ? 'ok' : 'error',
+                summary: ok
+                  ? `✓ ${res?.summary || 'Connected'}`
+                  : `✗ ${res?.summary || res?.error || 'Connection failed'}`,
+                ...(res?.details?.warning ? { detail: res.details.warning } : {}),
+              },
+            };
+          } catch (err) {
+            providerConnectionTests = {
+              ...providerConnectionTests,
+              [providerId]: {
+                status: 'error',
+                summary: `✗ ${err instanceof Error ? err.message : String(err || 'Connection test failed')}`,
+              },
+            };
+          }
+          void pullHubState();
+          renderPopover();
+          return;
+        }
         case 'provider-cli-probe': {
           const providerId = id || value;
           if (!providerId) return;
+          providerConnectionTests = {
+            ...providerConnectionTests,
+            [providerId]: { status: 'pending', summary: 'Probing CLI…' },
+          };
+          renderPopover();
           try {
-            await ipc.invoke(hubIpcChannel('provider-checkin-action'), 'cli-probe', { providerId });
+            const res = (await ipc.invoke(hubIpcChannel('provider-checkin-action'), 'cli-probe', {
+              providerId,
+            })) as { ok?: boolean; success?: boolean; models?: string[]; error?: string } | undefined;
+            const ok = Boolean(res && res.ok !== false && res.success !== false);
+            const count = Array.isArray(res?.models) ? res.models.length : 0;
+            providerConnectionTests = {
+              ...providerConnectionTests,
+              [providerId]: {
+                status: ok ? 'ok' : 'error',
+                summary: ok
+                  ? `✓ CLI probe OK (${count} model${count === 1 ? '' : 's'})`
+                  : `✗ ${res?.error || 'CLI probe failed'}`,
+              },
+            };
             void pullHubState();
-          } catch {
-            /* best-effort */
+          } catch (err) {
+            providerConnectionTests = {
+              ...providerConnectionTests,
+              [providerId]: {
+                status: 'error',
+                summary: `✗ ${err instanceof Error ? err.message : String(err || 'CLI probe failed')}`,
+              },
+            };
           }
           renderPopover();
           return;
@@ -6361,6 +6550,85 @@ export function createFloatingHub(deps: FloatingHubDeps): FloatingHub {
           await ipc.invoke(hubIpcChannel('set-subagent-override'), 'offload_fast_task', { mode: 'free_then_cheap' });
           await ipc.invoke(hubIpcChannel('set-subagent-override'), 'research', { mode: 'free_then_cheap' });
           break;
+        }
+        case 'cli-login-new-account': {
+          const providerId = (controlAttr('data-agy-hub-value') ?? id.trim()).trim();
+          if (!providerId) return;
+          const edition = controlAttr('data-agy-hub-edition');
+          const sourceId = controlAttr('data-agy-hub-source');
+          const labelInput = findCliAccountLabelInput('cli-new-account-label', providerId);
+          const accountLabel = labelInput?.value.trim() || '';
+          if (labelInput) labelInput.value = '';
+          await ipc.invoke(hubIpcChannel('open-provider-login'), {
+            providerId,
+            ...(sourceId ? { sourceId } : {}),
+            ...(edition ? { edition } : {}),
+            loginNewAccount: true,
+            ...(accountLabel ? { accountLabel } : {}),
+          });
+          await refreshCliAccountState(sourceId);
+          return;
+        }
+        case 'cli-account-login': {
+          const parsed = parseCliAccountValue();
+          if (!parsed) return;
+          const edition = controlAttr('data-agy-hub-edition');
+          const sourceId = controlAttr('data-agy-hub-source');
+          await ipc.invoke(hubIpcChannel('open-provider-login'), {
+            providerId: parsed.providerId,
+            accountKey: parsed.accountKey,
+            ...(sourceId ? { sourceId } : {}),
+            ...(edition ? { edition } : {}),
+          });
+          await refreshCliAccountState(sourceId);
+          return;
+        }
+        case 'cli-account-activate': {
+          const parsed = parseCliAccountValue();
+          if (!parsed) return;
+          await ipc.invoke(hubIpcChannel('provider-checkin-action'), 'switch-account', {
+            providerId: parsed.providerId,
+            accountKey: parsed.accountKey,
+          });
+          await refreshCliAccountState(controlAttr('data-agy-hub-source'));
+          return;
+        }
+        case 'cli-account-rename': {
+          const parsed = parseCliAccountValue();
+          if (!parsed) return;
+          const currentLabel = controlAttr('data-agy-hub-label') || '';
+          const labelInput = findCliAccountLabelInput(
+            'cli-account-label',
+            parsed.providerId,
+            parsed.accountKey,
+          );
+          let nextLabel = labelInput?.value.trim() || '';
+          if (labelInput) labelInput.value = '';
+          if (!nextLabel) {
+            const prompted =
+              typeof window !== 'undefined' && typeof window.prompt === 'function'
+                ? window.prompt('Account label', currentLabel)
+                : null;
+            nextLabel = (prompted ?? '').trim();
+          }
+          if (!nextLabel) return;
+          await ipc.invoke(hubIpcChannel('provider-checkin-action'), 'rename-account', {
+            providerId: parsed.providerId,
+            accountKey: parsed.accountKey,
+            label: nextLabel,
+          });
+          await refreshCliAccountState(controlAttr('data-agy-hub-source'));
+          return;
+        }
+        case 'cli-account-remove': {
+          const parsed = parseCliAccountValue();
+          if (!parsed) return;
+          await ipc.invoke(hubIpcChannel('provider-checkin-action'), 'remove-account', {
+            providerId: parsed.providerId,
+            accountKey: parsed.accountKey,
+          });
+          await refreshCliAccountState(controlAttr('data-agy-hub-source'));
+          return;
         }
         case 'open-login': {
           if (isProviderCheckinId(id)) {

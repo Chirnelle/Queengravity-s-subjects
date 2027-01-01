@@ -124,6 +124,9 @@ function collectNestedFrameText(value: unknown, depth = 0, out: string[] = []): 
       'content',
       'detail',
       'error_message',
+      'errors',
+      'errors_info',
+      'details',
     ]) {
       if (key in obj) collectNestedFrameText(obj[key], depth + 1, out);
     }
@@ -133,27 +136,47 @@ function collectNestedFrameText(value: unknown, depth = 0, out: string[] = []): 
 
 function frameMaxTurnsText(frame: Record<string, unknown>): string {
   const out: string[] = [];
-  for (const key of ['error', 'message', 'result', 'subtype', 'stop_reason', 'stopReason', 'reason']) {
+  for (const key of ['error', 'message', 'result', 'subtype', 'stop_reason', 'stopReason', 'reason', 'errors', 'errors_info']) {
     if (key in frame) collectNestedFrameText(frame[key], 0, out);
   }
   return out.join('\n');
 }
 
-function classifyStructuredError(code: number | string | undefined, message: string): CliStructuredErrorKind {
+function classifyStructuredError(
+  code: number | string | undefined,
+  message: string,
+  categoryHint?: string,
+): CliStructuredErrorKind {
   const codeStr = code !== undefined ? String(code) : '';
+  const hint = (categoryHint ?? '').toLowerCase();
   if (
     code === 14018 ||
     codeStr === '14018' ||
     code === 402 ||
     codeStr === '402' ||
+    hint === 'quota' ||
+    hint === 'quota_exhausted' ||
     /insufficient\s+credits?|credits?\s+exhausted|quota[_\s-]?balance[_\s-]?exhausted|quota\s+exhausted|14018|额度(?:已)?用尽|余额不足/i.test(message)
   ) {
     return 'quota_exhausted';
   }
-  if (code === 401 || codeStr === '401' || /unauthorized|authentication\s+failed|invalid\s+token/i.test(message)) {
+  if (
+    code === 401 ||
+    codeStr === '401' ||
+    hint === 'auth' ||
+    hint === 'auth_expired' ||
+    hint === 'unauthorized' ||
+    /unauthorized|authentication\s+failed|authentication\s+required|invalid\s+token|use\s+\/login|not\s+logged\s+in/i.test(message)
+  ) {
     return 'auth';
   }
-  if (code === 429 || codeStr === '429' || /rate\s*limit|too\s+many\s+requests/i.test(message)) {
+  if (
+    code === 429 ||
+    codeStr === '429' ||
+    hint === 'rate' ||
+    hint === 'rate_limit' ||
+    /rate\s*limit|too\s+many\s+requests/i.test(message)
+  ) {
     return 'rate_limit';
   }
   return 'cli_error';
@@ -344,10 +367,20 @@ export function createStreamJsonAccumulator(
     }
 
     // 4. Structured error detection
+    const errorsArr = Array.isArray(f.errors) ? f.errors : undefined;
+    const errorsInfoArr = Array.isArray(f.errors_info) ? f.errors_info : undefined;
+    const errorsInfoObj = asObj(errorsInfoArr?.[0]) ?? asObj(f.errors_info);
+    const firstErrorRaw = errorsArr?.[0];
+    const firstErrorObj = asObj(firstErrorRaw);
+    const firstErrorStr =
+      asStr(firstErrorRaw) ?? asStr(firstErrorObj?.message) ?? asStr(firstErrorObj?.details);
+    const infoDetails = asStr(errorsInfoObj?.details) ?? asStr(errorsInfoObj?.message);
+    const infoCategory = asStr(errorsInfoObj?.category);
+    const infoCode = errorsInfoObj?.code ?? errorsInfoObj?.status;
     const errRaw = f.error;
     const errObj = asObj(errRaw);
     const nestedObj = asObj(errObj?.error);
-    const rawCode = (f.code ?? errObj?.code ?? nestedObj?.code ?? f.status ?? errObj?.status ?? nestedObj?.status) as number | string | undefined;
+    const rawCode = (f.code ?? errObj?.code ?? nestedObj?.code ?? f.status ?? errObj?.status ?? nestedObj?.status ?? infoCode) as number | string | undefined;
     const isErrFrame =
       frameType === 'error' ||
       f.is_error === true ||
@@ -355,6 +388,7 @@ export function createStreamJsonAccumulator(
       String(rawCode) === '14018' ||
       errObj !== undefined ||
       (typeof errRaw === 'string' && errRaw.trim().length > 0) ||
+      (errorsArr !== undefined && errorsArr.length > 0) ||
       (frameType === 'result' && /^error/i.test(asStr(f.subtype) ?? ''));
 
     if (isErrFrame) {
@@ -368,6 +402,8 @@ export function createStreamJsonAccumulator(
         safeFrameSummary = '';
       }
       const rawErrMsg =
+        firstErrorStr ??
+        infoDetails ??
         asStr(nestedObj?.message) ??
         asStr(errObj?.message) ??
         asStr(f.message) ??
@@ -385,7 +421,7 @@ export function createStreamJsonAccumulator(
         sanitizedErrMsg ||
         (safeFrameSummary ? `CLI reported an error: ${safeFrameSummary}` : 'CLI reported an error');
       structuredError = {
-        kind: classifyStructuredError(rawCode, errMsg),
+        kind: classifyStructuredError(rawCode, errMsg, infoCategory),
         ...(rawCode !== undefined ? { code: rawCode } : {}),
         message: errMsg.slice(0, 300),
       };

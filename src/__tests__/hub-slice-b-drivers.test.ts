@@ -362,6 +362,8 @@ describe('cliSubagent — §1.3 killProcessTree & runCliSubagentTask', () => {
       '12',
       '--resume',
       'prev-sess',
+      '--disallowedTools',
+      'Bash,PowerShell',
     ]);
     expect(capturedOpts?.windowsHide).toBe(true);
     expect(child.stdinChunks.join('')).toBe('Context block\n\nFix the bug');

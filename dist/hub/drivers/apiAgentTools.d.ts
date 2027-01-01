@@ -62,6 +62,8 @@ export interface LocalToolContext {
     denyPath?: (rel: string, abs: string, op: 'read' | 'write') => boolean;
     /** REQ-059: Active Swarm board bridge (only present when Swarm is enabled for this run). */
     swarm?: LocalToolSwarmBridge;
+    /** Dynamic per-tool output character ceiling computed from remaining context headroom. */
+    maxToolOutputChars?: number;
 }
 export interface LocalToolSpecOptions {
     readOnly?: boolean;
@@ -78,6 +80,8 @@ export interface LocalToolResult {
     ok: boolean;
     output: string;
     modifiedPath?: string;
+    /** True when the output was folded/truncated to respect `maxToolOutputChars`. */
+    truncated?: boolean;
 }
 export declare function isShellAuthorized(permissionMode?: string): boolean;
 /** Resolve `targetPath` strictly inside `cwd`; throws on traversal outside `cwd` or symlink escape. */

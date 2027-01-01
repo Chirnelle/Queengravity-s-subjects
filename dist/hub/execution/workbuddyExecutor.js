@@ -38,6 +38,7 @@ exports.getWorkbuddyModelsManager = getWorkbuddyModelsManager;
 exports.getWorkbuddyRoutingModels = getWorkbuddyRoutingModels;
 exports.resolveResetTimezone = resolveResetTimezone;
 exports.isCliTarget = isCliTarget;
+exports.acquireIdleWorkbuddyAccountSlot = acquireIdleWorkbuddyAccountSlot;
 exports.runWorkbuddyCliCandidate = runWorkbuddyCliCandidate;
 /**
  * WorkBuddy CLI candidate executor (Strangler-Fig split from taskManager.ts).
@@ -142,6 +143,68 @@ function isCliTarget(store, target, tier) {
         entry.startsWith('wb-intl:') ||
         (0, workbuddyProfiles_1.normalizeWorkbuddySourceId)(entry.split(':')[0]) !== null) === true);
 }
+/**
+ * Acquire an idle per-profileDir WorkBuddy lock slot across managed provider accounts.
+ * When `providerAccounts` is absent (or has no authenticated managed accounts for the
+ * source), falls back to the single default slot keyed by the legacy effective profile
+ * directory so existing behavior stays 100% backwards-compatible.
+ */
+function acquireIdleWorkbuddyAccountSlot(params) {
+    const { profileLock, providerAccounts, sourceId, edition, taskId, defaultProfileDir, nowMs } = params;
+    const slots = [];
+    if (providerAccounts) {
+        try {
+            const pid = sourceId;
+            const active = providerAccounts.getActiveAccount(pid);
+            const all = providerAccounts.listAccounts().filter((a) => String(a.providerId) === String(sourceId));
+            const ordered = active ? [active, ...all.filter((a) => a.accountKey !== active.accountKey)] : all;
+            for (const acc of ordered) {
+                try {
+                    const env = providerAccounts.resolveAccountCliEnv(pid, acc.accountKey);
+                    if (env?.profileDir && env.hasProfileAuth === true) {
+                        slots.push({
+                            profileDir: env.profileDir,
+                            lockProfileDir: env.profileDir,
+                            accountKey: env.accountKey ?? acc.accountKey,
+                        });
+                    }
+                }
+                catch {
+                    /* skip individual account resolution errors */
+                }
+            }
+        }
+        catch {
+            /* best-effort account discovery; fall back to the default slot */
+        }
+    }
+    if (slots.length === 0) {
+        const effectiveDefault = defaultProfileDir ??
+            path.join(os.homedir(), '.workbuddy-hub', 'profiles', edition === 'intl' ? 'wb-intl' : 'wb-cn');
+        slots.push({ profileDir: defaultProfileDir, lockProfileDir: effectiveDefault });
+    }
+    let firstBusy;
+    for (const slot of slots) {
+        const res = profileLock.tryAcquire((0, workspaceLock_1.workbuddyProfileLockKey)({ edition, profileDir: slot.lockProfileDir }), taskId, {
+            retryAfterMs: 30000,
+            providerId: sourceId,
+            ...(slot.accountKey ? { accountKey: slot.accountKey } : {}),
+            ...(nowMs !== undefined ? { nowMs } : {}),
+        });
+        if (res.ok) {
+            return {
+                ok: true,
+                lease: res,
+                ...(slot.profileDir ? { profileDir: slot.profileDir } : {}),
+                ...(slot.accountKey ? { accountKey: slot.accountKey } : {}),
+            };
+        }
+        const busy = res;
+        if (!firstBusy)
+            firstBusy = busy;
+    }
+    return { ok: false, ...(firstBusy ?? { holderTaskId: 'unknown' }) };
+}
 // ───────────────────────────── CLI candidate execution ─────────────────────────────
 async function runWorkbuddyCliCandidate(ctx) {
     const sourceId = ctx.effectiveSourceId;
@@ -199,18 +262,18 @@ async function runWorkbuddyCliCandidate(ctx) {
             model: cliModel,
         });
     }
-    const effectiveProfileDir = profileDir ??
-        path.join(os.homedir(), '.workbuddy-hub', 'profiles', edition === 'intl' ? 'wb-intl' : 'wb-cn');
-    const profileLockKey = (0, workspaceLock_1.workbuddyProfileLockKey)({
+    const slotAcquire = acquireIdleWorkbuddyAccountSlot({
+        profileLock: ctx.profileLock,
+        providerAccounts: ctx.providerAccounts,
+        sourceId,
         edition,
-        profileDir: effectiveProfileDir,
+        taskId: task.taskId,
+        defaultProfileDir: profileDir,
+        nowMs: ctx.now(),
     });
-    const preLease = ctx.profileLock.tryAcquire(profileLockKey, task.taskId, {
-        retryAfterMs: 30000,
-        providerId: sourceId,
-    });
-    if (!preLease.ok) {
-        const busy = preLease;
+    const acquiredProfileDir = slotAcquire.ok ? slotAcquire.profileDir : profileDir;
+    if (!slotAcquire.ok) {
+        const busy = slotAcquire;
         const busyError = new fallbackGuard_1.TaskManagerError('WORKBUDDY_PROFILE_BUSY', `WorkBuddy profile is busy (held by task ${busy.holderTaskId}); wait, switch edition/account, or run directly.`, {
             status: 409,
             details: ctx.buildErrorDetails({
@@ -245,7 +308,9 @@ async function runWorkbuddyCliCandidate(ctx) {
     ctx.log(task.taskId, `attempt: ${sourceId}:${cliModel} (cli)`);
     const compactionConfig = ctx.getEffectiveCompaction(request.compaction);
     let attemptSessionId = request.session_id;
-    let profileLease = preLease;
+    let profileLease = slotAcquire.ok
+        ? slotAcquire.lease
+        : undefined;
     let candidateBaseline;
     try {
         let progressPrev = { input: 0, output: 0, cached: 0 };
@@ -271,7 +336,7 @@ async function runWorkbuddyCliCandidate(ctx) {
             sourceId,
             edition,
             resetTimezone,
-            ...(profileDir ? { profileDir } : {}),
+            ...(acquiredProfileDir ? { profileDir: acquiredProfileDir } : {}),
             ...(ctx.hubDir ? { hubDir: ctx.hubDir } : {}),
             onProgress: (info) => {
                 ctx.touchProgress();
@@ -584,8 +649,31 @@ async function runWorkbuddyCliCandidate(ctx) {
                 (error.code === 'ABORTED' || error.code === 'CREDIT_FUSE_TRIPPED'))) {
             throw error;
         }
+        const terminal = (0, fallbackGuard_1.classifyTerminalTaskError)(error);
+        const { kind, retryAfterSec } = (0, fallbackGuard_1.classifyFallbackError)(error);
+        const nextCandidate = ctx.candidates[ctx.index + 1];
+        const failedWindow = ctx.candidateWindow(candidate);
+        const contextWindowFloor = Math.max(loop.contextWindowFloor ?? 0, failedWindow);
+        const hasLargerWindow = kind === 'context' &&
+            ctx.candidates
+                .slice(ctx.index + 1)
+                .some((next) => ctx.candidateWindow(next) > contextWindowFloor);
+        const willMaxTurnsFallback = terminal?.kind === 'max_turns' &&
+            !ctx.pinnedMode &&
+            !signal.aborted &&
+            Boolean(nextCandidate);
+        const willContextEscalation = !terminal && kind === 'context' && hasLargerWindow;
+        const willGenericFallback = !terminal &&
+            kind !== 'context' &&
+            !(ctx.pinnedMode && ctx.noInternalFailover) &&
+            !ctx.explicitSingleTarget &&
+            (0, fallbackGuard_1.shouldFallback)(kind, ctx.fallbackOn) &&
+            !signal.aborted &&
+            Boolean(nextCandidate);
         // P0 dirty-write guard: never blind-fallback to the next provider when this
-        // failed write candidate already changed allowed files on disk.
+        // failed write candidate already changed allowed files on disk. When a
+        // fallback is eligible, first try safe auto-rollback so the next candidate
+        // starts from a clean workspace; otherwise keep the hard 409 abort.
         (0, fallbackGuard_1.guardDirtyWriteBeforeFallback)({
             isWriteTask: ctx.isWriteTask,
             cwd: request.cwd,
@@ -595,16 +683,13 @@ async function runWorkbuddyCliCandidate(ctx) {
             taskId: task.taskId,
             nodeKey,
             dirtyTargets: ctx.dirtyTargets,
+            autoRollback: willMaxTurnsFallback || willContextEscalation || willGenericFallback,
             log: (line) => ctx.log(task.taskId, line),
             now: ctx.now,
         });
-        const terminal = (0, fallbackGuard_1.classifyTerminalTaskError)(error);
         if (terminal) {
-            if (terminal.kind === 'max_turns' &&
-                !ctx.explicitSingleTarget &&
-                !ctx.pinnedMode &&
-                !signal.aborted) {
-                const next = ctx.candidates[ctx.index + 1];
+            if (terminal.kind === 'max_turns' && !ctx.pinnedMode && !signal.aborted) {
+                const next = nextCandidate;
                 if (next) {
                     const nextSource = (next.workbuddySource ? (0, workbuddyProfiles_1.normalizeWorkbuddySourceId)(next.workbuddySource) : undefined) ??
                         ctx.resolveSourceIdForProvider(next.provider, next.provider.id);
@@ -636,15 +721,11 @@ async function runWorkbuddyCliCandidate(ctx) {
                 }),
             });
         }
-        const { kind, retryAfterSec } = (0, fallbackGuard_1.classifyFallbackError)(error);
         if (kind === 'context') {
-            const failedWindow = ctx.candidateWindow(candidate);
-            loop.contextWindowFloor = Math.max(loop.contextWindowFloor ?? 0, failedWindow);
+            loop.contextWindowFloor = contextWindowFloor;
             loop.contextFailure = { nodeKey, contextWindow: failedWindow };
             loop.lastError = error;
-            const hasLarger = ctx.candidates
-                .slice(ctx.index + 1)
-                .some((next) => ctx.candidateWindow(next) > loop.contextWindowFloor);
+            const hasLarger = hasLargerWindow;
             if (!hasLarger) {
                 ctx.log(task.taskId, `fail-fast: context_too_large (${nodeKey}, window=${failedWindow})`);
                 throw ctx.contextTooLargeError(loop.contextFailure);

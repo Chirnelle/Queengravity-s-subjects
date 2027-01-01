@@ -125,10 +125,34 @@ describe('Subject Harness fixes: disabled providers, multi-API/multi-account, an
 
     const publicSlots = getProviderApiKeySlotsPublic(withTwo);
     expect(publicSlots).toEqual([
-      { id: 'backup', label: 'Backup Key', enabled: true, configured: true },
-      { id: 'third', label: 'Third Key', enabled: true, configured: true },
+      { id: 'default', label: 'API #1', enabled: true, configured: true, maskedKey: 'sk-p...ry-1', isPrimary: true },
+      { id: 'backup', label: 'Backup Key', enabled: true, configured: true, maskedKey: 'sk-...p-2' },
+      { id: 'third', label: 'Third Key', enabled: true, configured: true, maskedKey: 'sk-...d-3' },
     ]);
+    expect(JSON.stringify(publicSlots)).not.toContain('sk-primary-1');
     expect(JSON.stringify(publicSlots)).not.toContain('sk-backup-2');
+
+    // Auto-numbering when label omitted + rename + safe deletion of legacy primary key
+    const { provider: withAutoNum } = updateProviderConfigInFile(hubDir, 'openrouter_free', {
+      addApiKey: { apiKey: 'sk-auto-numbered-9999' },
+    });
+    const autoSlot = getProviderApiKeySlotsPublic(withAutoNum).find((s) => s.maskedKey === 'sk-a...9999');
+    expect(autoSlot?.label).toMatch(/^API #\d+$/);
+
+    const { provider: renamedPrimary } = updateProviderConfigInFile(hubDir, 'openrouter_free', {
+      renameApiKey: { id: 'default', label: 'Main Prod Key' },
+    });
+    expect(getProviderApiKeySlotsPublic(renamedPrimary)[0]?.label).toBe('Main Prod Key');
+
+    const { provider: afterRemovePrimary } = updateProviderConfigInFile(hubDir, 'openrouter_free', {
+      removeApiKeyId: 'default',
+    });
+    expect(resolveProviderApiKeys(afterRemovePrimary).map((s) => s.id)).toContain('backup');
+    expect(resolveProviderApiKeys(afterRemovePrimary).map((s) => s.id)).not.toContain('default');
+
+    // Restore primary key for remaining assertions below
+    updateProviderConfigInFile(hubDir, 'openrouter_free', { apiKey: 'sk-primary-1' });
+    updateProviderConfigInFile(hubDir, 'openrouter_free', { removeApiKeyId: autoSlot!.id });
 
     // Disable 'backup' slot
     const { provider: withDisabled } = updateProviderConfigInFile(hubDir, 'openrouter_free', {

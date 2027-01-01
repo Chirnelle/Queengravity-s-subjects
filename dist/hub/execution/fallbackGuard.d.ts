@@ -4,7 +4,7 @@ import type { LocalToolSwarmBridge, LocalToolWebBridge } from '../drivers/apiAge
 import type { TraeWorkerManager } from '../ide/traeWorkerManager';
 import { type Candidate } from '../fallbackRouter';
 import { type WorkbuddyRoutingModelsInput } from '../costRouter';
-import { type HubState, type HubToolName, type ProviderConfig, type ProviderModelSpec, type TaskDetailView, type TaskSnapshot, type WorkbuddyAuthInfo, type WorkbuddySourceId } from '../types';
+import { type HubState, type HubToolName, type ProviderConfig, type ProviderModelSpec, type TaskDetailView, type TaskFailedAttempt, type TaskSnapshot, type WorkbuddyAuthInfo, type WorkbuddySourceId } from '../types';
 import type { HubStateStore } from '../stateStore';
 import type { QuotaManager } from '../quota';
 import type { WorkbuddyProfileLock } from '../workspaceLock';
@@ -264,6 +264,8 @@ export interface CandidateLoopState {
     lastError: unknown;
     failedProvidersInTask: Set<string>;
     fallbackFailuresInTask: number;
+    /** Per-candidate failures recorded when the loop falls back to a next candidate. */
+    failedAttempts?: TaskFailedAttempt[];
     lastFailedKey?: string;
     lastUsage?: {
         input: number;
@@ -278,6 +280,18 @@ export interface CandidateLoopState {
     chosenProviderId?: string;
     chosenModelId?: string;
     chosenContextWindow?: number;
+    /** Detailed execution telemetry captured from apiAgent/CLI for RouterMemoryMiddleware. */
+    initialInputTokens?: number;
+    peakContextTokens?: number;
+    turnsUsed?: number;
+    toolCallsCount?: number;
+    toolErrorCount?: number;
+    toolSchemaErrorCount?: number;
+    emptySearchCount?: number;
+    repeatedCallCount?: number;
+    compactionCount?: number;
+    toolTruncationCount?: number;
+    modifiedFilesCount?: number;
 }
 export interface DecisionLike {
     modelId?: string;
@@ -335,6 +349,7 @@ export interface ExecutorSharedContext {
     effectivePrompt: string;
     context?: string;
     effectiveMaxTurns?: number;
+    maxToolOutputChars?: number;
     timeoutMs?: number;
     fallbackOn: string[];
     pinnedMode: boolean;

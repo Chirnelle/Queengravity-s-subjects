@@ -636,7 +636,7 @@ export async function handleDispatchPostRoutes(
               error: 'DEMIURGE_PACKET_REQUIRED',
               code: 'DEMIURGE_PACKET_REQUIRED',
               hint: 'Demiurge write dispatches require a Contract v1 TaskPacket; read-only offload_fast_task may remain packet-less.',
-              splitHint: 'Provide a delegate packet with <=3 allowedPaths, explicit acceptanceCriteria/verify, maxTurns<=10 and deadlineMs<=180000.',
+              splitHint: 'Provide a delegate packet with <=3 allowedPaths, explicit acceptanceCriteria/verify, maxTurns<=20 and deadlineMs<=180000.',
             });
             return;
           }

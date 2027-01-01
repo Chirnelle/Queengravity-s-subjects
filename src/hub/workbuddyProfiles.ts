@@ -87,13 +87,37 @@ export function labelForWorkbuddySource(id?: WorkbuddySourceId | string | null):
   return normalizeWorkbuddySourceId(id) === WORKBUDDY_SOURCE_INTL ? 'WorkBuddy INTL' : 'WorkBuddy CN';
 }
 
-/** `<hubDir>/profiles/wb-cn` or `<hubDir>/profiles/wb-intl`. */
+/** Legacy (default-account) profile directory names per WorkBuddy virtual source. */
+export const WORKBUDDY_PROFILE_DIR_NAMES: Record<string, string> = {
+  [WORKBUDDY_SOURCE_CN]: 'wb-cn',
+  [WORKBUDDY_SOURCE_INTL]: 'wb-intl',
+};
+
+/** Map a WorkBuddy source/provider id (or legacy alias) to its isolated edition (`cn` | `intl`). */
+export function editionForWorkbuddySource(sourceId?: WorkbuddySourceId | string | null): 'cn' | 'intl' {
+  return editionForSourceId(sourceId);
+}
+
+/**
+ * Profile directory for a WorkBuddy source + optional isolated account.
+ *
+ * - `default`/empty/omitted accountId → legacy `<hubDir>/profiles/wb-cn` (or `wb-intl`)
+ * - any other accountId → `<hubDir>/profiles/<sourceId>/<safeAccountId>`
+ */
 export function getWorkbuddyProfileDir(
   hubDir: string,
   sourceId?: WorkbuddySourceId | string | null,
+  accountId?: string,
 ): string {
   const canonical = normalizeWorkbuddySourceId(sourceId) ?? WORKBUDDY_SOURCE_CN;
-  return path.join(hubDir, 'profiles', canonical === WORKBUDDY_SOURCE_INTL ? 'wb-intl' : 'wb-cn');
+  const legacyDirName =
+    WORKBUDDY_PROFILE_DIR_NAMES[canonical] ?? WORKBUDDY_PROFILE_DIR_NAMES[WORKBUDDY_SOURCE_CN];
+  const trimmedAccountId = typeof accountId === 'string' ? accountId.trim() : '';
+  if (!trimmedAccountId || trimmedAccountId === 'default') {
+    return path.join(hubDir, 'profiles', legacyDirName);
+  }
+  const safeAccountId = trimmedAccountId.replace(/[^A-Za-z0-9._-]/g, '_');
+  return path.join(hubDir, 'profiles', canonical, safeAccountId);
 }
 
 export interface WorkbuddyProfileDirs {
@@ -109,8 +133,13 @@ export interface WorkbuddyProfileDirs {
 export function ensureWorkbuddyProfileDirs(
   hubDir: string,
   sourceId?: WorkbuddySourceId | string | null,
+  accountId?: string,
 ): WorkbuddyProfileDirs {
-  const profileDir = getWorkbuddyProfileDir(hubDir, sourceId);
+  return ensureWorkbuddyProfileDirsForProfile(getWorkbuddyProfileDir(hubDir, sourceId, accountId));
+}
+
+/** Create the isolated profile directory tree for an already-resolved profile directory. */
+export function ensureWorkbuddyProfileDirsForProfile(profileDir: string): WorkbuddyProfileDirs {
   const appDataRoaming = path.join(profileDir, 'AppData', 'Roaming');
   const appDataLocal = path.join(profileDir, 'AppData', 'Local');
   const codebuddyDir = path.join(profileDir, '.codebuddy');
@@ -135,6 +164,24 @@ export function ensureWorkbuddyProfileDirs(
 }
 
 /**
+ * Keep a single casing of the PATH variable. Windows env blocks are
+ * case-insensitive, so a `Path` + `PATH` pair makes child processes resolve
+ * unpredictable binaries; `preferredKey` (the key we just wrote to) wins.
+ */
+function dropDuplicatePathKeys(env: NodeJS.ProcessEnv, preferredKey?: string): void {
+  const pathKeys = Object.keys(env).filter((key) => /^path$/i.test(key));
+  if (pathKeys.length <= 1) return;
+  const keep =
+    (preferredKey && pathKeys.find((key) => key === preferredKey)) ||
+    pathKeys.find((key) => key === 'Path') ||
+    pathKeys.find((key) => key === 'PATH') ||
+    pathKeys[0]!;
+  for (const key of pathKeys) {
+    if (key !== keep) delete env[key];
+  }
+}
+
+/**
  * Build an isolated environment for a WorkBuddy profile without mutating `baseEnv`.
  * CN keeps both internet env vars as `internal`; INTL must spawn with neither
  * `CODEBUDDY_INTERNET_ENVIRONMENT` nor `CODEBUDDY_COPILOT_INTERNET_ENVIRONMENT`
@@ -155,18 +202,33 @@ export function buildWorkbuddyProfileEnv(
     APPDATA: path.join(profileDir, 'AppData', 'Roaming'),
     LOCALAPPDATA: path.join(profileDir, 'AppData', 'Local'),
   };
+  // Windows-style profile dirs (real Windows runs and cross-platform tests) still
+  // need HOMEDRIVE/HOMEPATH, because USERPROFILE/HOME alone is not enough for
+  // every Win32 child process.
+  const winDrive = /^([A-Za-z]:)([\\/].*)?$/.exec(profileDir);
+  if (winDrive) {
+    env.HOMEDRIVE = winDrive[1];
+    env.HOMEPATH = (winDrive[2] || '\\').replace(/\//g, '\\');
+  }
   if (process.platform !== 'win32') {
     env.XDG_CONFIG_HOME = path.join(profileDir, '.config');
     env.XDG_DATA_HOME = path.join(profileDir, '.local', 'share');
     // Keep the real user's ~/.local/bin on PATH so `#!/usr/bin/env node`
     // shebangs still resolve `node` inside isolated POSIX profiles.
     const realLocalBin = path.join(realHome, '.local', 'bin');
-    const pathEntries = (env.PATH || '').split(path.delimiter).filter(Boolean);
+    // Update whichever casing of PATH is already present (`Path` on Windows) so
+    // child processes never observe conflicting `Path` + `PATH` entries.
+    const pathKey = Object.keys(env).find((key) => /^path$/i.test(key)) ?? 'PATH';
+    const currentPath = env[pathKey] || '';
+    const pathEntries = currentPath.split(path.delimiter).filter(Boolean);
     if (!pathEntries.includes(realLocalBin)) {
-      env.PATH = pathEntries.length
-        ? `${realLocalBin}${path.delimiter}${env.PATH}`
+      env[pathKey] = pathEntries.length
+        ? `${realLocalBin}${path.delimiter}${currentPath}`
         : realLocalBin;
     }
+    dropDuplicatePathKeys(env, pathKey);
+  } else {
+    dropDuplicatePathKeys(env);
   }
   if (normalizedEdition === 'intl') {
     delete env.CODEBUDDY_INTERNET_ENVIRONMENT;
@@ -419,6 +481,22 @@ export function inspectWorkbuddyLocalAuth(profileDir: string): WorkbuddyLocalAut
   return { valid: true, reason: 'ok' };
 }
 
+/** Cheap change-detection stamp for the strict main auth file (mtime+size only; no token read). */
+export function getWorkbuddyLocalAuthStamp(profileDir: string): string | undefined {
+  if (typeof profileDir !== 'string' || !profileDir.trim()) return undefined;
+  for (const candidateDir of getWorkbuddyProfileAuthCandidateDirs(profileDir)) {
+    const candidatePath = path.join(candidateDir, WORKBUDDY_CLI_AUTH_FILENAME);
+    try {
+      const stat = fs.statSync(candidatePath);
+      if (!stat.isFile() || stat.size <= 0) continue;
+      return `${Math.floor(stat.mtimeMs)}:${stat.size}`;
+    } catch {
+      /* try next candidate */
+    }
+  }
+  return undefined;
+}
+
 /**
  * Check whether a profile has real WorkBuddy auth credentials in its exact
  * profile-local main CLI auth `.info` file. Rotated/backup `.info` files and
@@ -485,6 +563,10 @@ export function normalizeWorkbuddyAuthInfo(raw: unknown): WorkbuddyAuthInfo {
   if (typeof lastProbeError === 'string' && lastProbeError.trim()) {
     normalized.lastProbeError = lastProbeError.trim();
   }
+  const localAuthStamp = obj?.localAuthStamp;
+  if (typeof localAuthStamp === 'string' && localAuthStamp.trim()) {
+    normalized.localAuthStamp = localAuthStamp.trim();
+  }
   return normalized;
 }
 
@@ -524,6 +606,7 @@ export function reconcileWorkbuddyAuthForProfile(
     return {
       state: inspected.reason === 'expired' ? 'auth_expired' : 'disconnected',
       verifiedAt: null,
+      ...(normalized.localAuthStamp ? { localAuthStamp: normalized.localAuthStamp } : {}),
     };
   }
 

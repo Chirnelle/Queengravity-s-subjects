@@ -44,6 +44,11 @@ export interface UpdateProviderConfigInput {
         id: string;
         enabled: boolean;
     };
+    /** Rename an imported API key slot (including legacy primary key `default`). */
+    renameApiKey?: {
+        id: string;
+        label: string;
+    };
     baseUrl?: string;
     /** REQ-017 §3.4 — API format; additive, defaults to preserved value. */
     apiFormat?: ApiFormat;
@@ -56,6 +61,8 @@ export interface UpdateProviderConfigInput {
     thinkingLevel?: ThinkingLevel | null;
     /** Custom thinking_mapping saved in providers.json (null clears it). */
     thinkingMapping?: ThinkingMapping | null;
+    /** User-declared real billing profile saved in providers.json (null clears it). */
+    billing?: import('./types').ProviderBillingProfile | null;
 }
 export interface AddProviderInput {
     id?: string;
@@ -128,7 +135,9 @@ export declare function resolveProviderApiKeys(provider: ProviderConfig, deps?: 
  * `custom_model:<exactName>`, and multi-key `apiKeys` pool. Fail-closed: returns undefined when missing/disabled.
  */
 export declare function resolveProviderApiKey(provider: ProviderConfig, deps?: ResolveDeps): string | undefined;
-/** Sanitized public projection of a provider's multi-API key slots (never exposes raw secrets). */
+/** Mask an API key so only the first few and last few characters are visible. */
+export declare function maskApiKeyPreview(rawKey: string | undefined): string | undefined;
+/** Sanitized public projection of ALL imported API keys (legacy primary + multi-API pool, never raw secrets). */
 export declare function getProviderApiKeySlotsPublic(provider: ProviderConfig, deps?: ResolveDeps): ProviderApiKeySlotPublic[];
 /**
  * Effective thinking_mapping for a provider: explicit config in providers.json always wins

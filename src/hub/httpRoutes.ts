@@ -43,6 +43,7 @@ import { handleProviderAuthRoutes, handleProviderAuthPostRoutes } from './routes
 import { handleOrchestratorRoutes, handleOrchestratorPostRoutes } from './routes/orchestratorRoutes';
 import { handleBossRoutes, handleBossPostRoutes } from './routes/bossRoutes';
 import { handleSwarmRoutes, handleSwarmPostRoutes } from './routes/swarmRoutes';
+import { handleAgyOfficialRoutes, handleAgyOfficialPostRoutes } from './routes/agyOfficialRoutes';
 
 export interface HubRoutesOptions {
   store: HubStateStore;
@@ -87,6 +88,8 @@ export interface HubRoutesOptions {
   swarm?: import('./swarm/coordinator').SwarmService;
   providerPricingDeps?: import('./providerPricing').ProviderPricingDeps;
   freeProviderAuth?: FreeProviderAuthManager | null;
+  /** Closed-loop SQLite router memory, telemetry, and routing card middleware. */
+  routerMemory?: import('./memory/middleware').RouterMemoryMiddleware;
   now?: () => number;
 }
 
@@ -131,6 +134,7 @@ export function handleHubRequest(
   if (handleBossRoutes(ctx)) return true;
   if (handleDispatchRoutes(ctx)) return true;
   if (handleSwarmRoutes(ctx)) return true;
+  if (handleAgyOfficialRoutes(ctx)) return true;
 
   if (method === 'POST') {
     const controller = new AbortController();
@@ -149,6 +153,7 @@ export function handleHubRequest(
         if ((await handleBossPostRoutes(ctx, body)) !== false) return;
         if ((await handleDispatchPostRoutes(ctx, body)) !== false) return;
         if ((await handleSwarmPostRoutes(ctx, body)) !== false) return;
+        if ((await handleAgyOfficialPostRoutes(ctx, body)) !== false) return;
         sendJson(res, 404, { ok: false, error: 'not_found' });
       } catch (error) {
         sendUnhandledPostRouteError(res, error);

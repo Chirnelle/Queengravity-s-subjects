@@ -164,6 +164,16 @@ function extractJsonErrorCandidates(parsed: unknown, depth = 0): string[] {
     const errDetail = scalarText(errObj.detail);
     if (errDetail) out.push(errDetail);
   }
+  for (const key of ['errors', 'errors_info', 'details']) {
+    const value = obj[key];
+    if (value === undefined || value === null) continue;
+    if (typeof value === 'string' || typeof value === 'number') {
+      const text = scalarText(value);
+      if (text) out.push(text);
+    } else if (typeof value === 'object') {
+      out.push(...extractJsonErrorCandidates(value, depth + 1));
+    }
+  }
   for (const key of [
     'message',
     'error_message',
@@ -189,7 +199,18 @@ function extractJsonErrorCandidates(parsed: unknown, depth = 0): string[] {
 }
 
 function extractCandidateFromTruncatedJson(raw: string): string | undefined {
-  const keyRe = /"(?:error_message|message|result|subtype|stop_reason|stopReason|reason|detail)"\s*:\s*"((?:[^"\\]|\\.)*)"/g;
+  const arrMatch = /"(?:errors|errors_info)"\s*:\s*\[\s*(?:\{[^}]*?"(?:details|message)"\s*:\s*)?"((?:[^"\\]|\\.)*)"/.exec(raw);
+  if (arrMatch?.[1]) {
+    try {
+      const decoded = JSON.parse(`"${arrMatch[1]}"`) as unknown;
+      const text = scalarText(decoded);
+      if (text) return text;
+    } catch {
+      const fallback = scalarText(arrMatch[1]);
+      if (fallback) return fallback;
+    }
+  }
+  const keyRe = /"(?:error_message|message|result|subtype|stop_reason|stopReason|reason|detail|details|errors)"\s*:\s*"((?:[^"\\]|\\.)*)"/g;
   let match: RegExpExecArray | null;
   while ((match = keyRe.exec(raw)) !== null) {
     const encoded = match[1];

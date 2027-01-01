@@ -133,6 +133,15 @@ function createFixture() {
     },
     './hub/providers/types': { parseProviderId },
     './hub/providerDelete': { deleteProviderForHub: vi.fn() },
+    './hub/providerConnectionTest': {
+      testProviderConnectionForHub: vi.fn(async () => ({
+        ok: false,
+        providerId: 'custom_x',
+        kind: 'api',
+        latencyMs: 0,
+        summary: 'mock',
+      })),
+    },
     './hub/providerDiscovery': { discoverProviderModelsForHub: vi.fn() },
     './hub/providerPricing': { refreshProviderPricingForHub: vi.fn() },
     'electron-updater': { autoUpdater: {} },
@@ -245,6 +254,7 @@ describe('standalone custom model addon', () => {
       'hub:trae-worker-action',
       'hub:delete-provider',
       'hub:discover-provider-models',
+      'hub:test-provider-connection',
       'hub:refresh-provider-pricing',
       'hub:open-provider-login',
       'hub:install-workbuddy-cli',
@@ -279,6 +289,9 @@ describe('standalone custom model addon', () => {
     });
     await expect(
       fixture.invoke('hub:discover-provider-models', { baseUrl: 'https://relay.example/v1' }),
+    ).resolves.toMatchObject({ success: false, error: 'Hub runtime not initialized' });
+    await expect(
+      fixture.invoke('hub:test-provider-connection', { providerId: 'custom_x' }),
     ).resolves.toMatchObject({ success: false, error: 'Hub runtime not initialized' });
     await expect(
       fixture.invoke('hub:refresh-provider-pricing', { providerId: 'custom_x' }),

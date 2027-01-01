@@ -16,9 +16,11 @@ export interface ProviderAccountPublic {
     accountId: string;
     label: string;
     active: boolean;
+    /** Whether the isolated profile currently holds real provider auth (never exposes the token). */
+    hasAuth?: boolean;
 }
 /** Project a stored account into its public form (never exposes profileDir or secrets). */
-export declare function toProviderAccountPublic(account: ProviderAccountRecord, activeAccountKey?: string): ProviderAccountPublic;
+export declare function toProviderAccountPublic(account: ProviderAccountRecord, activeAccountKey?: string, hasAuth?: boolean): ProviderAccountPublic;
 export declare class ProviderAccountError extends Error {
     readonly code: string;
     constructor(code: string, message: string);
@@ -67,7 +69,7 @@ export declare class ProviderAccountStore {
     private ensureDefaults;
     private persist;
     private findByKey;
-    listAccounts(): ProviderAccountRecord[];
+    listAccounts(providerId?: ProviderId): ProviderAccountRecord[];
     getAccount(accountKey: string): ProviderAccountRecord | null;
     getLaunchDescriptor(accountKey: string): ProviderLaunchDescriptor | null;
     getActiveAccount(providerId: ProviderId): ProviderAccountRecord | null;
@@ -77,6 +79,27 @@ export declare class ProviderAccountStore {
         accountId: string;
         label?: string;
     }): ProviderAccountRecord;
+    /**
+     * Create a fresh isolated account slot (`acct-N`) for a provider so an existing
+     * default CLI login is preserved and never overwritten.
+     */
+    createIsolatedAccount(input: {
+        providerId: string;
+        label?: string;
+        accountId?: string;
+        activate?: boolean;
+    }): ProviderAccountRecord;
+    /**
+     * Rename an existing account slot (metadata only; never touches profile credentials).
+     * Accepts either `{ accountKey | providerId+accountId, label }` or the legacy
+     * positional `(accountKey, label)` form.
+     */
+    renameAccount(inputOrKey: {
+        accountKey?: string;
+        providerId?: string;
+        accountId?: string;
+        label: string;
+    } | string, maybeLabel?: string): ProviderAccountRecord;
     setActive(providerId: ProviderId, accountId: string): ProviderAccountRecord;
     removeAccount(accountKey: string): void;
     /**
@@ -92,8 +115,13 @@ export declare class ProviderAccountStore {
         copiedFiles: string[];
         profileDir: string;
     };
+    /** Read-only auth probe for one account profile (never returns credential material). */
+    private hasProfileAuthFor;
+    /** Transport-safe account list with per-profile `hasAuth` (never exposes profileDir or secrets). */
+    listAccountsPublic(providerId?: ProviderId): ProviderAccountPublic[];
     /** Resolve isolated CLI execution directory (`--config-dir` / `TRAE_HOME`) if the active account has a synced snapshot. */
     resolveAccountCliEnv(providerId: ProviderId, accountKey?: string): {
+        profileDir?: string;
         configDir?: string;
         traeHome?: string;
         hasProfileAuth: boolean;

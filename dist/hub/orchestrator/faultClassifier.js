@@ -60,7 +60,7 @@ function isWorkerLikeText(text, status) {
         /\b5\d\d\b|service unavailable|bad gateway|gateway timeout|internal server error/i.test(text) ||
         /\b408\b|request timeout|timed?[\s_-]*out|timeout exceeded/i.test(text) ||
         /network error|econn[a-z]*|enotfound|eai_again|socket hang up|fetch failed|connection reset|connection refused/i.test(text) ||
-        /profile[\s_-]*busy|workbuddy.*busy/i.test(text));
+        /profile[\s_-]*busy|workbuddy.*busy|cli[\s_-]*not[\s_-]*configured|no[\s_-]*candidates|no eligible provider|not logged in/i.test(text));
 }
 function isTaskLikeText(text) {
     return (/\bunit test|test failed|tests? failed|failing test|assertionerror|assertion failed|expected .* to (?:be|equal)|vitest|jest|spec failed/i.test(text) ||
@@ -147,7 +147,7 @@ function classifyOrchestratorFault(error, options = {}) {
     }
     if (rawCode) {
         const upperCode = rawCode.toUpperCase();
-        if (/^(RATE_LIMITED|QUOTA_EXHAUSTED|TIER_POOL|PROFILE_BUSY|TIMEOUT|NETWORK|HTTP_5)/.test(upperCode)) {
+        if (/^(RATE_LIMITED|QUOTA_EXHAUSTED|TIER_POOL|PROFILE_BUSY|TIMEOUT|NETWORK|HTTP_5|CLI_NOT_CONFIGURED|NO_CANDIDATES|AUTH_CONFIG|PROVIDER_UNAVAILABLE)/.test(upperCode)) {
             const { nextWorkerState, normalizedCode } = workerStateFor(upperCode, status);
             return { faultClass: 'worker_fault', code: normalizedCode, nextWorkerState };
         }

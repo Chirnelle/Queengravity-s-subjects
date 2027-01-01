@@ -25,6 +25,19 @@ function handleHealthRoutes(ctx) {
         (0, routeContext_1.sendJson)(res, 200, { ok: true, instance: options.instance, version: 1, name: 'subject-harness', legacyName: 'antigravity-subagent-hub' });
         return true;
     }
+    if (method === 'GET' && pathname === '/_hub/router-memory/snapshot') {
+        const cfg = options.store.getConfigs();
+        const state = options.store.getState();
+        const snapshot = options.routerMemory
+            ? options.routerMemory.getSnapshot({
+                providers: cfg.providers.providers,
+                disabledProviders: state.disabledProviders,
+                modeLabel: state.architecture?.mode ?? 'orchestrator',
+            })
+            : { available: false, error: 'RouterMemoryMiddleware not initialized' };
+        (0, routeContext_1.sendJson)(res, 200, { ok: true, routerMemory: snapshot });
+        return true;
+    }
     if (method === 'GET' && pathname === '/_hub/health/report') {
         const report = (0, autoTune_1.buildHubHealthReport)(options.store.getState(), options.store.getConfigs());
         const providerStats = readTelemetryProviderStats(options);
@@ -192,6 +205,14 @@ async function handleHealthPostRoutes(ctx, body) {
             ok: true,
             resetKey: key ?? 'all',
             circuitBreaker: circuitBreaker_1.sharedNodeCircuitBreaker.getSnapshot(now),
+        });
+    }
+    if (pathname === '/_hub/router-memory/reset') {
+        const subagentId = (0, routeContext_1.str)(body.subagentId) ?? (0, routeContext_1.str)(body.nodeKey);
+        options.routerMemory?.resetSubagent(subagentId);
+        return (0, routeContext_1.sendJson)(res, 200, {
+            ok: true,
+            resetSubagentId: subagentId ?? 'all',
         });
     }
     return false;

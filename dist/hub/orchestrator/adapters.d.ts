@@ -3,6 +3,7 @@ import type { TaskManager, TaskResult } from '../taskManager';
 import { type HubState, type PeerReviewPolicy, type ProviderConfig, type VisibleProviderSummary } from '../types';
 import { type ProviderBlockReason } from '../providerReadiness';
 import type { OrchestratorSummary } from '../telemetry';
+import type { RouterMemoryMiddleware } from '../memory/middleware';
 import { WorkbuddyProfileLock } from '../workspaceLock';
 import { type DagSpec, type DagTaskNode, type EscalationItem, type HandoffFields, type HandoffParseResult, type OrchestratorCheckpointMessage, type OrchestratorStore, type RunEvent, type RunOutcome, type RunStats, type RunVerification, type RunVerifier, type TaskManifest, type WorkerExecutor, type WorkerSlot, type WorkerTier } from './types';
 export interface OrchestratorTaskBridge {
@@ -43,6 +44,8 @@ export interface BuildWorkerSlotsOptions {
     providerAccounts?: OrchestratorProviderAccountSource;
     allowDeepseekWorker?: boolean;
     accountKeysByProvider?: Record<string, string[]>;
+    /** Optional closed-loop router memory middleware for memory-aware worker ranking. */
+    routerMemory?: RouterMemoryMiddleware;
 }
 export interface OrchestratorWorkerPool {
     workers: WorkerSlot[];
@@ -157,6 +160,8 @@ export interface OrchestratorCapabilities {
     nonRoutableWorkers: OrchestratorNonRoutableWorker[];
     tiers: Record<WorkerTier, number>;
     workerCount: number;
+    /** Compact <=180-token live routing card with EMA scores, safe input limits, and active pitfalls. */
+    routingCard?: string;
 }
 export interface CreateOrchestratorRunInput {
     dag?: DagSpec;
@@ -202,6 +207,8 @@ export interface CreateOrchestratorServiceOptions {
     }> | undefined;
     allowDeepseekWorker?: boolean;
     accountKeysByProvider?: Record<string, string[]>;
+    /** Optional closed-loop router memory middleware for memory-aware worker ranking. */
+    routerMemory?: RouterMemoryMiddleware;
     /** Defaults to the user's `<hubDir>/verify.json`. */
     verify?: RunVerifier;
     telemetry?: {
@@ -229,6 +236,7 @@ export declare class OrchestratorService {
     private readonly providerCheckins?;
     private readonly allowDeepseekWorker?;
     private readonly accountKeysByProvider?;
+    private readonly routerMemory?;
     private readonly telemetry?;
     private readonly verify;
     private readonly runs;

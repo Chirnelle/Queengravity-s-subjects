@@ -12,6 +12,7 @@ const providerAuthRoutes_1 = require("./routes/providerAuthRoutes");
 const orchestratorRoutes_1 = require("./routes/orchestratorRoutes");
 const bossRoutes_1 = require("./routes/bossRoutes");
 const swarmRoutes_1 = require("./routes/swarmRoutes");
+const agyOfficialRoutes_1 = require("./routes/agyOfficialRoutes");
 /**
  * Handle a `/_hub/*` request. Returns `true` when the request was handled,
  * `false` when the path is not a hub route (caller should continue).
@@ -49,6 +50,8 @@ function handleHubRequest(req, res, options) {
         return true;
     if ((0, swarmRoutes_1.handleSwarmRoutes)(ctx))
         return true;
+    if ((0, agyOfficialRoutes_1.handleAgyOfficialRoutes)(ctx))
+        return true;
     if (method === 'POST') {
         const controller = new AbortController();
         // Node 22 fires `req.on('close')` as soon as the request body is fully read,
@@ -72,6 +75,8 @@ function handleHubRequest(req, res, options) {
                 if ((await (0, dispatchRoutes_1.handleDispatchPostRoutes)(ctx, body)) !== false)
                     return;
                 if ((await (0, swarmRoutes_1.handleSwarmPostRoutes)(ctx, body)) !== false)
+                    return;
+                if ((await (0, agyOfficialRoutes_1.handleAgyOfficialPostRoutes)(ctx, body)) !== false)
                     return;
                 (0, routeContext_1.sendJson)(res, 404, { ok: false, error: 'not_found' });
             }

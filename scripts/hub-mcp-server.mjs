@@ -232,13 +232,19 @@ export function parseHubOptions(args) {
   return options;
 }
 
-/** Read and validate `<dataDir>/hub/runtime.json` without following symlinks. */
+/** Read and validate `<dataDir>/hub/runtime.json` without following runtime symlinks. */
 export function readRuntime(dataDirectory) {
-  const directory = path.join(dataDirectory, 'hub');
+  let resolvedDataDir = dataDirectory;
+  try {
+    resolvedDataDir = fs.realpathSync(dataDirectory);
+  } catch {
+    // Missing or inaccessible dataDirectory will surface as "not running" below.
+  }
+  const directory = path.join(resolvedDataDir, 'hub');
   const filename = path.join(directory, 'runtime.json');
   let fd;
   try {
-    for (const entry of [dataDirectory, directory, filename]) {
+    for (const entry of [directory, filename]) {
       if (fs.lstatSync(entry).isSymbolicLink()) throw fail('Linked hub runtime state is not supported.');
     }
     fd = fs.openSync(filename, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
@@ -1698,8 +1704,8 @@ export function createHubServer(
               writeDomain: cleanPaths[0],
               allowedPaths: cleanPaths,
               permissionMode: args.permission_mode || 'acceptEdits',
-              maxTurns: 10,
-              deadlineMs: 150000,
+              maxTurns: 20,
+              deadlineMs: 180000,
               acceptanceCriteria: ['Requested edits applied cleanly within allowedPaths without regressions.'],
             };
           }
@@ -1825,7 +1831,17 @@ export function createHubServer(
   return server;
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+function isEntrypoint(entryPath, moduleUrl) {
+  if (!entryPath) return false;
+  const selfPath = fileURLToPath(moduleUrl);
+  try {
+    return fs.realpathSync(entryPath) === fs.realpathSync(selfPath);
+  } catch {
+    return path.resolve(entryPath) === path.resolve(selfPath);
+  }
+}
+
+if (isEntrypoint(process.argv[1], import.meta.url)) {
   try {
     const options = parseHubOptions(process.argv.slice(2));
     const server = createHubServer(options);

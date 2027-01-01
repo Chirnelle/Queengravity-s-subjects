@@ -8,6 +8,7 @@
  *  - `cheap_workhorse`: WorkBuddy low-multiplier models (`<= 0.35x`)
  */
 import type { HubState, ProviderConfig, ProviderModelSpec, ProviderPriorityConfig, ProvidersConfigFile, SubagentOverridePolicy, TiersConfigFile, WorkbuddyRoutingModel, WorkbuddySourceId, WorkbuddySourceState } from './types';
+import { type RankCandidatesOptions as RoutingRankCandidatesOptions } from './routingPlan';
 export declare const WORKBUDDY_FREE_SENTINEL = "workbuddy:free";
 export declare const WORKBUDDY_LOWCOST_SENTINEL = "workbuddy:lowcost";
 /** Per-source WorkBuddy routing metadata map (canonical source keys, aliases tolerated). */
@@ -119,7 +120,7 @@ export declare function workbuddyModelSpec(provider: ProviderConfig, modelId: st
 export declare function isNodeCoolingDown(state: HubState, providerId: string, key: string, now: number): boolean;
 /** Source-aware cooling check: matches provider id, canonical source id, and CN aliases. */
 export declare function isWorkbuddyNodeCoolingDown(state: HubState, providerId: string, sourceId: WorkbuddySourceId | string | null | undefined, key: string, now: number): boolean;
-/** True when a model is free (explicit flag, local provider, or zero price). */
+/** True when a model is free (user-declared billing tag takes strict precedence over catalog flags). */
 export declare function isModelFree(provider: ProviderConfig, model: ProviderModelSpec): boolean;
 /** Blended per-1M-token cost heuristic (input + 3x output). 0 for free models. */
 export declare function blendedModelCost(provider: ProviderConfig, model: ProviderModelSpec): number;
@@ -147,6 +148,12 @@ export interface RankCandidatesOptions {
     now?: number;
     /** Optional live WorkBuddy model metadata: per-source map or legacy single snapshot. */
     workbuddyModels?: WorkbuddyRoutingModelsInput;
+    /** Optional dynamic EMA/Bandit candidate scorer from RouterMemoryMiddleware. */
+    memoryScorer?: RoutingRankCandidatesOptions['memoryScorer'];
+    /** Optional raw prompt for task-aware dynamic memory scoring. */
+    prompt?: string;
+    /** Optional pre-classified task profile driving the bounded task-fit bonus. */
+    taskProfile?: RoutingRankCandidatesOptions['taskProfile'];
 }
 /**
  * Rank all configured, visible provider/model pairs:

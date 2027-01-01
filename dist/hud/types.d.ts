@@ -277,6 +277,8 @@ export interface VisibleProviderSummary {
         label: string;
         enabled: boolean;
         configured: boolean;
+        maskedKey?: string;
+        isPrimary?: boolean;
     }>;
     baseUrl?: string;
     workbuddySource?: 'cn' | 'intl';
@@ -285,6 +287,13 @@ export interface VisibleProviderSummary {
     source?: 'builtin' | 'custom_config' | 'custom_models';
     deletable?: boolean;
     userAdded?: boolean;
+    billing?: {
+        userBillingTag: 'free_verified' | 'paid_subscription' | 'paid_payg' | 'unknown';
+        monthlySubscriptionUsd?: number;
+        costSensitivity?: number;
+        note?: string;
+        updatedAt?: string;
+    };
 }
 export type WorkbuddyFreeQuotaSource = 'local_cache' | 'cli' | 'reconcile' | 'unavailable';
 export declare const WORKBUDDY_EDITIONS: readonly ["cn", "intl", "cloudhosted", "selfhosted", "iOA"];
@@ -831,6 +840,8 @@ export interface ProviderAccountPublic {
     accountId: string;
     label: string;
     active: boolean;
+    /** Whether an isolated CLI profile for this account currently holds credentials. */
+    hasAuth?: boolean;
 }
 export interface LocalModelIdleConfig {
     enabled: boolean;
@@ -1360,6 +1371,7 @@ export declare const HUB_CHANNELS: {
     readonly addProvider: "hub:add-provider";
     readonly deleteProvider: "hub:delete-provider";
     readonly discoverProviderModels: "hub:discover-provider-models";
+    readonly testProviderConnection: "hub:test-provider-connection";
     readonly refreshProviderPricing: "hub:refresh-provider-pricing";
     readonly setLocalModelIdle: "hub:set-local-model-idle";
     readonly setWebAccess: "hub:set-web-access";
@@ -1370,7 +1382,7 @@ export declare const HUB_CHANNELS: {
     readonly advisorControl: "hub:advisor-control";
 };
 /** Every `hub:*` invoke action understood by the HUD. */
-export type HubIpcAction = 'get-state' | 'set-routing' | 'set-architecture' | 'advisor-control' | 'set-peer-review' | 'set-workbuddy' | 'set-provider-setting' | 'set-pinned-slots' | 'ack-provider-alerts' | 'recheck-provider' | 'set-capsule-metric' | 'refresh-quota' | 'reload-config' | 'abort-task' | 'get-task' | 'send-task-message' | 'get-analytics' | 'abort-activity' | 'recover-activity' | 'set-active-subagent' | 'set-subagent-override' | 'set-provider-priority' | 'get-icon' | 'reconcile-workbuddy-credits' | 'set-provider-disabled' | 'set-low-privacy' | 'open-provider-login' | 'install-workbuddy-cli' | 'workbuddy-snapshot' | 'workbuddy-action' | 'provider-checkin-action' | 'update-provider-config' | 'add-provider' | 'delete-provider' | 'discover-provider-models' | 'refresh-provider-pricing' | 'set-local-model-idle' | 'set-web-access' | 'open-browser-login' | 'auto-tune' | 'unload-local-model' | 'trae-worker-action' | 'swarm-action';
+export type HubIpcAction = 'get-state' | 'set-routing' | 'set-architecture' | 'advisor-control' | 'set-peer-review' | 'set-workbuddy' | 'set-provider-setting' | 'set-pinned-slots' | 'ack-provider-alerts' | 'recheck-provider' | 'set-capsule-metric' | 'refresh-quota' | 'reload-config' | 'abort-task' | 'get-task' | 'send-task-message' | 'get-analytics' | 'abort-activity' | 'recover-activity' | 'set-active-subagent' | 'set-subagent-override' | 'set-provider-priority' | 'get-icon' | 'reconcile-workbuddy-credits' | 'set-provider-disabled' | 'set-low-privacy' | 'open-provider-login' | 'install-workbuddy-cli' | 'workbuddy-snapshot' | 'workbuddy-action' | 'provider-checkin-action' | 'update-provider-config' | 'add-provider' | 'delete-provider' | 'discover-provider-models' | 'test-provider-connection' | 'refresh-provider-pricing' | 'set-local-model-idle' | 'set-web-access' | 'open-browser-login' | 'auto-tune' | 'unload-local-model' | 'trae-worker-action' | 'swarm-action';
 export declare function hubIpcChannel(name: HubIpcAction): string;
 export declare function esc(value: unknown): string;
 export declare function formatTokens(value: number): string;

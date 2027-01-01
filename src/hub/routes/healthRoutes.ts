@@ -71,6 +71,20 @@ export function handleHealthRoutes(ctx: HubRouteContext): boolean {
     return true;
   }
 
+  if (method === 'GET' && pathname === '/_hub/router-memory/snapshot') {
+    const cfg = options.store.getConfigs();
+    const state = options.store.getState();
+    const snapshot = options.routerMemory
+      ? options.routerMemory.getSnapshot({
+          providers: cfg.providers.providers,
+          disabledProviders: state.disabledProviders,
+          modeLabel: state.architecture?.mode ?? 'orchestrator',
+        })
+      : { available: false, error: 'RouterMemoryMiddleware not initialized' };
+    sendJson(res, 200, { ok: true, routerMemory: snapshot });
+    return true;
+  }
+
   if (method === 'GET' && pathname === '/_hub/health/report') {
     const report = buildHubHealthReport(options.store.getState(), options.store.getConfigs());
     const providerStats = readTelemetryProviderStats(options);
@@ -249,6 +263,15 @@ export async function handleHealthPostRoutes(
             ok: true,
             resetKey: key ?? 'all',
             circuitBreaker: sharedNodeCircuitBreaker.getSnapshot(now),
+          });
+        }
+
+        if (pathname === '/_hub/router-memory/reset') {
+          const subagentId = str(body.subagentId) ?? str(body.nodeKey);
+          options.routerMemory?.resetSubagent(subagentId);
+          return sendJson(res, 200, {
+            ok: true,
+            resetSubagentId: subagentId ?? 'all',
           });
         }
   return false;

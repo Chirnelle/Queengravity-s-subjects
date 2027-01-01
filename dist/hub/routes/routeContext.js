@@ -340,6 +340,7 @@ function getOrchestratorService(options) {
             : {}),
         ...(options.allowDeepseekWorker === true ? { allowDeepseekWorker: true } : {}),
         ...(options.accountKeysByProvider ? { accountKeysByProvider: options.accountKeysByProvider } : {}),
+        ...(options.routerMemory ? { routerMemory: options.routerMemory } : {}),
     });
     exports.lazyOrchestratorServices.set(options.tasks, entry);
     return entry.service;

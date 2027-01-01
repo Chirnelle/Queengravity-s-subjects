@@ -52,15 +52,19 @@ const os = __importStar(require("node:os"));
 const path = __importStar(require("node:path"));
 const node_crypto_1 = require("node:crypto");
 const types_1 = require("./types");
+const workbuddyProfiles_1 = require("../workbuddyProfiles");
 /** Project a stored account into its public form (never exposes profileDir or secrets). */
-function toProviderAccountPublic(account, activeAccountKey) {
-    return {
+function toProviderAccountPublic(account, activeAccountKey, hasAuth) {
+    const base = {
         accountKey: account.accountKey,
         providerId: account.providerId,
         accountId: account.accountId,
         label: account.label,
         active: account.accountKey === activeAccountKey,
     };
+    if (typeof hasAuth === 'boolean')
+        base.hasAuth = hasAuth;
+    return base;
 }
 class ProviderAccountError extends Error {
     constructor(code, message) {
@@ -71,6 +75,22 @@ class ProviderAccountError extends Error {
 }
 exports.ProviderAccountError = ProviderAccountError;
 const ACCOUNT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/;
+const WINDOWS_RESERVED_DEVICE_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
+/** Shape + platform-safety validation for an account id (win32 device names are rejected). */
+function isValidAccountId(accountId) {
+    if (typeof accountId !== 'string')
+        return false;
+    if (!ACCOUNT_ID_RE.test(accountId))
+        return false;
+    return !WINDOWS_RESERVED_DEVICE_RE.test(accountId.trim());
+}
+/** Throwing variant of {@link isValidAccountId}. */
+function assertValidAccountId(accountId) {
+    if (!isValidAccountId(accountId)) {
+        throw new ProviderAccountError('INVALID_ACCOUNT_ID', `Invalid account id: ${String(accountId)}`);
+    }
+    return accountId;
+}
 function isManagedProvider(id) {
     return typeof id === 'string' && types_1.PROVIDER_IDS.includes(id);
 }
@@ -99,7 +119,7 @@ function validRecord(value) {
     return (typeof r.accountKey === 'string' &&
         isManagedProvider(r.providerId) &&
         typeof r.accountId === 'string' &&
-        ACCOUNT_ID_RE.test(r.accountId) &&
+        isValidAccountId(r.accountId) &&
         typeof r.label === 'string' &&
         typeof r.createdAt === 'number' &&
         typeof r.updatedAt === 'number' &&
@@ -111,8 +131,11 @@ function getProfileDir(hubDir, providerId, accountId) {
     if (!isManagedProvider(providerId)) {
         throw new ProviderAccountError('INVALID_PROVIDER', `Unsupported provider: ${String(providerId)}`);
     }
-    if (!ACCOUNT_ID_RE.test(accountId)) {
-        throw new ProviderAccountError('INVALID_ACCOUNT_ID', `Invalid account id: ${String(accountId)}`);
+    assertValidAccountId(accountId);
+    if (providerId === 'workbuddy-cn' || providerId === 'workbuddy-intl') {
+        // WorkBuddy keeps the legacy `<hubDir>/profiles/wb-cn|wb-intl` dir for the
+        // default account and isolates extra accounts under `profiles/<sourceId>/<id>`.
+        return (0, workbuddyProfiles_1.getWorkbuddyProfileDir)(hubDir, providerId, accountId);
     }
     return path.join(hubDir, 'profiles', providerId, accountId);
 }
@@ -133,7 +156,7 @@ function parseProviderAccountKey(raw) {
         region = 'global';
     else
         return null;
-    if (!ACCOUNT_ID_RE.test(accountId))
+    if (!isValidAccountId(accountId))
         return null;
     const providerId = (family === 'workbuddy'
         ? region === 'cn'
@@ -165,11 +188,19 @@ function buildProviderLaunchDescriptor(account, hubDir) {
         profileDir,
     };
     if (account.family === 'workbuddy') {
+        (0, workbuddyProfiles_1.ensureWorkbuddyProfileDirsForProfile)(profileDir);
+        const wbEnv = (0, workbuddyProfiles_1.buildWorkbuddyProfileEnv)(profileDir, (0, workbuddyProfiles_1.editionForWorkbuddySource)(account.providerId));
+        const env = {};
+        for (const [key, value] of Object.entries(wbEnv)) {
+            if (typeof value === 'string')
+                env[key] = value;
+        }
+        env.WORKBUDDY_HOME = profileDir;
         return {
             ...base,
             commandHint: 'workbuddy',
             args: [],
-            env: { WORKBUDDY_HOME: profileDir },
+            env,
         };
     }
     if (account.family === 'qoder') {
@@ -252,13 +283,34 @@ class ProviderAccountStore {
     }
     persist() {
         fs.mkdirSync(this.hubDir, { recursive: true, mode: 0o700 });
-        const tmp = `${this.filePath}.tmp`;
+        const payload = JSON.stringify(this.state, null, 2) + '\n';
+        const tmp = `${this.filePath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
         try {
-            fs.writeFileSync(tmp, JSON.stringify(this.state, null, 2) + '\n', {
-                encoding: 'utf8',
-                mode: 0o600,
-            });
-            fs.renameSync(tmp, this.filePath);
+            fs.writeFileSync(tmp, payload, { encoding: 'utf8', mode: 0o600 });
+            try {
+                fs.renameSync(tmp, this.filePath);
+            }
+            catch (err) {
+                if (err && (err.code === 'EPERM' || err.code === 'EBUSY')) {
+                    // Windows: a concurrent reader can lock the target; fall back to a direct write.
+                    fs.writeFileSync(this.filePath, payload, { encoding: 'utf8', mode: 0o600 });
+                    try {
+                        fs.unlinkSync(tmp);
+                    }
+                    catch {
+                        /* ignore cleanup error */
+                    }
+                }
+                else {
+                    try {
+                        fs.unlinkSync(tmp);
+                    }
+                    catch {
+                        /* ignore cleanup error */
+                    }
+                    throw err;
+                }
+            }
             try {
                 fs.chmodSync(this.filePath, 0o600);
             }
@@ -280,8 +332,9 @@ class ProviderAccountStore {
     findByKey(accountKey) {
         return this.state.accounts.find((a) => a.accountKey === accountKey);
     }
-    listAccounts() {
-        return this.state.accounts.map((a) => ({ ...a }));
+    listAccounts(providerId) {
+        const all = this.state.accounts.map((a) => ({ ...a }));
+        return providerId ? all.filter((a) => a.providerId === providerId) : all;
     }
     getAccount(accountKey) {
         const found = this.findByKey(accountKey);
@@ -305,9 +358,7 @@ class ProviderAccountStore {
         if (!this.isAllowedProvider(providerId)) {
             throw new ProviderAccountError('INVALID_PROVIDER', `Unsupported provider: ${String(providerId)}`);
         }
-        if (typeof accountId !== 'string' || !ACCOUNT_ID_RE.test(accountId)) {
-            throw new ProviderAccountError('INVALID_ACCOUNT_ID', `Invalid account id: ${String(accountId)}`);
-        }
+        assertValidAccountId(accountId);
         const accountKey = (0, types_1.accountKeyForProvider)(providerId, accountId);
         if (accountId === 'default' || this.findByKey(accountKey)) {
             throw new ProviderAccountError('ACCOUNT_EXISTS', `Account already exists: ${accountKey}`);
@@ -329,6 +380,80 @@ class ProviderAccountStore {
             mode: 0o700,
         });
         this.state.accounts.push(record);
+        this.persist();
+        return { ...record };
+    }
+    /**
+     * Create a fresh isolated account slot (`acct-N`) for a provider so an existing
+     * default CLI login is preserved and never overwritten.
+     */
+    createIsolatedAccount(input) {
+        const parsedProviderId = (0, types_1.parseProviderId)(input?.providerId);
+        if (!parsedProviderId || !this.isAllowedProvider(parsedProviderId)) {
+            throw new ProviderAccountError('INVALID_PROVIDER', `Unsupported provider: ${String(input?.providerId)}`);
+        }
+        const providerId = parsedProviderId;
+        // Preserve any pre-existing default CLI login before isolating a new slot.
+        const before = this.listAccounts(providerId);
+        if (!before.some((a) => a.accountId === 'default')) {
+            this.addAccount({ providerId, accountId: 'default', label: 'Default' });
+        }
+        const taken = new Set(this.listAccounts(providerId).map((a) => a.accountId));
+        const requested = typeof input.accountId === 'string' ? input.accountId.trim() : '';
+        let accountId;
+        let ordinal = 0;
+        if (requested) {
+            accountId = requested;
+        }
+        else {
+            let n = 2;
+            while (taken.has(`acct-${n}`))
+                n += 1;
+            ordinal = n;
+            accountId = `acct-${n}`;
+        }
+        if (accountId === 'default' || taken.has(accountId)) {
+            throw new ProviderAccountError('ACCOUNT_EXISTS', `Account already exists: ${providerId}/${accountId}`);
+        }
+        const rawLabel = typeof input.label === 'string' ? input.label.trim() : '';
+        const fallbackLabel = ordinal > 0 ? `Account ${ordinal}` : accountId;
+        const label = (rawLabel || fallbackLabel).slice(0, 48);
+        const created = this.addAccount({ providerId, accountId, label });
+        if ((0, types_1.providerFamilyOf)(providerId) === 'workbuddy') {
+            // WorkBuddy needs its full isolated tree (AppData/.codebuddy), not just the leaf dir.
+            (0, workbuddyProfiles_1.ensureWorkbuddyProfileDirs)(this.hubDir, providerId, accountId);
+            fs.mkdirSync(getProfileDir(this.hubDir, providerId, accountId), {
+                recursive: true,
+                mode: 0o700,
+            });
+        }
+        if (input.activate !== false) {
+            this.setActive(providerId, accountId);
+        }
+        return created;
+    }
+    /**
+     * Rename an existing account slot (metadata only; never touches profile credentials).
+     * Accepts either `{ accountKey | providerId+accountId, label }` or the legacy
+     * positional `(accountKey, label)` form.
+     */
+    renameAccount(inputOrKey, maybeLabel) {
+        const input = typeof inputOrKey === 'string'
+            ? { accountKey: inputOrKey, label: maybeLabel ?? '' }
+            : inputOrKey;
+        const trimmed = typeof input?.label === 'string' ? input.label.trim() : '';
+        if (!trimmed) {
+            throw new ProviderAccountError('INVALID_LABEL', 'Account label cannot be empty');
+        }
+        let record = input.accountKey ? this.findByKey(input.accountKey) : undefined;
+        if (!record && input.providerId && input.accountId) {
+            record = this.state.accounts.find((a) => a.providerId === input.providerId && a.accountId === input.accountId);
+        }
+        if (!record) {
+            throw new ProviderAccountError('ACCOUNT_NOT_FOUND', `Unknown account: ${String(input.accountKey ?? `${input.providerId}/${input.accountId}`)}`);
+        }
+        record.label = trimmed.slice(0, 48);
+        record.updatedAt = this.now();
         this.persist();
         return { ...record };
     }
@@ -430,6 +555,28 @@ class ProviderAccountStore {
         this.persist();
         return { account: { ...account }, copiedFiles, profileDir };
     }
+    /** Read-only auth probe for one account profile (never returns credential material). */
+    hasProfileAuthFor(record) {
+        const profileDir = getProfileDir(this.hubDir, record.providerId, record.accountId);
+        if (record.family === 'workbuddy')
+            return (0, workbuddyProfiles_1.profileHasWorkbuddyAuth)(profileDir);
+        if (record.family === 'qoder') {
+            return (fs.existsSync(path.join(profileDir, '.auth', 'user')) ||
+                fs.existsSync(path.join(profileDir, 'auth.v1.dat')));
+        }
+        return (fs.existsSync(path.join(profileDir, 'auth.json')) ||
+            fs.existsSync(path.join(profileDir, 'globalStorage', 'storage.json')));
+    }
+    /** Transport-safe account list with per-profile `hasAuth` (never exposes profileDir or secrets). */
+    listAccountsPublic(providerId) {
+        const activeKeyByProvider = new Map();
+        for (const account of this.state.accounts) {
+            if (this.state.activeByProvider[account.providerId] === account.accountId) {
+                activeKeyByProvider.set(account.providerId, account.accountKey);
+            }
+        }
+        return this.listAccounts(providerId).map((account) => toProviderAccountPublic(account, activeKeyByProvider.get(account.providerId), this.hubDir ? this.hasProfileAuthFor(account) : undefined));
+    }
     /** Resolve isolated CLI execution directory (`--config-dir` / `TRAE_HOME`) if the active account has a synced snapshot. */
     resolveAccountCliEnv(providerId, accountKey) {
         const record = accountKey
@@ -438,17 +585,34 @@ class ProviderAccountStore {
         if (!record)
             return { hasProfileAuth: false };
         const profileDir = getProfileDir(this.hubDir, record.providerId, record.accountId);
+        if (record.family === 'workbuddy') {
+            return {
+                profileDir,
+                hasProfileAuth: (0, workbuddyProfiles_1.profileHasWorkbuddyAuth)(profileDir),
+                accountKey: record.accountKey,
+            };
+        }
         const hasQoderAuth = fs.existsSync(path.join(profileDir, '.auth', 'user')) ||
             fs.existsSync(path.join(profileDir, 'auth.v1.dat'));
         const hasTraeAuth = fs.existsSync(path.join(profileDir, 'auth.json')) ||
             fs.existsSync(path.join(profileDir, 'globalStorage', 'storage.json'));
         if (providerId.startsWith('qoder') && hasQoderAuth) {
-            return { configDir: profileDir, hasProfileAuth: true, accountKey: record.accountKey };
+            return {
+                profileDir,
+                configDir: profileDir,
+                hasProfileAuth: true,
+                accountKey: record.accountKey,
+            };
         }
         if (providerId.startsWith('trae') && hasTraeAuth) {
-            return { traeHome: profileDir, hasProfileAuth: true, accountKey: record.accountKey };
+            return {
+                profileDir,
+                traeHome: profileDir,
+                hasProfileAuth: true,
+                accountKey: record.accountKey,
+            };
         }
-        return { hasProfileAuth: false, accountKey: record.accountKey };
+        return { profileDir, hasProfileAuth: false, accountKey: record.accountKey };
     }
 }
 exports.ProviderAccountStore = ProviderAccountStore;

@@ -27,6 +27,7 @@ import {
   isProviderDisabled,
   nodeKey,
 } from './types';
+import { isProviderModelRealFree } from './memory/billingResolver';
 import {
   isWorkbuddyProviderId,
   normalizeWorkbuddySourceId,
@@ -37,6 +38,7 @@ import {
   canonicalProviderId,
   getWorkbuddySourceOrder,
   rankFreeThenCheapNodes,
+  type RankCandidatesOptions as RoutingRankCandidatesOptions,
 } from './routingPlan';
 
 export const WORKBUDDY_FREE_SENTINEL = 'workbuddy:free';
@@ -726,13 +728,9 @@ function modelPricing(model: ProviderModelSpec): { input?: number; output?: numb
   };
 }
 
-/** True when a model is free (explicit flag, local provider, or zero price). */
+/** True when a model is free (user-declared billing tag takes strict precedence over catalog flags). */
 export function isModelFree(provider: ProviderConfig, model: ProviderModelSpec): boolean {
-  if (model.is_free === true) return true;
-  if ((provider as ProviderConfig & { category?: string }).category === 'local') return true;
-  const { input, output } = modelPricing(model);
-  if (input === 0 && output === 0) return true;
-  return false;
+  return isProviderModelRealFree(provider, model);
 }
 
 /** Blended per-1M-token cost heuristic (input + 3x output). 0 for free models. */
@@ -764,6 +762,12 @@ export interface RankCandidatesOptions {
   now?: number;
   /** Optional live WorkBuddy model metadata: per-source map or legacy single snapshot. */
   workbuddyModels?: WorkbuddyRoutingModelsInput;
+  /** Optional dynamic EMA/Bandit candidate scorer from RouterMemoryMiddleware. */
+  memoryScorer?: RoutingRankCandidatesOptions['memoryScorer'];
+  /** Optional raw prompt for task-aware dynamic memory scoring. */
+  prompt?: string;
+  /** Optional pre-classified task profile driving the bounded task-fit bonus. */
+  taskProfile?: RoutingRankCandidatesOptions['taskProfile'];
 }
 
 /**
@@ -813,7 +817,12 @@ export function rankFreeThenCheapCandidates(options: RankCandidatesOptions): Ran
   );
 
   if (built.candidates.length === 0) return [];
-  const ranked = rankFreeThenCheapNodes(built.candidates, state);
+  const rankOpts: RoutingRankCandidatesOptions = {
+    ...(options.memoryScorer ? { memoryScorer: options.memoryScorer } : {}),
+    ...(options.prompt ? { prompt: options.prompt } : {}),
+    ...(options.taskProfile ? { taskProfile: options.taskProfile } : {}),
+  };
+  const ranked = rankFreeThenCheapNodes(built.candidates, state, rankOpts);
   return ranked.map((candidate) => ({
     nodeKey: candidate.nodeKey,
     provider: candidate.provider,

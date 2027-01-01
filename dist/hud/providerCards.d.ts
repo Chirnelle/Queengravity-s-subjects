@@ -26,6 +26,12 @@ export type WorkbuddyCardDeps = ProviderCardDeps & {
     wbModelDropdownOpen?: boolean;
     wbEditingModelId?: string | null;
     wbLoginModalOpen?: boolean;
+    /** Unified per-provider live connection test status for HUD feedback. */
+    providerConnectionTests?: Record<string, {
+        status: 'pending' | 'ok' | 'error';
+        summary: string;
+        detail?: string;
+    }>;
     wbLoginStatus?: string | null;
     wbLoginStatusKind?: 'pending' | 'success' | 'error' | null;
 };
@@ -81,6 +87,7 @@ export declare function renderDeepseekCard(deps: ProviderCardDeps): string;
  */
 export declare function renderCliRegionSwitch(family: string, activeProviderId: string, cnId?: string, globalId?: string): string;
 /** Generic single-provider card (API / CLI / relay / local). */
+export declare function renderAgyOfficialCard(deps: WorkbuddyCardDeps): string;
 export declare function renderCapabilityCard(deps: WorkbuddyCardDeps, taskDrawerHtml?: string): string;
 /** Provider list rows (Overview) with cooldown-aware status. */
 export declare function renderProviderList(deps: ProviderCardDeps): string;

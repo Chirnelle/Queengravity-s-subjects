@@ -1179,6 +1179,7 @@ async function executeCandidateLoop(deps) {
             ...(effectiveSourceId ? { effectiveSourceId } : {}),
         };
         let outcome;
+        const lastErrorBefore = loop.lastError;
         if (candidateIsCli && effectiveSourceId && cliReady) {
             outcome = await runWorkbuddyCli(attemptCtx);
         }
@@ -1193,6 +1194,30 @@ async function executeCandidateLoop(deps) {
         }
         if (outcome.type === 'result')
             return outcome.result;
+        if (outcome.type === 'continue' &&
+            index + 1 < candidates.length &&
+            loop.lastError !== undefined &&
+            loop.lastError !== lastErrorBefore) {
+            const rawErr = loop.lastError;
+            const rawCode = typeof rawErr?.code === 'string' ? rawErr.code : '';
+            if (rawCode !== 'WORKBUDDY_PROFILE_BUSY' && rawCode !== 'ABORTED') {
+                const rawMessage = typeof rawErr?.message === 'string' ? rawErr.message : String(loop.lastError ?? '');
+                const cleaned = rawMessage.replace(/\s+/g, ' ').trim().slice(0, 300);
+                const failureKind = (typeof rawErr?.errorCategory === 'string' && rawErr.errorCategory) ||
+                    rawCode ||
+                    'error';
+                const attempt = {
+                    provider: effectiveSourceId ?? freshProvider.id,
+                    model: candidate.model.id,
+                    ...(cleaned ? { error: cleaned } : {}),
+                    failureKind,
+                    at: iso(shared.now()),
+                };
+                const nextFailedAttempts = [...(loop.failedAttempts ?? []), attempt].slice(-20);
+                loop.failedAttempts = nextFailedAttempts;
+                shared.patchTask(task.taskId, { failedAttempts: nextFailedAttempts });
+            }
+        }
     }
     if (loop.lastError !== undefined) {
         if (loop.contextFailure && classifyFallbackError(loop.lastError).kind === 'context') {

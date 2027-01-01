@@ -46,6 +46,7 @@ import {
   type RoutingPlanRequest,
 } from '../routingPlan';
 import { workbuddySourceForProvider } from '../costRouter';
+import type { RouterMemoryMiddleware } from '../memory/middleware';
 import { isQoderTraeProviderId } from '../drivers/qoderTraeCli';
 import {
   editionForSourceId,
@@ -592,6 +593,8 @@ export interface BuildWorkerSlotsOptions {
   providerAccounts?: OrchestratorProviderAccountSource;
   allowDeepseekWorker?: boolean;
   accountKeysByProvider?: Record<string, string[]>;
+  /** Optional closed-loop router memory middleware for memory-aware worker ranking. */
+  routerMemory?: RouterMemoryMiddleware;
 }
 
 function providerCooldownFor(
@@ -973,7 +976,26 @@ export function buildOrchestratorWorkerSlots(options: BuildWorkerSlotsOptions): 
   let candidates: ReturnType<typeof buildPlanCandidates>['candidates'] = [];
   try {
     const built = buildPlanCandidates(request, state, configs);
-    candidates = rankCandidates(built.candidates, 'free_then_cheap', state);
+    const memoryScorer = options.routerMemory
+      ? (node: { provider: import('../types').ProviderConfig; model: import('../types').ProviderModelSpec }) =>
+          options.routerMemory!.scoreCandidate({
+            provider: node.provider,
+            model: node.model,
+            taskType: 'general',
+            complexity: 'medium',
+            estInputTokens: 1000,
+            fileCount: 0,
+            isWriteTask: false,
+            requiresWeb: false,
+            strategy: state.routing?.lockedTarget === 'free_first' ? 'free_first' : 'balanced',
+          })
+      : undefined;
+    candidates = rankCandidates(
+      built.candidates,
+      'free_then_cheap',
+      state,
+      memoryScorer ? { memoryScorer } : undefined,
+    );
   } catch {
     candidates = [];
   }
@@ -1336,6 +1358,8 @@ export interface OrchestratorCapabilities {
   nonRoutableWorkers: OrchestratorNonRoutableWorker[];
   tiers: Record<WorkerTier, number>;
   workerCount: number;
+  /** Compact <=180-token live routing card with EMA scores, safe input limits, and active pitfalls. */
+  routingCard?: string;
 }
 
 export interface CreateOrchestratorRunInput {
@@ -1382,6 +1406,8 @@ export interface CreateOrchestratorServiceOptions {
   providerCheckins?: () => Record<string, { loggedIn?: boolean; loginStatus?: string }> | undefined;
   allowDeepseekWorker?: boolean;
   accountKeysByProvider?: Record<string, string[]>;
+  /** Optional closed-loop router memory middleware for memory-aware worker ranking. */
+  routerMemory?: RouterMemoryMiddleware;
   /** Defaults to the user's `<hubDir>/verify.json`. */
   verify?: RunVerifier;
   telemetry?: {
@@ -1476,6 +1502,7 @@ export class OrchestratorService {
   private readonly providerCheckins?: () => Record<string, { loggedIn?: boolean; loginStatus?: string }> | undefined;
   private readonly allowDeepseekWorker?: boolean;
   private readonly accountKeysByProvider?: Record<string, string[]>;
+  private readonly routerMemory?: RouterMemoryMiddleware;
   private readonly telemetry?: {
     recordOrchestratorRun(stats: Partial<RunStats>): void;
     registerAbortHandler?(handler: (runId: string) => boolean | void): () => void;
@@ -1512,6 +1539,7 @@ export class OrchestratorService {
     this.providerCheckins = options.providerCheckins;
     this.allowDeepseekWorker = options.allowDeepseekWorker;
     this.accountKeysByProvider = options.accountKeysByProvider;
+    this.routerMemory = options.routerMemory;
     this.verify = options.verify ?? createRunVerifier(new ProjectVerifier(options.hubDir));
     this.telemetry = options.telemetry;
     if (this.telemetry) {
@@ -1614,6 +1642,7 @@ export class OrchestratorService {
       ...(this.providerAccounts ? { providerAccounts: this.providerAccounts } : {}),
       ...(this.allowDeepseekWorker === true ? { allowDeepseekWorker: true } : {}),
       ...(this.accountKeysByProvider ? { accountKeysByProvider: this.accountKeysByProvider } : {}),
+      ...(this.routerMemory ? { routerMemory: this.routerMemory } : {}),
     });
   }
 
@@ -2332,6 +2361,18 @@ export class OrchestratorService {
       tier_fast: 0,
     };
     for (const worker of workers) tiers[worker.tier] += 1;
+    let routingCard: string | undefined;
+    if (this.hubDir) {
+      try {
+        const raw = fs.readFileSync(path.join(this.hubDir, 'routing-card-cache.json'), 'utf8');
+        const parsed = JSON.parse(raw) as { text?: unknown };
+        if (typeof parsed?.text === 'string' && parsed.text.trim()) {
+          routingCard = parsed.text.trim();
+        }
+      } catch {
+        /* routing card cache is optional */
+      }
+    }
     return {
       ok: true,
       architecture: { mode, blocked, ...(reason ? { reason } : {}) },
@@ -2349,6 +2390,7 @@ export class OrchestratorService {
       ],
       tiers,
       workerCount: workers.length,
+      ...(routingCard ? { routingCard } : {}),
     };
   }
 

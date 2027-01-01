@@ -319,7 +319,17 @@ export function parseHubMcpArgs(args) {
   return options;
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+function isEntrypoint(entryPath, moduleUrl) {
+  if (!entryPath) return false;
+  const selfPath = fileURLToPath(moduleUrl);
+  try {
+    return fs.realpathSync(entryPath) === fs.realpathSync(selfPath);
+  } catch {
+    return path.resolve(entryPath) === path.resolve(selfPath);
+  }
+}
+
+if (isEntrypoint(process.argv[1], import.meta.url)) {
   try { console.log(JSON.stringify(configureHubMcp(parseHubMcpArgs(process.argv.slice(2))), null, 2)); }
   catch (error) { console.error(error.message); process.exitCode = 1; }
 }

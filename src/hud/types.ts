@@ -298,7 +298,14 @@ export interface VisibleProviderSummary {
   category?: ProviderCategory;
   endpoint?: string;
   hasApiKey: boolean;
-  apiKeySlots?: Array<{ id: string; label: string; enabled: boolean; configured: boolean }>;
+  apiKeySlots?: Array<{
+    id: string;
+    label: string;
+    enabled: boolean;
+    configured: boolean;
+    maskedKey?: string;
+    isPrimary?: boolean;
+  }>;
   baseUrl?: string;
   workbuddySource?: 'cn' | 'intl';
   resetTimezone?: string;
@@ -306,6 +313,13 @@ export interface VisibleProviderSummary {
   source?: 'builtin' | 'custom_config' | 'custom_models';
   deletable?: boolean;
   userAdded?: boolean;
+  billing?: {
+    userBillingTag: 'free_verified' | 'paid_subscription' | 'paid_payg' | 'unknown';
+    monthlySubscriptionUsd?: number;
+    costSensitivity?: number;
+    note?: string;
+    updatedAt?: string;
+  };
 }
 
 export type WorkbuddyFreeQuotaSource = 'local_cache' | 'cli' | 'reconcile' | 'unavailable';
@@ -1296,6 +1310,8 @@ export interface ProviderAccountPublic {
   accountId: string;
   label: string;
   active: boolean;
+  /** Whether an isolated CLI profile for this account currently holds credentials. */
+  hasAuth?: boolean;
 }
 
 export interface LocalModelIdleConfig {
@@ -2317,6 +2333,7 @@ export const HUB_CHANNELS = {
   addProvider: 'hub:add-provider',
   deleteProvider: 'hub:delete-provider',
   discoverProviderModels: 'hub:discover-provider-models',
+  testProviderConnection: 'hub:test-provider-connection',
   refreshProviderPricing: 'hub:refresh-provider-pricing',
   setLocalModelIdle: 'hub:set-local-model-idle',
   setWebAccess: 'hub:set-web-access',
@@ -2364,6 +2381,7 @@ export type HubIpcAction =
   | 'add-provider'
   | 'delete-provider'
   | 'discover-provider-models'
+  | 'test-provider-connection'
   | 'refresh-provider-pricing'
   | 'set-local-model-idle'
   | 'set-web-access'

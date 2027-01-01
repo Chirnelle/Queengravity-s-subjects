@@ -15,10 +15,14 @@ const node_crypto_1 = require("node:crypto");
 const apiAgent_1 = require("./drivers/apiAgent");
 const qoderTraeCli_1 = require("./drivers/qoderTraeCli");
 const cliSubagent_1 = require("./drivers/cliSubagent");
+const taskClassifier_1 = require("./routing/taskClassifier");
+const middleware_1 = require("./memory/middleware");
+const contextBudgetGuard_1 = require("./memory/contextBudgetGuard");
 const fallbackRouter_1 = require("./fallbackRouter");
 const routingPlan_1 = require("./routingPlan");
 const contractV1_1 = require("./contractV1");
 const types_1 = require("./types");
+const workbuddyProfiles_1 = require("./workbuddyProfiles");
 const taskMetadata_1 = require("./taskMetadata");
 const workspaceLock_1 = require("./workspaceLock");
 const contextCompactor_1 = require("./contextCompactor");
@@ -75,6 +79,7 @@ class TaskManager {
         this.now = options.now ?? Date.now;
         this.telemetry = options.telemetry;
         this.analytics = options.analytics;
+        this.routerMemory = options.routerMemory;
         this.onDeepseekUsage = options.onDeepseekUsage;
         this.onLocalModelActivity = options.onLocalModelActivity;
     }
@@ -202,7 +207,13 @@ class TaskManager {
      */
     recordWorkbuddyAuthFailure(sourceId, auth) {
         try {
-            this.store.setWorkbuddyConfig({ auth, loggedIn: false }, sourceId);
+            const profileDir = this.hubDir ? (0, workbuddyProfiles_1.getWorkbuddyProfileDir)(this.hubDir, sourceId) : undefined;
+            const localAuthStamp = profileDir ? (0, workbuddyProfiles_1.getWorkbuddyLocalAuthStamp)(profileDir) : undefined;
+            const nextAuth = {
+                ...auth,
+                ...(localAuthStamp ? { localAuthStamp } : {}),
+            };
+            this.store.setWorkbuddyConfig({ auth: nextAuth, loggedIn: false }, sourceId);
         }
         catch {
             /* best-effort persistence */
@@ -266,6 +277,7 @@ class TaskManager {
             lastError: undefined,
             failedProvidersInTask: new Set(),
             fallbackFailuresInTask: 0,
+            failedAttempts: [],
         };
         const candidateWindow = (candidate) => {
             const raw = Number(candidate.model?.context_window);
@@ -302,6 +314,19 @@ class TaskManager {
         const packed = request.files?.length ? (0, apiAgent_1.packContextFiles)(request.files, { cwd: request.cwd }) : '';
         const context = [request.context, packed].filter(Boolean).join('\n\n') || undefined;
         const estimatedTokens = (0, fallbackRouter_1.estimateRequestTokens)(effectivePrompt, context);
+        const taskProfile = (0, taskClassifier_1.classifyTaskProfile)({
+            prompt: effectivePrompt,
+            ...(context ? { context } : {}),
+            readOnly: !isWriteTask,
+            ...(request.allowedPaths ? { allowedPaths: request.allowedPaths } : {}),
+            webAccess: request.webAccess === true,
+            estimatedTokens,
+            toolName: tool,
+        });
+        const routerTaskType = (0, middleware_1.mapClassifierTaskType)(taskProfile.taskType, !isWriteTask);
+        if (this.routerMemory?.isAvailable()) {
+            this.routerMemory.observeMainAgentFollowUp(sessionKey, effectivePrompt, request.allowedPaths);
+        }
         let visibleProviderIds;
         try {
             visibleProviderIds = new Set(this.store
@@ -343,6 +368,25 @@ class TaskManager {
             ...(pinnedProviderId ? { pinnedProviderId, disableInternalFailover: noInternalFailover } : {}),
             requiresLocalFiles: Boolean(request.files && request.files.length > 0),
             ...(request.webAccess === true ? { webAccess: true } : {}),
+            prompt: effectivePrompt,
+            readOnly: !isWriteTask,
+            ...(this.routerMemory?.isAvailable() && this.routerMemory.getConfig().routingMode === 'active'
+                ? {
+                    memoryScorer: (node) => this.routerMemory.scoreCandidate({
+                        provider: node.provider,
+                        model: node.model,
+                        taskType: routerTaskType,
+                        complexity: taskProfile.complexity,
+                        estInputTokens: estimatedTokens,
+                        fileCount: request.allowedPaths?.length ?? request.files?.length ?? 0,
+                        isWriteTask,
+                        requiresWeb: request.webAccess === true,
+                        strategy: effectiveInitialState.routing?.lockedTarget === 'free_first'
+                            ? 'free_first'
+                            : 'balanced',
+                    }),
+                }
+                : {}),
         }, planState, initialConfigs);
         const decision = plan.decisionMeta;
         for (const entry of plan.decisionMeta.skipped) {
@@ -474,12 +518,92 @@ class TaskManager {
                 ...(c.warning ? { warning: c.warning } : {}),
                 ...(c.workbuddySource ? { workbuddySource: c.workbuddySource } : {}),
             }));
-            const candidates = (0, fallbackGuard_1.dedupeAndInterleaveCandidates)(selected, (provider, providerId) => (0, fallbackGuard_1.resolveSourceIdForProvider)(provider, providerId));
+            let candidates = (0, fallbackGuard_1.dedupeAndInterleaveCandidates)(selected, (provider, providerId) => (0, fallbackGuard_1.resolveSourceIdForProvider)(provider, providerId));
             if (!candidates.length) {
                 throw new fallbackGuard_1.TaskManagerError('NO_CANDIDATES', `No eligible provider for target "${target}".`, {
                     status: 422,
                     details: buildErrorDetails({ target }),
                 });
+            }
+            // Pre-dispatch Context Budget Guard (predicts multi-turn peak via historical expansion EMA)
+            let guardedMaxTurns = effectiveMaxTurns;
+            let guardedMaxToolOutputChars;
+            if (this.routerMemory?.isAvailable() && candidates.length > 0) {
+                const primary = candidates[0];
+                let budgetDecision = this.routerMemory.evaluatePreDispatch({
+                    provider: primary.provider,
+                    model: primary.model,
+                    taskType: routerTaskType,
+                    estInputTokens: estimatedTokens,
+                    ...(effectiveMaxTurns !== undefined ? { policyMaxTurnsCap: effectiveMaxTurns } : {}),
+                });
+                if (budgetDecision.action === 'reject_budget' && !explicitSingleTarget && candidates.length > 1) {
+                    const safeIdx = candidates.findIndex((c, idx) => {
+                        if (idx === 0)
+                            return false;
+                        const alt = this.routerMemory.evaluatePreDispatch({
+                            provider: c.provider,
+                            model: c.model,
+                            taskType: routerTaskType,
+                            estInputTokens: estimatedTokens,
+                            ...(effectiveMaxTurns !== undefined ? { policyMaxTurnsCap: effectiveMaxTurns } : {}),
+                        });
+                        return alt.action !== 'reject_budget';
+                    });
+                    if (safeIdx > 0) {
+                        const promoted = candidates[safeIdx];
+                        candidates = [promoted, ...candidates.slice(0, safeIdx), ...candidates.slice(safeIdx + 1)];
+                        budgetDecision = this.routerMemory.evaluatePreDispatch({
+                            provider: promoted.provider,
+                            model: promoted.model,
+                            taskType: routerTaskType,
+                            estInputTokens: estimatedTokens,
+                            ...(effectiveMaxTurns !== undefined ? { policyMaxTurnsCap: effectiveMaxTurns } : {}),
+                        });
+                    }
+                }
+                this.routerMemory.recordRoutingDecision({
+                    runId: task.taskId,
+                    sessionId: sessionKey,
+                    taskType: routerTaskType,
+                    estInputTokens: estimatedTokens,
+                    policyName: this.routerMemory.getConfig().policy,
+                    selectedSubagentId: candidates[0].nodeKey,
+                    selectedWeight: plan.candidates[0]?.scoreBreakdown?.totalScore ?? 0,
+                    propensityScore: 1.0,
+                    candidatesSnapshotJson: JSON.stringify(candidates.slice(0, 5).map((c) => ({ nodeKey: c.nodeKey, ctx: c.model.context_window }))),
+                    budgetGuardAction: budgetDecision.action,
+                });
+                if (budgetDecision.action === 'reject_budget' && budgetDecision.rejection) {
+                    const largestAlt = candidates
+                        .slice(1)
+                        .sort((a, b) => (b.model.context_window || 0) - (a.model.context_window || 0))[0];
+                    const rejection = largestAlt
+                        ? this.routerMemory.evaluatePreDispatch({
+                            provider: candidates[0].provider,
+                            model: candidates[0].model,
+                            taskType: routerTaskType,
+                            estInputTokens: estimatedTokens,
+                            largerAlternativeHint: {
+                                subagentId: largestAlt.nodeKey,
+                                safeInputTokens: (0, contextBudgetGuard_1.computeSafeInputTokens)(largestAlt.model.context_window || 0, largestAlt.provider.driver, budgetDecision.expansionRatioUsed),
+                            },
+                        }).rejection ?? budgetDecision.rejection
+                        : budgetDecision.rejection;
+                    throw new fallbackGuard_1.TaskManagerError('PRECHECK_CONTEXT_OVERFLOW_RISK', rejection.suggested_actions[0]?.detail || 'Predicted peak context exceeds safety threshold.', {
+                        status: 422,
+                        details: rejection,
+                    });
+                }
+                if (budgetDecision.maxTurnsBudget > 0) {
+                    guardedMaxTurns =
+                        effectiveMaxTurns !== undefined
+                            ? Math.min(effectiveMaxTurns, budgetDecision.maxTurnsBudget)
+                            : budgetDecision.maxTurnsBudget;
+                }
+                if (budgetDecision.maxToolOutputChars > 0) {
+                    guardedMaxToolOutputChars = budgetDecision.maxToolOutputChars;
+                }
             }
             const shared = {
                 store: this.store,
@@ -513,7 +637,8 @@ class TaskManager {
                 request,
                 effectivePrompt,
                 ...(context ? { context } : {}),
-                ...(effectiveMaxTurns !== undefined ? { effectiveMaxTurns } : {}),
+                ...(guardedMaxTurns !== undefined ? { effectiveMaxTurns: guardedMaxTurns } : {}),
+                ...(guardedMaxToolOutputChars !== undefined ? { maxToolOutputChars: guardedMaxToolOutputChars } : {}),
                 ...(timeoutMs !== undefined ? { timeoutMs } : {}),
                 fallbackOn,
                 pinnedMode,
@@ -655,9 +780,90 @@ class TaskManager {
                 this.dirtyTargets.delete(inflightKey);
             if (demiurgeMode)
                 this.demiurgeScheduler.recordOutcome(sessionKey, true);
+            if (this.routerMemory?.isAvailable()) {
+                const chosenProvider = initialConfigs.providers.providers.find((p) => p.id === (loop.chosenProviderId ?? result.provider)) ??
+                    plan.candidates[0]?.provider;
+                const chosenModel = chosenProvider?.models?.find((m) => m.id === (loop.chosenModelId ?? result.model)) ??
+                    plan.candidates[0]?.model;
+                if (chosenProvider && chosenModel) {
+                    this.routerMemory.onRunCompleted({
+                        runId: task.taskId,
+                        sessionId: sessionKey,
+                        provider: chosenProvider,
+                        model: chosenModel,
+                        toolName: tool,
+                        prompt: effectivePrompt,
+                        readOnly: !isWriteTask,
+                        ...(trackedAllowedPaths.length ? { allowedPaths: trackedAllowedPaths } : {}),
+                        ...(request.thinking_level ? { thinkingLevel: request.thinking_level } : {}),
+                        inputTokens: loop.initialInputTokens || estimatedTokens,
+                        peakContextTokens: loop.peakContextTokens || loop.lastUsage?.input || estimatedTokens,
+                        totalInputTokens: loop.lastUsage?.input || estimatedTokens,
+                        totalOutputTokens: loop.lastUsage?.output || 0,
+                        cachedInputTokens: loop.lastUsage?.cached || 0,
+                        turnsUsed: loop.turnsUsed || 1,
+                        ...(effectiveMaxTurns !== undefined ? { maxTurnsBudget: effectiveMaxTurns } : {}),
+                        toolCalls: loop.toolCallsCount || 0,
+                        toolErrorCount: loop.toolErrorCount || 0,
+                        toolSchemaErrorCount: loop.toolSchemaErrorCount || 0,
+                        emptySearchCount: loop.emptySearchCount || 0,
+                        repeatedCallCount: loop.repeatedCallCount || 0,
+                        compactionCount: loop.compactionCount || 0,
+                        toolTruncationCount: loop.toolTruncationCount || 0,
+                        ok: true,
+                        outputText: result.text,
+                        modifiedFilesCount: loop.modifiedFilesCount || 0,
+                        allModifiedWithinScope: true,
+                        ...(loop.lastCostUsd !== undefined ? { estimatedCostUsd: loop.lastCostUsd } : {}),
+                        latencyMs: Math.max(0, this.now() - initialNow),
+                        providersForCard: initialConfigs.providers.providers,
+                        disabledProviders: initialState.disabledProviders,
+                        modeLabel: architecturePolicy.mode,
+                    });
+                }
+            }
             return result;
         }
         catch (error) {
+            if (this.routerMemory?.isAvailable()) {
+                const failedProvider = initialConfigs.providers.providers.find((p) => p.id === loop.chosenProviderId) ??
+                    plan.candidates[0]?.provider;
+                const failedModel = failedProvider?.models?.find((m) => m.id === loop.chosenModelId) ??
+                    plan.candidates[0]?.model;
+                if (failedProvider && failedModel) {
+                    this.routerMemory.onRunCompleted({
+                        runId: task.taskId,
+                        sessionId: sessionKey,
+                        provider: failedProvider,
+                        model: failedModel,
+                        toolName: tool,
+                        prompt: effectivePrompt,
+                        readOnly: !isWriteTask,
+                        ...(trackedAllowedPaths.length ? { allowedPaths: trackedAllowedPaths } : {}),
+                        ...(request.thinking_level ? { thinkingLevel: request.thinking_level } : {}),
+                        inputTokens: loop.initialInputTokens || estimatedTokens,
+                        peakContextTokens: loop.peakContextTokens || loop.lastUsage?.input || estimatedTokens,
+                        totalInputTokens: loop.lastUsage?.input || estimatedTokens,
+                        totalOutputTokens: loop.lastUsage?.output || 0,
+                        cachedInputTokens: loop.lastUsage?.cached || 0,
+                        turnsUsed: loop.turnsUsed || 1,
+                        toolCalls: loop.toolCallsCount || 0,
+                        toolErrorCount: loop.toolErrorCount || 0,
+                        toolSchemaErrorCount: loop.toolSchemaErrorCount || 0,
+                        emptySearchCount: loop.emptySearchCount || 0,
+                        repeatedCallCount: loop.repeatedCallCount || 0,
+                        compactionCount: loop.compactionCount || 0,
+                        toolTruncationCount: loop.toolTruncationCount || 0,
+                        ok: false,
+                        aborted: controller.signal.aborted,
+                        error,
+                        latencyMs: Math.max(0, this.now() - initialNow),
+                        providersForCard: initialConfigs.providers.providers,
+                        disabledProviders: initialState.disabledProviders,
+                        modeLabel: architecturePolicy.mode,
+                    });
+                }
+            }
             (0, fallbackGuard_1.finalizeRunFailure)({
                 error,
                 store: this.store,

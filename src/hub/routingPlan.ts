@@ -68,6 +68,7 @@ import {
   computeTaskModelFitScore,
   type TaskProfile,
 } from './routing/taskClassifier';
+import type { PolicyScoreResult } from './memory/types';
 import { computeEffectiveBlendedCost } from './routing/costScorer';
 import { sharedPromptCacheTracker } from './quota/cacheMetrics';
 import {
@@ -135,6 +136,11 @@ export interface RoutingPlanRequest {
   requiresLocalFiles?: boolean;
   /** Prefer API-agent providers so web_search/web_fetch tools are available. */
   webAccess?: boolean;
+  /** Optional raw prompt / readOnly flag for task-aware dynamic memory scoring. */
+  prompt?: string;
+  readOnly?: boolean;
+  /** Optional dynamic EMA/Bandit candidate scorer from RouterMemoryMiddleware. */
+  memoryScorer?: (node: EligibleNode, taskProfile: TaskProfile | null) => PolicyScoreResult | null;
 }
 
 export interface ScopeDecision {
@@ -269,6 +275,8 @@ export interface RankCandidatesOptions {
   taskProfile?: TaskProfile;
   /** Phase 2A — raw prompt; classified on the fly when no taskProfile is given. */
   prompt?: string;
+  /** Optional dynamic EMA/Bandit candidate scorer from RouterMemoryMiddleware. */
+  memoryScorer?: (node: EligibleNode, taskProfile: TaskProfile | null) => PolicyScoreResult | null;
 }
 
 export interface BuildPlanCandidatesResult {
@@ -529,6 +537,65 @@ export function computeRecentModelHealthPenalty(
   return -Math.round(45 * failRate);
 }
 
+export interface MemoryFusionAdjustments {
+  capabilityScore: number;
+  memoryContribution: number;
+  memoryWeight: number;
+  circuitPenalty: number;
+  headroomRiskPenalty: number;
+}
+
+export function computeMemoryFusionAdjustments(
+  memoryScore: PolicyScoreResult,
+  options: { providerPriorityEnabled: boolean },
+): MemoryFusionAdjustments {
+  const clamp01 = (v: number): number => Math.max(0, Math.min(1, Number.isFinite(v) ? v : 0));
+  const round2 = (v: number): number => Math.round(v * 100) / 100;
+  const c = memoryScore.components;
+  // Non-economic capability score (excludes c.cost so isFree + costScore are never double-counted).
+  const explore = Math.max(0, Math.min(0.12, Number.isFinite(c.explore) ? c.explore : 0));
+  const capabilityScore =
+    0.42 * clamp01(c.quality) +
+    0.31 * clamp01(c.reliability) +
+    0.18 * clamp01(c.headroom) +
+    0.09 * clamp01(c.latency) +
+    explore;
+
+  const NEUTRAL = 0.75;
+  let memoryWeight: number;
+  let memoryContribution: number;
+  if (options.providerPriorityEnabled) {
+    if (capabilityScore >= 0.65) {
+      // Healthy nodes: narrow nudge that respects user's explicit providerPriority drag order.
+      memoryWeight = 16;
+      memoryContribution = round2(Math.max(-4, Math.min(4, (capabilityScore - NEUTRAL) * 16)));
+    } else {
+      // Genuinely degraded nodes: steep penalty so failing top-priority providers are bypassed.
+      memoryWeight = 70;
+      memoryContribution = round2(Math.max(-48, -1.6 - (0.65 - capabilityScore) * 70));
+    }
+  } else {
+    memoryWeight = 55;
+    memoryContribution = round2(Math.max(-28, Math.min(22, (capabilityScore - NEUTRAL) * 55)));
+  }
+
+  const mult = Number.isFinite(c.circuitMultiplier) ? c.circuitMultiplier : 1;
+  // L2 OPEN (-260) strictly dominates preferApi(120) + isFree(100) + providerPriority(30) = 250.
+  const circuitPenalty = mult <= 0.15 ? -260 : mult < 0.99 ? -45 : 0;
+
+  const headroom = clamp01(c.headroom);
+  const headroomRiskPenalty =
+    headroom < 0.15 ? -round2(((0.15 - headroom) / 0.15) * 140) : 0;
+
+  return {
+    capabilityScore,
+    memoryContribution,
+    memoryWeight,
+    circuitPenalty,
+    headroomRiskPenalty,
+  };
+}
+
 export function rankCandidatesWithBreakdown(
   nodes: EligibleNode[],
   strategy: RoutingStrategy | 'geminiTeam',
@@ -602,7 +669,40 @@ export function rankCandidatesWithBreakdown(
       totalScore += contribution;
     }
     const healthPenalty = computeRecentModelHealthPenalty(state, canonical, node.model.id);
-    if (healthPenalty < 0) {
+    const memoryScore =
+      profileKey !== 'single_target' && typeof options.memoryScorer === 'function'
+        ? options.memoryScorer(node, taskProfile)
+        : null;
+    if (memoryScore) {
+      const providerPriorityEnabled = Boolean(
+        state.providerPriority?.enabled &&
+          Array.isArray(state.providerPriority.order) &&
+          state.providerPriority.order.length > 0,
+      );
+      const adj = computeMemoryFusionAdjustments(memoryScore, { providerPriorityEnabled });
+      features.routerMemory = {
+        raw: Math.round(adj.capabilityScore * 1000) / 1000,
+        weight: adj.memoryWeight,
+        contribution: adj.memoryContribution,
+      };
+      totalScore += adj.memoryContribution;
+      if (adj.circuitPenalty < 0) {
+        features.routerMemoryCircuit = {
+          raw: -1,
+          weight: Math.abs(adj.circuitPenalty),
+          contribution: adj.circuitPenalty,
+        };
+        totalScore += adj.circuitPenalty;
+      }
+      if (adj.headroomRiskPenalty < 0) {
+        features.routerMemoryHeadroomRisk = {
+          raw: Math.round((adj.headroomRiskPenalty / 140) * 1000) / 1000,
+          weight: 140,
+          contribution: adj.headroomRiskPenalty,
+        };
+        totalScore += adj.headroomRiskPenalty;
+      }
+    } else if (healthPenalty < 0) {
       features.recentHealthPenalty = { raw: healthPenalty, weight: 1, contribution: healthPenalty };
       totalScore += healthPenalty;
     }
@@ -1829,6 +1929,7 @@ function pickApiModel(
 }
 
 function isChainProviderAvailable(provider: ProviderConfig, state: HubState): boolean {
+  if (provider.driver === 'agy_official_native' || provider.escalation_only === true) return false;
   if (isProviderDisabled(state, provider.id)) return false;
   const wbSource = workbuddySourceForProvider(provider);
   if (
@@ -2029,6 +2130,7 @@ function buildConfiguredPool(
       }
       continue;
     }
+    if (provider.driver === 'agy_official_native' || provider.escalation_only === true) continue;
     const isRoutableCli = provider.driver === 'cli_subagent' && isQoderTraeProviderId(provider.id);
     const isRoutableIde = provider.driver === 'ide';
     if (provider.driver !== 'api_agent' && !isRoutableCli && !isRoutableIde && mode !== 'all') continue;
@@ -2291,6 +2393,11 @@ function gateNode(
     }
     return {};
   };
+
+  // 0. Agy Official escalation-only isolation (never enters automatic routing pools)
+  if (provider.driver === 'agy_official_native' || provider.escalation_only === true) {
+    return addSkipped('agy_official_escalation_only');
+  }
 
   // 1. Disabled
   const disabled = wbSource
@@ -2938,6 +3045,8 @@ export function resolveRoutingPlan(
   const ranked = rankCandidates(eligibleNodes, scope.strategy, effectiveState, {
     ...(preferCliForLocalFiles ? { requiresLocalFiles: true } : {}),
     ...(preferApiForWebAccess ? { webAccess: true } : {}),
+    ...(request.prompt ? { prompt: request.prompt } : {}),
+    ...(request.memoryScorer ? { memoryScorer: request.memoryScorer } : {}),
   });
   const first = ranked[0];
   const reason = buildAllowedReason(reasonHint, scope, first);

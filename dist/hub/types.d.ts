@@ -10,6 +10,8 @@ import type { FreeAuthPublicSession } from './freeProviderAuth';
 import type { TraeWorkerPublicStatus } from './ide/types';
 import type { VerificationResult } from './verify';
 import type { WebAccessConfig } from './webTools';
+import type { ProviderBillingProfile, UserBillingTag } from './memory/types';
+export type { ProviderBillingProfile, UserBillingTag } from './memory/types';
 export type { CapsuleVisualPhase, HudDegradedReason, HudVisualSignals, HudVisualTelemetry, } from './hudVisualState';
 export type { ContextCompactionConfig } from './contextCompactor';
 export type ThinkingLevel = 'off' | 'low' | 'medium' | 'high';
@@ -49,9 +51,11 @@ export interface ProviderModelSpec {
     /** REQ-032 — false when CLI reports the model is unavailable on current plan. */
     available?: boolean;
     unavailableReason?: string;
+    /** Optional per-model user-declared real billing tag (overrides provider billing & catalog is_free). */
+    user_billing_tag?: UserBillingTag;
 }
-export type ProviderDriver = 'api_agent' | 'cli_subagent' | 'ide';
-export type QuotaDriver = 'balance_api' | 'rate_limit' | 'local_ledger' | 'oauth_credits';
+export type ProviderDriver = 'api_agent' | 'cli_subagent' | 'ide' | 'agy_official_native';
+export type QuotaDriver = 'balance_api' | 'rate_limit' | 'local_ledger' | 'oauth_credits' | 'agy_official_ledger';
 export interface ProviderApiKeySlot {
     /** Stable slot identifier within the provider (e.g. "key-1", "work", "backup"). */
     id: string;
@@ -71,6 +75,10 @@ export interface ProviderApiKeySlotPublic {
     label: string;
     enabled: boolean;
     configured: boolean;
+    /** Safe masked preview showing only the first & last few chars (never full secret). */
+    maskedKey?: string;
+    /** True when projected from legacy top-level provider.apiKey / apiKeyEnc / api_key_ref. */
+    isPrimary?: boolean;
 }
 export interface ProviderConfig {
     id: string;
@@ -86,6 +94,8 @@ export interface ProviderConfig {
     apiKeyEnc?: string;
     /** Multi-API key pool for the same provider (concurrent/failover key slots). */
     apiKeys?: ProviderApiKeySlot[];
+    /** Optional custom display name for the legacy primary API key slot. */
+    primaryKeyLabel?: string;
     thinking_mapping?: ThinkingMapping;
     /** Default thinking level for this provider (editable in providers.json; overridden by request/HUD). */
     thinking_level?: ThinkingLevel;
@@ -102,6 +112,12 @@ export interface ProviderConfig {
     profileDirName?: string;
     /** REQ-017 §1.1 — set on providers created via `+ Add Provider` (or promoted). */
     userAdded?: boolean;
+    /** Default enabled state for built-in providers (e.g. `agy_official` defaults to false). */
+    enabled?: boolean;
+    /** When true, provider is permanently excluded from automatic routing pools (auto/free_first/etc.). */
+    escalation_only?: boolean;
+    /** User-declared real billing profile (overrides catalog is_free & provider-id regex heuristics). */
+    billing?: ProviderBillingProfile;
     models: ProviderModelSpec[];
 }
 export interface ProvidersConfigFile {
@@ -143,6 +159,13 @@ export interface TaskContextUsage {
     outputTokens?: number;
     cachedTokens?: number;
     reasoningTokens?: number;
+}
+export interface TaskFailedAttempt {
+    provider: string;
+    model?: string;
+    error?: string;
+    failureKind?: string;
+    at: string;
 }
 export interface TaskSnapshot {
     taskId: string;
@@ -188,6 +211,8 @@ export interface TaskSnapshot {
     };
     logs: string[];
     error?: string;
+    /** Per-candidate failures followed by a successful fallback attempt. */
+    failedAttempts?: TaskFailedAttempt[];
 }
 export type WorkbuddyFreeQuotaSource = 'local_cache' | 'cli' | 'reconcile' | 'unavailable';
 export declare const WORKBUDDY_EDITIONS: readonly ["cn", "intl", "cloudhosted", "selfhosted", "iOA"];
@@ -337,6 +362,7 @@ export interface WorkbuddyAuthInfo {
     lastAuthError?: string;
     lastErrorCode?: string | number;
     lastProbeError?: string;
+    localAuthStamp?: string;
 }
 export interface WorkbuddySourceState {
     enabled: boolean;
@@ -741,6 +767,8 @@ export interface VisibleProviderSummary {
     deletable?: boolean;
     /** True for user-added (or promoted) providers in `providers.json`. */
     userAdded?: boolean;
+    /** User-declared real billing profile for cost-aware routing. */
+    billing?: ProviderBillingProfile;
 }
 export interface ProviderStats {
     runTokens: number;

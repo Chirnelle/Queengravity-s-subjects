@@ -20,6 +20,7 @@ import {
   type IdleShutdownCategory,
 } from './localModelLifecycle';
 import { handleHubRequest } from './httpRoutes';
+import { RouterMemoryMiddleware } from './memory/middleware';
 import { FreeProviderAuthManager } from './freeProviderAuth';
 import { findFreeProviderBlueprint } from './freeProviderCatalog';
 import { enrollFreeProviderConfig } from './freeProviderOnboarding';
@@ -1568,6 +1569,18 @@ export async function createHubRuntime(options: HubRuntimeOptions): Promise<HubR
     },
   });
   localModelLifecycle.registerManagedStopper('browser_auth', () => authBrowser.stop(), 'ide');
+  const routerMemory = new RouterMemoryMiddleware({ hubDir });
+  try {
+    const initialCfg = store.getConfigs();
+    const initialHubState = store.getState();
+    routerMemory.refreshRoutingCardCache({
+      providers: initialCfg.providers.providers,
+      disabledProviders: initialHubState.disabledProviders,
+      modeLabel: initialHubState.architecture?.mode ?? 'orchestrator',
+    });
+  } catch {
+    /* initial routing card cache refresh is best-effort */
+  }
   const tasks = new TaskManager({
     store,
     quota,
@@ -1576,6 +1589,7 @@ export async function createHubRuntime(options: HubRuntimeOptions): Promise<HubR
     hubDir,
     telemetry,
     analytics,
+    routerMemory,
     profileLock: workbuddyProfileLock,
     providerAccounts: providerAccountStore,
     traeWorker,
@@ -1863,6 +1877,7 @@ export async function createHubRuntime(options: HubRuntimeOptions): Promise<HubR
       advisorCoordinator,
       telemetry,
       analytics,
+      routerMemory,
       onTelemetryReport,
       visualTracker,
       getHudSignals: buildHudSignals,
@@ -2505,6 +2520,11 @@ export async function createHubRuntime(options: HubRuntimeOptions): Promise<HubR
         await traeWorker.stop();
       } catch {
         /* TRAE worker bridge shutdown is best-effort */
+      }
+      try {
+        routerMemory.close();
+      } catch {
+        /* best-effort router memory sqlite close */
       }
       await cdpBrowser.stop().catch(() => undefined);
       await authBrowser.stop().catch(() => undefined);

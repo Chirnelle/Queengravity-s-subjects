@@ -42,6 +42,7 @@ exports.applyFreeFirstProviderPriority = applyFreeFirstProviderPriority;
 exports.orderExpiringWorkbuddyPaidEntries = orderExpiringWorkbuddyPaidEntries;
 exports.resolveSubagentOverride = resolveSubagentOverride;
 const types_1 = require("./types");
+const billingResolver_1 = require("./memory/billingResolver");
 const workbuddyProfiles_1 = require("./workbuddyProfiles");
 const workbuddyModels_1 = require("./workbuddyModels");
 const routingPlan_1 = require("./routingPlan");
@@ -571,16 +572,9 @@ function modelPricing(model) {
         output: priced.price_per_1m_out ?? priced.output_cost_per_1m,
     };
 }
-/** True when a model is free (explicit flag, local provider, or zero price). */
+/** True when a model is free (user-declared billing tag takes strict precedence over catalog flags). */
 function isModelFree(provider, model) {
-    if (model.is_free === true)
-        return true;
-    if (provider.category === 'local')
-        return true;
-    const { input, output } = modelPricing(model);
-    if (input === 0 && output === 0)
-        return true;
-    return false;
+    return (0, billingResolver_1.isProviderModelRealFree)(provider, model);
 }
 /** Blended per-1M-token cost heuristic (input + 3x output). 0 for free models. */
 function blendedModelCost(provider, model) {
@@ -630,7 +624,12 @@ function rankFreeThenCheapCandidates(options) {
     }, routingState, configs);
     if (built.candidates.length === 0)
         return [];
-    const ranked = (0, routingPlan_1.rankFreeThenCheapNodes)(built.candidates, state);
+    const rankOpts = {
+        ...(options.memoryScorer ? { memoryScorer: options.memoryScorer } : {}),
+        ...(options.prompt ? { prompt: options.prompt } : {}),
+        ...(options.taskProfile ? { taskProfile: options.taskProfile } : {}),
+    };
+    const ranked = (0, routingPlan_1.rankFreeThenCheapNodes)(built.candidates, state, rankOpts);
     return ranked.map((candidate) => ({
         nodeKey: candidate.nodeKey,
         provider: candidate.provider,

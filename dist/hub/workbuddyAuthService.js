@@ -1327,9 +1327,31 @@ async function authProbe(options, sourceId, opts) {
     }
     const profileDir = (0, workbuddyProfiles_1.getWorkbuddyProfileDir)(options.hubDir, canonical);
     const edition = (0, workbuddyProfiles_1.editionForSourceId)(canonical);
+    const existingBefore = authGetForSource(options, canonical);
     const result = await authRunProbe(options, profileDir, edition, opts);
     const nowIso = new Date(authNowMs(options)).toISOString();
+    const localAuthStamp = (0, workbuddyProfiles_1.getWorkbuddyLocalAuthStamp)(profileDir);
     if (result.ok && result.outcome === 'connected_verified') {
+        const protectedExisting = existingBefore &&
+            (existingBefore.state === 'auth_expired' || existingBefore.state === 'account_restricted')
+            ? existingBefore
+            : undefined;
+        const stampChanged = protectedExisting?.localAuthStamp !== undefined &&
+            localAuthStamp !== undefined &&
+            protectedExisting.localAuthStamp !== localAuthStamp;
+        if (protectedExisting && !stampChanged) {
+            const blocked = {
+                ...result,
+                ok: false,
+                outcome: protectedExisting.state,
+                error: protectedExisting.lastAuthError ??
+                    'WorkBuddy auth requires re-login; local auth has not changed since the last failure.',
+                ...(protectedExisting.lastErrorCode !== undefined
+                    ? { errorCode: protectedExisting.lastErrorCode }
+                    : {}),
+            };
+            return blocked;
+        }
         authSet(options, canonical, { state: 'connected_verified', verifiedAt: nowIso });
     }
     else if (result.outcome === 'auth_expired') {
@@ -1338,6 +1360,7 @@ async function authProbe(options, sourceId, opts) {
             verifiedAt: null,
             lastAuthError: sanitizeAuthError(result.error || 'Authentication required'),
             ...(result.errorCode !== undefined ? { lastErrorCode: result.errorCode } : {}),
+            ...(localAuthStamp ? { localAuthStamp } : {}),
         });
     }
     else if (result.outcome === 'account_restricted') {
@@ -1346,13 +1369,13 @@ async function authProbe(options, sourceId, opts) {
             verifiedAt: null,
             lastAuthError: sanitizeAuthError(result.error || 'Account restricted (11140)'),
             lastErrorCode: result.errorCode !== undefined ? result.errorCode : 11140,
+            ...(localAuthStamp ? { localAuthStamp } : {}),
         });
     }
     else {
-        const existing = authGetForSource(options, canonical);
-        if (existing) {
+        if (existingBefore) {
             authSet(options, canonical, {
-                ...existing,
+                ...existingBefore,
                 lastProbeError: sanitizeAuthError(result.error || result.outcome),
             });
         }

@@ -46,6 +46,8 @@ exports.runApiAgentTask = runApiAgentTask;
 const node_crypto_1 = require("node:crypto");
 const fs = __importStar(require("node:fs"));
 const path = __importStar(require("node:path"));
+const node_crypto_2 = require("node:crypto");
+const contextBudgetGuard_1 = require("../memory/contextBudgetGuard");
 const requestOptions_1 = require("../../proxy/requestOptions");
 const config_1 = require("../config");
 const apiAgentTools_1 = require("./apiAgentTools");
@@ -722,6 +724,9 @@ async function runApiAgentTask(options) {
             ...(options.allowedWritePaths ? { allowedWritePaths: options.allowedWritePaths } : {}),
             ...(options.denyPath ? { denyPath: options.denyPath } : {}),
             ...(options.swarm ? { swarm: options.swarm } : {}),
+            ...(typeof options.maxToolOutputChars === 'number' && options.maxToolOutputChars > 0
+                ? { maxToolOutputChars: Math.floor(options.maxToolOutputChars) }
+                : {}),
         }
         : null;
     const maxToolTurns = localToolsActive
@@ -774,11 +779,50 @@ async function runApiAgentTask(options) {
     let lastRateLimit;
     let finalText = '';
     let unsupportedToolsNotice = false;
+    let initialInputTokens = 0;
+    let peakContextTokens = 0;
+    let turnsUsed = 0;
+    let toolErrorCount = 0;
+    let toolSchemaErrorCount = 0;
+    let emptySearchCount = 0;
+    let repeatedCallCount = 0;
+    let toolTruncationCount = 0;
+    let lastToolSig = '';
+    let consecutiveSameToolSig = 0;
+    const trackToolOutcome = (toolName, argsObj, res) => {
+        executedToolCalls.push({ name: toolName, ok: res.ok });
+        if (!res.ok)
+            toolErrorCount += 1;
+        if (res.truncated)
+            toolTruncationCount += 1;
+        if (res.ok &&
+            /search|grep|find|list|glob/i.test(toolName) &&
+            /no matches|no results|\(empty\)|0 matches/i.test(res.output)) {
+            emptySearchCount += 1;
+        }
+        const sig = (0, node_crypto_2.createHash)('sha256')
+            .update(`${toolName}|${JSON.stringify(argsObj ?? {})}`)
+            .digest('hex')
+            .slice(0, 12);
+        if (sig === lastToolSig) {
+            consecutiveSameToolSig += 1;
+            repeatedCallCount += 1;
+        }
+        else {
+            lastToolSig = sig;
+            consecutiveSameToolSig = 1;
+        }
+    };
     const mergeUsage = (u) => {
         if (!u)
             return;
         hasUsage = true;
-        totalUsage.input += u.input || 0;
+        const turnIn = u.input || 0;
+        if (initialInputTokens === 0 && turnIn > 0)
+            initialInputTokens = turnIn;
+        if (turnIn > peakContextTokens)
+            peakContextTokens = turnIn;
+        totalUsage.input += turnIn;
         totalUsage.output += u.output || 0;
         if (typeof u.cached === 'number')
             totalUsage.cached = (totalUsage.cached ?? 0) + u.cached;
@@ -797,7 +841,44 @@ async function runApiAgentTask(options) {
     let emptyTurnRetries = 0;
     let contextOverflowRetried = false;
     for (let turn = 0; turn < maxToolTurns; turn += 1) {
+        turnsUsed = turn + 1;
         options.onProgress?.();
+        // Estimate live context tokens and proactively compact / tighten tool caps inside the loop
+        const modelCtxLimit = Number(model?.context_window || 0);
+        if (turn > 0 && Array.isArray(body.messages)) {
+            const approxBytes = Buffer.byteLength(JSON.stringify(body.messages), 'utf8');
+            const approxTurnTokens = Math.ceil(approxBytes / 3.2);
+            if (approxTurnTokens > peakContextTokens)
+                peakContextTokens = approxTurnTokens;
+            if (toolCtx && modelCtxLimit > 0) {
+                const dynamicCap = (0, contextBudgetGuard_1.computeDynamicToolOutputChars)(modelCtxLimit, approxTurnTokens);
+                toolCtx.maxToolOutputChars =
+                    typeof options.maxToolOutputChars === 'number' && options.maxToolOutputChars > 0
+                        ? Math.min(options.maxToolOutputChars, dynamicCap)
+                        : dynamicCap;
+            }
+            if (modelCtxLimit > 0 && approxTurnTokens > Math.floor(modelCtxLimit * 0.65) && format !== 'google') {
+                try {
+                    const inLoopCompact = await (0, contextCompactor_1.compactMessagesIfNeeded)(body.messages, {
+                        ...options.compaction,
+                        highWaterTokens: Math.floor(modelCtxLimit * 0.60),
+                        lowWaterTokens: Math.floor(modelCtxLimit * 0.35),
+                        ...(options.summarize ? { summarize: options.summarize } : {}),
+                    });
+                    if (inLoopCompact.compacted) {
+                        body.messages = inLoopCompact.messages;
+                        compactionCount += inLoopCompact.compactionCount;
+                        savedTokensEst += inLoopCompact.savedTokensEst;
+                        if (inLoopCompact.phase === 'B' || compactionPhase === 'none') {
+                            compactionPhase = inLoopCompact.phase;
+                        }
+                    }
+                }
+                catch {
+                    /* in-loop compaction is best-effort */
+                }
+            }
+        }
         const controller = new AbortController();
         const onAbort = () => controller.abort();
         if (signal) {
@@ -956,8 +1037,9 @@ async function runApiAgentTask(options) {
             msgs.push({ role: 'assistant', content: contentBlocks });
             const toolResults = [];
             for (const tu of toolUses) {
-                const res = await (0, apiAgentTools_1.executeLocalToolCall)({ name: String(tu.name), args: (tu.input && typeof tu.input === 'object' ? tu.input : {}) }, toolCtx);
-                executedToolCalls.push({ name: String(tu.name), ok: res.ok });
+                const tuArgs = (tu.input && typeof tu.input === 'object' ? tu.input : {});
+                const res = await (0, apiAgentTools_1.executeLocalToolCall)({ name: String(tu.name), args: tuArgs }, toolCtx);
+                trackToolOutcome(String(tu.name), tuArgs, res);
                 options.onProgress?.();
                 toolResults.push({
                     type: 'tool_result',
@@ -965,6 +1047,9 @@ async function runApiAgentTask(options) {
                     content: res.output,
                     ...(res.ok ? {} : { is_error: true }),
                 });
+                if (consecutiveSameToolSig >= 3) {
+                    throw new ApiAgentError('TOOL_LOOP', `Repeated identical tool call detected (${String(tu.name)} x3).`);
+                }
             }
             msgs.push({ role: 'user', content: toolResults });
             body.messages = msgs;
@@ -983,10 +1068,14 @@ async function runApiAgentTask(options) {
             for (const part of fnCalls) {
                 const fc = part.functionCall;
                 const name = String(fc.name || '');
-                const res = await (0, apiAgentTools_1.executeLocalToolCall)({ name, args: (fc.args && typeof fc.args === 'object' ? fc.args : {}) }, toolCtx);
-                executedToolCalls.push({ name, ok: res.ok });
+                const fcArgs = (fc.args && typeof fc.args === 'object' ? fc.args : {});
+                const res = await (0, apiAgentTools_1.executeLocalToolCall)({ name, args: fcArgs }, toolCtx);
+                trackToolOutcome(name, fcArgs, res);
                 options.onProgress?.();
                 respParts.push({ functionResponse: { name, response: { output: res.output, ok: res.ok } } });
+                if (consecutiveSameToolSig >= 3) {
+                    throw new ApiAgentError('TOOL_LOOP', `Repeated identical tool call detected (${name} x3).`);
+                }
             }
             contents.push({ role: 'user', parts: respParts });
             body.contents = contents;
@@ -1044,17 +1133,22 @@ async function runApiAgentTask(options) {
                         content: `Error: invalid JSON arguments for ${name}: ${parsedArgs.error}. Please retry with valid JSON.`,
                     });
                     executedToolCalls.push({ name, ok: false });
+                    toolErrorCount += 1;
+                    toolSchemaErrorCount += 1;
                     options.onProgress?.();
                     continue;
                 }
                 const res = await (0, apiAgentTools_1.executeLocalToolCall)({ name, args: parsedArgs.args }, toolCtx);
-                executedToolCalls.push({ name, ok: res.ok });
+                trackToolOutcome(name, parsedArgs.args, res);
                 options.onProgress?.();
                 msgs.push({
                     role: 'tool',
                     tool_call_id: String(tc.id || ''),
                     content: res.output,
                 });
+                if (consecutiveSameToolSig >= 3) {
+                    throw new ApiAgentError('TOOL_LOOP', `Repeated identical tool call detected (${name} x3).`);
+                }
             }
             if (localToolsWriteMode && toolCtx && toolCtx.modifiedFiles.size === 0) {
                 const remaining = maxToolTurns - 1 - turn;
@@ -1115,6 +1209,14 @@ async function runApiAgentTask(options) {
         ...(maxTurnsReached ? { maxTurnsReached: true } : {}),
         ...(unsupportedToolsNotice ? { unsupportedTools: true } : {}),
         executedToolCallsCount: executedToolCalls.length,
+        initialInputTokens,
+        peakContextTokens,
+        turnsUsed,
+        toolErrorCount,
+        toolSchemaErrorCount,
+        emptySearchCount,
+        repeatedCallCount,
+        toolTruncationCount,
         compactionCount,
         savedTokensEst,
         compactionPhase,

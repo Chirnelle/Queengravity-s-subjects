@@ -2,7 +2,7 @@ import type { ApiFormat, ProviderConfig, ProviderModelSpec, ThinkingLevel, Think
 import { type LocalToolWebBridge } from './apiAgentTools';
 import { type RateLimitInfo } from './apiCompat';
 import { type ContextCompactionConfig, type ContextMessage, type SemanticSummarizer } from '../contextCompactor';
-export type ApiAgentErrorCode = 'rate_limit' | 'quota_exhausted' | 'timeout' | 'context' | 'empty_content' | 'http' | 'network' | 'config' | 'aborted' | 'API_MAX_TURNS_NO_CHANGES' | 'TOOLS_UNSUPPORTED';
+export type ApiAgentErrorCode = 'rate_limit' | 'quota_exhausted' | 'timeout' | 'context' | 'empty_content' | 'http' | 'network' | 'config' | 'aborted' | 'API_MAX_TURNS_NO_CHANGES' | 'TOOLS_UNSUPPORTED' | 'TOOL_LOOP';
 export declare class ApiAgentError extends Error {
     readonly code: ApiAgentErrorCode;
     readonly status?: number;
@@ -63,6 +63,22 @@ export interface ApiAgentResult {
     unsupportedTools?: boolean;
     /** Total number of local tool calls actually executed during the run. */
     executedToolCallsCount?: number;
+    /** Turn-0 initial input tokens (for expansion_ratio calculation). */
+    initialInputTokens?: number;
+    /** Maximum single-turn input context tokens observed across the tool loop. */
+    peakContextTokens?: number;
+    /** Actual number of LLM turns executed. */
+    turnsUsed?: number;
+    /** Count of failed tool executions (ok === false). */
+    toolErrorCount?: number;
+    /** Count of malformed tool JSON argument / schema failures. */
+    toolSchemaErrorCount?: number;
+    /** Count of search/list tool calls returning empty results. */
+    emptySearchCount?: number;
+    /** Count of consecutive identical tool+args invocations detected. */
+    repeatedCallCount?: number;
+    /** Count of tool outputs dynamically truncated by context budget guard. */
+    toolTruncationCount?: number;
 }
 export interface RunApiAgentOptions {
     provider: ProviderConfig;
@@ -85,6 +101,8 @@ export interface RunApiAgentOptions {
     cwd?: string;
     permissionMode?: string;
     maxTurns?: number;
+    /** Dynamic per-tool output char ceiling from ContextBudgetGuard. */
+    maxToolOutputChars?: number;
     signal?: AbortSignal;
     timeoutMs?: number;
     fetch?: typeof fetch;

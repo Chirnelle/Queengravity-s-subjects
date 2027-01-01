@@ -148,7 +148,7 @@ function foldInboundCliPrompt(text, opts = {}) {
         savedTokensEst += Math.max(0, (0, contextCompactor_1.estimateTokens)(rest) - (0, contextCompactor_1.estimateTokens)(folded));
         return `${openTag}${folded}${match.slice(closeIdx)}`;
     });
-    if (shouldFold(result)) {
+    if (opts.foldPlainText !== false && shouldFold(result)) {
         const beforeTokens = (0, contextCompactor_1.estimateTokens)(result);
         const folded = (0, contextCompactor_1.foldToolOutput)(result, { maxChars, maxLines, maxLineLength });
         if (folded !== result) {
@@ -235,6 +235,11 @@ function runSingleCliSegment(seg) {
     args.push('--max-turns', String(Math.max(1, Math.min(100, Math.floor(seg.maxTurns)))));
     if (seg.resumeSessionId)
         args.push('--resume', seg.resumeSessionId);
+    if (seg.permissionMode !== 'bypassPermissions' &&
+        seg.permissionMode !== 'auto' &&
+        seg.permissionMode !== 'dontAsk') {
+        args.push('--disallowedTools', 'Bash,PowerShell');
+    }
     const existsSync = seg.existsSync ?? fs.existsSync;
     const cmdBase = seg.bin.command ? path.basename(seg.bin.command).toLowerCase() : '';
     const commandIsNode = /^node(?:\.exe)?$/.test(cmdBase);
@@ -665,7 +670,10 @@ async function runCliSubagentTask(options) {
             }
         }
         if (foldedPrompt) {
-            const folded = foldInboundCliPrompt(foldedPrompt, { compaction: config });
+            const folded = foldInboundCliPrompt(foldedPrompt, {
+                compaction: config,
+                foldPlainText: false,
+            });
             if (folded.foldedCount > 0) {
                 foldedPrompt = folded.text;
                 compactionCount += folded.foldedCount;

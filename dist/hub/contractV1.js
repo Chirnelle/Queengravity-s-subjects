@@ -308,7 +308,7 @@ function resolveArchitecturePolicy(architecture) {
             verificationRequired: false,
             requiresPacketForWrite: true,
             maxAllowedPaths: 3,
-            maxTurnsCap: 10,
+            maxTurnsCap: 20,
             maxDeadlineMs: 180000,
             requireVerifyCriteria: true,
             allowWildcardWrite: false,
@@ -389,7 +389,7 @@ function applyArchitecturePolicyToPacket(packet, architecture) {
                 throw new ContractViolationError('VERIFY_REQUIRED', 'Demiurge write packets require explicit acceptanceCriteria or a verify command.', 422, { splitHint: 'Add acceptanceCriteria and/or verify (for example "npx vitest run src/__tests__/foo.test.ts").' });
             }
         }
-        const maxTurnsCap = policy.maxTurnsCap ?? 10;
+        const maxTurnsCap = policy.maxTurnsCap ?? 20;
         if (typeof effective.maxTurns === 'number' && effective.maxTurns > maxTurnsCap) {
             throw new ContractViolationError('MAX_TURNS_EXCEEDED', `maxTurns ${effective.maxTurns} exceeds the Demiurge cap ${maxTurnsCap}.`, 422, { maxTurns: effective.maxTurns, limit: maxTurnsCap });
         }

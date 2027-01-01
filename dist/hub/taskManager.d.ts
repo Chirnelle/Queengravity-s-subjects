@@ -2,6 +2,7 @@ import { runQoderTraeCliTask } from './drivers/qoderTraeCli';
 import { runCliSubagentTask, type ResolvedCliBinary } from './drivers/cliSubagent';
 import type { TraeWorkerManager } from './ide/traeWorkerManager';
 import type { CdpBrowserManager } from './browser/cdpBrowser';
+import { type RouterMemoryMiddleware } from './memory/middleware';
 import type { AuthBrowserManager } from './browser/authBrowserManager';
 import { type TaskDetailView, type TaskSnapshot, type ThinkingLevel, type WorkbuddySourceId } from './types';
 import type { ResolveDeps } from './config';
@@ -65,6 +66,8 @@ export interface TaskManagerOptions {
     demiurgeScheduler?: DemiurgeAdmissionTracker;
     maxConcurrentTasks?: number;
     maxConcurrentPerSession?: number;
+    /** Closed-loop SQLite telemetry, EMA/Bandit weighting, L2 circuit, and context budget guard. */
+    routerMemory?: RouterMemoryMiddleware;
 }
 export interface OffloadRequest {
     prompt: string;
@@ -200,6 +203,7 @@ export declare class TaskManager {
     private readonly now;
     private readonly telemetry?;
     private readonly analytics?;
+    private readonly routerMemory?;
     private readonly onDeepseekUsage?;
     private readonly onLocalModelActivity?;
     private readonly compaction?;

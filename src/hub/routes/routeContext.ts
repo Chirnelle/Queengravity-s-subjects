@@ -419,6 +419,7 @@ export function getOrchestratorService(options: HubRoutesOptions): OrchestratorS
       : {}),
     ...(options.allowDeepseekWorker === true ? { allowDeepseekWorker: true } : {}),
     ...(options.accountKeysByProvider ? { accountKeysByProvider: options.accountKeysByProvider } : {}),
+    ...(options.routerMemory ? { routerMemory: options.routerMemory } : {}),
   });
   lazyOrchestratorServices.set(options.tasks, entry);
   return entry.service;

@@ -14,6 +14,7 @@ const providerGroups_1 = require("../providerGroups");
 const types_1 = require("../providers/types");
 const providerDelete_1 = require("../providerDelete");
 const providerDiscovery_1 = require("../providerDiscovery");
+const providerConnectionTest_1 = require("../providerConnectionTest");
 const config_1 = require("../config");
 const capabilityProber_1 = require("../discovery/capabilityProber");
 const freeModelCurator_1 = require("../discovery/freeModelCurator");
@@ -839,12 +840,18 @@ async function handleProviderAuthPostRoutes(ctx, body) {
         }
         const probeEnv = (0, qoderTraeCli_1.buildQoderTraeCliProbeEnv)(family, providerId ?? rawId, options.providerAccounts, options.env ?? process.env);
         const probe = (0, qoderTraeCli_1.probeQoderTraeCliModels)(family, probeEnv);
-        const ok = probe.available && probe.models.length > 0;
+        const ok = probe.available && probe.models.length > 0 && !probe.helpOnlyFallback;
         return (0, routeContext_1.sendJson)(res, 200, {
             ...probe,
             ok,
             family,
-            ...(ok ? {} : { error: probe.error ?? `${family} CLI returned no models` }),
+            ...(ok
+                ? {}
+                : {
+                    error: probe.helpOnlyFallback
+                        ? `${family} CLI binary exists, but live model probe failed (only --help responded)`
+                        : probe.error ?? `${family} CLI returned no models`,
+                }),
         });
     }
     const providerCheckinRoute = /^\/_hub\/providers\/checkin\/(claim|trigger)$/.test(pathname);
@@ -1018,6 +1025,18 @@ async function handleProviderAuthPostRoutes(ctx, body) {
             }
             patch.apiKey = body.apiKey;
         }
+        if (body.addApiKey && typeof body.addApiKey === 'object') {
+            patch.addApiKey = body.addApiKey;
+        }
+        if (typeof body.removeApiKeyId === 'string' && body.removeApiKeyId.trim()) {
+            patch.removeApiKeyId = body.removeApiKeyId.trim();
+        }
+        if (body.setApiKeyEnabled && typeof body.setApiKeyEnabled === 'object') {
+            patch.setApiKeyEnabled = body.setApiKeyEnabled;
+        }
+        if (body.renameApiKey && typeof body.renameApiKey === 'object') {
+            patch.renameApiKey = body.renameApiKey;
+        }
         if (body.baseUrl !== undefined) {
             if (typeof body.baseUrl !== 'string') {
                 return (0, routeContext_1.sendJson)(res, 400, { ok: false, error: 'invalid_base_url' });
@@ -1043,6 +1062,12 @@ async function handleProviderAuthPostRoutes(ctx, body) {
             if (typeof body.pricing !== 'object' || body.pricing === null || Array.isArray(body.pricing))
                 return (0, routeContext_1.sendJson)(res, 400, { ok: false, error: 'invalid_pricing' });
             patch.pricing = body.pricing;
+        }
+        if (body.billing !== undefined) {
+            if (body.billing !== null && (typeof body.billing !== 'object' || Array.isArray(body.billing))) {
+                return (0, routeContext_1.sendJson)(res, 400, { ok: false, error: 'invalid_billing' });
+            }
+            patch.billing = body.billing;
         }
         if (Object.keys(patch).length === 0) {
             return (0, routeContext_1.sendJson)(res, 400, { ok: false, error: 'patch_required' });
@@ -1103,6 +1128,31 @@ async function handleProviderAuthPostRoutes(ctx, body) {
         options.broadcastState?.();
         (0, routeContext_1.sendJson)(res, 200, { ok: true, providerId: result.providerId, abortedTaskIds: result.abortedTaskIds, snapshot: (0, routeContext_1.enrichSnapshot)(result.snapshot, options) });
         return;
+    }
+    if (pathname === '/_hub/provider/test-connection') {
+        const providerId = (0, routeContext_1.str)(body.providerId) ?? (0, routeContext_1.str)(body.id) ?? (0, routeContext_1.str)(body.sourceId) ?? (0, routeContext_1.str)(body.source);
+        if (!providerId) {
+            return (0, routeContext_1.sendJson)(res, 400, { ok: false, error: 'provider_id_required' });
+        }
+        const result = await (0, providerConnectionTest_1.testProviderConnectionForHub)({
+            store: options.store,
+            providerId,
+            ...((0, routeContext_1.str)(body.baseUrl) ? { baseUrl: (0, routeContext_1.str)(body.baseUrl) } : {}),
+            ...((0, routeContext_1.str)(body.apiKey) ? { apiKey: (0, routeContext_1.str)(body.apiKey) } : {}),
+            ...((0, routeContext_1.str)(body.modelId) ? { modelId: (0, routeContext_1.str)(body.modelId) } : {}),
+            ...((0, routeContext_1.str)(body.keySlotId) ? { keySlotId: (0, routeContext_1.str)(body.keySlotId) } : {}),
+            ...(typeof body.timeoutMs === 'number' && Number.isFinite(body.timeoutMs)
+                ? { timeoutMs: body.timeoutMs }
+                : {}),
+        }, {
+            ...(options.env ? { env: options.env } : {}),
+            ...(options.workbuddyAuth ? { workbuddyAuth: options.workbuddyAuth } : {}),
+            ...(options.providerCheckinScheduler
+                ? { providerCheckinScheduler: options.providerCheckinScheduler }
+                : {}),
+            ...(options.providerAccounts ? { providerAccounts: options.providerAccounts } : {}),
+        });
+        return (0, routeContext_1.sendJson)(res, 200, result);
     }
     if (pathname === '/_hub/provider/discover-models') {
         const params = { kind: body.kind === 'local' ? 'local' : 'api', allowLan: body.allowLan === true };
@@ -1435,9 +1485,15 @@ async function handleProviderAuthPostRoutes(ctx, body) {
         const totalBudgetMs = typeof body.totalBudgetMs === 'number' && Number.isFinite(body.totalBudgetMs)
             ? Math.max(1000, Math.min(body.totalBudgetMs, 120000))
             : undefined;
+        const probeFormat = provider.api_format === 'anthropic'
+            ? 'anthropic'
+            : provider.api_format === 'google'
+                ? 'google'
+                : 'openai';
         const batch = await (0, capabilityProber_1.probeProviderModelsBatch)({
-            providerId,
-            apiKey,
+            baseUrl: provider.base_url || '',
+            apiFormat: probeFormat,
+            ...(apiKey ? { apiKey } : {}),
             models: modelIds,
             ...(concurrency !== undefined ? { concurrency } : {}),
             ...(totalBudgetMs !== undefined ? { totalBudgetMs } : {}),

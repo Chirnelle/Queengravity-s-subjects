@@ -705,6 +705,8 @@ export interface CliSubagentProfileOptions {
   edition?: WorkbuddyEdition | string;
   /** Explicit isolated profile directory (defaults to `<hubDir>/profiles/wb-*`). */
   profileDir?: string;
+  /** Optional logical WorkBuddy account identifier used to isolate concurrent silent logins. */
+  accountId?: string;
   /** Explicit isolated environment (never mutates `process.env`). */
   profileEnv?: NodeJS.ProcessEnv;
   /** Hub directory used to resolve per-source profile dirs when profileDir is omitted. */
@@ -805,6 +807,12 @@ export interface WorkbuddySilentLoginOptions {
   hubDir?: string;
   /** Explicit isolated profile directory (wins over hubDir-derived profile). */
   profileDir?: string;
+  /**
+   * Optional logical WorkBuddy account identifier. Combined with `sourceId`
+   * into a composite in-flight login slot key so multiple isolated WorkBuddy
+   * accounts can run silent login concurrently without deduping each other.
+   */
+  accountId?: string;
   /** Explicit isolated environment base (never mutates process.env). */
   profileEnv?: NodeJS.ProcessEnv;
   /** Optional reset timezone metadata for callers. */
@@ -884,12 +892,39 @@ function hasLocalStorageUpdated(before: Map<string, StorageEntryMeta>, dir: stri
 const activeSilentLogins = new Map<string, () => void>();
 let activeSilentLoginCancel: (() => void) | null = null;
 
+/** Separator between the source slot key and the account discriminator. */
+const SILENT_LOGIN_SLOT_SEP = '::';
+const SILENT_LOGIN_DEFAULT_ACCOUNT = 'default';
+
+/**
+ * Build the composite in-flight silent-login slot key.
+ * Backwards-compatible shape: `<sourceId>::<profileDir | accountId | default>`,
+ * so two isolated WorkBuddy accounts never collide on the same source slot.
+ */
+function buildSilentLoginSlotKey(
+  sourceId: WorkbuddySourceId,
+  options: Pick<WorkbuddySilentLoginOptions, 'profileDir' | 'accountId'>,
+  resolvedProfileDir?: string,
+): string {
+  const discriminator =
+    options.profileDir || options.accountId || resolvedProfileDir || SILENT_LOGIN_DEFAULT_ACCOUNT;
+  return `${sourceId}${SILENT_LOGIN_SLOT_SEP}${discriminator}`;
+}
+
+/** True when `key` belongs to `sourceId` (composite key or legacy bare key). */
+function silentLoginKeyMatchesSource(key: string, sourceId: string): boolean {
+  return key === sourceId || key.startsWith(`${sourceId}${SILENT_LOGIN_SLOT_SEP}`);
+}
+
 export type WorkbuddySilentLoginCancelSelector =
   | WorkbuddySourceId
   | string
   | {
       sourceId?: WorkbuddySourceId | string | null;
       providerId?: WorkbuddySourceId | string | null;
+      /** Optional discriminator matching an isolated account slot. */
+      profileDir?: string;
+      accountId?: string;
     };
 
 /** Cancel in-flight background WorkBuddy silent login process(es).
@@ -928,9 +963,22 @@ export function cancelActiveWorkbuddySilentLogin(
     cancelEntry(legacyCancel);
     return;
   }
-  const cancel = activeSilentLogins.get(canonical);
-  activeSilentLogins.delete(canonical);
-  cancelEntry(cancel);
+  const objectSelector = typeof selector === 'string' ? undefined : selector;
+  const discriminator = objectSelector?.profileDir || objectSelector?.accountId;
+  if (discriminator) {
+    // Targeted cancel for a single isolated account slot.
+    const exactKey = `${canonical}${SILENT_LOGIN_SLOT_SEP}${discriminator}`;
+    const exact = activeSilentLogins.get(exactKey);
+    activeSilentLogins.delete(exactKey);
+    cancelEntry(exact);
+    return;
+  }
+  // Cancel every composite slot (and any legacy bare key) for this source.
+  for (const [key, cancel] of [...activeSilentLogins.entries()]) {
+    if (!silentLoginKeyMatchesSource(key, canonical)) continue;
+    activeSilentLogins.delete(key);
+    cancelEntry(cancel);
+  }
 }
 
 /** Extract the first OAuth/login `https://` URL from CLI output, skipping docs/issue links. */
@@ -1030,12 +1078,17 @@ export function launchWorkbuddySilentLogin(
       ? path.join(resolvedProfileDir, '.codebuddy', 'local_storage')
       : path.join(os.homedir(), '.codebuddy', 'local_storage'));
 
-  // Dedupe against an in-flight login for the same slot. This precheck runs
-  // first, before any binary resolution/fallback (S2 §1).
-  const activeSlotCancel =
+  // Dedupe against an in-flight login for the same composite slot
+  // (`<sourceId>::<profileDir | accountId | default>`), so isolated accounts
+  // never block or dedupe each other. Runs first, before binary resolution.
+  const silentLoginSlotKey =
     isolatedProfile && resolvedSourceId
-      ? activeSilentLogins.get(resolvedSourceId)
-      : activeSilentLoginCancel;
+      ? buildSilentLoginSlotKey(resolvedSourceId, options, resolvedProfileDir)
+      : undefined;
+  const activeSlotCancel = silentLoginSlotKey
+    ? activeSilentLogins.get(silentLoginSlotKey) ??
+      activeSilentLogins.get(resolvedSourceId as string)
+    : activeSilentLoginCancel;
   if (activeSlotCancel) {
     return {
       ok: true,
@@ -1265,9 +1318,9 @@ export function launchWorkbuddySilentLogin(
       clearTimeout(graceExitTimer);
       graceExitTimer = undefined;
     }
-    if (isolatedProfile && resolvedSourceId) {
-      if (activeSilentLogins.get(resolvedSourceId) === cancel) {
-        activeSilentLogins.delete(resolvedSourceId);
+    if (silentLoginSlotKey) {
+      if (activeSilentLogins.get(silentLoginSlotKey) === cancel) {
+        activeSilentLogins.delete(silentLoginSlotKey);
       }
     } else if (activeSilentLoginCancel === cancel) {
       activeSilentLoginCancel = null;
@@ -1294,8 +1347,8 @@ export function launchWorkbuddySilentLogin(
     terminateChild();
   };
 
-  if (isolatedProfile && resolvedSourceId) {
-    activeSilentLogins.set(resolvedSourceId, cancel);
+  if (silentLoginSlotKey) {
+    activeSilentLogins.set(silentLoginSlotKey, cancel);
   } else {
     activeSilentLoginCancel = cancel;
   }

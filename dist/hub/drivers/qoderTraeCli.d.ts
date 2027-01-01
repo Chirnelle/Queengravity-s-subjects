@@ -105,6 +105,8 @@ export interface QoderTraeCliProbeResult {
     binaryPath: string;
     models: string[];
     modelDetails: QoderTraeModelInfo[];
+    /** True when models were inferred solely from `--help` text (not a live model/auth query). */
+    helpOnlyFallback?: boolean;
     error?: string;
     errorCode?: 'cli_not_found' | 'probe_failed' | 'empty_model_list';
 }
@@ -146,6 +148,16 @@ export interface QoderTraeAuthDeps {
 export interface QoderTraeOneClickAuthInput {
     providerId: string;
     mode?: 'auto' | 'cli' | 'browser';
+    /** Stable key of the account being authorized (isolated multi-account flows). */
+    accountKey?: string;
+    /** Generic isolated profile directory for this account. */
+    profileDir?: string;
+    /** Qoder-only isolated config directory (QODER_CONFIG_DIR / --config-dir). */
+    configDir?: string;
+    /** Trae-only isolated home directory (TRAE_HOME / TRAECLI_HOME). */
+    traeHome?: string;
+    /** Human readable account label, used for status messages when provided. */
+    accountLabel?: string;
 }
 export interface QoderTraeOneClickAuthResult {
     ok: boolean;
@@ -158,5 +170,7 @@ export interface QoderTraeOneClickAuthResult {
     message?: string;
 }
 export declare function prepareQoderRegionConfigDir(region: ProviderRegion, env: NodeJS.ProcessEnv): string;
+/** Quote an argument for Windows cmd.exe when spawning .cmd/.bat shims with shell:true. */
+export declare function quoteWinCmdArg(arg: string): string;
 export declare function launchQoderTraeOneClickAuth(input: QoderTraeOneClickAuthInput, deps: QoderTraeAuthDeps): Promise<QoderTraeOneClickAuthResult>;
 //# sourceMappingURL=qoderTraeCli.d.ts.map

@@ -45,6 +45,7 @@ exports.ensureHubConfigFiles = ensureHubConfigFiles;
 exports.loadHubConfigs = loadHubConfigs;
 exports.resolveProviderApiKeys = resolveProviderApiKeys;
 exports.resolveProviderApiKey = resolveProviderApiKey;
+exports.maskApiKeyPreview = maskApiKeyPreview;
 exports.getProviderApiKeySlotsPublic = getProviderApiKeySlotsPublic;
 exports.getEffectiveThinkingMapping = getEffectiveThinkingMapping;
 exports.isBuiltinProviderId = isBuiltinProviderId;
@@ -501,6 +502,17 @@ function createDefaultProvidersConfig() {
                 model('MiniMax-Text-01', 1000000, { price_per_1m_in: 0.2, price_per_1m_out: 1.1 }),
             ],
         },
+        {
+            id: 'agy_official',
+            label: 'Agy Official',
+            category: 'official',
+            driver: 'agy_official_native',
+            quota_driver: 'agy_official_ledger',
+            dynamic_models: true,
+            enabled: false,
+            escalation_only: true,
+            models: [],
+        },
     ];
     return { version: 1, providers };
 }
@@ -613,6 +625,12 @@ function priceFieldsFrom(src) {
     if (typeof src.price_updated_at === 'string' && src.price_updated_at.trim()) {
         out.price_updated_at = src.price_updated_at.trim();
     }
+    if (src.user_billing_tag === 'free_verified' ||
+        src.user_billing_tag === 'paid_subscription' ||
+        src.user_billing_tag === 'paid_payg' ||
+        src.user_billing_tag === 'unknown') {
+        out.user_billing_tag = src.user_billing_tag;
+    }
     return out;
 }
 function normalizeModelSpec(m) {
@@ -668,11 +686,18 @@ function mergeProviderModels(existing, incoming, mode) {
 }
 function normalizeProviderEntry(p, onLegacyMigrated) {
     const id = String(p.id);
-    const driver = p.driver === 'cli_subagent' ? 'cli_subagent' : p.driver === 'ide' ? 'ide' : 'api_agent';
+    const driver = p.driver === 'cli_subagent'
+        ? 'cli_subagent'
+        : p.driver === 'ide'
+            ? 'ide'
+            : p.driver === 'agy_official_native'
+                ? 'agy_official_native'
+                : 'api_agent';
     const quotaDriver = p.quota_driver === 'balance_api' ||
         p.quota_driver === 'rate_limit' ||
         p.quota_driver === 'local_ledger' ||
-        p.quota_driver === 'oauth_credits'
+        p.quota_driver === 'oauth_credits' ||
+        p.quota_driver === 'agy_official_ledger'
         ? p.quota_driver
         : 'rate_limit';
     const models = Array.isArray(p.models)
@@ -760,6 +785,9 @@ function normalizeProviderEntry(p, onLegacyMigrated) {
         ...(typeof p.apiKey === 'string' && p.apiKey.trim() ? { apiKey: p.apiKey.trim() } : {}),
         ...(typeof p.apiKeyEnc === 'string' && p.apiKeyEnc.trim() ? { apiKeyEnc: p.apiKeyEnc.trim() } : {}),
         ...(normalizedApiKeys.length > 0 ? { apiKeys: normalizedApiKeys } : {}),
+        ...(typeof p.primaryKeyLabel === 'string' && p.primaryKeyLabel.trim()
+            ? { primaryKeyLabel: p.primaryKeyLabel.trim().slice(0, 40) }
+            : {}),
         ...(p.thinking_mapping && typeof p.thinking_mapping === 'object'
             ? { thinking_mapping: p.thinking_mapping }
             : {}),
@@ -778,6 +806,33 @@ function normalizeProviderEntry(p, onLegacyMigrated) {
         ...(resetTimezone ? { resetTimezone } : {}),
         ...(profileDirName ? { profileDirName } : {}),
         ...(typeof p.userAdded === 'boolean' ? { userAdded: p.userAdded } : {}),
+        ...(typeof p.enabled === 'boolean' ? { enabled: p.enabled } : {}),
+        ...(typeof p.escalation_only === 'boolean' ? { escalation_only: p.escalation_only } : {}),
+        ...(() => {
+            const b = p.billing;
+            if (!b || typeof b !== 'object')
+                return {};
+            const tag = b.userBillingTag;
+            if (tag !== 'free_verified' &&
+                tag !== 'paid_subscription' &&
+                tag !== 'paid_payg' &&
+                tag !== 'unknown') {
+                return {};
+            }
+            return {
+                billing: {
+                    userBillingTag: tag,
+                    ...(typeof b.monthlySubscriptionUsd === 'number' && Number.isFinite(b.monthlySubscriptionUsd) && b.monthlySubscriptionUsd >= 0
+                        ? { monthlySubscriptionUsd: b.monthlySubscriptionUsd }
+                        : {}),
+                    ...(typeof b.costSensitivity === 'number' && Number.isFinite(b.costSensitivity) && b.costSensitivity >= 0
+                        ? { costSensitivity: Math.min(3, b.costSensitivity) }
+                        : {}),
+                    ...(typeof b.note === 'string' && b.note.trim() ? { note: b.note.trim().slice(0, 80) } : {}),
+                    ...(typeof b.updatedAt === 'string' && b.updatedAt.trim() ? { updatedAt: b.updatedAt.trim() } : {}),
+                },
+            };
+        })(),
         models: normalizedModels,
     };
     const legacyResult = (0, legacyModelMigration_1.migrateLegacyProviderEntry)(entry);
@@ -1190,21 +1245,65 @@ function resolveProviderApiKey(provider, deps = {}) {
     const slots = resolveProviderApiKeys(provider, deps);
     return slots[0]?.apiKey;
 }
-/** Sanitized public projection of a provider's multi-API key slots (never exposes raw secrets). */
+/** Mask an API key so only the first few and last few characters are visible. */
+function maskApiKeyPreview(rawKey) {
+    const k = typeof rawKey === 'string' ? rawKey.trim() : '';
+    if (!k)
+        return undefined;
+    if (k.length >= 12)
+        return `${k.slice(0, 4)}...${k.slice(-4)}`;
+    if (k.length >= 7)
+        return `${k.slice(0, 3)}...${k.slice(-3)}`;
+    if (k.length >= 5)
+        return `${k.slice(0, 2)}...${k.slice(-2)}`;
+    return `${k.slice(0, 1)}***`;
+}
+/** Sanitized public projection of ALL imported API keys (legacy primary + multi-API pool, never raw secrets). */
 function getProviderApiKeySlotsPublic(provider, deps = {}) {
-    if (!Array.isArray(provider.apiKeys) || provider.apiKeys.length === 0)
-        return [];
-    return provider.apiKeys.map((slot, idx) => {
-        const id = typeof slot.id === 'string' && slot.id.trim() ? slot.id.trim() : `key-${idx + 1}`;
-        const label = typeof slot.label === 'string' && slot.label.trim() ? slot.label.trim() : id;
-        const configured = Boolean(resolveSingleKeySource(slot, deps));
-        return {
-            id,
-            label,
-            enabled: slot.enabled !== false,
-            configured,
-        };
-    });
+    const out = [];
+    const seenValues = new Set();
+    const primaryResolved = resolveSingleKeySource(provider, deps);
+    const hasPrimaryStored = Boolean(primaryResolved ||
+        (typeof provider.apiKey === 'string' && provider.apiKey.trim()) ||
+        (typeof provider.apiKeyEnc === 'string' && provider.apiKeyEnc.trim()));
+    if (hasPrimaryStored) {
+        if (primaryResolved)
+            seenValues.add(primaryResolved);
+        out.push({
+            id: 'default',
+            label: typeof provider.primaryKeyLabel === 'string' && provider.primaryKeyLabel.trim()
+                ? provider.primaryKeyLabel.trim()
+                : 'API #1',
+            enabled: true,
+            configured: Boolean(primaryResolved),
+            ...(primaryResolved ? { maskedKey: maskApiKeyPreview(primaryResolved) } : {}),
+            isPrimary: true,
+        });
+    }
+    if (Array.isArray(provider.apiKeys)) {
+        provider.apiKeys.forEach((slot, idx) => {
+            if (!slot)
+                return;
+            const resolved = resolveSingleKeySource(slot, deps);
+            if (resolved && seenValues.has(resolved))
+                return;
+            if (resolved)
+                seenValues.add(resolved);
+            const id = typeof slot.id === 'string' && slot.id.trim() ? slot.id.trim() : `key-${idx + 1}`;
+            const defaultNum = out.length + 1;
+            const label = typeof slot.label === 'string' && slot.label.trim()
+                ? slot.label.trim()
+                : `API #${defaultNum}`;
+            out.push({
+                id,
+                label,
+                enabled: slot.enabled !== false,
+                configured: Boolean(resolved),
+                ...(resolved ? { maskedKey: maskApiKeyPreview(resolved) } : {}),
+            });
+        });
+    }
+    return out;
 }
 // ───────────────────────────── Visible providers ─────────────────────────────
 function thinkingKinds(mapping) {
@@ -1251,6 +1350,7 @@ exports.BUILTIN_PROVIDER_IDS = new Set([
     'trae-global',
     'qoder-cn',
     'qoder-global',
+    'agy_official',
 ]);
 /** Canonicalize WorkBuddy aliases before a built-in protection check. */
 function canonicalProtectedProviderId(providerId) {
@@ -1265,6 +1365,7 @@ function isBuiltinProviderId(providerId) {
 }
 /** Contract v2 §4 — category tagging for the default provider set. */
 const DEFAULT_PROVIDER_CATEGORIES = {
+    agy_official: 'official',
     deepseek: 'official',
     google_gemini: 'official',
     zhipu: 'official',
@@ -1369,6 +1470,7 @@ function getVisibleProviders(config, deps = {}) {
             ...(provider.resetTimezone ? { resetTimezone: provider.resetTimezone } : {}),
             ...(provider.profileDirName ? { profileDirName: provider.profileDirName } : {}),
             ...(provider.ideType ? { ideType: provider.ideType } : {}),
+            ...(provider.billing ? { billing: provider.billing } : {}),
         };
         if (provider.driver === 'ide') {
             // REQ-056 — IDE workers connect via local MCP/CDP and are configured by
@@ -1542,24 +1644,28 @@ function updateProviderConfigInFile(hubDir, providerId, patch) {
     const hasAddApiKey = patch.addApiKey !== undefined;
     const hasRemoveApiKey = typeof patch.removeApiKeyId === 'string' && patch.removeApiKeyId.trim().length > 0;
     const hasSetApiKeyEnabled = patch.setApiKeyEnabled !== undefined;
+    const hasRenameApiKey = patch.renameApiKey !== undefined;
     const hasBaseUrl = patch.baseUrl !== undefined;
     const hasApiFormat = patch.apiFormat !== undefined;
     const hasModels = Array.isArray(patch.models);
     const hasPricing = patch.pricing !== undefined;
     const hasThinkingLevel = patch.thinkingLevel !== undefined;
     const hasThinkingMapping = patch.thinkingMapping !== undefined;
+    const hasBilling = patch.billing !== undefined;
     if (!hasApiKey &&
         !hasApiKeys &&
         !hasAddApiKey &&
         !hasRemoveApiKey &&
         !hasSetApiKeyEnabled &&
+        !hasRenameApiKey &&
         !hasBaseUrl &&
         !hasApiFormat &&
         !hasModels &&
         !hasPricing &&
         !hasThinkingLevel &&
-        !hasThinkingMapping) {
-        throw new HubConfigError('patch_required', 'apiKey, apiKeys, addApiKey, removeApiKeyId, setApiKeyEnabled, baseUrl, apiFormat, models, pricing, thinkingLevel or thinkingMapping is required', 400);
+        !hasThinkingMapping &&
+        !hasBilling) {
+        throw new HubConfigError('patch_required', 'apiKey, apiKeys, addApiKey, removeApiKeyId, setApiKeyEnabled, renameApiKey, baseUrl, apiFormat, models, pricing, thinkingLevel, thinkingMapping or billing is required', 400);
     }
     const { providersPath } = ensureHubConfigFiles(hubDir);
     const { value: config } = normalizeProviders(readJson(providersPath));
@@ -1648,9 +1754,19 @@ function updateProviderConfigInFile(hubDir, providerId, patch) {
                 n += 1;
             slotId = `key-${n}`;
         }
+        const hasPrimary = Boolean((typeof provider.apiKey === 'string' && provider.apiKey.trim()) ||
+            (typeof provider.apiKeyEnc === 'string' && provider.apiKeyEnc.trim()) ||
+            (typeof provider.api_key_ref === 'string' && provider.api_key_ref.trim()));
+        const existingLabels = new Set([
+            ...(hasPrimary ? [provider.primaryKeyLabel || 'API #1'] : []),
+            ...current.map((s) => s.label || s.id),
+        ].map((l) => l.toLowerCase()));
+        let defaultLabelNum = current.length + (hasPrimary ? 2 : 1);
+        while (existingLabels.has(`api #${defaultLabelNum}`))
+            defaultLabelNum += 1;
         const label = typeof patch.addApiKey.label === 'string' && patch.addApiKey.label.trim()
             ? patch.addApiKey.label.trim().slice(0, 40)
-            : slotId;
+            : `API #${defaultLabelNum}`;
         const encrypted = encryptApiKey(rawKey);
         const slot = {
             id: slotId,
@@ -1663,12 +1779,32 @@ function updateProviderConfigInFile(hubDir, providerId, patch) {
     }
     if (hasRemoveApiKey) {
         const targetId = patch.removeApiKeyId.trim();
-        const current = Array.isArray(provider.apiKeys) ? provider.apiKeys : [];
-        const remaining = current.filter((s) => s.id !== targetId);
-        if (remaining.length > 0)
-            provider.apiKeys = remaining;
-        else
-            delete provider.apiKeys;
+        if (targetId === 'default') {
+            delete provider.apiKey;
+            delete provider.apiKeyEnc;
+            delete provider.api_key_ref;
+            delete provider.primaryKeyLabel;
+        }
+        else {
+            const current = Array.isArray(provider.apiKeys) ? provider.apiKeys : [];
+            const remaining = current.filter((s) => s.id !== targetId);
+            if (remaining.length > 0)
+                provider.apiKeys = remaining;
+            else
+                delete provider.apiKeys;
+        }
+    }
+    if (hasRenameApiKey && patch.renameApiKey) {
+        const targetId = String(patch.renameApiKey.id || '').trim();
+        const nextLabel = String(patch.renameApiKey.label || '').trim().slice(0, 40);
+        if (targetId && nextLabel) {
+            if (targetId === 'default') {
+                provider.primaryKeyLabel = nextLabel;
+            }
+            else if (Array.isArray(provider.apiKeys)) {
+                provider.apiKeys = provider.apiKeys.map((s) => s.id === targetId ? { ...s, label: nextLabel } : s);
+            }
+        }
     }
     if (hasSetApiKeyEnabled && patch.setApiKeyEnabled) {
         const targetId = String(patch.setApiKeyEnabled.id || '').trim();
@@ -1706,6 +1842,40 @@ function updateProviderConfigInFile(hubDir, providerId, patch) {
         }
         else {
             throw new HubConfigError('invalid_thinking_mapping', 'thinkingMapping must be a ThinkingMapping object or null', 400);
+        }
+    }
+    if (hasBilling) {
+        if (patch.billing === null) {
+            delete provider.billing;
+        }
+        else if (patch.billing && typeof patch.billing === 'object') {
+            const tag = patch.billing.userBillingTag;
+            if (tag !== 'free_verified' &&
+                tag !== 'paid_subscription' &&
+                tag !== 'paid_payg' &&
+                tag !== 'unknown') {
+                throw new HubConfigError('invalid_billing_tag', "billing.userBillingTag must be 'free_verified' | 'paid_subscription' | 'paid_payg' | 'unknown'", 400);
+            }
+            provider.billing = {
+                userBillingTag: tag,
+                ...(typeof patch.billing.monthlySubscriptionUsd === 'number' &&
+                    Number.isFinite(patch.billing.monthlySubscriptionUsd) &&
+                    patch.billing.monthlySubscriptionUsd >= 0
+                    ? { monthlySubscriptionUsd: patch.billing.monthlySubscriptionUsd }
+                    : {}),
+                ...(typeof patch.billing.costSensitivity === 'number' &&
+                    Number.isFinite(patch.billing.costSensitivity) &&
+                    patch.billing.costSensitivity >= 0
+                    ? { costSensitivity: Math.min(3, patch.billing.costSensitivity) }
+                    : {}),
+                ...(typeof patch.billing.note === 'string' && patch.billing.note.trim()
+                    ? { note: patch.billing.note.trim().slice(0, 80) }
+                    : {}),
+                updatedAt: new Date().toISOString(),
+            };
+        }
+        else {
+            throw new HubConfigError('invalid_billing', 'billing must be an object or null', 400);
         }
     }
     if (hasModels) {

@@ -406,7 +406,7 @@ export function resolveArchitecturePolicy(
       verificationRequired: false,
       requiresPacketForWrite: true,
       maxAllowedPaths: 3,
-      maxTurnsCap: 10,
+      maxTurnsCap: 20,
       maxDeadlineMs: 180_000,
       requireVerifyCriteria: true,
       allowWildcardWrite: false,
@@ -544,7 +544,7 @@ export function applyArchitecturePolicyToPacket(
         );
       }
     }
-    const maxTurnsCap = policy.maxTurnsCap ?? 10;
+    const maxTurnsCap = policy.maxTurnsCap ?? 20;
     if (typeof effective.maxTurns === 'number' && effective.maxTurns > maxTurnsCap) {
       throw new ContractViolationError(
         'MAX_TURNS_EXCEEDED',

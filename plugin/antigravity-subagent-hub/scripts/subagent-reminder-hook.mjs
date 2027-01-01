@@ -272,7 +272,11 @@ export function evaluatePreInvocation(input = {}, options = {}) {
           Boolean(typeof p.api_key_ref === 'string' && p.api_key_ref.trim());
         if (!hasKey) return false;
       }
+      const userBillingTag = p.billing && typeof p.billing === 'object' ? p.billing.userBillingTag : undefined;
+      if (userBillingTag === 'paid_payg' || userBillingTag === 'paid_subscription') return false;
       const isFreePool =
+        userBillingTag === 'free_verified' ||
+        p.category === 'local' ||
         /free|gemini|google_ai_studio|groq|cloudflare|qoder|trae|workbuddy/i.test(p.id) ||
         models.some((m) => m && (m.is_free === true || String(m.id || '').endsWith(':free')));
       return isFreePool;
@@ -292,10 +296,20 @@ export function evaluatePreInvocation(input = {}, options = {}) {
 
   const topList = freeReady.slice(0, 4).join(', ');
   const modeLabel = mode.toUpperCase();
+  const cardCache = readJson(path.join(hubDir, 'routing-card-cache.json'));
+  const cachedCardText =
+    cardCache &&
+    typeof cardCache.text === 'string' &&
+    cardCache.text.trim().length > 0 &&
+    cardCache.text.length <= 900
+      ? cardCache.text.trim()
+      : '';
   const msg =
     mode === 'boss'
       ? `[Subject Harness | Mode: BOSS | Check boss_manager_inbox & claim RELEASED directive before dispatching]`
-      : `[Subject Harness | Mode: ${modeLabel} | Free Workers Ready: ${freeReady.length} (${topList}) | reads: offload_fast_task, edits: delegate_heavy_subagent, 2+: submit_and_wait]`;
+      : cachedCardText
+        ? `${cachedCardText}\n[Workers: ${freeReady.length} (${topList}) | reads: offload_fast_task, edits: delegate_heavy_subagent, 2+: submit_and_wait]`
+        : `[Subject Harness | Mode: ${modeLabel} | Free Workers Ready: ${freeReady.length} (${topList}) | reads: offload_fast_task, edits: delegate_heavy_subagent, 2+: submit_and_wait]`;
 
   return {
     injectSteps: [
@@ -325,6 +339,16 @@ function main() {
   process.stdout.write(JSON.stringify(out));
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+function isEntrypoint(entryPath, moduleUrl) {
+  if (!entryPath) return false;
+  const selfPath = fileURLToPath(moduleUrl);
+  try {
+    return fs.realpathSync(entryPath) === fs.realpathSync(selfPath);
+  } catch {
+    return path.resolve(entryPath) === path.resolve(selfPath);
+  }
+}
+
+if (isEntrypoint(process.argv[1], import.meta.url)) {
   main();
 }

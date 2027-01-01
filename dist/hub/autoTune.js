@@ -233,6 +233,26 @@ function buildHubHealthReport(state, _configs, nowMs = Date.now()) {
             b.errors.set(norm, (b.errors.get(norm) ?? 0) + 1);
         }
     }
+    for (const t of tasks) {
+        const failedAttempts = Array.isArray(t.failedAttempts) ? t.failedAttempts : [];
+        for (const attempt of failedAttempts) {
+            if (!attempt || typeof attempt !== 'object')
+                continue;
+            const provider = typeof attempt.provider === 'string' && attempt.provider ? attempt.provider : 'unknown';
+            const model = typeof attempt.model === 'string' && attempt.model ? attempt.model : 'unknown';
+            const key = `${provider}::${model}`;
+            let b = buckets.get(key);
+            if (!b) {
+                b = { provider, model, ok: 0, failed: 0, aborted: 0, durSum: 0, durCount: 0, errors: new Map() };
+                buckets.set(key, b);
+            }
+            b.failed += 1;
+            if (typeof attempt.error === 'string' && attempt.error.trim()) {
+                const norm = attempt.error.replace(/\s+/g, ' ').trim().slice(0, 120);
+                b.errors.set(norm, (b.errors.get(norm) ?? 0) + 1);
+            }
+        }
+    }
     const providerStats = [...buckets.values()]
         .map((b) => {
         const total = b.ok + b.failed + b.aborted;

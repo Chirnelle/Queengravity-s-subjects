@@ -5,6 +5,8 @@
 import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { createHash } from 'node:crypto';
+import { computeDynamicToolOutputChars } from '../memory/contextBudgetGuard';
 import type {
   ApiFormat,
   ProviderConfig,
@@ -64,7 +66,8 @@ export type ApiAgentErrorCode =
   | 'config'
   | 'aborted'
   | 'API_MAX_TURNS_NO_CHANGES'
-  | 'TOOLS_UNSUPPORTED';
+  | 'TOOLS_UNSUPPORTED'
+  | 'TOOL_LOOP';
 
 export class ApiAgentError extends Error {
   readonly code: ApiAgentErrorCode;
@@ -270,6 +273,22 @@ export interface ApiAgentResult {
   unsupportedTools?: boolean;
   /** Total number of local tool calls actually executed during the run. */
   executedToolCallsCount?: number;
+  /** Turn-0 initial input tokens (for expansion_ratio calculation). */
+  initialInputTokens?: number;
+  /** Maximum single-turn input context tokens observed across the tool loop. */
+  peakContextTokens?: number;
+  /** Actual number of LLM turns executed. */
+  turnsUsed?: number;
+  /** Count of failed tool executions (ok === false). */
+  toolErrorCount?: number;
+  /** Count of malformed tool JSON argument / schema failures. */
+  toolSchemaErrorCount?: number;
+  /** Count of search/list tool calls returning empty results. */
+  emptySearchCount?: number;
+  /** Count of consecutive identical tool+args invocations detected. */
+  repeatedCallCount?: number;
+  /** Count of tool outputs dynamically truncated by context budget guard. */
+  toolTruncationCount?: number;
 }
 
 export interface RunApiAgentOptions {
@@ -293,6 +312,8 @@ export interface RunApiAgentOptions {
   cwd?: string;
   permissionMode?: string;
   maxTurns?: number;
+  /** Dynamic per-tool output char ceiling from ContextBudgetGuard. */
+  maxToolOutputChars?: number;
   signal?: AbortSignal;
   timeoutMs?: number;
   fetch?: typeof fetch;
@@ -826,6 +847,9 @@ export async function runApiAgentTask(options: RunApiAgentOptions): Promise<ApiA
         ...(options.allowedWritePaths ? { allowedWritePaths: options.allowedWritePaths } : {}),
         ...(options.denyPath ? { denyPath: options.denyPath } : {}),
         ...(options.swarm ? { swarm: options.swarm } : {}),
+        ...(typeof options.maxToolOutputChars === 'number' && options.maxToolOutputChars > 0
+          ? { maxToolOutputChars: Math.floor(options.maxToolOutputChars) }
+          : {}),
       }
     : null;
   const maxToolTurns = localToolsActive
@@ -878,10 +902,52 @@ export async function runApiAgentTask(options: RunApiAgentOptions): Promise<ApiA
   let finalText = '';
   let unsupportedToolsNotice = false;
 
+  let initialInputTokens = 0;
+  let peakContextTokens = 0;
+  let turnsUsed = 0;
+  let toolErrorCount = 0;
+  let toolSchemaErrorCount = 0;
+  let emptySearchCount = 0;
+  let repeatedCallCount = 0;
+  let toolTruncationCount = 0;
+  let lastToolSig = '';
+  let consecutiveSameToolSig = 0;
+
+  const trackToolOutcome = (
+    toolName: string,
+    argsObj: Record<string, unknown>,
+    res: { ok: boolean; output: string; truncated?: boolean },
+  ): void => {
+    executedToolCalls.push({ name: toolName, ok: res.ok });
+    if (!res.ok) toolErrorCount += 1;
+    if (res.truncated) toolTruncationCount += 1;
+    if (
+      res.ok &&
+      /search|grep|find|list|glob/i.test(toolName) &&
+      /no matches|no results|\(empty\)|0 matches/i.test(res.output)
+    ) {
+      emptySearchCount += 1;
+    }
+    const sig = createHash('sha256')
+      .update(`${toolName}|${JSON.stringify(argsObj ?? {})}`)
+      .digest('hex')
+      .slice(0, 12);
+    if (sig === lastToolSig) {
+      consecutiveSameToolSig += 1;
+      repeatedCallCount += 1;
+    } else {
+      lastToolSig = sig;
+      consecutiveSameToolSig = 1;
+    }
+  };
+
   const mergeUsage = (u: ApiAgentUsage | undefined) => {
     if (!u) return;
     hasUsage = true;
-    totalUsage.input += u.input || 0;
+    const turnIn = u.input || 0;
+    if (initialInputTokens === 0 && turnIn > 0) initialInputTokens = turnIn;
+    if (turnIn > peakContextTokens) peakContextTokens = turnIn;
+    totalUsage.input += turnIn;
     totalUsage.output += u.output || 0;
     if (typeof u.cached === 'number') totalUsage.cached = (totalUsage.cached ?? 0) + u.cached;
     if (typeof u.reasoning === 'number') totalUsage.reasoning = (totalUsage.reasoning ?? 0) + u.reasoning;
@@ -899,7 +965,45 @@ export async function runApiAgentTask(options: RunApiAgentOptions): Promise<ApiA
   let emptyTurnRetries = 0;
   let contextOverflowRetried = false;
   for (let turn = 0; turn < maxToolTurns; turn += 1) {
+    turnsUsed = turn + 1;
     options.onProgress?.();
+    // Estimate live context tokens and proactively compact / tighten tool caps inside the loop
+    const modelCtxLimit = Number(model?.context_window || 0);
+    if (turn > 0 && Array.isArray(body.messages)) {
+      const approxBytes = Buffer.byteLength(JSON.stringify(body.messages), 'utf8');
+      const approxTurnTokens = Math.ceil(approxBytes / 3.2);
+      if (approxTurnTokens > peakContextTokens) peakContextTokens = approxTurnTokens;
+      if (toolCtx && modelCtxLimit > 0) {
+        const dynamicCap = computeDynamicToolOutputChars(modelCtxLimit, approxTurnTokens);
+        toolCtx.maxToolOutputChars =
+          typeof options.maxToolOutputChars === 'number' && options.maxToolOutputChars > 0
+            ? Math.min(options.maxToolOutputChars, dynamicCap)
+            : dynamicCap;
+      }
+      if (modelCtxLimit > 0 && approxTurnTokens > Math.floor(modelCtxLimit * 0.65) && format !== 'google') {
+        try {
+          const inLoopCompact = await compactMessagesIfNeeded(
+            body.messages as ContextMessage[],
+            {
+              ...options.compaction,
+              highWaterTokens: Math.floor(modelCtxLimit * 0.60),
+              lowWaterTokens: Math.floor(modelCtxLimit * 0.35),
+              ...(options.summarize ? { summarize: options.summarize } : {}),
+            },
+          );
+          if (inLoopCompact.compacted) {
+            body.messages = inLoopCompact.messages;
+            compactionCount += inLoopCompact.compactionCount;
+            savedTokensEst += inLoopCompact.savedTokensEst;
+            if (inLoopCompact.phase === 'B' || compactionPhase === 'none') {
+              compactionPhase = inLoopCompact.phase;
+            }
+          }
+        } catch {
+          /* in-loop compaction is best-effort */
+        }
+      }
+    }
     const controller = new AbortController();
     const onAbort = () => controller.abort();
     if (signal) {
@@ -1067,11 +1171,12 @@ export async function runApiAgentTask(options: RunApiAgentOptions): Promise<ApiA
       msgs.push({ role: 'assistant', content: contentBlocks });
       const toolResults: Array<Record<string, unknown>> = [];
       for (const tu of toolUses) {
+        const tuArgs = (tu.input && typeof tu.input === 'object' ? tu.input : {}) as Record<string, unknown>;
         const res = await executeLocalToolCall(
-          { name: String(tu.name), args: (tu.input && typeof tu.input === 'object' ? tu.input : {}) as Record<string, unknown> },
+          { name: String(tu.name), args: tuArgs },
           toolCtx,
         );
-        executedToolCalls.push({ name: String(tu.name), ok: res.ok });
+        trackToolOutcome(String(tu.name), tuArgs, res);
         options.onProgress?.();
         toolResults.push({
           type: 'tool_result',
@@ -1079,6 +1184,9 @@ export async function runApiAgentTask(options: RunApiAgentOptions): Promise<ApiA
           content: res.output,
           ...(res.ok ? {} : { is_error: true }),
         });
+        if (consecutiveSameToolSig >= 3) {
+          throw new ApiAgentError('TOOL_LOOP', `Repeated identical tool call detected (${String(tu.name)} x3).`);
+        }
       }
       msgs.push({ role: 'user', content: toolResults });
       body.messages = msgs;
@@ -1095,13 +1203,17 @@ export async function runApiAgentTask(options: RunApiAgentOptions): Promise<ApiA
       for (const part of fnCalls) {
         const fc = part.functionCall as Record<string, unknown>;
         const name = String(fc.name || '');
+        const fcArgs = (fc.args && typeof fc.args === 'object' ? fc.args : {}) as Record<string, unknown>;
         const res = await executeLocalToolCall(
-          { name, args: (fc.args && typeof fc.args === 'object' ? fc.args : {}) as Record<string, unknown> },
+          { name, args: fcArgs },
           toolCtx,
         );
-        executedToolCalls.push({ name, ok: res.ok });
+        trackToolOutcome(name, fcArgs, res);
         options.onProgress?.();
         respParts.push({ functionResponse: { name, response: { output: res.output, ok: res.ok } } });
+        if (consecutiveSameToolSig >= 3) {
+          throw new ApiAgentError('TOOL_LOOP', `Repeated identical tool call detected (${name} x3).`);
+        }
       }
       contents.push({ role: 'user', parts: respParts });
       body.contents = contents;
@@ -1161,17 +1273,22 @@ export async function runApiAgentTask(options: RunApiAgentOptions): Promise<ApiA
             content: `Error: invalid JSON arguments for ${name}: ${parsedArgs.error}. Please retry with valid JSON.`,
           });
           executedToolCalls.push({ name, ok: false });
+          toolErrorCount += 1;
+          toolSchemaErrorCount += 1;
           options.onProgress?.();
           continue;
         }
         const res = await executeLocalToolCall({ name, args: parsedArgs.args }, toolCtx);
-        executedToolCalls.push({ name, ok: res.ok });
+        trackToolOutcome(name, parsedArgs.args, res);
         options.onProgress?.();
         msgs.push({
           role: 'tool',
           tool_call_id: String(tc.id || ''),
           content: res.output,
         });
+        if (consecutiveSameToolSig >= 3) {
+          throw new ApiAgentError('TOOL_LOOP', `Repeated identical tool call detected (${name} x3).`);
+        }
       }
       if (localToolsWriteMode && toolCtx && toolCtx.modifiedFiles.size === 0) {
         const remaining = maxToolTurns - 1 - turn;
@@ -1243,6 +1360,14 @@ export async function runApiAgentTask(options: RunApiAgentOptions): Promise<ApiA
     ...(maxTurnsReached ? { maxTurnsReached: true } : {}),
     ...(unsupportedToolsNotice ? { unsupportedTools: true } : {}),
     executedToolCallsCount: executedToolCalls.length,
+    initialInputTokens,
+    peakContextTokens,
+    turnsUsed,
+    toolErrorCount,
+    toolSchemaErrorCount,
+    emptySearchCount,
+    repeatedCallCount,
+    toolTruncationCount,
     compactionCount,
     savedTokensEst,
     compactionPhase,

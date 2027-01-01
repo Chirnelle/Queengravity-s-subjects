@@ -27,9 +27,10 @@ import {
 } from '../freeProviderOnboarding';
 import { ProviderGroupManager } from '../providerGroups';
 import { ProviderGroupSchedulerError, type GroupDispatchRequest } from '../providerGroupScheduler';
-import { parseProviderId, type ProviderRegistry } from '../providers/types';
+import { parseProviderId, type ProviderId, type ProviderRegistry } from '../providers/types';
 import { deleteProviderForHub } from '../providerDelete';
 import { discoverProviderModelsForHub } from '../providerDiscovery';
+import { testProviderConnectionForHub } from '../providerConnectionTest';
 import { resolveProviderApiKey } from '../config';
 import { probeProviderModelsBatch } from '../discovery/capabilityProber';
 import { curateSubagentModels } from '../discovery/freeModelCurator';
@@ -48,7 +49,12 @@ import {
   reconcileWorkbuddyAuthForProfile,
   type WorkbuddySourceId,
 } from '../workbuddyProfiles';
-import { ProviderAccountError, parseProviderAccountKey, toProviderAccountPublic } from '../providers/accounts';
+import {
+  ProviderAccountError,
+  parseProviderAccountKey,
+  toProviderAccountPublic,
+  type ProviderAccountRecord,
+} from '../providers/accounts';
 
 import {
   ANALYTICS_RANGES,
@@ -908,12 +914,19 @@ export async function handleProviderAuthPostRoutes(
             options.env ?? process.env,
           );
           const probe = probeQoderTraeCliModels(family, probeEnv);
-          const ok = probe.available && probe.models.length > 0;
+          const ok = probe.available && probe.models.length > 0 && !probe.helpOnlyFallback;
           return sendJson(res, 200, {
             ...probe,
             ok,
             family,
-            ...(ok ? {} : { error: probe.error ?? `${family} CLI returned no models` }),
+            ...(ok
+              ? {}
+              : {
+                  error:
+                    probe.helpOnlyFallback
+                      ? `${family} CLI binary exists, but live model probe failed (only --help responded)`
+                      : probe.error ?? `${family} CLI returned no models`,
+                }),
           });
         }
 
@@ -1088,6 +1101,18 @@ export async function handleProviderAuthPostRoutes(
             }
             patch.apiKey = body.apiKey;
           }
+          if (body.addApiKey && typeof body.addApiKey === 'object') {
+            patch.addApiKey = body.addApiKey as UpdateProviderConfigInput['addApiKey'];
+          }
+          if (typeof body.removeApiKeyId === 'string' && body.removeApiKeyId.trim()) {
+            patch.removeApiKeyId = body.removeApiKeyId.trim();
+          }
+          if (body.setApiKeyEnabled && typeof body.setApiKeyEnabled === 'object') {
+            patch.setApiKeyEnabled = body.setApiKeyEnabled as UpdateProviderConfigInput['setApiKeyEnabled'];
+          }
+          if (body.renameApiKey && typeof body.renameApiKey === 'object') {
+            patch.renameApiKey = body.renameApiKey as UpdateProviderConfigInput['renameApiKey'];
+          }
           if (body.baseUrl !== undefined) {
             if (typeof body.baseUrl !== 'string') {
               return sendJson(res, 400, { ok: false, error: 'invalid_base_url' });
@@ -1109,6 +1134,12 @@ export async function handleProviderAuthPostRoutes(
           if (body.pricing !== undefined) {
             if (typeof body.pricing !== 'object' || body.pricing === null || Array.isArray(body.pricing)) return sendJson(res, 400, { ok: false, error: 'invalid_pricing' });
             patch.pricing = body.pricing as UpdateProviderConfigInput['pricing'];
+          }
+          if (body.billing !== undefined) {
+            if (body.billing !== null && (typeof body.billing !== 'object' || Array.isArray(body.billing))) {
+              return sendJson(res, 400, { ok: false, error: 'invalid_billing' });
+            }
+            patch.billing = body.billing as UpdateProviderConfigInput['billing'];
           }
           if (Object.keys(patch).length === 0) {
             return sendJson(res, 400, { ok: false, error: 'patch_required' });
@@ -1173,6 +1204,35 @@ export async function handleProviderAuthPostRoutes(
           options.broadcastState?.();
           sendJson(res, 200, { ok: true, providerId: result.providerId, abortedTaskIds: result.abortedTaskIds, snapshot: enrichSnapshot(result.snapshot, options) });
           return;
+        }
+
+        if (pathname === '/_hub/provider/test-connection') {
+          const providerId = str(body.providerId) ?? str(body.id) ?? str(body.sourceId) ?? str(body.source);
+          if (!providerId) {
+            return sendJson(res, 400, { ok: false, error: 'provider_id_required' });
+          }
+          const result = await testProviderConnectionForHub(
+            {
+              store: options.store,
+              providerId,
+              ...(str(body.baseUrl) ? { baseUrl: str(body.baseUrl)! } : {}),
+              ...(str(body.apiKey) ? { apiKey: str(body.apiKey)! } : {}),
+              ...(str(body.modelId) ? { modelId: str(body.modelId)! } : {}),
+              ...(str(body.keySlotId) ? { keySlotId: str(body.keySlotId)! } : {}),
+              ...(typeof body.timeoutMs === 'number' && Number.isFinite(body.timeoutMs)
+                ? { timeoutMs: body.timeoutMs }
+                : {}),
+            },
+            {
+              ...(options.env ? { env: options.env } : {}),
+              ...(options.workbuddyAuth ? { workbuddyAuth: options.workbuddyAuth } : {}),
+              ...(options.providerCheckinScheduler
+                ? { providerCheckinScheduler: options.providerCheckinScheduler }
+                : {}),
+              ...(options.providerAccounts ? { providerAccounts: options.providerAccounts } : {}),
+            },
+          );
+          return sendJson(res, 200, result);
         }
 
         if (pathname === '/_hub/provider/discover-models') {
@@ -1521,13 +1581,20 @@ export async function handleProviderAuthPostRoutes(
             typeof body.totalBudgetMs === 'number' && Number.isFinite(body.totalBudgetMs)
               ? Math.max(1000, Math.min(body.totalBudgetMs, 120_000))
               : undefined;
+          const probeFormat =
+            provider.api_format === 'anthropic'
+              ? 'anthropic'
+              : provider.api_format === 'google'
+                ? 'google'
+                : 'openai';
           const batch = await probeProviderModelsBatch({
-            providerId,
-            apiKey,
+            baseUrl: provider.base_url || '',
+            apiFormat: probeFormat,
+            ...(apiKey ? { apiKey } : {}),
             models: modelIds,
             ...(concurrency !== undefined ? { concurrency } : {}),
             ...(totalBudgetMs !== undefined ? { totalBudgetMs } : {}),
-          } as unknown as Parameters<typeof probeProviderModelsBatch>[0]);
+          });
           const curated = curateSubagentModels({
             providerId,
             models: modelIds,

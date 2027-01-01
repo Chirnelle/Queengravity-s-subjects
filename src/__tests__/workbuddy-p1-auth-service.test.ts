@@ -349,6 +349,7 @@ describe('workbuddyAuthService P1', () => {
       { auth: { state: 'unverified_local', verifiedAt: null } as any },
       'workbuddy-cn',
     );
+    writeValidMainAuth(env.profileDir);
 
     probeImpl.mockResolvedValueOnce(successProbeResult());
     const res = await service.probe('workbuddy-cn');
@@ -388,9 +389,26 @@ describe('workbuddyAuthService P1', () => {
     expect(String(a3?.lastAuthError)).toContain('11140');
     expect(a3?.state).not.toBe('auth_expired');
 
+    // Unchanged local auth file must block promotion while account_restricted is active.
+    probeImpl.mockResolvedValueOnce(successProbeResult());
+    const blocked = await service.probe('workbuddy-cn');
+    expect(blocked.ok).toBe(false);
+    expect(blocked.outcome).toBe('account_restricted');
+    const a3Blocked = authOf(env.store);
+    expect(a3Blocked?.state).toBe('account_restricted');
+    expect(a3Blocked?.verifiedAt).toBeNull();
+
+    // Once the local auth file actually changes, promotion is allowed again.
+    writeMainAuth(env.profileDir, {
+      accessToken: 'tok-live-refreshed',
+      refreshToken: 'ref-live-refreshed',
+      expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+    });
     probeImpl.mockResolvedValueOnce(successProbeResult());
     await service.probe('workbuddy-cn');
     const verified = authOf(env.store)?.verifiedAt;
+    expect(authOf(env.store)?.state).toBe('connected_verified');
+
     probeImpl.mockResolvedValueOnce({
       ok: false,
       outcome: 'network_error',
@@ -403,6 +421,76 @@ describe('workbuddyAuthService P1', () => {
     expect(a4?.state).toBe('connected_verified');
     expect(a4?.verifiedAt).toBe(verified);
     expect(a4?.lastProbeError).toBe('fetch failed');
+  });
+
+  it('login() falls through to staged re-login when authProbe keeps auth_expired despite unchanged local auth', async () => {
+    const env = makeEnv();
+    writeValidMainAuth(env.profileDir);
+    let probeCalls = 0;
+    const probeImpl = vi.fn(async () => {
+      probeCalls += 1;
+      return probeCalls === 1
+        ? ({
+            ok: false,
+            outcome: 'auth_expired',
+            timedOut: false,
+            error: '401 Authentication required. Please use /login',
+            errorCode: 401,
+            durationMs: 1,
+          } as any)
+        : successProbeResult();
+    });
+    const fakeSpawn = makeFakeSpawn('logout');
+    const launchSilentLogin = vi.fn((_edition: any, options: any) => {
+      writeMainAuth(options.profileDir, {
+        accessToken: 'tok-new-after-relogin',
+        refreshToken: 'ref-new-after-relogin',
+        expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+      });
+      queueMicrotask(() =>
+        options.onComplete?.({
+          exitCode: 0,
+          edition: 'cn',
+          loggedIn: true,
+          sourceId: 'workbuddy-cn',
+          profileDir: options.profileDir,
+        }),
+      );
+      return {
+        ok: true,
+        mode: 'cli_silent',
+        edition: 'cn',
+        sourceId: 'workbuddy-cn',
+        profileDir: options.profileDir,
+        cancel: vi.fn(),
+      };
+    });
+    const service = new WorkbuddyAuthService({
+      hubDir: env.hubDir,
+      store: env.store,
+      probeImpl: probeImpl as any,
+      launchSilentLogin: launchSilentLogin as any,
+      spawnImpl: fakeSpawn.spawnImpl as any,
+      killTreeImpl: fakeSpawn.killTreeImpl as any,
+      resolveBinary: () =>
+        ({ available: true, command: 'codebuddy', entryJs: 'C:/fake/cli.js' }) as any,
+    });
+    env.store.setWorkbuddyConfig(
+      {
+        auth: {
+          state: 'auth_expired',
+          verifiedAt: null,
+          lastAuthError: '401',
+          localAuthStamp: 'stale-stamp',
+        } as any,
+      },
+      'workbuddy-cn',
+    );
+    const res = await service.login('workbuddy-cn');
+    expect(res.ok).toBe(true);
+    expect(res.mode).toBe('cli_silent');
+    expect(launchSilentLogin).toHaveBeenCalledTimes(1);
+    expect(authOf(env.store)?.state).toBe('connected_verified');
   });
 
   it('login() returns already_connected with zero authenticate calls when local auth is valid', async () => {
@@ -522,7 +610,7 @@ describe('workbuddyAuthService P1', () => {
     expect(second.ok).toBe(true);
     expect(second.mode).toBe('cli_silent');
     expect(second.deduped).toBe(true);
-    expect(String(second.message)).toContain('正在进行中');
+    expect(String(second.message)).toContain('WorkBuddy sign-in is in progress');
     expect(launchSilentLogin).toHaveBeenCalledTimes(1);
     expect(fs.existsSync(capturedStaging)).toBe(true);
     expect(capturedStaging).toContain('.login-staging');

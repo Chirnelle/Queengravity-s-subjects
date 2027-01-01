@@ -49,6 +49,7 @@ const workbuddyProfiles_1 = require("./hub/workbuddyProfiles");
 const types_1 = require("./hub/providers/types");
 const providerDelete_1 = require("./hub/providerDelete");
 const providerDiscovery_1 = require("./hub/providerDiscovery");
+const providerConnectionTest_1 = require("./hub/providerConnectionTest");
 const providerPricing_1 = require("./hub/providerPricing");
 const deepseekMonitor_1 = require("./proxy/deepseekMonitor");
 function normalizeWorkbuddyEdition(value) {
@@ -1353,6 +1354,7 @@ function registerCustomModelHandlers(hubOrGetter) {
                 ...(obj.addApiKey !== undefined ? { addApiKey: obj.addApiKey } : {}),
                 ...(obj.removeApiKeyId !== undefined ? { removeApiKeyId: obj.removeApiKeyId } : {}),
                 ...(obj.setApiKeyEnabled !== undefined ? { setApiKeyEnabled: obj.setApiKeyEnabled } : {}),
+                ...(obj.renameApiKey !== undefined ? { renameApiKey: obj.renameApiKey } : {}),
                 ...(obj.baseUrl !== undefined ? { baseUrl: obj.baseUrl } : {}),
                 ...(obj.apiFormat !== undefined ? { apiFormat: obj.apiFormat } : {}),
                 ...(obj.models !== undefined ? { models: obj.models } : {}),
@@ -1360,6 +1362,7 @@ function registerCustomModelHandlers(hubOrGetter) {
                 ...(obj.pricing !== undefined ? { pricing: obj.pricing } : {}),
                 ...(obj.thinkingLevel !== undefined ? { thinkingLevel: obj.thinkingLevel } : {}),
                 ...(obj.thinkingMapping !== undefined ? { thinkingMapping: obj.thinkingMapping } : {}),
+                ...(obj.billing !== undefined ? { billing: obj.billing } : {}),
             };
         }
         if (!providerId)
@@ -1807,6 +1810,34 @@ function registerCustomModelHandlers(hubOrGetter) {
             hub.broadcastState(true);
         return { success: result.ok, ...result, ...(autoPricing?.attempted ? { pricingRefresh: autoPricing } : {}) };
     });
+    handle('hub:test-provider-connection', async (input) => {
+        const hub = getHub();
+        if (!hub)
+            return hubUnavailable;
+        const raw = typeof input === 'string'
+            ? { providerId: input }
+            : input && typeof input === 'object'
+                ? input
+                : {};
+        const rawId = raw.providerId ?? raw.id ?? raw.sourceId ?? raw.source;
+        const providerId = typeof rawId === 'string' ? rawId.trim() : '';
+        if (!providerId)
+            return { success: false, ok: false, error: 'provider_id_required' };
+        const result = await (0, providerConnectionTest_1.testProviderConnectionForHub)({
+            store: hub.store,
+            providerId,
+            ...(typeof raw.baseUrl === 'string' && raw.baseUrl.trim() ? { baseUrl: raw.baseUrl.trim() } : {}),
+            ...(typeof raw.apiKey === 'string' && raw.apiKey.trim() ? { apiKey: raw.apiKey.trim() } : {}),
+            ...(typeof raw.modelId === 'string' && raw.modelId.trim() ? { modelId: raw.modelId.trim() } : {}),
+            ...(typeof raw.keySlotId === 'string' && raw.keySlotId.trim() ? { keySlotId: raw.keySlotId.trim() } : {}),
+        }, {
+            ...(hub.workbuddyAuth ? { workbuddyAuth: hub.workbuddyAuth } : {}),
+            ...(hub.providerCheckinScheduler ? { providerCheckinScheduler: hub.providerCheckinScheduler } : {}),
+            ...(hub.providerAccounts ? { providerAccounts: hub.providerAccounts } : {}),
+            ...(hub.traeWorker ? { traeWorker: hub.traeWorker } : {}),
+        });
+        return { success: result.ok, ...result };
+    });
     handle('hub:refresh-provider-pricing', async (input) => {
         const hub = getHub();
         if (!hub)
@@ -1846,6 +1877,77 @@ function registerCustomModelHandlers(hubOrGetter) {
         const hub = getHub();
         if (!hub)
             return hubUnavailable;
+        const loginNewAccount = payloadObj?.loginNewAccount === true;
+        const accountLabel = typeof payloadObj?.accountLabel === 'string' && payloadObj.accountLabel.trim()
+            ? payloadObj.accountLabel.trim()
+            : undefined;
+        const requestedAccountKeyRaw = payloadObj?.requestedAccountKey ?? payloadObj?.accountKey;
+        const requestedAccountKey = typeof requestedAccountKeyRaw === 'string' && requestedAccountKeyRaw.trim()
+            ? requestedAccountKeyRaw.trim()
+            : undefined;
+        const requestedAccountIdRaw = payloadObj?.requestedAccountId ?? payloadObj?.accountId;
+        const requestedAccountId = typeof requestedAccountIdRaw === 'string' && requestedAccountIdRaw.trim()
+            ? requestedAccountIdRaw.trim()
+            : undefined;
+        const broadcastLoginAccountChange = () => {
+            try {
+                if (typeof hub.broadcastState === 'function')
+                    hub.broadcastState(true);
+            }
+            catch {
+                /* state broadcast is best-effort */
+            }
+        };
+        const resolveCliLoginAccount = (hubRef, cliProviderId) => {
+            const accounts = hubRef?.providerAccounts;
+            if (!accounts)
+                return { account: undefined, env: undefined };
+            const envFor = (account) => {
+                if (!account || typeof accounts.resolveAccountCliEnv !== 'function')
+                    return undefined;
+                try {
+                    return accounts.resolveAccountCliEnv(cliProviderId, account.accountKey);
+                }
+                catch {
+                    return undefined;
+                }
+            };
+            try {
+                if (loginNewAccount && typeof accounts.createIsolatedAccount === 'function') {
+                    const created = accounts.createIsolatedAccount({
+                        providerId: cliProviderId,
+                        ...(accountLabel ? { label: accountLabel } : {}),
+                        activate: true,
+                    });
+                    if (created) {
+                        broadcastLoginAccountChange();
+                        return { account: created, env: envFor(created) };
+                    }
+                }
+                if (requestedAccountKey && typeof accounts.getAccount === 'function') {
+                    const account = accounts.getAccount(requestedAccountKey);
+                    if (account)
+                        return { account, env: envFor(account) };
+                }
+                if (requestedAccountId && typeof accounts.listAccounts === 'function') {
+                    const account = accounts
+                        .listAccounts()
+                        .find((a) => a.providerId === cliProviderId && a.accountId === requestedAccountId);
+                    if (account)
+                        return { account, env: envFor(account) };
+                }
+                if (typeof accounts.getActiveAccount === 'function') {
+                    const active = accounts.getActiveAccount(cliProviderId);
+                    if (active && active.accountId !== 'default') {
+                        return { account: active, env: envFor(active) };
+                    }
+                }
+            }
+            catch {
+                /* account resolution must not break login flows */
+            }
+            return { account: undefined, env: undefined };
+        };
         if (payloadObj && payloadObj.mode === 'free_auth') {
             const p = payloadObj;
             const auth = hub.freeProviderAuth;
@@ -2041,6 +2143,9 @@ function registerCustomModelHandlers(hubOrGetter) {
                     Boolean(optionsOrEdition &&
                         typeof optionsOrEdition === 'object' &&
                         optionsOrEdition.forceReauth === true);
+                const resolved = resolveCliLoginAccount(hub, sourceId);
+                const loginProfileDir = resolved.env?.profileDir || profileDir;
+                const loginForceReauth = loginNewAccount || forceReauth;
                 emitSourceFlash({
                     kind: 'login_status',
                     status: 'pending',
@@ -2049,7 +2154,9 @@ function registerCustomModelHandlers(hubOrGetter) {
                 let result;
                 try {
                     result = await wbAuthService.login(sourceId, {
-                        forceReauth,
+                        forceReauth: loginForceReauth,
+                        ...(resolved.account?.accountId ? { accountId: resolved.account.accountId } : {}),
+                        ...(loginProfileDir ? { profileDir: loginProfileDir } : {}),
                         openExternal: (u) => electron_1.shell.openExternal(u),
                     });
                 }
@@ -2086,7 +2193,8 @@ function registerCustomModelHandlers(hubOrGetter) {
                     mode: result?.mode ?? 'failed',
                     edition: sourceEdition,
                     sourceId,
-                    ...(profileDir ? { profileDir } : {}),
+                    ...(loginProfileDir ? { profileDir: loginProfileDir } : {}),
+                    ...(resolved.account ? { account: resolved.account } : {}),
                     ...(result?.loggedIn !== undefined ? { loggedIn: result.loggedIn } : {}),
                     ...(result?.alreadyLoggedIn !== undefined
                         ? { alreadyLoggedIn: result.alreadyLoggedIn }
@@ -2102,13 +2210,19 @@ function registerCustomModelHandlers(hubOrGetter) {
                 };
             }
             if (typeof cliSubagent_1.launchWorkbuddySilentLogin === 'function') {
-                const result = (0, cliSubagent_1.launchWorkbuddySilentLogin)(sourceEdition, {
+                const resolved = resolveCliLoginAccount(hub, sourceId);
+                const loginProfileDir = resolved.env?.profileDir || profileDir;
+                const loginForceReauth = loginNewAccount ||
+                    Boolean(payloadObj?.forceReauth);
+                const silentLoginOpts = {
                     resolveBinary: cliSubagent_1.resolveCliBinary,
                     spawnImpl: node_child_process_1.spawn,
                     openExternal: (u) => electron_1.shell.openExternal(u),
                     sourceId,
                     ...(hubDir ? { hubDir } : {}),
-                    ...(profileDir ? { profileDir } : {}),
+                    ...(loginProfileDir ? { profileDir: loginProfileDir } : {}),
+                    ...(resolved.account?.accountId ? { accountId: resolved.account.accountId } : {}),
+                    ...(loginForceReauth ? { forceReauth: true } : {}),
                     onStatus: (info) => {
                         if (info.status === 'pending' || info.status === 'error') {
                             emitSourceFlash({
@@ -2124,13 +2238,15 @@ function registerCustomModelHandlers(hubOrGetter) {
                             refreshAfterSourceLogin();
                         }
                     },
-                });
+                };
+                const result = (0, cliSubagent_1.launchWorkbuddySilentLogin)(sourceEdition, silentLoginOpts);
                 return {
                     ok: result.ok,
                     mode: result.mode,
                     edition: sourceEdition,
                     sourceId,
-                    ...(profileDir ? { profileDir } : {}),
+                    ...(loginProfileDir ? { profileDir: loginProfileDir } : {}),
+                    ...(resolved.account ? { account: resolved.account } : {}),
                     ...(result.loggedIn !== undefined ? { loggedIn: result.loggedIn } : {}),
                     ...(result.command ? { command: result.command } : {}),
                     ...(result.script ? { script: result.script } : {}),
@@ -2281,7 +2397,16 @@ function registerCustomModelHandlers(hubOrGetter) {
                     ? optionsOrEdition.mode
                     : undefined);
             const mode = rawMode === 'cli' || rawMode === 'browser' ? rawMode : 'auto';
-            const result = await (0, qoderTraeCli_1.launchQoderTraeOneClickAuth)({ providerId: checkinProviderId, mode }, {
+            const resolved = resolveCliLoginAccount(hub, checkinProviderId);
+            const result = await (0, qoderTraeCli_1.launchQoderTraeOneClickAuth)({
+                providerId: checkinProviderId,
+                mode,
+                accountKey: resolved.account?.accountKey,
+                profileDir: resolved.env?.profileDir,
+                configDir: resolved.env?.configDir,
+                traeHome: resolved.env?.traeHome,
+                accountLabel: resolved.account?.label,
+            }, {
                 env: process.env,
                 resolveBinary: qoderTraeCli_1.resolveQoderTraeCliBinary,
                 openExternal: (url) => electron_1.shell.openExternal(url),
@@ -2334,7 +2459,7 @@ function registerCustomModelHandlers(hubOrGetter) {
                     /* state broadcast is best-effort */
                 }
             }
-            return result;
+            return { ...result, ...(resolved.account ? { account: resolved.account } : {}) };
         }
         const url = (0, iconResolver_1.getProviderLoginUrl)(rawProviderId, edition);
         if (!url || !url.startsWith('https://')) {
@@ -2742,6 +2867,8 @@ function registerCustomModelHandlers(hubOrGetter) {
             accountAction === 'add-account' ||
             accountAction === 'switch-account' ||
             accountAction === 'remove-account' ||
+            accountAction === 'rename-account' ||
+            accountAction === 'create-isolated-account' ||
             accountAction === 'launch-info' ||
             accountAction === 'import-local' ||
             accountAction === 'cli-probe') {
@@ -2868,6 +2995,52 @@ function registerCustomModelHandlers(hubOrGetter) {
                     });
                     broadcast();
                     return { success: true, ok: true, account: publicOf(account) };
+                }
+                if (accountAction === 'rename-account') {
+                    const accountKey = typeof p.accountKey === 'string' ? p.accountKey.trim() : '';
+                    const providerId = (0, types_1.parseProviderId)(p.providerId ?? p.provider);
+                    const accountId = typeof p.accountId === 'string' ? p.accountId.trim() : '';
+                    if (!accountKey && (!providerId || !accountId)) {
+                        return { success: false, ok: false, error: 'invalid_account' };
+                    }
+                    if (typeof store.renameAccount !== 'function') {
+                        return { success: false, ok: false, error: 'rename_unsupported' };
+                    }
+                    const targetKey = accountKey || buildKey(providerId, accountId) || '';
+                    const account = store.renameAccount({
+                        accountKey: targetKey,
+                        ...(providerId ? { providerId } : {}),
+                        ...(accountId ? { accountId } : {}),
+                        ...(typeof p.label === 'string' ? { label: p.label } : {}),
+                    });
+                    broadcast();
+                    return {
+                        success: true,
+                        ok: true,
+                        account: publicOf(account),
+                        accounts: store.listAccounts().map(publicOf),
+                    };
+                }
+                if (accountAction === 'create-isolated-account') {
+                    const providerId = (0, types_1.parseProviderId)(p.providerId ?? p.provider);
+                    if (!providerId)
+                        return { success: false, ok: false, error: 'invalid_provider' };
+                    if (typeof store.createIsolatedAccount !== 'function') {
+                        return { success: false, ok: false, error: 'isolated_account_unsupported' };
+                    }
+                    const account = store.createIsolatedAccount({
+                        providerId,
+                        ...(typeof p.label === 'string' && p.label.trim() ? { label: p.label.trim() } : {}),
+                        ...(typeof p.accountId === 'string' && p.accountId.trim() ? { accountId: p.accountId.trim() } : {}),
+                        activate: p.activate !== false,
+                    });
+                    broadcast();
+                    return {
+                        success: true,
+                        ok: true,
+                        account: publicOf(account),
+                        launch: store.getLaunchDescriptor(account.accountKey),
+                    };
                 }
                 if (accountAction === 'switch-account') {
                     let providerId = (0, types_1.parseProviderId)(p.providerId ?? p.provider);

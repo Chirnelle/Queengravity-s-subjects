@@ -50,6 +50,7 @@ export interface FoldInboundCliPromptResult {
  */
 export declare function foldInboundCliPrompt(text: string, opts?: FoldToolOutputOptions & {
     compaction?: Partial<ContextCompactionConfig>;
+    foldPlainText?: boolean;
 }): FoldInboundCliPromptResult;
 export interface CliSegmentPlan {
     segmentMaxTurns: number;

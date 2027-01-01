@@ -51,6 +51,7 @@ import {
   type ProviderConfig,
   type ProviderModelSpec,
   type TaskDetailView,
+  type TaskFailedAttempt,
   type TaskSnapshot,
   type WorkbuddyAuthInfo,
   type WorkbuddySourceId,
@@ -1369,6 +1370,8 @@ export interface CandidateLoopState {
   lastError: unknown;
   failedProvidersInTask: Set<string>;
   fallbackFailuresInTask: number;
+  /** Per-candidate failures recorded when the loop falls back to a next candidate. */
+  failedAttempts?: TaskFailedAttempt[];
   lastFailedKey?: string;
   lastUsage?: { input: number; output: number; cached?: number; reasoning?: number };
   lastThinking?: string;
@@ -1378,6 +1381,18 @@ export interface CandidateLoopState {
   chosenProviderId?: string;
   chosenModelId?: string;
   chosenContextWindow?: number;
+  /** Detailed execution telemetry captured from apiAgent/CLI for RouterMemoryMiddleware. */
+  initialInputTokens?: number;
+  peakContextTokens?: number;
+  turnsUsed?: number;
+  toolCallsCount?: number;
+  toolErrorCount?: number;
+  toolSchemaErrorCount?: number;
+  emptySearchCount?: number;
+  repeatedCallCount?: number;
+  compactionCount?: number;
+  toolTruncationCount?: number;
+  modifiedFilesCount?: number;
 }
 
 export interface DecisionLike {
@@ -1436,6 +1451,7 @@ export interface ExecutorSharedContext {
   effectivePrompt: string;
   context?: string;
   effectiveMaxTurns?: number;
+  maxToolOutputChars?: number;
   timeoutMs?: number;
   fallbackOn: string[];
   pinnedMode: boolean;
@@ -1706,6 +1722,7 @@ export async function executeCandidateLoop(deps: CandidateLoopDeps): Promise<Tas
       ...(effectiveSourceId ? { effectiveSourceId } : {}),
     };
     let outcome: CandidateAttemptOutcome;
+    const lastErrorBefore = loop.lastError;
     if (candidateIsCli && effectiveSourceId && cliReady) {
       outcome = await runWorkbuddyCli(attemptCtx);
     } else if (isQoderTraeCli) {
@@ -1716,6 +1733,34 @@ export async function executeCandidateLoop(deps: CandidateLoopDeps): Promise<Tas
       outcome = await runApi(attemptCtx);
     }
     if (outcome.type === 'result') return outcome.result;
+    if (
+      outcome.type === 'continue' &&
+      index + 1 < candidates.length &&
+      loop.lastError !== undefined &&
+      loop.lastError !== lastErrorBefore
+    ) {
+      const rawErr = loop.lastError as { code?: unknown; errorCategory?: unknown; message?: unknown };
+      const rawCode = typeof rawErr?.code === 'string' ? rawErr.code : '';
+      if (rawCode !== 'WORKBUDDY_PROFILE_BUSY' && rawCode !== 'ABORTED') {
+        const rawMessage =
+          typeof rawErr?.message === 'string' ? rawErr.message : String(loop.lastError ?? '');
+        const cleaned = rawMessage.replace(/\s+/g, ' ').trim().slice(0, 300);
+        const failureKind =
+          (typeof rawErr?.errorCategory === 'string' && rawErr.errorCategory) ||
+          rawCode ||
+          'error';
+        const attempt: TaskFailedAttempt = {
+          provider: effectiveSourceId ?? freshProvider.id,
+          model: candidate.model.id,
+          ...(cleaned ? { error: cleaned } : {}),
+          failureKind,
+          at: iso(shared.now()),
+        };
+        const nextFailedAttempts = [...(loop.failedAttempts ?? []), attempt].slice(-20);
+        loop.failedAttempts = nextFailedAttempts;
+        shared.patchTask(task.taskId, { failedAttempts: nextFailedAttempts });
+      }
+    }
   }
 
   if (loop.lastError !== undefined) {
