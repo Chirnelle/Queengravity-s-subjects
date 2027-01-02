@@ -27,7 +27,8 @@ const MIRROR_ATTR = 'data-agy-sidebar-subagents';
 const ANCHOR_EXCLUDE_SELECTOR =
   '.agy-hub-root, #agy-deepseek-hud, #agy-deepseek-popover, [data-agy-inline-subagent], ' +
   '[data-agy-subagent-pane], [data-agy-sidebar-subagents]';
-const SUBAGENTS_HEADER_RE = /^Subagents(?:\s+\d+)?$/i;
+const SUBAGENTS_HEADER_RE = /^Subagents\s*\d*$/i;
+const SIDEBAR_FALLBACK_SELECTOR = 'aside, nav, [data-testid*="sidebar"]';
 const MAX_HEADER_TEXT_LEN = 24;
 const MAX_SECTION_CHILDREN = 4;
 const MAX_SECTION_HEIGHT = 900;
@@ -66,6 +67,21 @@ export function findNativeSubagentsAnchor(doc: Document): Element | null {
       return parent;
     }
     return el;
+  }
+  // Fallback: no native "Subagents" header rendered (e.g. pure Subject Harness
+  // conversations). Anchor onto the left sidebar container itself instead.
+  const containers = doc.querySelectorAll(SIDEBAR_FALLBACK_SELECTOR);
+  for (let i = 0; i < containers.length; i += 1) {
+    const container = containers[i];
+    if (!isElementLike(container)) continue;
+    if (container.closest(ANCHOR_EXCLUDE_SELECTOR)) continue;
+    if (typeof (container as HTMLElement).getBoundingClientRect !== 'function') continue;
+    const rect = (container as HTMLElement).getBoundingClientRect();
+    if (!rect || !Number.isFinite(rect.width) || !Number.isFinite(rect.height)) continue;
+    if (rect.width < 150 || rect.width > 440) continue;
+    if (rect.height < 200) continue;
+    const lastChild = container.lastElementChild;
+    return lastChild || container;
   }
   return null;
 }

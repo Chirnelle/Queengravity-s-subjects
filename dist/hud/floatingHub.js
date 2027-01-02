@@ -6341,6 +6341,7 @@ function createFloatingHub(deps) {
                         return;
                     taskDetailState = { taskId, loading: true, draft: '' };
                     renderPopover({ force: true });
+                    subagentDetailPane?.open(taskId);
                     void fetchTaskDetail(taskId);
                     return;
                 }

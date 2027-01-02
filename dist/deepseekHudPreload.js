@@ -7771,6 +7771,7 @@ function createFloatingHub(deps) {
                         return;
                     taskDetailState = { taskId, loading: true, draft: '' };
                     renderPopover({ force: true });
+                    subagentDetailPane?.open(taskId);
                     void fetchTaskDetail(taskId);
                     return;
                 }
@@ -10331,6 +10332,10 @@ function createInlineSubagentView(deps) {
     const detailLoading = new Set();
     let tickTimer;
     const foldedHosts = new Set();
+    const rawGroups = new Map();
+    const rawGroupExpanded = new Set();
+    const rawGroupShowAll = new Set();
+    let rawGroupSeq = 0;
     let liveGroupEl = null;
     let liveGroupAnchor = null;
     let liveGroupExpanded = false;
@@ -10670,6 +10675,138 @@ function createInlineSubagentView(deps) {
                     task,
                 };
                 mountOrUpdateHostCard(el, binding, 2);
+            }
+        }
+        // Tier 2.5: Standalone Raw MCP Arguments JSON step scanner
+        for (const [hostEl, entry] of [...rawGroups.entries()]) {
+            if (!hostEl.isConnected || !entry.groupEl.isConnected) {
+                entry.groupEl.remove();
+                rawGroups.delete(hostEl);
+            }
+        }
+        for (const root of roots) {
+            if (root.closest?.(IGNORED_ANCESTOR_SELECTOR))
+                continue;
+            const rawCandidates = Array.from(root.querySelectorAll('div, section, article, details')).filter((el) => !claimedHosts.has(el) &&
+                !el.closest?.(IGNORED_ANCESTOR_SELECTOR) &&
+                isRawMcpArgumentsStep(el));
+            const candSet = new Set(rawCandidates);
+            // Only fold the tightest MCP step block, never an outer conversation container.
+            const tightest = rawCandidates.filter((el) => {
+                for (const other of candSet) {
+                    if (other !== el && el.contains(other))
+                        return false;
+                }
+                return true;
+            });
+            const stepRuns = [];
+            for (const el of tightest) {
+                const lastRun = stepRuns[stepRuns.length - 1];
+                if (lastRun && lastRun[lastRun.length - 1].parentElement === el.parentElement) {
+                    lastRun.push(el);
+                }
+                else {
+                    stepRuns.push([el]);
+                }
+            }
+            for (const steps of stepRuns) {
+                const firstEl = steps[0];
+                for (const s of steps) {
+                    s.setAttribute('data-agy-subagent-folded', '1');
+                    foldedHosts.add(s);
+                }
+                const items = steps.map((s, i) => {
+                    const txt = s.textContent || '';
+                    const matchedTask = tasks.find((t) => (t.taskId && txt.includes(t.taskId)) || ((0, taskDrawer_1.taskTitle)(t) && txt.includes((0, taskDrawer_1.taskTitle)(t))));
+                    if (matchedTask)
+                        return (0, nativeSubagentRows_1.toNativeSubagentRowItem)(matchedTask);
+                    const titleLine = txt
+                        .split(/\r?\n/)
+                        .map((l) => l.trim())
+                        .find(Boolean) || 'Subagent Task';
+                    return {
+                        taskId: `raw:${i}`,
+                        title: titleLine.replace(/^(?:Executing|Ran)\s+/i, '').slice(0, 72),
+                        status: 'completed',
+                        providerLabel: 'Subject Hub',
+                        modelLabel: '',
+                        badgeText: 'Subject Hub',
+                        contextPct: null,
+                        isRunning: false,
+                    };
+                });
+                let entry = rawGroups.get(firstEl);
+                if (!entry || !entry.groupEl.isConnected) {
+                    entry?.groupEl.remove();
+                    const groupEl = doc.createElement('div');
+                    groupEl.className = 'agy-inline-sa-group';
+                    groupEl.setAttribute('data-agy-inline-subagent', '1');
+                    groupEl.setAttribute('data-agy-inline-group', '1');
+                    groupEl.setAttribute('data-agy-inline-tier', '2.5');
+                    const groupId = `inline-raw-mcp-${++rawGroupSeq}`;
+                    firstEl.after(groupEl);
+                    const created = {
+                        groupEl,
+                        steps,
+                        lastSig: '',
+                        groupId,
+                    };
+                    groupEl.addEventListener('click', (ev) => {
+                        const target = ev.target;
+                        if (target?.closest?.('[data-agy-sa-toggle-group]')) {
+                            if (rawGroupExpanded.has(groupId))
+                                rawGroupExpanded.delete(groupId);
+                            else
+                                rawGroupExpanded.add(groupId);
+                            scanNow();
+                            return;
+                        }
+                        if (target?.closest?.('[data-agy-sa-show-all]')) {
+                            rawGroupShowAll.add(groupId);
+                            scanNow();
+                            return;
+                        }
+                        const openBtn = target?.closest?.('[data-agy-sa-open]');
+                        if (openBtn) {
+                            const tid = openBtn.getAttribute('data-agy-sa-open');
+                            if (!tid)
+                                return;
+                            if (tid.startsWith('raw:')) {
+                                const stepEl = created.steps[Number(tid.slice(4))];
+                                if (stepEl) {
+                                    if (stepEl.getAttribute('data-agy-raw-open') === '1') {
+                                        stepEl.removeAttribute('data-agy-raw-open');
+                                    }
+                                    else {
+                                        stepEl.setAttribute('data-agy-raw-open', '1');
+                                    }
+                                }
+                            }
+                            else {
+                                onOpenTaskDetail?.(tid);
+                            }
+                        }
+                    });
+                    rawGroups.set(firstEl, created);
+                    entry = created;
+                }
+                else {
+                    entry.steps = steps;
+                }
+                const activeEntry = entry;
+                const sig = items.map((it) => `${it.taskId}:${it.status}:${it.title}:${it.contextPct ?? ''}`).join('|') +
+                    `|${rawGroupExpanded.has(activeEntry.groupId) ? 1 : 0}|${rawGroupShowAll.has(activeEntry.groupId) ? 1 : 0}`;
+                if (activeEntry.lastSig !== sig) {
+                    activeEntry.lastSig = sig;
+                    activeEntry.groupEl.innerHTML = (0, nativeSubagentRows_1.renderNativeSubagentGroup)({
+                        groupId: activeEntry.groupId,
+                        heading: 'Subagent Tasks',
+                        items,
+                        expanded: rawGroupExpanded.has(activeEntry.groupId),
+                        showAll: rawGroupShowAll.has(activeEntry.groupId),
+                        maxVisible: 6,
+                    });
+                }
             }
         }
         // Tier 3: Live thinking-block anchor for running/queued tasks (and recently completed tasks that were shown live)
@@ -12479,6 +12616,34 @@ function normalizeRoutingTierTarget(raw) {
         return 'cheap_workhorse';
     return null;
 }
+const ROUTING_TIER_TITLES = {
+    free_first: '软加权偏好：优先每日限额与免费积分，不阻断付费回退',
+    cheap_workhorse: '软加权偏好：偏向主力高能力模型，保留每日限额优势且不阻断免费/付费模型',
+};
+/**
+ * Broad tier preferences (`free_first` / `cheap_workhorse` / `workbuddy_cli` / `tier:*`,
+ * incl. hyphenated aliases) are soft weighting biases — they must never surface as a
+ * hard `Locked: <target>` lock.
+ */
+function isSoftRoutingPreferenceTarget(raw) {
+    const value = String(raw ?? '').trim().toLowerCase();
+    if (!value)
+        return false;
+    if (normalizeRoutingTierTarget(value) !== null)
+        return true;
+    const normalized = value.replace(/^tier:/, '').replace(/[\s-]+/g, '_');
+    return [
+        'free',
+        'free_first',
+        'freefirst',
+        'prefer_free',
+        'workhorse',
+        'workhorse_cli',
+        'cheap_workhorse',
+        'cheap',
+        'workbuddy_cli',
+    ].includes(normalized);
+}
 /** Resolve the active routing tier (legacy `workbuddy_cli` maps to `cheap_workhorse`). */
 function activeRoutingTier(snapshot) {
     const routing = snapshot?.state?.routing;
@@ -12513,11 +12678,20 @@ function renderRoutingStrip(snapshot, sessionId) {
         : true;
     const rawTarget = unlocked ? '' : String(routing?.lockedTarget ?? '').trim();
     const normalizedRaw = rawTarget.toLowerCase().replace(/^tier:/, '');
-    const lockedTarget = rawTarget && normalizedRaw !== 'auto' && normalizeRoutingTierTarget(rawTarget) === null ? rawTarget : '';
+    // Only a specific single provider / custom target is a hard lock; broad tier
+    // preferences are soft weighting modes and never render `Locked: ...`.
+    const lockedTarget = rawTarget &&
+        normalizedRaw !== 'auto' &&
+        normalizedRaw !== 'unlock' &&
+        normalizedRaw !== 'none' &&
+        !isSoftRoutingPreferenceTarget(rawTarget)
+        ? rawTarget
+        : '';
     const options = ROUTING_TIER_OPTIONS.map((tier) => {
         const isActive = tier.id === active;
         return (`<button type="button" class="agy-hub-tier-option${isActive ? ' agy-hub-active' : ''}" ` +
             `data-agy-hub-control="tier" data-agy-hub-value="${(0, types_1.esc)(tier.id)}" ` +
+            `title="${(0, types_1.esc)(ROUTING_TIER_TITLES[tier.id])}" ` +
             `aria-pressed="${isActive ? 'true' : 'false'}">${(0, types_1.esc)(tier.label)}</button>`);
     }).join('');
     const thumbTransform = active === 'cheap_workhorse' ? 'transform:translateX(100%)' : 'transform:translateX(0)';
@@ -14020,10 +14194,18 @@ function renderPriorityModal(deps) {
         const isFirst = idx === 0;
         const isLast = idx === ordered.length - 1;
         const displayLabel = p.id === 'trae-cn' ? 'Trae CN' : p.id === 'trae-global' ? 'Trae Global' : p.label || p.id;
+        const cp = p.computedPriority;
+        const computedHtml = cp
+            ? `<span class="agy-hub-priority-computed" data-agy-priority-computed="${(0, types_1.esc)(String(cp.rank))}" ` +
+                `style="font-size:10px;opacity:0.62;font-variant-numeric:tabular-nums;white-space:nowrap;" ` +
+                `title="Live computed priority (manual order is only a soft weighting)">` +
+                `#${(0, types_1.esc)(String(cp.rank))} \u00b7 ${(0, types_1.esc)(cp.quotaTierLabel || '')} (${(0, types_1.esc)(String(cp.score))})</span>`
+            : '';
         return (`<div class="agy-hub-priority-row" data-agy-hub-provider="${(0, types_1.esc)(p.id)}">` +
             `<span class="agy-hub-priority-rank">#${idx + 1}</span>` +
             (0, sourceDock_1.renderIconSlot)(p.id, displayLabel, icons, p.endpoint, 'agy-hub-icon-slot--sm') +
             `<span class="agy-hub-priority-name">${(0, types_1.esc)(displayLabel)}</span>` +
+            computedHtml +
             `<span class="agy-hub-priority-actions">` +
             `<button type="button" class="agy-hub-btn agy-hub-btn--sm agy-hub-priority-move-btn" ` +
             `data-agy-hub-control="priority-move-up" data-agy-hub-value="${(0, types_1.esc)(p.id)}" ` +
@@ -14045,6 +14227,8 @@ function renderPriorityModal(deps) {
         `<button type="button" class="agy-hub-icon-btn agy-hub-wb-modal-close" ` +
         `data-agy-hub-control="priority-modal-close" aria-label="Close">&times;</button>` +
         `</div>` +
+        `<div class="agy-hub-priority-hint" data-agy-priority-hint="true" style="font-size:10px;opacity:0.78;margin-bottom:4px;">` +
+        `人工加权（仅影响同层/临近状态，不锁死最终优先级；大幅提权可通过自然语言临时提高）</div>` +
         `<div class="agy-hub-priority-toggle-row">` +
         `<span class="agy-hub-priority-toggle-label">Use Priority Order</span>` +
         `<button type="button" class="agy-hub-btn agy-hub-btn--sm agy-hub-priority-toggle-btn${enabled ? ' agy-hub-active' : ''}" ` +
@@ -14834,6 +15018,8 @@ exports.renderDeepseekCard = renderDeepseekCard;
 exports.renderCliRegionSwitch = renderCliRegionSwitch;
 exports.renderAgyOfficialCard = renderAgyOfficialCard;
 exports.renderCapabilityCard = renderCapabilityCard;
+exports.resolveEffectiveComputedPriority = resolveEffectiveComputedPriority;
+exports.renderComputedPriorityBadge = renderComputedPriorityBadge;
 exports.renderProviderList = renderProviderList;
 exports.renderHubPanel = renderHubPanel;
 const types_1 = __agyRequire("types");
@@ -14868,7 +15054,20 @@ function dockStatusFor(provider, snapshot) {
 }
 /** Left rail (dock) — adapts `ProviderCardDeps` to `SourceDockDeps`. */
 function renderSourceRail(deps) {
-    const providers = deps.snapshot?.providers ?? [];
+    const rawProviders = deps.snapshot?.providers ?? [];
+    // Priority sort only kicks in when the routing engine actually emits
+    // `computedPriority`; otherwise the original order is preserved verbatim.
+    const hasComputedPriority = rawProviders.some((p) => readComputedPriority(p) !== undefined);
+    const providers = hasComputedPriority
+        ? rawProviders
+            .map((provider, index) => ({
+            provider,
+            index,
+            cp: readComputedPriority(provider),
+        }))
+            .sort((a, b) => compareComputedPriority(a.cp, b.cp) || a.index - b.index)
+            .map((entry) => entry.provider)
+        : rawProviders;
     let iconUrls;
     if (deps.iconUrls instanceof Map) {
         iconUrls = deps.iconUrls;
@@ -16937,13 +17136,94 @@ function renderProviderPricingCard(deps, provider) {
         statusHtml + actions + editForm +
         `</div>`);
 }
+function finiteNumberOr(value, fallback) {
+    return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+}
+function readComputedPriority(provider) {
+    const cp = provider.computedPriority;
+    if (!cp || typeof cp !== 'object')
+        return undefined;
+    if (typeof cp.rank !== 'number' || !Number.isFinite(cp.rank))
+        return undefined;
+    return cp;
+}
+/** Unified WorkBuddy collapsed row (virtual `workbuddy` / alias, not a canonical source). */
+function isUnifiedWorkbuddyRow(provider) {
+    return ((0, types_1.isWorkbuddyProviderId)(provider.id) &&
+        provider.id !== types_1.WORKBUDDY_SOURCE_CN &&
+        provider.id !== types_1.WORKBUDDY_SOURCE_INTL);
+}
+/** routable DESC → rank ASC → score DESC (0 = tie, keep original order). */
+function compareComputedPriority(a, b) {
+    const aRoutable = a?.routable === true ? 1 : 0;
+    const bRoutable = b?.routable === true ? 1 : 0;
+    if (aRoutable !== bRoutable)
+        return bRoutable - aRoutable;
+    const aRank = finiteNumberOr(a?.rank, Number.MAX_SAFE_INTEGER);
+    const bRank = finiteNumberOr(b?.rank, Number.MAX_SAFE_INTEGER);
+    if (aRank !== bRank)
+        return aRank - bRank;
+    return finiteNumberOr(b?.score, 0) - finiteNumberOr(a?.score, 0);
+}
+/**
+ * Unified WorkBuddy collapsed rows mirror the best per-source priority
+ * (`workbuddy-cn` / `workbuddy-intl`); every other provider uses its own.
+ */
+function resolveEffectiveComputedPriority(provider, allProviders) {
+    const own = readComputedPriority(provider);
+    if (!isUnifiedWorkbuddyRow(provider))
+        return own;
+    const candidates = [];
+    for (const p of allProviders) {
+        if (p.id !== types_1.WORKBUDDY_SOURCE_CN && p.id !== types_1.WORKBUDDY_SOURCE_INTL)
+            continue;
+        const cp = readComputedPriority(p);
+        if (cp)
+            candidates.push(cp);
+    }
+    if (candidates.length === 0)
+        return own;
+    const routable = candidates.filter((c) => c.routable === true);
+    const pool = routable.length > 0 ? routable : candidates;
+    return pool.reduce((best, cur) => compareComputedPriority(cur, best) < 0 ? cur : best);
+}
+/** Compact priority badge with full breakdown tooltip. */
+function renderComputedPriorityBadge(cp) {
+    if (!cp)
+        return '';
+    const b = cp.breakdown ?? {};
+    const tooltip = `当前计算优先级 #${cp.rank} | 总分 ${finiteNumberOr(cp.score, 0)} | 层级: ${cp.quotaTierLabel ?? ''}` +
+        ` (基础 ${finiteNumberOr(b.baseQuotaTierScore, 0)}, 可靠 ${finiteNumberOr(b.reliabilityScore, 0)}, ` +
+        `临期/重置 ${finiteNumberOr(b.urgencyBonus, 0)}, 性价比 ${finiteNumberOr(b.costScore, 0)}, ` +
+        `人工加权 ${finiteNumberOr(cp.manualBoost, 0)}, 临时提权 ${finiteNumberOr(b.temporaryBoostBonus, 0)}, ` +
+        `惩罚 ${finiteNumberOr(b.penalties, 0)})` +
+        (cp.temporaryBoostReason ? ` | 原因: ${cp.temporaryBoostReason}` : '');
+    const boost = cp.temporaryBoost && finiteNumberOr(cp.temporaryBoost, 0) !== 0
+        ? ` \u26a1+${cp.temporaryBoost}`
+        : '';
+    return (`<span class="agy-hub-prio-rank-badge agy-hub-prio-tier--${(0, types_1.esc)(cp.quotaTier || 'unknown')}" title="${(0, types_1.esc)(tooltip)}">` +
+        `#${cp.rank} · ${(0, types_1.esc)(cp.quotaTierLabel ?? '')}${boost}</span>`);
+}
 /** Provider list rows (Overview) with cooldown-aware status. */
 function renderProviderList(deps) {
     const providers = deps.snapshot?.providers || [];
     if (providers.length === 0) {
         return `<div class="agy-hub-card agy-hub-providers-card"><div class="agy-hub-empty">No providers configured</div></div>`;
     }
-    const entries = (0, types_1.collapseHudWorkbuddyOverviewProviders)(providers, deps.selectedProviderId, deps.activeWorkbuddySourceId, deps.snapshot);
+    const collapsedEntries = (0, types_1.collapseHudWorkbuddyOverviewProviders)(providers, deps.selectedProviderId, deps.activeWorkbuddySourceId, deps.snapshot);
+    // Priority sort only applies when routing emitted `computedPriority`;
+    // otherwise legacy order is preserved exactly (stable by original index).
+    const hasComputedPriority = providers.some((p) => readComputedPriority(p) !== undefined);
+    const entries = hasComputedPriority
+        ? collapsedEntries
+            .map((entry, index) => ({
+            entry,
+            index,
+            cp: resolveEffectiveComputedPriority(entry.provider, providers),
+        }))
+            .sort((a, b) => compareComputedPriority(a.cp, b.cp) || a.index - b.index)
+            .map((wrapped) => wrapped.entry)
+        : collapsedEntries;
     const pinned = new Set(deps.snapshot?.state?.ui?.pinnedSlots || []);
     const icons = iconMap(deps);
     const rows = entries
@@ -16991,6 +17271,7 @@ function renderProviderList(deps) {
         const dotClass = !p.configured ? 'agy-hub-dot--idle' : cooling ? 'agy-hub-dot--cooldown agy-hub-cooldown' : 'agy-hub-dot--ok';
         const compaction = (0, taskDrawer_1.providerCompactionSummary)(deps.snapshot, p.id);
         const compactionBadge = compaction ? (0, taskDrawer_1.renderCompactionBadge)(compaction) : '';
+        const priorityBadge = renderComputedPriorityBadge(resolveEffectiveComputedPriority(p, providers));
         const rowSource = p.source || ((0, types_1.isPresetDockProvider)(p.id) || (0, types_1.isHudWorkbuddyAlias)(p.id) ? 'builtin' : 'custom_config');
         const menuId = unifiedWorkbuddy ? valueId : p.id;
         const rowDeletable = p.deletable ?? rowSource === 'custom_config';
@@ -16999,6 +17280,7 @@ function renderProviderList(deps) {
             (0, sourceDock_1.renderIconSlot)(p.id, label, icons, p.endpoint, 'agy-hub-icon-slot--sm') +
             `<span class="agy-hub-prov-name">${(0, types_1.esc)(label)}</span>` +
             `<span class="agy-hub-prov-cat">${(0, types_1.esc)(CATEGORY_LABELS[cat] || cat)}</span>` +
+            priorityBadge +
             compactionBadge +
             `<span class="agy-hub-dot ${dotClass}" aria-hidden="true"></span>` +
             `<span class="agy-hub-prov-status">${(0, types_1.esc)(status)}</span>` +
@@ -17745,7 +18027,8 @@ const MIRROR_CLASS = 'agy-sidebar-sa-mirror';
 const MIRROR_ATTR = 'data-agy-sidebar-subagents';
 const ANCHOR_EXCLUDE_SELECTOR = '.agy-hub-root, #agy-deepseek-hud, #agy-deepseek-popover, [data-agy-inline-subagent], ' +
     '[data-agy-subagent-pane], [data-agy-sidebar-subagents]';
-const SUBAGENTS_HEADER_RE = /^Subagents(?:\s+\d+)?$/i;
+const SUBAGENTS_HEADER_RE = /^Subagents\s*\d*$/i;
+const SIDEBAR_FALLBACK_SELECTOR = 'aside, nav, [data-testid*="sidebar"]';
 const MAX_HEADER_TEXT_LEN = 24;
 const MAX_SECTION_CHILDREN = 4;
 const MAX_SECTION_HEIGHT = 900;
@@ -17786,6 +18069,27 @@ function findNativeSubagentsAnchor(doc) {
             return parent;
         }
         return el;
+    }
+    // Fallback: no native "Subagents" header rendered (e.g. pure Subject Harness
+    // conversations). Anchor onto the left sidebar container itself instead.
+    const containers = doc.querySelectorAll(SIDEBAR_FALLBACK_SELECTOR);
+    for (let i = 0; i < containers.length; i += 1) {
+        const container = containers[i];
+        if (!isElementLike(container))
+            continue;
+        if (container.closest(ANCHOR_EXCLUDE_SELECTOR))
+            continue;
+        if (typeof container.getBoundingClientRect !== 'function')
+            continue;
+        const rect = container.getBoundingClientRect();
+        if (!rect || !Number.isFinite(rect.width) || !Number.isFinite(rect.height))
+            continue;
+        if (rect.width < 150 || rect.width > 440)
+            continue;
+        if (rect.height < 200)
+            continue;
+        const lastChild = container.lastElementChild;
+        return lastChild || container;
     }
     return null;
 }
@@ -19052,6 +19356,28 @@ const HUD_COMPONENT_CSS = [
     '.agy-sa-pane-send{padding:4px 10px;border-radius:7px;border:1px solid #2563eb;background:#2563eb;color:#fff;font-size:11.5px;font-weight:600;cursor:pointer;}',
     '.agy-sa-pane-send:disabled{opacity:.45;cursor:not-allowed;}',
     '.agy-sa-err{font-size:11px;color:#dc2626;}',
+    /* --- priority computed rank + tier badge (dark & light safe) --- */
+    '.agy-hub-priority-computed{display:inline-flex;align-items:center;gap:4px;font:600 10px/1.3 system-ui,sans-serif;color:var(--agy-muted);font-variant-numeric:tabular-nums;white-space:nowrap;}',
+    '.agy-hub-prio-rank-badge{display:inline-flex;align-items:center;justify-content:center;gap:3px;min-width:0;padding:1px 6px;border-radius:999px;',
+    'font:700 9.5px/1.4 system-ui,sans-serif;letter-spacing:.01em;white-space:nowrap;border:1px solid var(--agy-hairline);',
+    'background:var(--agy-surface-hover);color:var(--agy-text);font-variant-numeric:tabular-nums;}',
+    '.agy-hub-prio-tier-daily_allowance{background:rgba(16,185,129,.16);border-color:rgba(16,185,129,.45);color:#047857;}',
+    '.agy-hub-prio-tier-free_credits{background:rgba(59,130,246,.15);border-color:rgba(59,130,246,.42);color:#1d4ed8;}',
+    '.agy-hub-prio-tier-paid_rolling{background:rgba(245,158,11,.16);border-color:rgba(245,158,11,.45);color:#b45309;}',
+    '.agy-hub-prio-tier-paid_payg{background:rgba(113,113,122,.16);border-color:rgba(113,113,122,.45);color:#52525b;}',
+    '.agy-hub-prio-tier-unavailable{background:rgba(239,68,68,.15);border-color:rgba(239,68,68,.45);color:#b91c1c;}',
+    '.dark .agy-hub-prio-tier-daily_allowance,[data-theme="dark"] .agy-hub-prio-tier-daily_allowance,[data-agy-theme="dark"] .agy-hub-prio-tier-daily_allowance{color:#34d399;}',
+    '.dark .agy-hub-prio-tier-free_credits,[data-theme="dark"] .agy-hub-prio-tier-free_credits,[data-agy-theme="dark"] .agy-hub-prio-tier-free_credits{color:#60a5fa;}',
+    '.dark .agy-hub-prio-tier-paid_rolling,[data-theme="dark"] .agy-hub-prio-tier-paid_rolling,[data-agy-theme="dark"] .agy-hub-prio-tier-paid_rolling{color:#fbbf24;}',
+    '.dark .agy-hub-prio-tier-paid_payg,[data-theme="dark"] .agy-hub-prio-tier-paid_payg,[data-agy-theme="dark"] .agy-hub-prio-tier-paid_payg{color:#a1a1aa;}',
+    '.dark .agy-hub-prio-tier-unavailable,[data-theme="dark"] .agy-hub-prio-tier-unavailable,[data-agy-theme="dark"] .agy-hub-prio-tier-unavailable{color:#f87171;}',
+    '@media (prefers-color-scheme:dark){',
+    '.agy-hub-prio-tier-daily_allowance{color:#34d399;}',
+    '.agy-hub-prio-tier-free_credits{color:#60a5fa;}',
+    '.agy-hub-prio-tier-paid_rolling{color:#fbbf24;}',
+    '.agy-hub-prio-tier-paid_payg{color:#a1a1aa;}',
+    '.agy-hub-prio-tier-unavailable{color:#f87171;}',
+    '}',
 ].join('');
 exports.HUD_CSS = stylesBase_1.HUD_BASE_CSS + HUD_COMPONENT_CSS;
 const STYLE_ID = 'agy-deepseek-hud-style';

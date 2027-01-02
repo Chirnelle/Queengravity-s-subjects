@@ -26,6 +26,7 @@ import {
   renderNativeSubagentGroup,
   toNativeSubagentRowItem,
 } from './nativeSubagentRows';
+import type { NativeSubagentRowItem } from './nativeSubagentRows';
 
 export interface InlineSubagentViewDeps {
   doc: Document;
@@ -420,6 +421,10 @@ export function createInlineSubagentView(deps: InlineSubagentViewDeps): InlineSu
   const detailLoading = new Set<string>();
   let tickTimer: ReturnType<typeof setInterval> | undefined;
   const foldedHosts = new Set<Element>();
+  const rawGroups = new Map<Element, { groupEl: HTMLElement; steps: Element[]; lastSig: string; groupId: string }>();
+  const rawGroupExpanded = new Set<string>();
+  const rawGroupShowAll = new Set<string>();
+  let rawGroupSeq = 0;
   let liveGroupEl: HTMLElement | null = null;
   let liveGroupAnchor: Element | null = null;
   let liveGroupExpanded = false;
@@ -780,6 +785,136 @@ export function createInlineSubagentView(deps: InlineSubagentViewDeps): InlineSu
           task,
         };
         mountOrUpdateHostCard(el, binding, 2);
+      }
+    }
+
+    // Tier 2.5: Standalone Raw MCP Arguments JSON step scanner
+    for (const [hostEl, entry] of [...rawGroups.entries()]) {
+      if (!hostEl.isConnected || !entry.groupEl.isConnected) {
+        entry.groupEl.remove();
+        rawGroups.delete(hostEl);
+      }
+    }
+    for (const root of roots) {
+      if (root.closest?.(IGNORED_ANCESTOR_SELECTOR)) continue;
+      const rawCandidates = Array.from(root.querySelectorAll('div, section, article, details')).filter(
+        (el) =>
+          !claimedHosts.has(el) &&
+          !el.closest?.(IGNORED_ANCESTOR_SELECTOR) &&
+          isRawMcpArgumentsStep(el),
+      );
+      const candSet = new Set(rawCandidates);
+      // Only fold the tightest MCP step block, never an outer conversation container.
+      const tightest = rawCandidates.filter((el) => {
+        for (const other of candSet) {
+          if (other !== el && el.contains(other)) return false;
+        }
+        return true;
+      });
+      const stepRuns: Element[][] = [];
+      for (const el of tightest) {
+        const lastRun = stepRuns[stepRuns.length - 1];
+        if (lastRun && lastRun[lastRun.length - 1].parentElement === el.parentElement) {
+          lastRun.push(el);
+        } else {
+          stepRuns.push([el]);
+        }
+      }
+      for (const steps of stepRuns) {
+        const firstEl = steps[0];
+        for (const s of steps) {
+          s.setAttribute('data-agy-subagent-folded', '1');
+          foldedHosts.add(s);
+        }
+        const items = steps.map((s, i): NativeSubagentRowItem => {
+          const txt = s.textContent || '';
+          const matchedTask = tasks.find(
+            (t) => (t.taskId && txt.includes(t.taskId)) || (taskTitle(t) && txt.includes(taskTitle(t))),
+          );
+          if (matchedTask) return toNativeSubagentRowItem(matchedTask);
+          const titleLine =
+            txt
+              .split(/\r?\n/)
+              .map((l) => l.trim())
+              .find(Boolean) || 'Subagent Task';
+          return {
+            taskId: `raw:${i}`,
+            title: titleLine.replace(/^(?:Executing|Ran)\s+/i, '').slice(0, 72),
+            status: 'completed',
+            providerLabel: 'Subject Hub',
+            modelLabel: '',
+            badgeText: 'Subject Hub',
+            contextPct: null,
+            isRunning: false,
+          };
+        });
+        let entry = rawGroups.get(firstEl);
+        if (!entry || !entry.groupEl.isConnected) {
+          entry?.groupEl.remove();
+          const groupEl = doc.createElement('div');
+          groupEl.className = 'agy-inline-sa-group';
+          groupEl.setAttribute('data-agy-inline-subagent', '1');
+          groupEl.setAttribute('data-agy-inline-group', '1');
+          groupEl.setAttribute('data-agy-inline-tier', '2.5');
+          const groupId = `inline-raw-mcp-${++rawGroupSeq}`;
+          firstEl.after(groupEl);
+          const created: { groupEl: HTMLElement; steps: Element[]; lastSig: string; groupId: string } = {
+            groupEl,
+            steps,
+            lastSig: '',
+            groupId,
+          };
+          groupEl.addEventListener('click', (ev: Event) => {
+            const target = ev.target as Element | null;
+            if (target?.closest?.('[data-agy-sa-toggle-group]')) {
+              if (rawGroupExpanded.has(groupId)) rawGroupExpanded.delete(groupId);
+              else rawGroupExpanded.add(groupId);
+              scanNow();
+              return;
+            }
+            if (target?.closest?.('[data-agy-sa-show-all]')) {
+              rawGroupShowAll.add(groupId);
+              scanNow();
+              return;
+            }
+            const openBtn = target?.closest?.('[data-agy-sa-open]');
+            if (openBtn) {
+              const tid = openBtn.getAttribute('data-agy-sa-open');
+              if (!tid) return;
+              if (tid.startsWith('raw:')) {
+                const stepEl = created.steps[Number(tid.slice(4))];
+                if (stepEl) {
+                  if (stepEl.getAttribute('data-agy-raw-open') === '1') {
+                    stepEl.removeAttribute('data-agy-raw-open');
+                  } else {
+                    stepEl.setAttribute('data-agy-raw-open', '1');
+                  }
+                }
+              } else {
+                onOpenTaskDetail?.(tid);
+              }
+            }
+          });
+          rawGroups.set(firstEl, created);
+          entry = created;
+        } else {
+          entry.steps = steps;
+        }
+        const activeEntry = entry;
+        const sig =
+          items.map((it) => `${it.taskId}:${it.status}:${it.title}:${it.contextPct ?? ''}`).join('|') +
+          `|${rawGroupExpanded.has(activeEntry.groupId) ? 1 : 0}|${rawGroupShowAll.has(activeEntry.groupId) ? 1 : 0}`;
+        if (activeEntry.lastSig !== sig) {
+          activeEntry.lastSig = sig;
+          activeEntry.groupEl.innerHTML = renderNativeSubagentGroup({
+            groupId: activeEntry.groupId,
+            heading: 'Subagent Tasks',
+            items,
+            expanded: rawGroupExpanded.has(activeEntry.groupId),
+            showAll: rawGroupShowAll.has(activeEntry.groupId),
+            maxVisible: 6,
+          });
+        }
       }
     }
 
