@@ -7,7 +7,7 @@
  *
  * Only relative imports are allowed (HUD bundler constraint).
  */
-import { type HubPublicSnapshot, type ProviderQuotaSnapshot, type WorkbuddyAuthInfo, type WorkbuddyCredentialHealth, type WorkbuddyCheckinStatePublic, type WorkbuddyEdition, type WorkbuddyFreeQuota, type WorkbuddyModelsSnapshot, type WorkbuddyQuadState, type WorkbuddySourceId, type WorkbuddySourcePublicSnapshot, type WorkbuddySourceState, type WorkbuddyV2Snapshot } from './types';
+import { type HubPublicSnapshot, type ProviderQuotaSnapshot, type VisibleProviderSummary, type WorkbuddyAuthInfo, type WorkbuddyCredentialHealth, type WorkbuddyCheckinStatePublic, type WorkbuddyEdition, type WorkbuddyFreeQuota, type WorkbuddyModelsSnapshot, type WorkbuddyQuadState, type WorkbuddySourceId, type WorkbuddySourcePublicSnapshot, type WorkbuddySourceState, type WorkbuddyV2Snapshot } from './types';
 import { type ProviderCardDeps } from './overviewPanel';
 export type { ProviderCardDeps } from './overviewPanel';
 export { renderOverviewPanel, renderOverviewHeader, renderRoutingStrip, renderArchitectureBar } from './overviewPanel';
@@ -89,6 +89,33 @@ export declare function renderCliRegionSwitch(family: string, activeProviderId: 
 /** Generic single-provider card (API / CLI / relay / local). */
 export declare function renderAgyOfficialCard(deps: WorkbuddyCardDeps): string;
 export declare function renderCapabilityCard(deps: WorkbuddyCardDeps, taskDrawerHtml?: string): string;
+/** Optional routing-engine priority attached to provider summaries. */
+export interface ProviderComputedPriorityBreakdown {
+    baseQuotaTierScore?: number;
+    reliabilityScore?: number;
+    urgencyBonus?: number;
+    costScore?: number;
+    temporaryBoostBonus?: number;
+    penalties?: number;
+}
+export interface ProviderComputedPriority {
+    rank: number;
+    score: number;
+    quotaTier?: string;
+    quotaTierLabel?: string;
+    routable?: boolean;
+    manualBoost?: number;
+    temporaryBoost?: number;
+    temporaryBoostReason?: string | null;
+    breakdown?: ProviderComputedPriorityBreakdown;
+}
+/**
+ * Unified WorkBuddy collapsed rows mirror the best per-source priority
+ * (`workbuddy-cn` / `workbuddy-intl`); every other provider uses its own.
+ */
+export declare function resolveEffectiveComputedPriority(provider: VisibleProviderSummary, allProviders: VisibleProviderSummary[]): ProviderComputedPriority | undefined;
+/** Compact priority badge with full breakdown tooltip. */
+export declare function renderComputedPriorityBadge(cp: ProviderComputedPriority | undefined): string;
 /** Provider list rows (Overview) with cooldown-aware status. */
 export declare function renderProviderList(deps: ProviderCardDeps): string;
 /**

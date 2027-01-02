@@ -1,8 +1,9 @@
 import { type AddProviderInput, type CustomModelLike, type DeleteProviderOptions, type ResolveDeps, type UpdateProviderConfigInput } from './config';
 import { type LocalModelIdleConfig, type LocalModelLifecyclePublicSnapshot } from './localModelLifecycle';
 import { type WebAccessConfig } from './webTools';
+import { type MemoryCandidateScorer } from './routingPlan';
 import { type ContextCompactionConfig } from './contextCompactor';
-import { type AgentArchitectureMode, type ArchitectureState, type AutoLevelState, type CapsuleMetricId, type CooldownEntry, type CustomArchitectureRule, type HubFlashEvent, type HubPublicSnapshot, type HubRuntimeInfo, type HubState, type MainAgentPublicSnapshot, type MainAgentState, type PeerReviewPolicy, type ProviderPriorityConfig, type ProviderQuotaSnapshot, type ProvidersConfigFile, type SessionOverrideSettings, type SessionSettingsPatch, type SubagentDefaultPolicy, type SubagentOverridePolicy, type TaskSnapshot, type ThinkingLevel, type TiersConfigFile, type VisibleProviderSummary, type WorkbuddySourceId, type WorkbuddySourceState, type AgentAutoTuneMode, type AgentAutoTuneState, type AutoTuneChanges } from './types';
+import { type AgentArchitectureMode, type ArchitectureState, type AutoLevelState, type CapsuleMetricId, type CooldownEntry, type CustomArchitectureRule, type HubFlashEvent, type HubPublicSnapshot, type HubRuntimeInfo, type HubState, type MainAgentPublicSnapshot, type MainAgentState, type PeerReviewPolicy, type ProviderPriorityConfig, type ProviderQuotaSnapshot, type ProvidersConfigFile, type SessionOverrideSettings, type SessionSettingsPatch, type SubagentDefaultPolicy, type SubagentOverridePolicy, type TaskSnapshot, type TemporaryPriorityBoost, type ThinkingLevel, type TiersConfigFile, type VisibleProviderSummary, type WorkbuddySourceId, type WorkbuddySourceState, type AgentAutoTuneMode, type AgentAutoTuneState, type AutoTuneChanges } from './types';
 import type { MainAgentHandoffPackage } from './mainAgent';
 export interface HubStateStoreOptions {
     dataDir: string;
@@ -103,10 +104,33 @@ export declare class HubStateStore {
     getVisibleProviders(): VisibleProviderSummary[];
     /** Contract UI v3.6 §2 — refresh CLI readiness after login/re-probe. */
     setCliReady(ready: boolean): boolean;
-    getPublicSnapshot(deepseekStats?: unknown): HubPublicSnapshot;
+    getPublicSnapshot(deepseekStats?: unknown, priorityOptions?: {
+        memoryScorer?: MemoryCandidateScorer;
+        sessionId?: string;
+        now?: number;
+    }): HubPublicSnapshot;
     setRouting(patch: Partial<Omit<HubState['routing'], 'lockedTarget'>> & {
         lockedTarget?: string | null;
+        temporaryBoosts?: TemporaryPriorityBoost[];
     }): HubState;
+    /**
+     * Set (or refresh) a temporary additive priority boost for a provider.
+     * Scoped to one session when `sessionId` is given, otherwise global routing.
+     */
+    setTemporaryBoost(input: {
+        providerId: string;
+        level?: 'high' | 'max';
+        boost?: number;
+        ttlMs?: number;
+        reason?: string;
+        sessionId?: string;
+        now?: number;
+    }): TemporaryPriorityBoost[];
+    /**
+     * Clear temporary boosts for `providerId` (all boosts when omitted), prune expired
+     * entries, and drop the property when nothing remains. Scoped to session or global.
+     */
+    clearTemporaryBoost(providerId?: string, sessionId?: string, now?: number): TemporaryPriorityBoost[];
     /** Single source of truth for explicit lock/unlock: null/""/"auto" unlock and clear stale targets. */
     setLockedTarget(rawTarget: string | null | undefined): HubState;
     getWorkbuddyActiveSource(): WorkbuddySourceId;
@@ -204,6 +228,7 @@ export declare class HubStateStore {
         fallbackKind?: string;
         retryAfterSec?: number;
         taskId?: string;
+        modelId?: string;
     }): import('./types').ProviderAvailabilityRecord | null;
     /** Mark a provider available again (called on task success, login recovery, or recheck). */
     markProviderAvailable(providerId: string): boolean;

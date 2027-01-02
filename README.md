@@ -1,6 +1,6 @@
 # Queengravity's Subjects
 
-**v0.4.5** — Subject Harness, Router Memory & Multi-Account Subagent Hub for Antigravity Desktop
+**v0.4.6** — Subject Harness, Native Subagent Pane, Fault Isolation & Multi-Account Hub for Antigravity Desktop
 
 [English](#english) | [中文](#中文)
 

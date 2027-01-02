@@ -34,6 +34,7 @@ var __importStar = (this && this.__importStar) || (function () {
 })();
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.ApiAgentError = void 0;
+exports.clearGoogleThinkingUnsupportedCache = clearGoogleThinkingUnsupportedCache;
 exports.applyThinkingLevel = applyThinkingLevel;
 exports.packContextFiles = packContextFiles;
 exports.parseFallbackTextToolCalls = parseFallbackTextToolCalls;
@@ -97,6 +98,15 @@ function setDotPath(target, dotted, value) {
  * root of the body. For `api_format === 'openai'`, an `extra_body.` prefix is
  * stripped so the field lands at the root (OpenAI-compatible providers).
  */
+/**
+ * Per-process negative capability cache for Google models that reject `thinkingConfig`
+ * (e.g. `HTTP 400: "Thinking budget is not supported for this model."`).
+ * Prevents paying a wasted 400 round-trip on every subsequent request.
+ */
+const GOOGLE_THINKING_UNSUPPORTED_CACHE = new Set();
+function clearGoogleThinkingUnsupportedCache() {
+    GOOGLE_THINKING_UNSUPPORTED_CACHE.clear();
+}
 function applyThinkingLevel(mapping, level, body, modelId, apiFormat = 'openai') {
     if (!mapping || mapping.kind === 'none')
         return modelId;
@@ -685,7 +695,9 @@ async function runApiAgentTask(options) {
         }
     }
     const effectiveThinkingMapping = (0, config_1.getEffectiveThinkingMapping)(provider);
-    const effectiveModel = thinkingLevel
+    const googleThinkingCacheKey = `${provider.id}:${model.id}`.toLowerCase();
+    const skipGoogleThinking = format === 'google' && GOOGLE_THINKING_UNSUPPORTED_CACHE.has(googleThinkingCacheKey);
+    const effectiveModel = thinkingLevel && !skipGoogleThinking
         ? applyThinkingLevel(effectiveThinkingMapping, thinkingLevel, body, model.id, format)
         : model.id;
     if (effectiveModel !== model.id)
@@ -936,14 +948,22 @@ async function runApiAgentTask(options) {
                 turn -= 1;
                 continue;
             }
+            const hasGoogleThinkingConfig = !!(format === 'google' &&
+                body.generationConfig &&
+                typeof body.generationConfig === 'object' &&
+                'thinkingConfig' in body.generationConfig);
             if (turn === 0 &&
                 format === 'google' &&
                 response.status === 400 &&
-                googleExtensionsApplied &&
-                /responseSchema|responseMimeType|thinkingConfig|cachedContent|Unknown name/i.test(detail)) {
-                // REQ-009: Graceful 400 fallback when upstream Google-compatible endpoint rejects extension fields.
+                (googleExtensionsApplied || hasGoogleThinkingConfig) &&
+                /responseSchema|responseMimeType|thinkingConfig|thinking\s*budget|thinking\s*level|cachedContent|Unknown name/i.test(detail)) {
+                // REQ-009: Graceful 400 fallback when upstream Google-compatible endpoint rejects extension or thinking fields.
                 if (body.generationConfig && typeof body.generationConfig === 'object') {
                     const genCfg = body.generationConfig;
+                    if ('thinkingConfig' in genCfg &&
+                        /thinkingConfig|thinking\s*budget|thinking\s*level/i.test(detail)) {
+                        GOOGLE_THINKING_UNSUPPORTED_CACHE.add(googleThinkingCacheKey);
+                    }
                     delete genCfg.responseSchema;
                     delete genCfg.responseMimeType;
                     delete genCfg.thinkingConfig;

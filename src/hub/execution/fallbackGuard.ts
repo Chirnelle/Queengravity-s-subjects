@@ -871,11 +871,13 @@ export function applyFailureCooldown(params: {
     store.setCooldown(`${providerScopeId}:*`, payload);
   }
   const availProviderId = providerScopeId || key.split(':')[0];
+  const failedModelId = key.includes(':') ? key.slice(key.indexOf(':') + 1) : undefined;
   if (availProviderId) {
     store.recordProviderFailure(availProviderId, getLastError() ?? kind, {
       fallbackKind: kind,
       retryAfterSec: overrideRetryAfterSec,
       taskId,
+      ...(failedModelId ? { modelId: failedModelId } : {}),
     });
   }
   return { cooldownSec, consecutiveFailures: count, until };
@@ -920,11 +922,13 @@ export function throwPinnedNoFailover(params: PinnedNoFailoverParams): never {
   const until = iso(now() + retryAfterSec * 1000);
   store.setCooldown(nodeKey, { until, reason: kind, retryAfterSec });
   const failedProviderId = nodeKey.split(':')[0];
+  const failedModelId = nodeKey.includes(':') ? nodeKey.slice(nodeKey.indexOf(':') + 1) : undefined;
   if (failedProviderId) {
     store.recordProviderFailure(failedProviderId, error, {
       fallbackKind: kind,
       retryAfterSec,
       taskId,
+      ...(failedModelId ? { modelId: failedModelId } : {}),
     });
   }
   log(taskId, `cooldown: ${nodeKey} (${kind})`);

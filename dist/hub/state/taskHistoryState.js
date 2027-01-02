@@ -33,7 +33,7 @@ var __importStar = (this && this.__importStar) || (function () {
     };
 })();
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.MAX_TASK_LOG_CHARS = exports.MAX_LOGS_PER_TASK = exports.MAX_TASKS = exports.MAX_PINNED_SLOTS = void 0;
+exports.MAX_TASK_LOG_CHARS = exports.MAX_LOGS_PER_TASK = exports.MAX_TASKS = exports.MAX_PINNED_SLOTS = exports.AVAILABILITY_POLICY_VERSION = void 0;
 exports.iso = iso;
 exports.createDefaultState = createDefaultState;
 exports.isObject = isObject;
@@ -87,6 +87,14 @@ const path = __importStar(require("node:path"));
 const node_crypto_1 = require("node:crypto");
 const autoTune_1 = require("../autoTune");
 const providerAvailability_1 = require("../providerAvailability");
+const routingPlan_1 = require("../routingPlan");
+/**
+ * Policy epoch for startup self-healing of persisted providerAvailability / cooldowns.
+ * Bump whenever failure-classification invariants tighten so stale lockouts from older
+ * builds never survive a restart.
+ */
+exports.AVAILABILITY_POLICY_VERSION = 2;
+const MAX_PERSISTED_LOCKOUT_MS = 24 * 60 * 60 * 1000;
 const localModelLifecycle_1 = require("../localModelLifecycle");
 const webTools_1 = require("../webTools");
 const types_1 = require("../types");
@@ -557,10 +565,41 @@ function migrateState(raw, now, targetCtx) {
             state.deepseek.balanceCny = raw.deepseek.balanceCny;
     }
     (0, workbuddyState_1.applyMigratedWorkbuddyState)(state, raw);
-    if (isObject(raw.providerSettings))
-        state.providerSettings = raw.providerSettings;
-    if (isObject(raw.cooldowns))
-        state.cooldowns = raw.cooldowns;
+    const prevPolicyVersion = typeof raw.availabilityPolicyVersion === 'number' && Number.isFinite(raw.availabilityPolicyVersion)
+        ? Math.floor(raw.availabilityPolicyVersion)
+        : 1;
+    state.availabilityPolicyVersion = exports.AVAILABILITY_POLICY_VERSION;
+    if (isObject(raw.providerSettings)) {
+        const cleanedSettings = {};
+        for (const [pid, rawEntry] of Object.entries(raw.providerSettings)) {
+            if (!isObject(rawEntry))
+                continue;
+            const entry = { ...rawEntry };
+            if (typeof entry.selectedModel === 'string' && entry.selectedModel.trim()) {
+                const sel = entry.selectedModel.trim();
+                if (sel === 'deepseek/deepseek-r1:free' ||
+                    (0, routingPlan_1.isUnsupportedSubagentModel)(pid, { id: sel }) !== null) {
+                    delete entry.selectedModel;
+                }
+            }
+            cleanedSettings[pid] = entry;
+        }
+        state.providerSettings = cleanedSettings;
+    }
+    if (isObject(raw.cooldowns)) {
+        const cleanedCooldowns = {};
+        for (const [ck, cv] of Object.entries(raw.cooldowns)) {
+            if (!isObject(cv) || typeof cv.until !== 'string')
+                continue;
+            const untilMs = Date.parse(cv.until);
+            if (Number.isFinite(untilMs) && untilMs <= now)
+                continue;
+            if (prevPolicyVersion < exports.AVAILABILITY_POLICY_VERSION && /deepseek\/deepseek-r1:free/i.test(ck))
+                continue;
+            cleanedCooldowns[ck] = cv;
+        }
+        state.cooldowns = cleanedCooldowns;
+    }
     if (isObject(raw.quotas))
         state.quotas = raw.quotas;
     if (Array.isArray(raw.tasks)) {
@@ -641,14 +680,35 @@ function migrateState(raw, now, targetCtx) {
             const pid = (0, providerAvailability_1.normalizeProviderKey)(typeof rec.providerId === 'string' ? rec.providerId : k);
             if (!pid || rec.status !== 'unavailable')
                 continue;
+            const reason = isProviderUnavailableReason(rec.reason) ? rec.reason : 'transient_failure';
+            const detail = typeof rec.detail === 'string' ? rec.detail : '';
+            // Hard Invariant: single-model 404 (model_unavailable) MUST NEVER persist as a provider-wide lockout.
+            if (reason === 'model_unavailable')
+                continue;
+            // Policy upgrade self-heal: clear legacy WorkBuddy per-model daily free limits that blocked credits models.
+            if (prevPolicyVersion < exports.AVAILABILITY_POLICY_VERSION &&
+                (0, providerAvailability_1.isPerModelSwitchableLimit)(pid, detail, reason)) {
+                continue;
+            }
+            let recoverAt = typeof rec.recoverAt === 'string' ? rec.recoverAt : null;
+            if (recoverAt) {
+                const recoverMs = Date.parse(recoverAt);
+                if (Number.isFinite(recoverMs)) {
+                    if (recoverMs <= now)
+                        continue;
+                    if (recoverMs > now + MAX_PERSISTED_LOCKOUT_MS) {
+                        recoverAt = iso(now + MAX_PERSISTED_LOCKOUT_MS);
+                    }
+                }
+            }
             cleanAvail[pid] = {
                 providerId: pid,
                 status: 'unavailable',
-                reason: isProviderUnavailableReason(rec.reason) ? rec.reason : 'transient_failure',
-                detail: typeof rec.detail === 'string' ? rec.detail : '',
+                reason,
+                detail,
                 actionHint: typeof rec.actionHint === 'string' ? rec.actionHint : '',
                 since: typeof rec.since === 'string' ? rec.since : iso(now),
-                recoverAt: typeof rec.recoverAt === 'string' ? rec.recoverAt : null,
+                recoverAt,
                 nextProbeAt: typeof rec.nextProbeAt === 'string' ? rec.nextProbeAt : iso(now + 1800000),
                 failureCount: typeof rec.failureCount === 'number' && Number.isFinite(rec.failureCount) ? Math.max(1, Math.floor(rec.failureCount)) : 1,
                 ...(typeof rec.lastErrorCode === 'string' ? { lastErrorCode: rec.lastErrorCode } : {}),

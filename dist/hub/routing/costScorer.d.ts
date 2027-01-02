@@ -6,8 +6,9 @@
  *  - `computeEffectiveBlendedCost`: fold nominal per-1M pricing with a historical
  *    cache-hit rate (and a cache discount factor) into the real effective price.
  *  - `scoreCandidateMultiFactor`: combine six normalized dimensions into a single
- *    ranking score, with a strictly-dominant free tier so a genuinely free node is
- *    never overtaken by a marginally faster paid node.
+ *    ranking score, with a bounded (non-dominant) free-tier weight so a genuinely
+ *    free node is preferred by default but a paid node with materially better
+ *    reliability/health/cost can still win.
  */
 /** Cache-hit tokens are billed at this fraction of the nominal input price. */
 export declare const DEFAULT_CACHE_DISCOUNT_FACTOR = 0.1;
@@ -37,9 +38,10 @@ export interface MultiFactorWeights {
     taskFit: number;
 }
 /**
- * Default weights. `freeTier` strictly dominates the sum of every other weight
- * (100 > 25 + 30 + 15 + 12 + 8 = 90), so a free candidate can never be overtaken
- * by a paid candidate regardless of latency/health/cost.
+ * Default weights. `freeTier` is bounded (35) rather than dominant: it stays the
+ * single heaviest factor, but 35 < 25 + 30 + 15 + 12 + 8 = 90, so a paid candidate
+ * with materially better reliability, health stability, reset urgency and cost can
+ * still outrank a free one instead of being mathematically locked out.
  */
 export declare const DEFAULT_FACTOR_WEIGHTS: MultiFactorWeights;
 export declare const MULTI_FACTOR_KEYS: readonly MultiFactorKey[];
@@ -99,7 +101,7 @@ export declare function computeEffectiveBlendedCost(input?: EffectiveCostInput):
  * together with the effective cost and a per-factor breakdown.
  *
  * Factors:
- *  - `freeTier`        strict-freeness (highest weight; never overtaken by latency)
+ *  - `freeTier`        strict-freeness (largest weight, but bounded/overridable)
  *  - `resetUrgency`    reset-urgency bonus + expiring 5h/day free quota / 48h credits
  *  - `effectiveCostInv` log-inverse of the effective blended cost
  *  - `latencyInv`      inverse of p95 latency (neutral 0.6 with no sample)

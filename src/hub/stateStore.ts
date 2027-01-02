@@ -41,6 +41,17 @@ import {
 } from './localModelLifecycle';
 import { DEFAULT_WEB_ACCESS_CONFIG, normalizeWebAccessConfig, type WebAccessConfig } from './webTools';
 import {
+  canonicalProviderId,
+  computeProviderPrioritySnapshot,
+  type MemoryCandidateScorer,
+} from './routingPlan';
+import {
+  DEFAULT_TEMP_BOOST_TTL_MS,
+  MAX_TEMP_BOOST,
+  TEMP_BOOST_LEVEL_VALUES,
+  pruneExpiredTemporaryBoosts,
+} from './routing/quotaTierResolver';
+import {
   createDefaultCompactionConfig,
   normalizeCompactionConfig,
   type ContextCompactionConfig,
@@ -82,6 +93,7 @@ import {
   type SubagentDefaultPolicy,
   type SubagentOverridePolicy,
   type TaskSnapshot,
+  type TemporaryPriorityBoost,
   type ThinkingLevel,
   type TiersConfigFile,
   type VisibleProviderSummary,
@@ -538,7 +550,10 @@ export class HubStateStore {
     return true;
   }
 
-  getPublicSnapshot(deepseekStats?: unknown): HubPublicSnapshot {
+  getPublicSnapshot(
+    deepseekStats?: unknown,
+    priorityOptions?: { memoryScorer?: MemoryCandidateScorer; sessionId?: string; now?: number },
+  ): HubPublicSnapshot {
     const localModelsStatus = this.localModelStatusProvider?.();
     const snapshotFor = (sourceId: WorkbuddySourceId) =>
       buildWorkbuddySourceSnapshotFor({
@@ -547,12 +562,35 @@ export class HubStateStore {
         sourceId,
         provider: this.configs.providers.providers.find((p) => p.id === sourceId),
       });
+    // Live computed priority (best-effort: fall back to raw visible order if data is incomplete).
+    let priorityMap: Map<string, NonNullable<VisibleProviderSummary['computedPriority']>> | undefined;
+    try {
+      priorityMap = computeProviderPrioritySnapshot(this.state, this.configs, {
+        cliReady: this.cliReady,
+        visibleProviders: this.visible,
+        ...(priorityOptions?.now !== undefined ? { now: priorityOptions.now } : {}),
+        ...(priorityOptions?.sessionId !== undefined ? { sessionId: priorityOptions.sessionId } : {}),
+        ...(priorityOptions?.memoryScorer !== undefined ? { memoryScorer: priorityOptions.memoryScorer } : {}),
+      });
+    } catch {
+      priorityMap = undefined;
+    }
+    const providers: VisibleProviderSummary[] = this.visible
+      .map((p) => {
+        const computed = priorityMap?.get(p.id);
+        return computed ? { ...p, computedPriority: computed } : { ...p };
+      })
+      .sort(
+        (a, b) =>
+          (a.computedPriority?.rank ?? Number.MAX_SAFE_INTEGER) -
+          (b.computedPriority?.rank ?? Number.MAX_SAFE_INTEGER),
+      );
     return {
       ...(localModelsStatus ? { localModelsStatus } : {}),
       version: 1,
       revision: this.revision,
       state: this.state,
-      providers: this.visible,
+      providers,
       mainAgent: this.getMainAgentView(),
       tiers: this.configs.tiers.tiers,
       cliReady: this.cliReady,
@@ -568,7 +606,10 @@ export class HubStateStore {
   }
 
   setRouting(
-    patch: Partial<Omit<HubState['routing'], 'lockedTarget'>> & { lockedTarget?: string | null },
+    patch: Partial<Omit<HubState['routing'], 'lockedTarget'>> & {
+      lockedTarget?: string | null;
+      temporaryBoosts?: TemporaryPriorityBoost[];
+    },
   ): HubState {
     const hasLockedTarget =
       Object.prototype.hasOwnProperty.call(patch, 'lockedTarget') && patch.lockedTarget !== undefined;
@@ -603,7 +644,132 @@ export class HubStateStore {
         patch.nativeTierFallbackMode === 'block'
       )
         state.routing.nativeTierFallbackMode = patch.nativeTierFallbackMode;
+      if (patch.temporaryBoosts !== undefined) {
+        const active = pruneExpiredTemporaryBoosts(patch.temporaryBoosts, Date.now());
+        if (active.length > 0) state.routing.temporaryBoosts = active;
+        else delete state.routing.temporaryBoosts;
+      }
     });
+  }
+
+  /**
+   * Set (or refresh) a temporary additive priority boost for a provider.
+   * Scoped to one session when `sessionId` is given, otherwise global routing.
+   */
+  setTemporaryBoost(input: {
+    providerId: string;
+    level?: 'high' | 'max';
+    boost?: number;
+    ttlMs?: number;
+    reason?: string;
+    sessionId?: string;
+    now?: number;
+  }): TemporaryPriorityBoost[] {
+    if (!input.providerId?.trim()) {
+      throwStateError(
+        'invalid_provider_id',
+        'providerId is required',
+        'Provide a non-empty provider id for the temporary boost.',
+      );
+    }
+    const now = input.now ?? Date.now();
+    const rawBoost =
+      typeof input.boost === 'number' && Number.isFinite(input.boost)
+        ? input.boost
+        : TEMP_BOOST_LEVEL_VALUES[input.level ?? 'high'];
+    const boost = Math.max(1, Math.min(MAX_TEMP_BOOST, Math.round(rawBoost)));
+    const ttlMs = typeof input.ttlMs === 'number' && input.ttlMs > 0 ? input.ttlMs : DEFAULT_TEMP_BOOST_TTL_MS;
+    const entry: TemporaryPriorityBoost = {
+      providerId: input.providerId.trim(),
+      boost,
+      ...(input.level ? { level: input.level } : {}),
+      ...(input.reason?.trim() ? { reason: input.reason.trim() } : {}),
+      createdAt: now,
+      expiresAt: now + ttlMs,
+      ...(input.sessionId?.trim() ? { sessionId: input.sessionId.trim() } : {}),
+    };
+    const sid = normalizeSessionId(input.sessionId);
+    let result: TemporaryPriorityBoost[] = [];
+    this.commit((state) => {
+      if (sid) {
+        if (!isObject(state.sessionSettings)) state.sessionSettings = {};
+        const existing = isObject(state.sessionSettings[sid])
+          ? (state.sessionSettings[sid] as SessionOverrideSettings)
+          : undefined;
+        const baseRouting: HubState['routing'] = existing?.routing
+          ? { ...existing.routing }
+          : {
+              allowAgentPickEngine: state.routing.allowAgentPickEngine,
+              lockedTarget: state.routing.lockedTarget,
+              ...(state.routing.paidFamilyOrder ? { paidFamilyOrder: state.routing.paidFamilyOrder } : {}),
+              ...(state.routing.nativeTierFallbackMode
+                ? { nativeTierFallbackMode: state.routing.nativeTierFallbackMode }
+                : {}),
+            };
+        const pruned = pruneExpiredTemporaryBoosts(baseRouting.temporaryBoosts, now);
+        const key = canonicalProviderId(entry.providerId);
+        const next = pruned.filter((e) => canonicalProviderId(e.providerId) !== key);
+        next.push(entry);
+        baseRouting.temporaryBoosts = next;
+        state.sessionSettings[sid] = {
+          ...(existing ?? {}),
+          routing: baseRouting,
+          updatedAt: now,
+        };
+        result = next;
+        return;
+      }
+      const pruned = pruneExpiredTemporaryBoosts(state.routing.temporaryBoosts, now);
+      const key = canonicalProviderId(entry.providerId);
+      const next = pruned.filter((e) => canonicalProviderId(e.providerId) !== key);
+      next.push(entry);
+      state.routing.temporaryBoosts = next;
+      result = next;
+    });
+    return result;
+  }
+
+  /**
+   * Clear temporary boosts for `providerId` (all boosts when omitted), prune expired
+   * entries, and drop the property when nothing remains. Scoped to session or global.
+   */
+  clearTemporaryBoost(
+    providerId?: string,
+    sessionId?: string,
+    now: number = Date.now(),
+  ): TemporaryPriorityBoost[] {
+    const sid = normalizeSessionId(sessionId);
+    const rawId = typeof providerId === 'string' ? providerId.trim() : '';
+    let remaining: TemporaryPriorityBoost[] = [];
+    this.commit((state) => {
+      if (sid) {
+        const existing = isObject(state.sessionSettings) && isObject(state.sessionSettings[sid])
+          ? (state.sessionSettings[sid] as SessionOverrideSettings)
+          : undefined;
+        if (!existing?.routing) {
+          remaining = [];
+          return;
+        }
+        const pruned = pruneExpiredTemporaryBoosts(existing.routing.temporaryBoosts, now);
+        const next = rawId
+          ? pruned.filter((e) => canonicalProviderId(e.providerId) !== canonicalProviderId(rawId))
+          : [];
+        const routing: HubState['routing'] = { ...existing.routing };
+        if (next.length > 0) routing.temporaryBoosts = next;
+        else delete routing.temporaryBoosts;
+        state.sessionSettings[sid] = { ...existing, routing, updatedAt: now };
+        remaining = next;
+        return;
+      }
+      const pruned = pruneExpiredTemporaryBoosts(state.routing.temporaryBoosts, now);
+      const next = rawId
+        ? pruned.filter((e) => canonicalProviderId(e.providerId) !== canonicalProviderId(rawId))
+        : [];
+      if (next.length > 0) state.routing.temporaryBoosts = next;
+      else delete state.routing.temporaryBoosts;
+      remaining = next;
+    });
+    return remaining;
   }
 
   /** Single source of truth for explicit lock/unlock: null/""/"auto" unlock and clear stale targets. */
@@ -846,7 +1012,7 @@ export class HubStateStore {
   recordProviderFailure(
     providerId: string,
     error: unknown,
-    opts?: { fallbackKind?: string; retryAfterSec?: number; taskId?: string },
+    opts?: { fallbackKind?: string; retryAfterSec?: number; taskId?: string; modelId?: string },
   ): import('./types').ProviderAvailabilityRecord | null {
     const key = normalizeProviderKey(providerId);
     if (!key) return null;
@@ -856,11 +1022,34 @@ export class HubStateStore {
     const prior = this.state.providerAvailability?.[key];
     const recentlyHealthy = wasProviderRecentlyHealthy(key, this.state.tasks || [], nowMs);
     const classified = classifyProviderFailure(error, {
+      providerId: key,
       fallbackKind: opts?.fallbackKind,
       retryAfterSec: opts?.retryAfterSec,
       priorFailureCount: prior?.failureCount ?? 0,
       recentlyHealthy,
     });
+    const modelId = typeof opts?.modelId === 'string' ? opts.modelId.trim() : '';
+    const recordModelCooldown = (reason: string, sec: number): void => {
+      if (!modelId || modelId === '*') return;
+      const safeSec = Math.max(60, Math.min(24 * 3600, Math.round(sec)));
+      this.setCooldown(`${key}:${modelId}`, {
+        until: new Date(nowMs + safeSec * 1000).toISOString(),
+        reason,
+        retryAfterSec: safeSec,
+      });
+    };
+    // Per-model rate limits (e.g. WorkBuddy daily free limit when credits models exist)
+    // must NEVER lock out the entire provider.
+    if (classified.unavailable === false) {
+      recordModelCooldown(classified.reason, classified.recoverAfterSec ?? 600);
+      return null;
+    }
+    // Hard Invariant: single delisted/404 model MUST NEVER write a provider-wide lockout
+    // into providerAvailability; cool down only the specific (providerId:modelId) node.
+    if (classified.reason === 'model_unavailable') {
+      recordModelCooldown('model_unavailable', classified.recoverAfterSec ?? 6 * 3600);
+      return null;
+    }
     let saved: import('./types').ProviderAvailabilityRecord | null = null;
     this.commit((draft) => {
       if (!draft.providerAvailability) draft.providerAvailability = {};

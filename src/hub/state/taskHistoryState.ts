@@ -11,7 +11,16 @@ import {
   normalizeAgentAutoTuneState,
   validateAutoTuneChanges,
 } from '../autoTune';
-import { normalizeProviderKey } from '../providerAvailability';
+import { isPerModelSwitchableLimit, normalizeProviderKey } from '../providerAvailability';
+import { isUnsupportedSubagentModel } from '../routingPlan';
+
+/**
+ * Policy epoch for startup self-healing of persisted providerAvailability / cooldowns.
+ * Bump whenever failure-classification invariants tighten so stale lockouts from older
+ * builds never survive a restart.
+ */
+export const AVAILABILITY_POLICY_VERSION = 2;
+const MAX_PERSISTED_LOCKOUT_MS = 24 * 60 * 60 * 1000;
 import {
   DEFAULT_LOCAL_MODEL_IDLE_CONFIG,
   normalizeLocalModelIdleConfig,
@@ -556,8 +565,40 @@ export function migrateState(
       state.deepseek.balanceCny = raw.deepseek.balanceCny as number | null;
   }
   applyMigratedWorkbuddyState(state, raw);
-  if (isObject(raw.providerSettings)) state.providerSettings = raw.providerSettings as HubState['providerSettings'];
-  if (isObject(raw.cooldowns)) state.cooldowns = raw.cooldowns as Record<string, CooldownEntry>;
+  const prevPolicyVersion =
+    typeof raw.availabilityPolicyVersion === 'number' && Number.isFinite(raw.availabilityPolicyVersion)
+      ? Math.floor(raw.availabilityPolicyVersion)
+      : 1;
+  state.availabilityPolicyVersion = AVAILABILITY_POLICY_VERSION;
+  if (isObject(raw.providerSettings)) {
+    const cleanedSettings: HubState['providerSettings'] = {};
+    for (const [pid, rawEntry] of Object.entries(raw.providerSettings as Record<string, unknown>)) {
+      if (!isObject(rawEntry)) continue;
+      const entry = { ...(rawEntry as Record<string, unknown>) };
+      if (typeof entry.selectedModel === 'string' && entry.selectedModel.trim()) {
+        const sel = entry.selectedModel.trim();
+        if (
+          sel === 'deepseek/deepseek-r1:free' ||
+          isUnsupportedSubagentModel(pid, { id: sel }) !== null
+        ) {
+          delete entry.selectedModel;
+        }
+      }
+      cleanedSettings[pid] = entry as NonNullable<HubState['providerSettings']>[string];
+    }
+    state.providerSettings = cleanedSettings;
+  }
+  if (isObject(raw.cooldowns)) {
+    const cleanedCooldowns: Record<string, CooldownEntry> = {};
+    for (const [ck, cv] of Object.entries(raw.cooldowns as Record<string, unknown>)) {
+      if (!isObject(cv) || typeof cv.until !== 'string') continue;
+      const untilMs = Date.parse(cv.until);
+      if (Number.isFinite(untilMs) && untilMs <= now) continue;
+      if (prevPolicyVersion < AVAILABILITY_POLICY_VERSION && /deepseek\/deepseek-r1:free/i.test(ck)) continue;
+      cleanedCooldowns[ck] = cv as unknown as CooldownEntry;
+    }
+    state.cooldowns = cleanedCooldowns;
+  }
   if (isObject(raw.quotas)) state.quotas = raw.quotas as Record<string, ProviderQuotaSnapshot>;
   if (Array.isArray(raw.tasks)) {
     let recoveredOrphan = false;
@@ -628,14 +669,35 @@ export function migrateState(
       const rec = v as Record<string, unknown>;
       const pid = normalizeProviderKey(typeof rec.providerId === 'string' ? rec.providerId : k);
       if (!pid || rec.status !== 'unavailable') continue;
+      const reason = isProviderUnavailableReason(rec.reason) ? rec.reason : 'transient_failure';
+      const detail = typeof rec.detail === 'string' ? rec.detail : '';
+      // Hard Invariant: single-model 404 (model_unavailable) MUST NEVER persist as a provider-wide lockout.
+      if (reason === 'model_unavailable') continue;
+      // Policy upgrade self-heal: clear legacy WorkBuddy per-model daily free limits that blocked credits models.
+      if (
+        prevPolicyVersion < AVAILABILITY_POLICY_VERSION &&
+        isPerModelSwitchableLimit(pid, detail, reason)
+      ) {
+        continue;
+      }
+      let recoverAt: string | null = typeof rec.recoverAt === 'string' ? rec.recoverAt : null;
+      if (recoverAt) {
+        const recoverMs = Date.parse(recoverAt);
+        if (Number.isFinite(recoverMs)) {
+          if (recoverMs <= now) continue;
+          if (recoverMs > now + MAX_PERSISTED_LOCKOUT_MS) {
+            recoverAt = iso(now + MAX_PERSISTED_LOCKOUT_MS);
+          }
+        }
+      }
       cleanAvail[pid] = {
         providerId: pid,
         status: 'unavailable',
-        reason: isProviderUnavailableReason(rec.reason) ? rec.reason : 'transient_failure',
-        detail: typeof rec.detail === 'string' ? rec.detail : '',
+        reason,
+        detail,
         actionHint: typeof rec.actionHint === 'string' ? rec.actionHint : '',
         since: typeof rec.since === 'string' ? rec.since : iso(now),
-        recoverAt: typeof rec.recoverAt === 'string' ? rec.recoverAt : null,
+        recoverAt,
         nextProbeAt: typeof rec.nextProbeAt === 'string' ? rec.nextProbeAt : iso(now + 1800_000),
         failureCount: typeof rec.failureCount === 'number' && Number.isFinite(rec.failureCount) ? Math.max(1, Math.floor(rec.failureCount)) : 1,
         ...(typeof rec.lastErrorCode === 'string' ? { lastErrorCode: rec.lastErrorCode } : {}),

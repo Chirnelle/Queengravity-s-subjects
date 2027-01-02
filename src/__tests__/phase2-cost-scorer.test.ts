@@ -86,14 +86,42 @@ describe('scoreCandidateMultiFactor — factor shape', () => {
 });
 
 describe('scoreCandidateMultiFactor — free tier dominance', () => {
-  it('never lets a marginally faster paid node overtake a free node', () => {
-    const free = scoreCandidateMultiFactor({
+  it('bounds free-tier weighting so best-case paid can still compete', () => {
+    const nonFreeMax =
+      DEFAULT_FACTOR_WEIGHTS.resetUrgency +
+      DEFAULT_FACTOR_WEIGHTS.effectiveCostInv +
+      DEFAULT_FACTOR_WEIGHTS.latencyInv +
+      DEFAULT_FACTOR_WEIGHTS.healthStability +
+      DEFAULT_FACTOR_WEIGHTS.taskFit;
+
+    // freeTier is the heaviest single factor, but bounded below the non-free total.
+    expect(DEFAULT_FACTOR_WEIGHTS.freeTier).toBeLessThan(nonFreeMax);
+    expect(DEFAULT_FACTOR_WEIGHTS.freeTier).toBeGreaterThan(DEFAULT_FACTOR_WEIGHTS.effectiveCostInv);
+
+    // A healthy free node still outranks a typical paid node.
+    const healthyFree = scoreCandidateMultiFactor({
+      isFree: true,
+      p95LatencyMs: 300,
+      recentSuccessRate: 1,
+      latencyStdDevMs: 20,
+    });
+    const typicalPaid = scoreCandidateMultiFactor({
+      pricePer1mIn: 3,
+      pricePer1mOut: 15,
+      p95LatencyMs: 1200,
+      recentSuccessRate: 0.9,
+      latencyStdDevMs: 300,
+    });
+    expect(healthyFree.totalScore).toBeGreaterThan(typicalPaid.totalScore);
+
+    // But an extreme best-case paid node can overtake a maximally degraded slow free node.
+    const degradedFree = scoreCandidateMultiFactor({
       isFree: true,
       p95LatencyMs: 10_000,
       recentSuccessRate: 0,
       latencyStdDevMs: 10_000,
     });
-    const paid = scoreCandidateMultiFactor({
+    const extremePaid = scoreCandidateMultiFactor({
       pricePer1mIn: 0.0001,
       pricePer1mOut: 0.0001,
       p95LatencyMs: 40,
@@ -103,15 +131,8 @@ describe('scoreCandidateMultiFactor — free tier dominance', () => {
       resetUrgencyBonus: 5,
       taskFit: 1,
     });
-    expect(free.totalScore).toBeGreaterThan(paid.totalScore);
-    const nonFreeMax =
-      DEFAULT_FACTOR_WEIGHTS.resetUrgency +
-      DEFAULT_FACTOR_WEIGHTS.effectiveCostInv +
-      DEFAULT_FACTOR_WEIGHTS.latencyInv +
-      DEFAULT_FACTOR_WEIGHTS.healthStability +
-      DEFAULT_FACTOR_WEIGHTS.taskFit;
-    expect(paid.totalScore).toBeLessThanOrEqual(nonFreeMax);
-    expect(DEFAULT_FACTOR_WEIGHTS.freeTier).toBeGreaterThan(nonFreeMax);
+    expect(extremePaid.totalScore).toBeGreaterThan(degradedFree.totalScore);
+    expect(extremePaid.totalScore).toBeLessThanOrEqual(nonFreeMax);
   });
 });
 
@@ -177,10 +198,11 @@ describe('scoreCandidateMultiFactor — taskFit and weight overrides', () => {
   });
 
   it('applies validated weight overrides and ignores invalid ones', () => {
+    const defaultFree = scoreCandidateMultiFactor({ isFree: true });
     const zeroed = scoreCandidateMultiFactor({ isFree: true }, { freeTier: 0 });
     expect(zeroed.factors.freeTier.weight).toBe(0);
     expect(zeroed.factors.freeTier.contribution).toBe(0);
-    expect(zeroed.totalScore).toBeLessThan(DEFAULT_FACTOR_WEIGHTS.freeTier);
+    expect(zeroed.totalScore).toBeLessThan(defaultFree.totalScore);
 
     const invalid = scoreCandidateMultiFactor({ isFree: true }, { freeTier: -10 });
     expect(invalid.factors.freeTier.weight).toBe(DEFAULT_FACTOR_WEIGHTS.freeTier);

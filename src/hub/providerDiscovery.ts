@@ -19,6 +19,7 @@ import {
 } from './drivers/qoderTraeCli';
 import {
   curateSubagentModels,
+  isFreePoolProvider,
   type CuratedModelSet,
   type CurateModelSpec,
   type ModelProbeResult,
@@ -248,6 +249,9 @@ export async function discoverProviderModelsForHub(
         : undefined;
   }
   const secrets = [apiKey];
+  const freeOnly = Boolean(
+    isFreePoolProvider(rawId || providerHint || '') || /openrouter[_-]?free/i.test(rawId || providerHint || ''),
+  );
   const result = await discoverModels({
     baseUrl,
     apiFormat: apiFormat as SharedApiFormat,
@@ -255,6 +259,7 @@ export async function discoverProviderModelsForHub(
     ...(providerHint ? { providerHint } : {}),
     kind,
     allowLan,
+    ...(freeOnly ? { freeOnly } : {}),
     ...(deps.requestFn ? { requestFn: deps.requestFn } : {}),
     ...(deps.dnsLookup ? { dnsLookup: deps.dnsLookup } : {}),
     ...(deps.now ? { now: deps.now } : {}),
@@ -288,6 +293,9 @@ export async function discoverProviderModelsForHub(
     ...(typeof m.supportsVision === 'boolean' ? { supportsVision: m.supportsVision } : {}),
     ...(typeof m.supportsThinking === 'boolean' ? { supportsThinking: m.supportsThinking } : {}),
     ...(m.pricing ? priceFieldsFromDiscovery(m.pricing, providerHint, nowMs, result.resolvedUrl) : {}),
+    ...(freeOnly || m.is_free === true || m.id.toLowerCase().endsWith(':free')
+      ? { is_free: true }
+      : {}),
   }));
   const models = rawId
     ? rawModels.filter((m) => !isUnsupportedSubagentModel(rawId, m))

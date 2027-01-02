@@ -53,6 +53,8 @@ const providerAvailability_1 = require("./providerAvailability");
 const config_1 = require("./config");
 const localModelLifecycle_1 = require("./localModelLifecycle");
 const webTools_1 = require("./webTools");
+const routingPlan_1 = require("./routingPlan");
+const quotaTierResolver_1 = require("./routing/quotaTierResolver");
 const contextCompactor_1 = require("./contextCompactor");
 const contractV1_1 = require("./contractV1");
 const types_1 = require("./types");
@@ -347,7 +349,7 @@ class HubStateStore {
         this.flush();
         return true;
     }
-    getPublicSnapshot(deepseekStats) {
+    getPublicSnapshot(deepseekStats, priorityOptions) {
         const localModelsStatus = this.localModelStatusProvider?.();
         const snapshotFor = (sourceId) => (0, workbuddyState_1.buildWorkbuddySourceSnapshotFor)({
             hubDir: this.hubDir,
@@ -355,12 +357,33 @@ class HubStateStore {
             sourceId,
             provider: this.configs.providers.providers.find((p) => p.id === sourceId),
         });
+        // Live computed priority (best-effort: fall back to raw visible order if data is incomplete).
+        let priorityMap;
+        try {
+            priorityMap = (0, routingPlan_1.computeProviderPrioritySnapshot)(this.state, this.configs, {
+                cliReady: this.cliReady,
+                visibleProviders: this.visible,
+                ...(priorityOptions?.now !== undefined ? { now: priorityOptions.now } : {}),
+                ...(priorityOptions?.sessionId !== undefined ? { sessionId: priorityOptions.sessionId } : {}),
+                ...(priorityOptions?.memoryScorer !== undefined ? { memoryScorer: priorityOptions.memoryScorer } : {}),
+            });
+        }
+        catch {
+            priorityMap = undefined;
+        }
+        const providers = this.visible
+            .map((p) => {
+            const computed = priorityMap?.get(p.id);
+            return computed ? { ...p, computedPriority: computed } : { ...p };
+        })
+            .sort((a, b) => (a.computedPriority?.rank ?? Number.MAX_SAFE_INTEGER) -
+            (b.computedPriority?.rank ?? Number.MAX_SAFE_INTEGER));
         return {
             ...(localModelsStatus ? { localModelsStatus } : {}),
             version: 1,
             revision: this.revision,
             state: this.state,
-            providers: this.visible,
+            providers,
             mainAgent: this.getMainAgentView(),
             tiers: this.configs.tiers.tiers,
             cliReady: this.cliReady,
@@ -402,7 +425,120 @@ class HubStateStore {
             if (patch.nativeTierFallbackMode === 'passthrough_with_warning' ||
                 patch.nativeTierFallbackMode === 'block')
                 state.routing.nativeTierFallbackMode = patch.nativeTierFallbackMode;
+            if (patch.temporaryBoosts !== undefined) {
+                const active = (0, quotaTierResolver_1.pruneExpiredTemporaryBoosts)(patch.temporaryBoosts, Date.now());
+                if (active.length > 0)
+                    state.routing.temporaryBoosts = active;
+                else
+                    delete state.routing.temporaryBoosts;
+            }
         });
+    }
+    /**
+     * Set (or refresh) a temporary additive priority boost for a provider.
+     * Scoped to one session when `sessionId` is given, otherwise global routing.
+     */
+    setTemporaryBoost(input) {
+        if (!input.providerId?.trim()) {
+            (0, taskHistoryState_1.throwStateError)('invalid_provider_id', 'providerId is required', 'Provide a non-empty provider id for the temporary boost.');
+        }
+        const now = input.now ?? Date.now();
+        const rawBoost = typeof input.boost === 'number' && Number.isFinite(input.boost)
+            ? input.boost
+            : quotaTierResolver_1.TEMP_BOOST_LEVEL_VALUES[input.level ?? 'high'];
+        const boost = Math.max(1, Math.min(quotaTierResolver_1.MAX_TEMP_BOOST, Math.round(rawBoost)));
+        const ttlMs = typeof input.ttlMs === 'number' && input.ttlMs > 0 ? input.ttlMs : quotaTierResolver_1.DEFAULT_TEMP_BOOST_TTL_MS;
+        const entry = {
+            providerId: input.providerId.trim(),
+            boost,
+            ...(input.level ? { level: input.level } : {}),
+            ...(input.reason?.trim() ? { reason: input.reason.trim() } : {}),
+            createdAt: now,
+            expiresAt: now + ttlMs,
+            ...(input.sessionId?.trim() ? { sessionId: input.sessionId.trim() } : {}),
+        };
+        const sid = (0, types_1.normalizeSessionId)(input.sessionId);
+        let result = [];
+        this.commit((state) => {
+            if (sid) {
+                if (!(0, taskHistoryState_1.isObject)(state.sessionSettings))
+                    state.sessionSettings = {};
+                const existing = (0, taskHistoryState_1.isObject)(state.sessionSettings[sid])
+                    ? state.sessionSettings[sid]
+                    : undefined;
+                const baseRouting = existing?.routing
+                    ? { ...existing.routing }
+                    : {
+                        allowAgentPickEngine: state.routing.allowAgentPickEngine,
+                        lockedTarget: state.routing.lockedTarget,
+                        ...(state.routing.paidFamilyOrder ? { paidFamilyOrder: state.routing.paidFamilyOrder } : {}),
+                        ...(state.routing.nativeTierFallbackMode
+                            ? { nativeTierFallbackMode: state.routing.nativeTierFallbackMode }
+                            : {}),
+                    };
+                const pruned = (0, quotaTierResolver_1.pruneExpiredTemporaryBoosts)(baseRouting.temporaryBoosts, now);
+                const key = (0, routingPlan_1.canonicalProviderId)(entry.providerId);
+                const next = pruned.filter((e) => (0, routingPlan_1.canonicalProviderId)(e.providerId) !== key);
+                next.push(entry);
+                baseRouting.temporaryBoosts = next;
+                state.sessionSettings[sid] = {
+                    ...(existing ?? {}),
+                    routing: baseRouting,
+                    updatedAt: now,
+                };
+                result = next;
+                return;
+            }
+            const pruned = (0, quotaTierResolver_1.pruneExpiredTemporaryBoosts)(state.routing.temporaryBoosts, now);
+            const key = (0, routingPlan_1.canonicalProviderId)(entry.providerId);
+            const next = pruned.filter((e) => (0, routingPlan_1.canonicalProviderId)(e.providerId) !== key);
+            next.push(entry);
+            state.routing.temporaryBoosts = next;
+            result = next;
+        });
+        return result;
+    }
+    /**
+     * Clear temporary boosts for `providerId` (all boosts when omitted), prune expired
+     * entries, and drop the property when nothing remains. Scoped to session or global.
+     */
+    clearTemporaryBoost(providerId, sessionId, now = Date.now()) {
+        const sid = (0, types_1.normalizeSessionId)(sessionId);
+        const rawId = typeof providerId === 'string' ? providerId.trim() : '';
+        let remaining = [];
+        this.commit((state) => {
+            if (sid) {
+                const existing = (0, taskHistoryState_1.isObject)(state.sessionSettings) && (0, taskHistoryState_1.isObject)(state.sessionSettings[sid])
+                    ? state.sessionSettings[sid]
+                    : undefined;
+                if (!existing?.routing) {
+                    remaining = [];
+                    return;
+                }
+                const pruned = (0, quotaTierResolver_1.pruneExpiredTemporaryBoosts)(existing.routing.temporaryBoosts, now);
+                const next = rawId
+                    ? pruned.filter((e) => (0, routingPlan_1.canonicalProviderId)(e.providerId) !== (0, routingPlan_1.canonicalProviderId)(rawId))
+                    : [];
+                const routing = { ...existing.routing };
+                if (next.length > 0)
+                    routing.temporaryBoosts = next;
+                else
+                    delete routing.temporaryBoosts;
+                state.sessionSettings[sid] = { ...existing, routing, updatedAt: now };
+                remaining = next;
+                return;
+            }
+            const pruned = (0, quotaTierResolver_1.pruneExpiredTemporaryBoosts)(state.routing.temporaryBoosts, now);
+            const next = rawId
+                ? pruned.filter((e) => (0, routingPlan_1.canonicalProviderId)(e.providerId) !== (0, routingPlan_1.canonicalProviderId)(rawId))
+                : [];
+            if (next.length > 0)
+                state.routing.temporaryBoosts = next;
+            else
+                delete state.routing.temporaryBoosts;
+            remaining = next;
+        });
+        return remaining;
     }
     /** Single source of truth for explicit lock/unlock: null/""/"auto" unlock and clear stale targets. */
     setLockedTarget(rawTarget) {
@@ -580,11 +716,35 @@ class HubStateStore {
         const prior = this.state.providerAvailability?.[key];
         const recentlyHealthy = (0, providerAvailability_1.wasProviderRecentlyHealthy)(key, this.state.tasks || [], nowMs);
         const classified = (0, providerAvailability_1.classifyProviderFailure)(error, {
+            providerId: key,
             fallbackKind: opts?.fallbackKind,
             retryAfterSec: opts?.retryAfterSec,
             priorFailureCount: prior?.failureCount ?? 0,
             recentlyHealthy,
         });
+        const modelId = typeof opts?.modelId === 'string' ? opts.modelId.trim() : '';
+        const recordModelCooldown = (reason, sec) => {
+            if (!modelId || modelId === '*')
+                return;
+            const safeSec = Math.max(60, Math.min(24 * 3600, Math.round(sec)));
+            this.setCooldown(`${key}:${modelId}`, {
+                until: new Date(nowMs + safeSec * 1000).toISOString(),
+                reason,
+                retryAfterSec: safeSec,
+            });
+        };
+        // Per-model rate limits (e.g. WorkBuddy daily free limit when credits models exist)
+        // must NEVER lock out the entire provider.
+        if (classified.unavailable === false) {
+            recordModelCooldown(classified.reason, classified.recoverAfterSec ?? 600);
+            return null;
+        }
+        // Hard Invariant: single delisted/404 model MUST NEVER write a provider-wide lockout
+        // into providerAvailability; cool down only the specific (providerId:modelId) node.
+        if (classified.reason === 'model_unavailable') {
+            recordModelCooldown('model_unavailable', classified.recoverAfterSec ?? 6 * 3600);
+            return null;
+        }
         let saved = null;
         this.commit((draft) => {
             if (!draft.providerAvailability)

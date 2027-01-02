@@ -31,6 +31,7 @@ import {
 } from './drivers/qoderTraeCli';
 import { sharedAgyOfficialCatalog, type AgyOfficialCatalog } from './agyOfficialCatalog';
 import { sharedAgyOfficialCoordinator, type AgyOfficialCoordinator } from './agyOfficialCoordinator';
+import { isUnsupportedSubagentModel } from './routingPlan';
 
 export type ProviderConnectionKind = 'api' | 'local' | 'cli' | 'ide' | 'agy_official';
 
@@ -545,6 +546,9 @@ async function testApiProvider(
 
   const modelId = (
     params.modelId ||
+    provider.models?.find(
+      (m) => m.available !== false && isUnsupportedSubagentModel(provider.id, m) === null,
+    )?.id ||
     provider.models?.find((m) => m.available !== false)?.id ||
     provider.models?.[0]?.id ||
     ''

@@ -67,23 +67,437 @@ export function createSubagentDetailPane(deps: SubagentDetailPaneDeps): Subagent
   let openTaskId: string | null = null;
   let fullView = false;
   let showReview = false;
+  let parentOpen = false;
+  let logsOpen = false;
+  let filesOpen = true;
   let snapshot: HubPublicSnapshot | null = null;
   let detail: TaskDetailPayload | null = null;
   let sending = false;
   let sendError = '';
+  let closing = false;
   let pollTimer: number | null = null;
+  let lastBodySig = '';
+  let lastSwitchSig = '';
+
+  // Persistent DOM shell refs — created once per open(), never wiped by polling.
   let paneEl: HTMLElement | null = null;
+  let glyphWrapEl: HTMLElement | null = null;
+  let titleEl: HTMLElement | null = null;
+  let fullViewBtn: HTMLButtonElement | null = null;
+  let switchEl: HTMLSelectElement | null = null;
+  let closeBtn: HTMLButtonElement | null = null;
+  let bodyEl: HTMLElement | null = null;
+  let errEl: HTMLElement | null = null;
+  let inputEl: HTMLTextAreaElement | null = null;
+  let chipEl: HTMLElement | null = null;
+  let stopBtn: HTMLButtonElement | null = null;
+  let sendBtn: HTMLButtonElement | null = null;
 
   const currentTask = (): TaskSnapshot | null =>
     detail?.task ?? snapshot?.state?.tasks?.find((t) => t.taskId === openTaskId) ?? null;
   const isActive = (t: TaskSnapshot | null): boolean =>
     !!t && (t.status === 'running' || t.status === 'queued');
+
   const clearPoll = (): void => {
     if (pollTimer !== null) {
       win.clearTimeout(pollTimer);
       pollTimer = null;
     }
   };
+
+  const handleKeyDown = (ev: KeyboardEvent): void => {
+    if (ev.key === 'Escape' && openTaskId && !closing) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      close();
+    }
+  };
+
+  const handleCloseAction = (ev: Event): void => {
+    ev.preventDefault();
+    ev.stopPropagation();
+    close();
+  };
+
+  const handleFullView = (ev: Event): void => {
+    ev.preventDefault();
+    ev.stopPropagation();
+    fullView = !fullView;
+    paneEl?.classList.toggle('is-full', fullView);
+    if (fullViewBtn) {
+      fullViewBtn.textContent = fullView ? 'Compact' : 'Full View';
+      fullViewBtn.classList.toggle('is-active', fullView);
+    }
+  };
+
+  const handleSwitch = (): void => {
+    const next = switchEl?.value || '';
+    if (next && next !== openTaskId) open(next);
+  };
+
+  const handleAbort = (ev: Event): void => {
+    ev.preventDefault();
+    ev.stopPropagation();
+    const taskId = openTaskId;
+    if (!taskId) return;
+    void (async () => {
+      await deps.onAbortTask(taskId);
+      deps.onStateChange?.();
+      if (openTaskId === taskId) void load(taskId);
+    })();
+  };
+
+  const doSend = (): void => {
+    const taskId = openTaskId;
+    const msg = (inputEl?.value ?? '').trim();
+    if (!taskId || !msg || sending) return;
+    sending = true;
+    sendError = '';
+    syncFooter();
+    void (async () => {
+      let res: { ok?: boolean; error?: string } | null = null;
+      try {
+        res = await deps.onSendMessage(taskId, msg);
+      } catch {
+        res = { ok: false, error: 'Failed to send message' };
+      }
+      sending = false;
+      if (res && res.ok === false) {
+        sendError = res.error || 'Failed to send message';
+      } else if (inputEl) {
+        inputEl.value = '';
+      }
+      syncFooter();
+      deps.onStateChange?.();
+      if (openTaskId === taskId) void load(taskId);
+    })();
+  };
+
+  const handleBodyClick = (ev: Event): void => {
+    const btn = (ev.target as HTMLElement | null)?.closest?.('[data-agy-action]');
+    const action = btn?.getAttribute('data-agy-action');
+    if (action === 'toggle-review') {
+      ev.preventDefault();
+      ev.stopPropagation();
+      showReview = !showReview;
+      lastBodySig = '';
+      syncBody();
+    } else if (action === 'toggle-files') {
+      ev.preventDefault();
+      ev.stopPropagation();
+      filesOpen = !filesOpen;
+      lastBodySig = '';
+      syncBody();
+    }
+  };
+
+  const handleBodyToggle = (ev: Event): void => {
+    const target = ev.target as HTMLDetailsElement | null;
+    if (!target || target.tagName !== 'DETAILS') return;
+    const sec = target.getAttribute('data-sa-sec');
+    if (sec === 'parent') parentOpen = target.open;
+    else if (sec === 'logs') logsOpen = target.open;
+  };
+
+  const ensureShell = (): HTMLElement => {
+    if (paneEl) return paneEl;
+    paneEl = doc.createElement('aside');
+    paneEl.className = fullView ? 'agy-sa-pane is-full' : 'agy-sa-pane';
+    paneEl.setAttribute('data-agy-subagent-pane', '1');
+
+    // Persistent top header (never destroyed by polling)
+    const head = doc.createElement('div');
+    head.className = 'agy-sa-pane-head';
+
+    glyphWrapEl = doc.createElement('span');
+    glyphWrapEl.className = 'agy-sa-pane-glyph';
+
+    titleEl = doc.createElement('span');
+    titleEl.className = 'agy-sa-pane-title';
+    titleEl.textContent = 'Subagent';
+
+    fullViewBtn = doc.createElement('button');
+    fullViewBtn.type = 'button';
+    fullViewBtn.className = fullView ? 'agy-sa-pane-text-btn is-active' : 'agy-sa-pane-text-btn';
+    fullViewBtn.setAttribute('data-agy-action', 'full-view');
+    fullViewBtn.textContent = fullView ? 'Compact' : 'Full View';
+    fullViewBtn.addEventListener('click', handleFullView);
+
+    switchEl = doc.createElement('select');
+    switchEl.className = 'agy-sa-pane-switch';
+    switchEl.setAttribute('data-agy-role', 'task-switch');
+    switchEl.setAttribute('aria-label', 'Switch subagent task');
+    switchEl.title = 'Switch subagent task';
+    switchEl.addEventListener('change', handleSwitch);
+
+    closeBtn = doc.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'agy-sa-pane-close';
+    closeBtn.setAttribute('data-agy-action', 'close');
+    closeBtn.setAttribute('aria-label', 'Close');
+    closeBtn.title = 'Close pane (Esc)';
+    closeBtn.textContent = '×';
+    closeBtn.addEventListener('mousedown', handleCloseAction);
+    closeBtn.addEventListener('click', handleCloseAction);
+
+    head.appendChild(glyphWrapEl);
+    head.appendChild(titleEl);
+    head.appendChild(fullViewBtn);
+    head.appendChild(switchEl);
+    head.appendChild(closeBtn);
+
+    // Scrollable body
+    bodyEl = doc.createElement('div');
+    bodyEl.className = 'agy-sa-pane-body';
+    bodyEl.addEventListener('click', handleBodyClick);
+    bodyEl.addEventListener('toggle', handleBodyToggle, true);
+
+    // Persistent rounded native-style composer footer
+    const foot = doc.createElement('div');
+    foot.className = 'agy-sa-pane-foot';
+
+    errEl = doc.createElement('div');
+    errEl.className = 'agy-sa-err';
+    errEl.style.display = 'none';
+
+    const composer = doc.createElement('div');
+    composer.className = 'agy-sa-pane-composer';
+
+    inputEl = doc.createElement('textarea');
+    inputEl.className = 'agy-sa-pane-input';
+    inputEl.rows = 2;
+    inputEl.placeholder = 'Message subagent, @ to mention...';
+    inputEl.addEventListener('keydown', (ev: KeyboardEvent) => {
+      if (ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing) {
+        ev.preventDefault();
+        doSend();
+      }
+    });
+
+    const footRow = doc.createElement('div');
+    footRow.className = 'agy-sa-pane-foot-row';
+
+    chipEl = doc.createElement('span');
+    chipEl.className = 'agy-sa-pane-chip';
+
+    const actions = doc.createElement('div');
+    actions.className = 'agy-sa-pane-foot-actions';
+
+    stopBtn = doc.createElement('button');
+    stopBtn.type = 'button';
+    stopBtn.className = 'agy-sa-pane-stop';
+    stopBtn.setAttribute('data-agy-action', 'abort');
+    stopBtn.textContent = 'Stop';
+    stopBtn.style.display = 'none';
+    stopBtn.addEventListener('click', handleAbort);
+
+    sendBtn = doc.createElement('button');
+    sendBtn.type = 'button';
+    sendBtn.className = 'agy-sa-pane-send';
+    sendBtn.setAttribute('data-agy-action', 'send');
+    sendBtn.setAttribute('aria-label', 'Send');
+    sendBtn.title = 'Send message';
+    sendBtn.textContent = '→';
+    sendBtn.addEventListener('click', (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      doSend();
+    });
+
+    actions.appendChild(stopBtn);
+    actions.appendChild(sendBtn);
+    footRow.appendChild(chipEl);
+    footRow.appendChild(actions);
+
+    composer.appendChild(inputEl);
+    composer.appendChild(footRow);
+    foot.appendChild(errEl);
+    foot.appendChild(composer);
+
+    paneEl.appendChild(head);
+    paneEl.appendChild(bodyEl);
+    paneEl.appendChild(foot);
+    doc.body.appendChild(paneEl);
+    doc.addEventListener('keydown', handleKeyDown, true);
+    return paneEl;
+  };
+
+  const syncHeader = (): void => {
+    const task = currentTask();
+    if (!titleEl || !glyphWrapEl || !switchEl) return;
+    if (!task) {
+      titleEl.textContent = 'Loading subagent…';
+      titleEl.title = '';
+      glyphWrapEl.innerHTML = '';
+      return;
+    }
+    const title = taskTitle(task);
+    titleEl.textContent = title;
+    titleEl.title = title;
+    glyphWrapEl.innerHTML = renderStatusGlyph(task.status);
+
+    const pool = snapshot?.state?.tasks?.length ? snapshot.state.tasks : [task];
+    const list = pool.some((t) => t.taskId === task.taskId) ? pool : [task, ...pool];
+    const switchSig = `${task.taskId}|${list.map((t) => `${t.taskId}:${taskTitle(t)}`).join('|')}`;
+    if (switchSig !== lastSwitchSig) {
+      lastSwitchSig = switchSig;
+      const existing = new Map<string, HTMLOptionElement>();
+      for (const opt of Array.from(switchEl.options)) {
+        existing.set(opt.value, opt);
+      }
+      const wantedIds = new Set(list.map((t) => t.taskId));
+      for (const [val, opt] of existing) {
+        if (!wantedIds.has(val)) opt.remove();
+      }
+      list.forEach((t, idx) => {
+        const label = taskTitle(t);
+        let opt = existing.get(t.taskId);
+        if (!opt) {
+          opt = doc.createElement('option');
+          opt.value = t.taskId;
+        }
+        if (opt.textContent !== label) opt.textContent = label;
+        if (switchEl!.options[idx] !== opt) {
+          switchEl!.insertBefore(opt, switchEl!.options[idx] ?? null);
+        }
+      });
+      switchEl.value = task.taskId;
+    }
+  };
+
+  const syncFooter = (): void => {
+    const task = currentTask();
+    const running = isActive(task);
+    const canMsg = detail?.canMessage !== false && !sending;
+    if (errEl) {
+      errEl.textContent = sendError;
+      errEl.style.display = sendError ? 'block' : 'none';
+    }
+    if (inputEl) {
+      inputEl.disabled = !canMsg;
+    }
+    if (sendBtn) {
+      sendBtn.disabled = !canMsg;
+      sendBtn.textContent = sending ? '…' : '→';
+    }
+    if (stopBtn) {
+      stopBtn.style.display = running ? 'inline-flex' : 'none';
+    }
+    if (chipEl) {
+      const row = task ? toNativeSubagentRowItem(task) : null;
+      chipEl.textContent = row?.badgeText || '';
+    }
+  };
+
+  const syncBody = (): void => {
+    if (!bodyEl) return;
+    const task = currentTask();
+    if (!task) {
+      const sig = 'loading';
+      if (sig !== lastBodySig) {
+        lastBodySig = sig;
+        bodyEl.innerHTML = '<div class="agy-sa-empty">Loading subagent details…</div>';
+      }
+      return;
+    }
+    const row = toNativeSubagentRowItem(task);
+    const pct = computeTaskContextPct(task);
+    const worked = formatWorked(task.startedAt, task.endedAt);
+    const prompt = task.prompt || detail?.task?.prompt || '';
+    const thinking =
+      task.thinking || detail?.task?.thinking || detail?.thinkingUnavailableReason || task.thinkingUnavailableReason || '';
+    const logs = (task.logs ?? []).join('\n');
+    const msgs = detail?.task?.messages ?? task.messages ?? [];
+    const files: TaskChangedFileView[] = detail?.changedFiles ?? task.changedFiles ?? [];
+
+    const sig = [
+      task.taskId,
+      task.status,
+      worked,
+      pct ?? '',
+      row.badgeText,
+      prompt.length,
+      thinking.length,
+      logs.length,
+      msgs.map((m) => `${m.role}:${m.text.length}`).join(','),
+      files.map((f) => `${f.path}:${f.insertions}:${f.deletions}`).join(','),
+      showReview ? '1' : '0',
+      filesOpen ? '1' : '0',
+    ].join('|');
+    if (sig === lastBodySig) return;
+    lastBodySig = sig;
+
+    const workedRow =
+      `<div class="agy-sa-worked-row">` +
+      `<span class="agy-sa-worked-label">${esc(worked || (isActive(task) ? 'Working…' : 'Completed'))}</span>` +
+      `<span class="agy-sa-ctx" title="Context usage">${renderContextRingSvg(pct)}<span>${pct === null ? '—' : `${pct}%`}</span></span>` +
+      `<span class="agy-sa-badge">${esc(row.badgeText)}</span>` +
+      `</div>`;
+
+    const parentFold = prompt
+      ? `<details class="agy-sa-sec" data-sa-sec="parent"${parentOpen ? ' open' : ''}>` +
+        `<summary>Message from Parent Agent <span class="agy-sa-chev">›</span></summary>` +
+        `<div class="agy-sa-sec-body">${formatInlineCode(prompt)}</div></details>`
+      : '';
+
+    const logCount = task.logs?.length ?? 0;
+    const logBodyParts: string[] = [];
+    if (thinking) logBodyParts.push(thinking);
+    if (logs) logBodyParts.push(logs);
+    const logsFold =
+      `<details class="agy-sa-sec" data-sa-sec="logs"${logsOpen ? ' open' : ''}>` +
+      `<summary>Explored files, thinking &amp; logs${logCount ? ` (${logCount})` : ''} <span class="agy-sa-chev">›</span></summary>` +
+      `<div class="agy-sa-sec-body">${formatInlineCode(logBodyParts.join('\n\n') || 'No reasoning or logs captured yet.')}</div></details>`;
+
+    const msgHtml = msgs.length
+      ? msgs
+          .map(
+            (m) =>
+              `<div class="agy-sa-msg${m.role === 'user' ? ' agy-sa-msg--user' : ''}">` +
+              `<div class="agy-sa-msg-text">${formatInlineCode(m.text)}</div></div>`,
+          )
+          .join('')
+      : `<div class="agy-sa-empty">${isActive(task) ? 'Subagent is working…' : 'No output messages yet.'}</div>`;
+
+    let filesCard = '';
+    if (files.length > 0) {
+      const ins = files.reduce((n, f) => n + (f.insertions || 0), 0);
+      const del = files.reduce((n, f) => n + (f.deletions || 0), 0);
+      const fileRows = filesOpen
+        ? files
+            .map(
+              (f) =>
+                `<div class="agy-sa-file-row"><span class="agy-sa-file-path" title="${esc(f.path)}">${esc(f.path)}</span>` +
+                `<span class="agy-sa-file-stat"><span class="agy-sa-ins">+${f.insertions || 0}</span> <span class="agy-sa-del">-${f.deletions || 0}</span></span></div>` +
+                (showReview && f.diff ? renderDiffHtml(f.diff) : ''),
+            )
+            .join('')
+        : '';
+      filesCard =
+        `<div class="agy-sa-files-card">` +
+        `<button type="button" class="agy-sa-files-head" data-agy-action="toggle-files">` +
+        `<span>${files.length} ${files.length === 1 ? 'file' : 'files'} changed</span>` +
+        `<span class="agy-sa-file-stat"><span class="agy-sa-ins">+${ins}</span> <span class="agy-sa-del">-${del}</span></span>` +
+        `<span class="agy-sa-chev">${filesOpen ? '⌄' : '›'}</span>` +
+        `</button>` +
+        `<div class="agy-sa-files-actions">` +
+        `<button type="button" class="agy-sa-review-btn${showReview ? ' is-active' : ''}" data-agy-action="toggle-review">${showReview ? 'Hide Review' : 'Review'}</button>` +
+        `</div>` +
+        (fileRows ? `<div class="agy-sa-files-list">${fileRows}</div>` : '') +
+        `</div>`;
+    }
+
+    const prevScrollTop = bodyEl.scrollTop;
+    bodyEl.innerHTML = workedRow + parentFold + logsFold + `<div class="agy-sa-pane-msgs">${msgHtml}</div>` + filesCard;
+    bodyEl.scrollTop = prevScrollTop;
+  };
+
+  function render(): void {
+    if (!paneEl || !openTaskId) return;
+    syncHeader();
+    syncBody();
+    syncFooter();
+  }
 
   const load = async (taskId: string): Promise<void> => {
     let payload: TaskDetailPayload | null = null;
@@ -99,178 +513,61 @@ export function createSubagentDetailPane(deps: SubagentDetailPaneDeps): Subagent
     if (isActive(currentTask())) {
       pollTimer = win.setTimeout(() => {
         pollTimer = null;
-        if (openTaskId) void load(openTaskId);
+        if (openTaskId === taskId) void load(taskId);
       }, 1500);
     }
   };
-
-  const handleClick = (ev: Event): void => {
-    const action = (ev.target as HTMLElement | null)?.closest?.('[data-agy-action]')?.getAttribute('data-agy-action');
-    const taskId = openTaskId;
-    if (!action || !taskId) return;
-    if (action === 'close') return void close();
-    if (action === 'full-view') {
-      fullView = !fullView;
-      paneEl?.classList.toggle('agy-sa-full', fullView);
-      return render();
-    }
-    if (action === 'toggle-review') {
-      showReview = !showReview;
-      return render();
-    }
-    if (action === 'abort') {
-      void (async () => {
-        await deps.onAbortTask(taskId);
-        deps.onStateChange?.();
-        if (openTaskId === taskId) void load(taskId);
-      })();
-      return;
-    }
-    if (action === 'send') {
-      const ta = paneEl?.querySelector('.agy-sa-pane-input') as HTMLTextAreaElement | null;
-      const msg = (ta?.value ?? '').trim();
-      if (!msg || sending) return;
-      sending = true;
-      sendError = '';
-      render();
-      void (async () => {
-        let res: { ok?: boolean; error?: string } | null = null;
-        try {
-          res = await deps.onSendMessage(taskId, msg);
-        } catch {
-          res = { ok: false, error: 'Failed to send message' };
-        }
-        sending = false;
-        if (res && res.ok === false) sendError = res.error || 'Failed to send message';
-        else if (ta) ta.value = '';
-        deps.onStateChange?.();
-        if (openTaskId === taskId) void load(taskId);
-      })();
-    }
-  };
-
-  const handleChange = (ev: Event): void => {
-    const el = ev.target as HTMLElement | null;
-    if (!el || el.getAttribute('data-agy-role') !== 'task-switch') return;
-    const next = (el as HTMLSelectElement).value;
-    if (next && next !== openTaskId) open(next);
-  };
-  const ensurePane = (): HTMLElement => {
-    if (paneEl) return paneEl;
-    paneEl = doc.createElement('aside');
-    paneEl.className = 'agy-sa-pane';
-    paneEl.setAttribute('data-agy-subagent-pane', '1');
-    paneEl.addEventListener('click', handleClick);
-    paneEl.addEventListener('change', handleChange);
-    doc.body.appendChild(paneEl);
-    return paneEl;
-  };
-  function render(): void {
-    if (!paneEl) return;
-    const prevInput = (paneEl.querySelector('.agy-sa-pane-input') as HTMLTextAreaElement | null)?.value ?? '';
-    const task = currentTask();
-    if (!task) {
-      paneEl.innerHTML =
-        `<div class="agy-sa-pane-head"><span class="agy-sa-pane-title">Loading subagent…</span>` +
-        `<button class="agy-sa-icon-btn" data-agy-action="close" type="button" aria-label="Close">×</button></div>`;
-      return;
-    }
-    const row = toNativeSubagentRowItem(task);
-    const pct = computeTaskContextPct(task);
-    const running = isActive(task);
-    const worked = formatWorked(task.startedAt, task.endedAt);
-    const pool = snapshot?.state?.tasks?.length ? snapshot.state.tasks : [task];
-    const list = pool.some((t) => t.taskId === task.taskId) ? pool : [task, ...pool];
-    const options = list
-      .map((t) => `<option value="${esc(t.taskId)}"${t.taskId === task.taskId ? ' selected' : ''}>${esc(taskTitle(t))}</option>`)
-      .join('');
-    const head =
-      `<div class="agy-sa-pane-head">` +
-      renderStatusGlyph(task.status) +
-      `<span class="agy-sa-pane-title" title="${esc(taskTitle(task))}">${esc(taskTitle(task))}</span>` +
-      `<button class="agy-sa-btn${fullView ? ' is-active' : ''}" data-agy-action="full-view" type="button">Full View</button>` +
-      `<select class="agy-sa-task-switch" data-agy-role="task-switch" aria-label="Switch subagent task">${options}</select>` +
-      `<button class="agy-sa-icon-btn" data-agy-action="close" type="button" aria-label="Close">×</button>` +
-      `</div>`;
-    const meta =
-      `<div class="agy-sa-pane-meta"><span class="agy-sa-badge">${esc(row.badgeText)}</span>` +
-      `<span class="agy-sa-ctx" title="Context usage">${renderContextRingSvg(pct)}<span>${pct === null ? '—' : `${pct}%`}</span></span>` +
-      (worked ? `<span class="agy-sa-worked">${esc(worked)}</span>` : '') +
-      `</div>`;
-    const fold = (label: string, body: string, open = false): string =>
-      `<details class="agy-sa-fold"${open ? ' open' : ''}><summary>${esc(label)}</summary><div class="agy-sa-fold-body">${formatInlineCode(body)}</div></details>`;
-    const prompt = task.prompt || detail?.task?.prompt || '';
-    const thinking = task.thinking || detail?.task?.thinking || detail?.thinkingUnavailableReason || task.thinkingUnavailableReason || '';
-    const logs = (task.logs ?? []).join('\n');
-    const folds =
-      (prompt ? fold('Parent Message', prompt, true) : '') +
-      fold('Thinking', thinking || 'No reasoning captured.') +
-      fold(`Logs (${task.logs?.length ?? 0})`, logs || 'No logs yet.');
-    const msgs = detail?.task?.messages ?? task.messages ?? [];
-    const msgHtml = msgs.length
-      ? msgs
-          .map(
-            (m) =>
-              `<div class="agy-sa-msg is-${m.role}"><span class="agy-sa-msg-role">${esc(m.role)}</span>` +
-              `<div class="agy-sa-msg-text">${formatInlineCode(m.text)}</div></div>`,
-          )
-          .join('')
-      : '<div class="agy-sa-msgs-empty">No messages yet.</div>';
-    const files: TaskChangedFileView[] = detail?.changedFiles ?? task.changedFiles ?? [];
-    const ins = files.reduce((n, f) => n + (f.insertions || 0), 0);
-    const del = files.reduce((n, f) => n + (f.deletions || 0), 0);
-    const fileRows = files
-      .map(
-        (f) =>
-          `<div class="agy-sa-file-row"><span class="agy-sa-file-path">${esc(f.path)}</span>` +
-          `<span class="agy-sa-file-stat"><span class="agy-sa-ins">+${f.insertions || 0}</span> <span class="agy-sa-del">-${f.deletions || 0}</span></span></div>` +
-          (showReview && f.diff ? renderDiffHtml(f.diff) : ''),
-      )
-      .join('');
-    const filesCard =
-      `<div class="agy-sa-files-card"><div class="agy-sa-files-head"><span>Changed Files (${files.length})</span>` +
-      `<span class="agy-sa-file-stat"><span class="agy-sa-ins">+${ins}</span> <span class="agy-sa-del">-${del}</span></span>` +
-      `<button class="agy-sa-btn${showReview ? ' is-active' : ''}" data-agy-action="toggle-review" type="button">Review Diff</button></div>` +
-      (fileRows || '<div class="agy-sa-files-empty">No file changes.</div>') +
-      `</div>`;
-    const body =
-      `<div class="agy-sa-pane-body">${folds}<div class="agy-sa-pane-msgs">${msgHtml}</div>${filesCard}</div>`;
-    const canMsg = detail?.canMessage !== false && !sending;
-    const foot =
-      `<div class="agy-sa-pane-foot">` +
-      (sendError ? `<div class="agy-sa-send-error">${esc(sendError)}</div>` : '') +
-      `<textarea class="agy-sa-pane-input" placeholder="Message subagent..."${canMsg ? '' : ' disabled'}>${esc(prevInput)}</textarea>` +
-      `<button class="agy-sa-btn agy-sa-send" data-agy-action="send" type="button"${canMsg ? '' : ' disabled'}>${sending ? 'Sending…' : 'Send'}</button>` +
-      (running ? `<button class="agy-sa-btn agy-sa-btn-danger" data-agy-action="abort" type="button">Stop</button>` : '') +
-      `</div>`;
-    paneEl.innerHTML = head + meta + body + foot;
-  }
 
   function open(taskId: string): void {
     clearPoll();
     openTaskId = taskId;
     detail = null;
     sendError = '';
-    ensurePane();
-    paneEl?.classList.toggle('agy-sa-full', fullView);
+    showReview = false;
+    lastBodySig = '';
+    lastSwitchSig = '';
+    ensureShell();
     render();
     void load(taskId);
   }
+
   function close(): void {
-    clearPoll();
-    paneEl?.removeEventListener('click', handleClick);
-    paneEl?.removeEventListener('change', handleChange);
-    paneEl?.remove();
-    paneEl = null;
-    openTaskId = null;
-    detail = null;
-    sendError = '';
-    deps.onStateChange?.();
+    if (closing) return;
+    closing = true;
+    try {
+      clearPoll();
+      doc.removeEventListener('keydown', handleKeyDown, true);
+      if (paneEl) {
+        paneEl.remove();
+      }
+      paneEl = null;
+      glyphWrapEl = null;
+      titleEl = null;
+      fullViewBtn = null;
+      switchEl = null;
+      closeBtn = null;
+      bodyEl = null;
+      errEl = null;
+      inputEl = null;
+      chipEl = null;
+      stopBtn = null;
+      sendBtn = null;
+      openTaskId = null;
+      detail = null;
+      sendError = '';
+      lastBodySig = '';
+      lastSwitchSig = '';
+      deps.onStateChange?.();
+    } finally {
+      closing = false;
+    }
   }
+
   const updateSnapshot = (next: HubPublicSnapshot | null): void => {
     snapshot = next;
-    if (paneEl && openTaskId) render();
+    if (paneEl && openTaskId && !closing) render();
   };
+
   return {
     open,
     close,

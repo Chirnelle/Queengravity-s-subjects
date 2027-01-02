@@ -838,6 +838,55 @@ function extractResetAtFromText(
   return undefined;
 }
 
+const WORKBUDDY_DAILY_QUOTA_EXHAUSTED_RE =
+  /使用量已超出频率限制|超出频率限制|每日[^\n]{0,20}额度|免费额度[^\n]{0,20}(?:用尽|耗尽|不足|超限)|您也可以切换其他模型继续使用|(?:daily|free)\s+(?:quota|limit)\s+(?:exhausted|reached|exceeded)/i;
+
+/**
+ * Detects WorkBuddy daily free-quota / rate-limit exhaustion messages
+ * (Chinese and English variants).
+ */
+export function isWorkBuddyDailyQuotaExhaustedError(text: string): boolean {
+  if (typeof text !== 'string' || !text) return false;
+  return WORKBUDDY_DAILY_QUOTA_EXHAUSTED_RE.test(text);
+}
+
+const WORKBUDDY_RESET_TIMESTAMP_RE =
+  /(\d{4}-\d{2}-\d{2})[T\s]+(\d{2}:\d{2}:\d{2})(?:\s*(?:UTC|GMT)\s*([+-]\d{1,2})(?::?(\d{2}))?)?/i;
+
+/**
+ * Parses WorkBuddy reset timestamps such as `将在 2027-01-03 02:05:14 UTC+8 重置`
+ * into epoch milliseconds. Defaults to `+08:00` when no explicit offset is given
+ * (Chinese payloads), and to `Z` when a bare `UTC`/`GMT` marker is present.
+ */
+export function parseWorkBuddyResetTimestamp(text: string): number | undefined {
+  if (typeof text !== 'string' || !text) return undefined;
+  const match = WORKBUDDY_RESET_TIMESTAMP_RE.exec(text);
+  if (!match) return undefined;
+  const datePart = match[1];
+  const timePart = match[2];
+  if (!datePart || !timePart) return undefined;
+
+  const offsetHourRaw = match[3];
+  const offsetMinuteRaw = match[4];
+  let offsetSuffix = '+08:00';
+  if (offsetHourRaw) {
+    const sign = offsetHourRaw.startsWith('-') ? '-' : '+';
+    const hours = Math.abs(Number.parseInt(offsetHourRaw, 10));
+    const minutes = offsetMinuteRaw ? Number.parseInt(offsetMinuteRaw, 10) : 0;
+    if (!Number.isFinite(hours) || hours > 23 || !Number.isFinite(minutes) || minutes > 59) {
+      return undefined;
+    }
+    offsetSuffix = `${sign}${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}`;
+  } else {
+    const tailStart = match.index + match[0].length;
+    const tail = text.slice(tailStart, tailStart + 16);
+    if (/(?:UTC|GMT)(?![+-])/i.test(tail)) offsetSuffix = 'Z';
+  }
+
+  const msVal = Date.parse(`${datePart}T${timePart}${offsetSuffix}`);
+  return Number.isFinite(msVal) ? msVal : undefined;
+}
+
 export function extractServerFreeQuotaFromText(
   text: string,
   options: ExtractServerFreeQuotaOptions = {},
@@ -846,6 +895,7 @@ export function extractServerFreeQuotaFromText(
   const nowMs = options.nowMs ?? Date.now();
   const tz = resolveQuotaTimezone(options.resetTimezone ?? options.timezone);
   const hardLimitPhrase =
+    isWorkBuddyDailyQuotaExhaustedError(text) ||
     /\bhard[_ -]?limit\b/i.test(text) ||
     /\bfree[_ -]?(?:quota|tier|model|usage|limit)\b[^\n]{0,120}\b(?:exhaust\w*|reached|hit|used\s*up|run\s*out|depleted|exceed\w*|no\s+(?:remaining|more)\s+free)\b/i.test(
       text,
@@ -856,7 +906,11 @@ export function extractServerFreeQuotaFromText(
     /\bfree\b/i.test(text) && /(quota|limit|token|model|tier|usage|0\.00x)/i.test(text);
   if (!hardLimitPhrase && !hasFreeContext) return undefined;
 
-  const resetAt = extractResetAtFromText(text, nowMs, tz);
+  let resetAt = extractResetAtFromText(text, nowMs, tz);
+  if (!resetAt) {
+    const workBuddyResetMs = parseWorkBuddyResetTimestamp(text);
+    if (workBuddyResetMs !== undefined) resetAt = iso(workBuddyResetMs);
+  }
   const limitInfo = parseLimitFromText(text);
   const remainingInfo = extractRemainingFromText(text);
   const usedInfo = extractUsedFromText(text);

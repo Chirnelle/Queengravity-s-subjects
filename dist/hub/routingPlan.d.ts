@@ -7,7 +7,8 @@
  *  2. Hard eligibility gate + pool expansion + context budget
  *  3. Unified tuple comparator + provider priority diagnostics
  */
-import type { HubState, HubToolName, PolicyDecision, ProviderConfig, ProviderModelSpec, ProvidersConfigFile, ThinkingLevel, TiersConfigFile, WorkbuddySourceId } from './types';
+import type { HubState, HubToolName, PolicyDecision, ProviderComputedPriority, ProviderConfig, ProviderModelSpec, ProvidersConfigFile, QuotaTier, ThinkingLevel, TiersConfigFile, VisibleProviderSummary, WorkbuddySourceId } from './types';
+import { type ResolvedQuotaTier } from './routing/quotaTierResolver';
 import { type WorkbuddyRoutingModelsInput } from './costRouter';
 import { type TaskProfile } from './routing/taskClassifier';
 import type { PolicyScoreResult } from './memory/types';
@@ -15,8 +16,13 @@ export interface RoutingConfigs {
     providers: ProvidersConfigFile;
     tiers: TiersConfigFile;
 }
+/** Config bundle accepted by routing helpers (superset of RoutingConfigs). */
+export interface HubConfigs extends RoutingConfigs {
+    compaction?: unknown;
+}
+export type MemoryCandidateScorer = (node: EligibleNode, taskProfile: TaskProfile | null) => PolicyScoreResult | null;
 export type RoutingPlanChannel = 'hub_mcp' | 'native_subagent';
-export type RoutingScopeSource = 'global_lock' | 'subagent_lock' | 'agent_explicit' | 'subagent_default' | 'global_default';
+export type RoutingScopeSource = 'global_lock' | 'subagent_lock' | 'agent_explicit' | 'subagent_default' | 'global_default' | 'default_auto';
 export type RoutingStrategy = 'single_target' | 'free_first' | 'free_then_cheap' | 'cheap_workhorse' | 'workbuddy_or_workhorse' | 'custom_tier';
 export type RoutingRejectedCode = 'POLICY_DISABLED' | 'NO_CANDIDATES' | 'CLI_NOT_CONFIGURED' | 'CONTEXT_TOO_LARGE' | 'LOCKED_TARGET_COOLDOWN' | 'SOLO_MODE_ACTIVE' | 'ARCHITECTURE_MODE_BLOCKED' | 'ARCHITECTURE_TIER_NOT_ALLOWED' | 'DEEPSEEK_SUBAGENT_FORBIDDEN';
 export interface RoutingPlanRequest {
@@ -48,6 +54,13 @@ export interface RoutingPlanRequest {
     readOnly?: boolean;
     /** Optional dynamic EMA/Bandit candidate scorer from RouterMemoryMiddleware. */
     memoryScorer?: (node: EligibleNode, taskProfile: TaskProfile | null) => PolicyScoreResult | null;
+    /** Optional natural-language per-request temporary priority boosts. */
+    temporaryBoostProviders?: Array<{
+        providerId: string;
+        boost?: number;
+        level?: 'high' | 'max';
+        reason?: string;
+    }>;
 }
 export interface ScopeDecision {
     source: RoutingScopeSource;
@@ -78,6 +91,8 @@ export interface EligibleNode extends Candidate {
     pinOrder?: number;
     autoSwitched?: boolean;
     overwriteDefault?: boolean;
+    quotaTier?: QuotaTier;
+    quotaTierInfo?: ResolvedQuotaTier;
 }
 export interface WeightProfile {
     preferApi: number;
@@ -113,6 +128,17 @@ export interface RankedCandidate extends EligibleNode {
     blendedCost: number;
     expiringSoon?: boolean;
     scoreBreakdown?: RankingBreakdown;
+    quotaTier?: QuotaTier;
+    quotaTierInfo?: ResolvedQuotaTier;
+    baseQuotaTierScore?: number;
+    temporaryBoostBonus?: number;
+    temporaryBoostReason?: string;
+    modePreferenceBonus?: number;
+    manualPriorityBonus?: number;
+    reliabilityScore?: number;
+    penalties?: number;
+    urgencyBonus?: number;
+    costScoreContribution?: number;
 }
 export interface RoutingDecisionMeta extends PolicyDecision {
     scopeSource: RoutingScopeSource;
@@ -156,6 +182,15 @@ export interface RankCandidatesOptions {
     prompt?: string;
     /** Optional dynamic EMA/Bandit candidate scorer from RouterMemoryMiddleware. */
     memoryScorer?: (node: EligibleNode, taskProfile: TaskProfile | null) => PolicyScoreResult | null;
+    /** Per-request temporary priority boosts (natural-language targeting). */
+    temporaryBoostProviders?: Array<{
+        providerId: string;
+        boost?: number;
+        level?: 'high' | 'max';
+        reason?: string;
+    }>;
+    /** Timestamp used for temporary boosts / expiring-credit calculations. */
+    now?: number;
 }
 export interface BuildPlanCandidatesResult {
     scope: ScopeDecision;
@@ -206,4 +241,17 @@ export declare function resolveRoutingPlan(request: RoutingPlanRequest, state: H
  * Build the gated eligible node pool without ranking (helper for 3b/3c).
  */
 export declare function buildPlanCandidates(request: RoutingPlanRequest, state: HubState, configs?: RoutingConfigs): BuildPlanCandidatesResult;
+/**
+ * Compute the live per-provider computed priority snapshot (rank/score/quota
+ * tier + breakdown) used by HUD diagnostics and provider-priority previews.
+ * Pure: resolves eligibility via the same Stage 2 gate + Stage 3 ranking as
+ * `resolveRoutingPlan`, in default auto mode.
+ */
+export declare function computeProviderPrioritySnapshot(state: HubState, configs: RoutingConfigs, options?: {
+    now?: number;
+    sessionId?: string;
+    cliReady?: boolean;
+    memoryScorer?: MemoryCandidateScorer;
+    visibleProviders?: VisibleProviderSummary[];
+}): Map<string, ProviderComputedPriority>;
 //# sourceMappingURL=routingPlan.d.ts.map

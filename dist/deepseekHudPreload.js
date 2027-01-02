@@ -12509,7 +12509,7 @@ exports.HUD_FREE_BLUEPRINTS = [
     { id: 'cloudflare_workers_ai', label: 'Cloudflare Workers AI', apiFormat: 'openai', baseUrl: 'https://api.cloudflare.com/client/v4/accounts/{accountId}/ai/v1', defaultModel: '@cf/meta/llama-3.3-70b-instruct-fp8-fast' },
     { id: 'groq_free', label: 'Groq (Free)', apiFormat: 'openai', baseUrl: 'https://api.groq.com/openai/v1', defaultModel: 'llama-3.3-70b-versatile' },
     { id: 'zai_anthropic', label: 'Z.AI (GLM)', apiFormat: 'anthropic', baseUrl: 'https://api.z.ai/api/anthropic', defaultModel: 'glm-4.5-air' },
-    { id: 'openrouter_free', label: 'OpenRouter (:free)', apiFormat: 'openai', baseUrl: 'https://openrouter.ai/api/v1', defaultModel: 'deepseek/deepseek-r1:free' },
+    { id: 'openrouter_free', label: 'OpenRouter (:free)', apiFormat: 'openai', baseUrl: 'https://openrouter.ai/api/v1', defaultModel: 'z-ai/glm-5.3:free' },
     { id: 'modelscope_free', label: 'ModelScope (Free)', apiFormat: 'openai', baseUrl: 'https://api-inference.modelscope.cn/v1', defaultModel: 'Qwen/Qwen2.5-Coder-32B-Instruct' },
     { id: 'kilo_gateway', label: 'Kilo AI Gateway', apiFormat: 'openai', baseUrl: 'https://api.kilo.ai/api/gateway/v1', defaultModel: 'kilo/auto' },
     { id: 'vercel_ai_gateway', label: 'Vercel AI Gateway', apiFormat: 'openai', baseUrl: 'https://ai-gateway.vercel.sh/v1', defaultModel: 'openai/gpt-4o-mini' },
@@ -19323,37 +19323,63 @@ const HUD_COMPONENT_CSS = [
     '.agy-native-sa-badge{flex:none;max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:1px 6px;border-radius:6px;font-size:10.5px;background:var(--agy-surface,rgba(127,127,127,.12));color:var(--agy-muted);}',
     '.agy-native-sa-more{padding:5px 8px;border:0;background:transparent;color:var(--agy-muted);font-size:11.5px;text-align:left;cursor:pointer;}',
     '.agy-native-sa-more:hover{color:var(--agy-text);}',
+    '@keyframes agy-spin{to{transform:rotate(360deg);}}',
     '.agy-native-sa-spin{animation:agy-spin 1s linear infinite;color:#3b82f6;flex:none;}',
     '.agy-native-sa-ok{color:var(--agy-muted,#6b7280);flex:none;}',
     '.agy-native-sa-err{color:#dc2626;flex:none;}',
-    /* --- docked right-side detail pane --- */
-    '.agy-sa-pane{position:fixed;top:38px;right:12px;bottom:14px;width:410px;max-width:calc(100vw - 24px);z-index:2147483000;display:flex;flex-direction:column;border-radius:14px;background:var(--agy-popover-bg,var(--agy-bg,#fff));color:var(--agy-text,#18181b);border:1px solid var(--agy-border,rgba(127,127,127,.26));box-shadow:0 16px 40px rgba(0,0,0,.22);overflow:hidden;font-family:system-ui,-apple-system,sans-serif;}',
-    '.agy-sa-pane.is-full{width:min(760px,calc(100vw - 24px));}',
-    '.agy-sa-pane-head{display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid var(--agy-hairline);font-size:13px;font-weight:600;}',
+    /* --- native right-docked subagent detail pane --- */
+    '.agy-sa-pane{position:fixed;top:44px;right:0;bottom:0;width:420px;max-width:100vw;z-index:2147483000;display:flex;flex-direction:column;background:var(--agy-popover-bg,var(--agy-bg,#fff));color:var(--agy-text,#18181b);border-left:1px solid var(--agy-border,rgba(127,127,127,.22));box-shadow:-8px 0 28px rgba(0,0,0,.10);overflow:hidden;font-family:system-ui,-apple-system,sans-serif;-webkit-app-region:no-drag;}',
+    '.agy-sa-pane.is-full{width:min(780px,100vw);}',
+    '.agy-sa-pane-head{display:flex;align-items:center;gap:8px;padding:10px 14px;border-bottom:1px solid var(--agy-hairline,rgba(127,127,127,.16));font-size:13.5px;font-weight:600;-webkit-app-region:no-drag;}',
+    '.agy-sa-pane-glyph{display:inline-flex;align-items:center;flex:none;}',
     '.agy-sa-pane-title{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}',
-    '.agy-sa-pane-switch{max-width:130px;font-size:11px;padding:3px 6px;border-radius:6px;border:1px solid var(--agy-hairline);background:var(--agy-surface);color:var(--agy-text);}',
-    '.agy-sa-pane-meta{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:6px 12px;font-size:11px;color:var(--agy-muted);border-bottom:1px solid var(--agy-hairline);}',
-    '.agy-sa-pane-body{flex:1;min-height:0;overflow-y:auto;padding:10px 12px;display:flex;flex-direction:column;gap:8px;font-size:12px;line-height:1.5;}',
-    '.agy-sa-fold{border:1px solid var(--agy-hairline);border-radius:9px;padding:6px 9px;background:var(--agy-surface);}',
-    '.agy-sa-fold summary{cursor:pointer;font-size:11.5px;font-weight:500;color:var(--agy-muted);}',
-    '.agy-sa-fold pre{margin:6px 0 0;white-space:pre-wrap;word-break:break-word;font-size:11px;max-height:220px;overflow:auto;color:var(--agy-text);}',
-    '.agy-sa-pane-msgs{display:flex;flex-direction:column;gap:8px;}',
-    '.agy-sa-msg{padding:8px 10px;border-radius:9px;border:1px solid var(--agy-hairline);background:var(--agy-surface);}',
-    '.agy-sa-msg--user{background:rgba(59,130,246,.08);border-color:rgba(59,130,246,.24);}',
-    '.agy-sa-msg code{padding:1px 4px;border-radius:4px;background:rgba(127,127,127,.14);font-size:11px;}',
-    '.agy-sa-files-card{border:1px solid var(--agy-hairline);border-radius:10px;padding:9px 10px;background:var(--agy-surface);}',
+    '.agy-sa-pane-text-btn{border:0;background:transparent;color:var(--agy-muted,#6b7280);font-size:12px;font-weight:500;padding:3px 6px;border-radius:6px;cursor:pointer;flex:none;-webkit-app-region:no-drag;}',
+    '.agy-sa-pane-text-btn:hover,.agy-sa-pane-text-btn.is-active{background:var(--agy-surface-hover,rgba(127,127,127,.1));color:var(--agy-text);}',
+    '.agy-sa-pane-switch{max-width:118px;font-size:11px;padding:3px 6px;border-radius:6px;border:1px solid var(--agy-hairline,rgba(127,127,127,.22));background:var(--agy-surface,transparent);color:var(--agy-text);cursor:pointer;-webkit-app-region:no-drag;}',
+    '.agy-sa-pane-close{display:inline-flex;align-items:center;justify-content:center;width:26px;height:26px;border:0;border-radius:7px;background:transparent;color:var(--agy-muted,#6b7280);font-size:18px;line-height:1;cursor:pointer;flex:none;-webkit-app-region:no-drag;}',
+    '.agy-sa-pane-close:hover{background:var(--agy-surface-hover,rgba(127,127,127,.14));color:var(--agy-text);}',
+    '.agy-sa-pane-body{flex:1;min-height:0;overflow-y:auto;padding:12px 16px;display:flex;flex-direction:column;gap:10px;font-size:13px;line-height:1.55;}',
+    '.agy-sa-worked-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12px;color:var(--agy-muted,#6b7280);}',
+    '.agy-sa-worked-label{font-weight:500;}',
+    '.agy-sa-ctx{display:inline-flex;align-items:center;gap:4px;font-size:11.5px;font-weight:500;color:#2563eb;font-variant-numeric:tabular-nums;}',
+    '.agy-sa-badge{padding:1px 7px;border-radius:6px;font-size:11px;background:var(--agy-surface,rgba(127,127,127,.11));color:var(--agy-muted,#6b7280);}',
+    '.agy-sa-sec{margin:0;padding:0;border:0;background:transparent;}',
+    '.agy-sa-sec summary{list-style:none;cursor:pointer;font-size:12.5px;color:var(--agy-muted,#6b7280);padding:2px 0;display:inline-flex;align-items:center;gap:5px;user-select:none;}',
+    '.agy-sa-sec summary::-webkit-details-marker{display:none;}',
+    '.agy-sa-sec summary:hover{color:var(--agy-text);}',
+    '.agy-sa-chev{opacity:.7;font-size:13px;}',
+    '.agy-sa-sec-body{margin:6px 0 4px 10px;padding:8px 10px;border-left:2px solid var(--agy-hairline,rgba(127,127,127,.22));font-size:12px;color:var(--agy-text);max-height:240px;overflow:auto;word-break:break-word;}',
+    '.agy-sa-sec-body code,.agy-sa-msg code{padding:1px 5px;border-radius:5px;background:var(--agy-surface,rgba(127,127,127,.12));font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;}',
+    '.agy-sa-pane-msgs{display:flex;flex-direction:column;gap:10px;}',
+    '.agy-sa-msg{padding:2px 0;word-break:break-word;}',
+    '.agy-sa-msg--user{padding:8px 11px;border-radius:10px;background:rgba(59,130,246,.08);border:1px solid rgba(59,130,246,.22);}',
+    '.agy-sa-empty{font-size:12.5px;color:var(--agy-muted,#6b7280);}',
+    '.agy-sa-files-card{border:1px solid var(--agy-hairline,rgba(127,127,127,.22));border-radius:12px;padding:10px 12px;background:var(--agy-bg,transparent);display:flex;flex-direction:column;gap:8px;}',
+    '.agy-sa-files-head{display:flex;align-items:center;gap:8px;border:0;background:transparent;padding:0;color:var(--agy-text);font-size:12.5px;font-weight:500;cursor:pointer;text-align:left;}',
+    '.agy-sa-files-actions{display:flex;align-items:center;gap:6px;}',
+    '.agy-sa-review-btn{display:inline-flex;align-items:center;gap:5px;padding:4px 10px;border-radius:8px;border:1px solid var(--agy-hairline,rgba(127,127,127,.26));background:var(--agy-surface,rgba(127,127,127,.06));color:var(--agy-text);font-size:12px;font-weight:500;cursor:pointer;}',
+    '.agy-sa-review-btn:hover,.agy-sa-review-btn.is-active{background:var(--agy-surface-hover,rgba(127,127,127,.14));}',
+    '.agy-sa-files-list{display:flex;flex-direction:column;gap:4px;border-top:1px solid var(--agy-hairline,rgba(127,127,127,.14));padding-top:6px;}',
+    '.agy-sa-file-row{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:11.5px;}',
+    '.agy-sa-file-path{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;}',
+    '.agy-sa-file-stat{flex:none;font-variant-numeric:tabular-nums;font-size:11.5px;}',
     '.agy-sa-ins{color:#16a34a;font-weight:600;}',
     '.agy-sa-del{color:#dc2626;font-weight:600;}',
-    '.agy-sa-diff{margin:6px 0 0;padding:6px;border-radius:7px;background:rgba(127,127,127,.07);font-size:10.5px;max-height:200px;overflow:auto;white-space:pre;}',
-    '.agy-sa-diff-add{display:block;color:#15803d;background:rgba(22,163,74,.10);}',
-    '.agy-sa-diff-del{display:block;color:#b91c1c;background:rgba(220,38,38,.10);}',
-    '.agy-sa-diff-hunk{display:block;color:#2563eb;}',
-    '.agy-sa-pane-foot{padding:8px 10px;border-top:1px solid var(--agy-hairline);display:flex;flex-direction:column;gap:6px;background:var(--agy-surface);}',
-    '.agy-sa-pane-input{width:100%;box-sizing:border-box;resize:none;border:1px solid var(--agy-hairline);border-radius:9px;padding:7px 9px;font-size:12px;background:var(--agy-bg,transparent);color:var(--agy-text);outline:none;}',
-    '.agy-sa-pane-input:focus{border-color:#3b82f6;}',
+    '.agy-sa-diff{margin:4px 0 6px;padding:6px 8px;border-radius:8px;background:rgba(127,127,127,.07);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:10.5px;max-height:220px;overflow:auto;white-space:pre;}',
+    '.agy-sa-diff-line{display:block;}',
+    '.agy-sa-diff-add{color:#15803d;background:rgba(22,163,74,.10);}',
+    '.agy-sa-diff-del{color:#b91c1c;background:rgba(220,38,38,.10);}',
+    '.agy-sa-diff-hunk{color:#2563eb;}',
+    '.agy-sa-pane-foot{padding:10px 14px 12px;border-top:1px solid var(--agy-hairline,rgba(127,127,127,.14));background:var(--agy-popover-bg,var(--agy-bg,#fff));display:flex;flex-direction:column;gap:6px;-webkit-app-region:no-drag;}',
+    '.agy-sa-pane-composer{border:1px solid var(--agy-hairline,rgba(127,127,127,.26));border-radius:14px;padding:8px 10px;background:var(--agy-surface,rgba(127,127,127,.04));display:flex;flex-direction:column;gap:6px;}',
+    '.agy-sa-pane-composer:focus-within{border-color:#3b82f6;}',
+    '.agy-sa-pane-input{width:100%;box-sizing:border-box;resize:none;border:0;padding:0;font-size:12.5px;line-height:1.45;background:transparent;color:var(--agy-text);outline:none;font-family:inherit;}',
     '.agy-sa-pane-foot-row{display:flex;align-items:center;justify-content:space-between;gap:8px;}',
-    '.agy-sa-pane-stop{padding:4px 10px;border-radius:7px;border:1px solid #b91c1c;background:#dc2626;color:#fff;font-size:11.5px;font-weight:600;cursor:pointer;}',
-    '.agy-sa-pane-send{padding:4px 10px;border-radius:7px;border:1px solid #2563eb;background:#2563eb;color:#fff;font-size:11.5px;font-weight:600;cursor:pointer;}',
+    '.agy-sa-pane-chip{font-size:11px;color:var(--agy-muted,#6b7280);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}',
+    '.agy-sa-pane-foot-actions{display:flex;align-items:center;gap:6px;flex:none;}',
+    '.agy-sa-pane-stop{padding:4px 10px;border-radius:999px;border:1px solid #b91c1c;background:#dc2626;color:#fff;font-size:11.5px;font-weight:600;cursor:pointer;}',
+    '.agy-sa-pane-send{width:26px;height:26px;display:inline-flex;align-items:center;justify-content:center;border-radius:999px;border:0;background:var(--agy-surface-hover,rgba(127,127,127,.18));color:var(--agy-text);font-size:13px;font-weight:600;cursor:pointer;}',
+    '.agy-sa-pane-send:hover:not(:disabled){background:#2563eb;color:#fff;}',
     '.agy-sa-pane-send:disabled{opacity:.45;cursor:not-allowed;}',
     '.agy-sa-err{font-size:11px;color:#dc2626;}',
     /* --- priority computed rank + tier badge (dark & light safe) --- */
@@ -19768,12 +19794,30 @@ function createSubagentDetailPane(deps) {
     let openTaskId = null;
     let fullView = false;
     let showReview = false;
+    let parentOpen = false;
+    let logsOpen = false;
+    let filesOpen = true;
     let snapshot = null;
     let detail = null;
     let sending = false;
     let sendError = '';
+    let closing = false;
     let pollTimer = null;
+    let lastBodySig = '';
+    let lastSwitchSig = '';
+    // Persistent DOM shell refs — created once per open(), never wiped by polling.
     let paneEl = null;
+    let glyphWrapEl = null;
+    let titleEl = null;
+    let fullViewBtn = null;
+    let switchEl = null;
+    let closeBtn = null;
+    let bodyEl = null;
+    let errEl = null;
+    let inputEl = null;
+    let chipEl = null;
+    let stopBtn = null;
+    let sendBtn = null;
     const currentTask = () => detail?.task ?? snapshot?.state?.tasks?.find((t) => t.taskId === openTaskId) ?? null;
     const isActive = (t) => !!t && (t.status === 'running' || t.status === 'queued');
     const clearPoll = () => {
@@ -19782,6 +19826,370 @@ function createSubagentDetailPane(deps) {
             pollTimer = null;
         }
     };
+    const handleKeyDown = (ev) => {
+        if (ev.key === 'Escape' && openTaskId && !closing) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            close();
+        }
+    };
+    const handleCloseAction = (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        close();
+    };
+    const handleFullView = (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        fullView = !fullView;
+        paneEl?.classList.toggle('is-full', fullView);
+        if (fullViewBtn) {
+            fullViewBtn.textContent = fullView ? 'Compact' : 'Full View';
+            fullViewBtn.classList.toggle('is-active', fullView);
+        }
+    };
+    const handleSwitch = () => {
+        const next = switchEl?.value || '';
+        if (next && next !== openTaskId)
+            open(next);
+    };
+    const handleAbort = (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        const taskId = openTaskId;
+        if (!taskId)
+            return;
+        void (async () => {
+            await deps.onAbortTask(taskId);
+            deps.onStateChange?.();
+            if (openTaskId === taskId)
+                void load(taskId);
+        })();
+    };
+    const doSend = () => {
+        const taskId = openTaskId;
+        const msg = (inputEl?.value ?? '').trim();
+        if (!taskId || !msg || sending)
+            return;
+        sending = true;
+        sendError = '';
+        syncFooter();
+        void (async () => {
+            let res = null;
+            try {
+                res = await deps.onSendMessage(taskId, msg);
+            }
+            catch {
+                res = { ok: false, error: 'Failed to send message' };
+            }
+            sending = false;
+            if (res && res.ok === false) {
+                sendError = res.error || 'Failed to send message';
+            }
+            else if (inputEl) {
+                inputEl.value = '';
+            }
+            syncFooter();
+            deps.onStateChange?.();
+            if (openTaskId === taskId)
+                void load(taskId);
+        })();
+    };
+    const handleBodyClick = (ev) => {
+        const btn = ev.target?.closest?.('[data-agy-action]');
+        const action = btn?.getAttribute('data-agy-action');
+        if (action === 'toggle-review') {
+            ev.preventDefault();
+            ev.stopPropagation();
+            showReview = !showReview;
+            lastBodySig = '';
+            syncBody();
+        }
+        else if (action === 'toggle-files') {
+            ev.preventDefault();
+            ev.stopPropagation();
+            filesOpen = !filesOpen;
+            lastBodySig = '';
+            syncBody();
+        }
+    };
+    const handleBodyToggle = (ev) => {
+        const target = ev.target;
+        if (!target || target.tagName !== 'DETAILS')
+            return;
+        const sec = target.getAttribute('data-sa-sec');
+        if (sec === 'parent')
+            parentOpen = target.open;
+        else if (sec === 'logs')
+            logsOpen = target.open;
+    };
+    const ensureShell = () => {
+        if (paneEl)
+            return paneEl;
+        paneEl = doc.createElement('aside');
+        paneEl.className = fullView ? 'agy-sa-pane is-full' : 'agy-sa-pane';
+        paneEl.setAttribute('data-agy-subagent-pane', '1');
+        // Persistent top header (never destroyed by polling)
+        const head = doc.createElement('div');
+        head.className = 'agy-sa-pane-head';
+        glyphWrapEl = doc.createElement('span');
+        glyphWrapEl.className = 'agy-sa-pane-glyph';
+        titleEl = doc.createElement('span');
+        titleEl.className = 'agy-sa-pane-title';
+        titleEl.textContent = 'Subagent';
+        fullViewBtn = doc.createElement('button');
+        fullViewBtn.type = 'button';
+        fullViewBtn.className = fullView ? 'agy-sa-pane-text-btn is-active' : 'agy-sa-pane-text-btn';
+        fullViewBtn.setAttribute('data-agy-action', 'full-view');
+        fullViewBtn.textContent = fullView ? 'Compact' : 'Full View';
+        fullViewBtn.addEventListener('click', handleFullView);
+        switchEl = doc.createElement('select');
+        switchEl.className = 'agy-sa-pane-switch';
+        switchEl.setAttribute('data-agy-role', 'task-switch');
+        switchEl.setAttribute('aria-label', 'Switch subagent task');
+        switchEl.title = 'Switch subagent task';
+        switchEl.addEventListener('change', handleSwitch);
+        closeBtn = doc.createElement('button');
+        closeBtn.type = 'button';
+        closeBtn.className = 'agy-sa-pane-close';
+        closeBtn.setAttribute('data-agy-action', 'close');
+        closeBtn.setAttribute('aria-label', 'Close');
+        closeBtn.title = 'Close pane (Esc)';
+        closeBtn.textContent = '×';
+        closeBtn.addEventListener('mousedown', handleCloseAction);
+        closeBtn.addEventListener('click', handleCloseAction);
+        head.appendChild(glyphWrapEl);
+        head.appendChild(titleEl);
+        head.appendChild(fullViewBtn);
+        head.appendChild(switchEl);
+        head.appendChild(closeBtn);
+        // Scrollable body
+        bodyEl = doc.createElement('div');
+        bodyEl.className = 'agy-sa-pane-body';
+        bodyEl.addEventListener('click', handleBodyClick);
+        bodyEl.addEventListener('toggle', handleBodyToggle, true);
+        // Persistent rounded native-style composer footer
+        const foot = doc.createElement('div');
+        foot.className = 'agy-sa-pane-foot';
+        errEl = doc.createElement('div');
+        errEl.className = 'agy-sa-err';
+        errEl.style.display = 'none';
+        const composer = doc.createElement('div');
+        composer.className = 'agy-sa-pane-composer';
+        inputEl = doc.createElement('textarea');
+        inputEl.className = 'agy-sa-pane-input';
+        inputEl.rows = 2;
+        inputEl.placeholder = 'Message subagent, @ to mention...';
+        inputEl.addEventListener('keydown', (ev) => {
+            if (ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing) {
+                ev.preventDefault();
+                doSend();
+            }
+        });
+        const footRow = doc.createElement('div');
+        footRow.className = 'agy-sa-pane-foot-row';
+        chipEl = doc.createElement('span');
+        chipEl.className = 'agy-sa-pane-chip';
+        const actions = doc.createElement('div');
+        actions.className = 'agy-sa-pane-foot-actions';
+        stopBtn = doc.createElement('button');
+        stopBtn.type = 'button';
+        stopBtn.className = 'agy-sa-pane-stop';
+        stopBtn.setAttribute('data-agy-action', 'abort');
+        stopBtn.textContent = 'Stop';
+        stopBtn.style.display = 'none';
+        stopBtn.addEventListener('click', handleAbort);
+        sendBtn = doc.createElement('button');
+        sendBtn.type = 'button';
+        sendBtn.className = 'agy-sa-pane-send';
+        sendBtn.setAttribute('data-agy-action', 'send');
+        sendBtn.setAttribute('aria-label', 'Send');
+        sendBtn.title = 'Send message';
+        sendBtn.textContent = '→';
+        sendBtn.addEventListener('click', (ev) => {
+            ev.preventDefault();
+            ev.stopPropagation();
+            doSend();
+        });
+        actions.appendChild(stopBtn);
+        actions.appendChild(sendBtn);
+        footRow.appendChild(chipEl);
+        footRow.appendChild(actions);
+        composer.appendChild(inputEl);
+        composer.appendChild(footRow);
+        foot.appendChild(errEl);
+        foot.appendChild(composer);
+        paneEl.appendChild(head);
+        paneEl.appendChild(bodyEl);
+        paneEl.appendChild(foot);
+        doc.body.appendChild(paneEl);
+        doc.addEventListener('keydown', handleKeyDown, true);
+        return paneEl;
+    };
+    const syncHeader = () => {
+        const task = currentTask();
+        if (!titleEl || !glyphWrapEl || !switchEl)
+            return;
+        if (!task) {
+            titleEl.textContent = 'Loading subagent…';
+            titleEl.title = '';
+            glyphWrapEl.innerHTML = '';
+            return;
+        }
+        const title = (0, taskDrawer_1.taskTitle)(task);
+        titleEl.textContent = title;
+        titleEl.title = title;
+        glyphWrapEl.innerHTML = (0, nativeSubagentRows_1.renderStatusGlyph)(task.status);
+        const pool = snapshot?.state?.tasks?.length ? snapshot.state.tasks : [task];
+        const list = pool.some((t) => t.taskId === task.taskId) ? pool : [task, ...pool];
+        const switchSig = `${task.taskId}|${list.map((t) => `${t.taskId}:${(0, taskDrawer_1.taskTitle)(t)}`).join('|')}`;
+        if (switchSig !== lastSwitchSig) {
+            lastSwitchSig = switchSig;
+            const existing = new Map();
+            for (const opt of Array.from(switchEl.options)) {
+                existing.set(opt.value, opt);
+            }
+            const wantedIds = new Set(list.map((t) => t.taskId));
+            for (const [val, opt] of existing) {
+                if (!wantedIds.has(val))
+                    opt.remove();
+            }
+            list.forEach((t, idx) => {
+                const label = (0, taskDrawer_1.taskTitle)(t);
+                let opt = existing.get(t.taskId);
+                if (!opt) {
+                    opt = doc.createElement('option');
+                    opt.value = t.taskId;
+                }
+                if (opt.textContent !== label)
+                    opt.textContent = label;
+                if (switchEl.options[idx] !== opt) {
+                    switchEl.insertBefore(opt, switchEl.options[idx] ?? null);
+                }
+            });
+            switchEl.value = task.taskId;
+        }
+    };
+    const syncFooter = () => {
+        const task = currentTask();
+        const running = isActive(task);
+        const canMsg = detail?.canMessage !== false && !sending;
+        if (errEl) {
+            errEl.textContent = sendError;
+            errEl.style.display = sendError ? 'block' : 'none';
+        }
+        if (inputEl) {
+            inputEl.disabled = !canMsg;
+        }
+        if (sendBtn) {
+            sendBtn.disabled = !canMsg;
+            sendBtn.textContent = sending ? '…' : '→';
+        }
+        if (stopBtn) {
+            stopBtn.style.display = running ? 'inline-flex' : 'none';
+        }
+        if (chipEl) {
+            const row = task ? (0, nativeSubagentRows_1.toNativeSubagentRowItem)(task) : null;
+            chipEl.textContent = row?.badgeText || '';
+        }
+    };
+    const syncBody = () => {
+        if (!bodyEl)
+            return;
+        const task = currentTask();
+        if (!task) {
+            const sig = 'loading';
+            if (sig !== lastBodySig) {
+                lastBodySig = sig;
+                bodyEl.innerHTML = '<div class="agy-sa-empty">Loading subagent details…</div>';
+            }
+            return;
+        }
+        const row = (0, nativeSubagentRows_1.toNativeSubagentRowItem)(task);
+        const pct = (0, nativeSubagentRows_1.computeTaskContextPct)(task);
+        const worked = formatWorked(task.startedAt, task.endedAt);
+        const prompt = task.prompt || detail?.task?.prompt || '';
+        const thinking = task.thinking || detail?.task?.thinking || detail?.thinkingUnavailableReason || task.thinkingUnavailableReason || '';
+        const logs = (task.logs ?? []).join('\n');
+        const msgs = detail?.task?.messages ?? task.messages ?? [];
+        const files = detail?.changedFiles ?? task.changedFiles ?? [];
+        const sig = [
+            task.taskId,
+            task.status,
+            worked,
+            pct ?? '',
+            row.badgeText,
+            prompt.length,
+            thinking.length,
+            logs.length,
+            msgs.map((m) => `${m.role}:${m.text.length}`).join(','),
+            files.map((f) => `${f.path}:${f.insertions}:${f.deletions}`).join(','),
+            showReview ? '1' : '0',
+            filesOpen ? '1' : '0',
+        ].join('|');
+        if (sig === lastBodySig)
+            return;
+        lastBodySig = sig;
+        const workedRow = `<div class="agy-sa-worked-row">` +
+            `<span class="agy-sa-worked-label">${(0, types_1.esc)(worked || (isActive(task) ? 'Working…' : 'Completed'))}</span>` +
+            `<span class="agy-sa-ctx" title="Context usage">${(0, nativeSubagentRows_1.renderContextRingSvg)(pct)}<span>${pct === null ? '—' : `${pct}%`}</span></span>` +
+            `<span class="agy-sa-badge">${(0, types_1.esc)(row.badgeText)}</span>` +
+            `</div>`;
+        const parentFold = prompt
+            ? `<details class="agy-sa-sec" data-sa-sec="parent"${parentOpen ? ' open' : ''}>` +
+                `<summary>Message from Parent Agent <span class="agy-sa-chev">›</span></summary>` +
+                `<div class="agy-sa-sec-body">${formatInlineCode(prompt)}</div></details>`
+            : '';
+        const logCount = task.logs?.length ?? 0;
+        const logBodyParts = [];
+        if (thinking)
+            logBodyParts.push(thinking);
+        if (logs)
+            logBodyParts.push(logs);
+        const logsFold = `<details class="agy-sa-sec" data-sa-sec="logs"${logsOpen ? ' open' : ''}>` +
+            `<summary>Explored files, thinking &amp; logs${logCount ? ` (${logCount})` : ''} <span class="agy-sa-chev">›</span></summary>` +
+            `<div class="agy-sa-sec-body">${formatInlineCode(logBodyParts.join('\n\n') || 'No reasoning or logs captured yet.')}</div></details>`;
+        const msgHtml = msgs.length
+            ? msgs
+                .map((m) => `<div class="agy-sa-msg${m.role === 'user' ? ' agy-sa-msg--user' : ''}">` +
+                `<div class="agy-sa-msg-text">${formatInlineCode(m.text)}</div></div>`)
+                .join('')
+            : `<div class="agy-sa-empty">${isActive(task) ? 'Subagent is working…' : 'No output messages yet.'}</div>`;
+        let filesCard = '';
+        if (files.length > 0) {
+            const ins = files.reduce((n, f) => n + (f.insertions || 0), 0);
+            const del = files.reduce((n, f) => n + (f.deletions || 0), 0);
+            const fileRows = filesOpen
+                ? files
+                    .map((f) => `<div class="agy-sa-file-row"><span class="agy-sa-file-path" title="${(0, types_1.esc)(f.path)}">${(0, types_1.esc)(f.path)}</span>` +
+                    `<span class="agy-sa-file-stat"><span class="agy-sa-ins">+${f.insertions || 0}</span> <span class="agy-sa-del">-${f.deletions || 0}</span></span></div>` +
+                    (showReview && f.diff ? renderDiffHtml(f.diff) : ''))
+                    .join('')
+                : '';
+            filesCard =
+                `<div class="agy-sa-files-card">` +
+                    `<button type="button" class="agy-sa-files-head" data-agy-action="toggle-files">` +
+                    `<span>${files.length} ${files.length === 1 ? 'file' : 'files'} changed</span>` +
+                    `<span class="agy-sa-file-stat"><span class="agy-sa-ins">+${ins}</span> <span class="agy-sa-del">-${del}</span></span>` +
+                    `<span class="agy-sa-chev">${filesOpen ? '⌄' : '›'}</span>` +
+                    `</button>` +
+                    `<div class="agy-sa-files-actions">` +
+                    `<button type="button" class="agy-sa-review-btn${showReview ? ' is-active' : ''}" data-agy-action="toggle-review">${showReview ? 'Hide Review' : 'Review'}</button>` +
+                    `</div>` +
+                    (fileRows ? `<div class="agy-sa-files-list">${fileRows}</div>` : '') +
+                    `</div>`;
+        }
+        const prevScrollTop = bodyEl.scrollTop;
+        bodyEl.innerHTML = workedRow + parentFold + logsFold + `<div class="agy-sa-pane-msgs">${msgHtml}</div>` + filesCard;
+        bodyEl.scrollTop = prevScrollTop;
+    };
+    function render() {
+        if (!paneEl || !openTaskId)
+            return;
+        syncHeader();
+        syncBody();
+        syncFooter();
+    }
     const load = async (taskId) => {
         let payload = null;
         try {
@@ -19798,174 +20206,59 @@ function createSubagentDetailPane(deps) {
         if (isActive(currentTask())) {
             pollTimer = win.setTimeout(() => {
                 pollTimer = null;
-                if (openTaskId)
-                    void load(openTaskId);
+                if (openTaskId === taskId)
+                    void load(taskId);
             }, 1500);
         }
     };
-    const handleClick = (ev) => {
-        const action = ev.target?.closest?.('[data-agy-action]')?.getAttribute('data-agy-action');
-        const taskId = openTaskId;
-        if (!action || !taskId)
-            return;
-        if (action === 'close')
-            return void close();
-        if (action === 'full-view') {
-            fullView = !fullView;
-            paneEl?.classList.toggle('agy-sa-full', fullView);
-            return render();
-        }
-        if (action === 'toggle-review') {
-            showReview = !showReview;
-            return render();
-        }
-        if (action === 'abort') {
-            void (async () => {
-                await deps.onAbortTask(taskId);
-                deps.onStateChange?.();
-                if (openTaskId === taskId)
-                    void load(taskId);
-            })();
-            return;
-        }
-        if (action === 'send') {
-            const ta = paneEl?.querySelector('.agy-sa-pane-input');
-            const msg = (ta?.value ?? '').trim();
-            if (!msg || sending)
-                return;
-            sending = true;
-            sendError = '';
-            render();
-            void (async () => {
-                let res = null;
-                try {
-                    res = await deps.onSendMessage(taskId, msg);
-                }
-                catch {
-                    res = { ok: false, error: 'Failed to send message' };
-                }
-                sending = false;
-                if (res && res.ok === false)
-                    sendError = res.error || 'Failed to send message';
-                else if (ta)
-                    ta.value = '';
-                deps.onStateChange?.();
-                if (openTaskId === taskId)
-                    void load(taskId);
-            })();
-        }
-    };
-    const handleChange = (ev) => {
-        const el = ev.target;
-        if (!el || el.getAttribute('data-agy-role') !== 'task-switch')
-            return;
-        const next = el.value;
-        if (next && next !== openTaskId)
-            open(next);
-    };
-    const ensurePane = () => {
-        if (paneEl)
-            return paneEl;
-        paneEl = doc.createElement('aside');
-        paneEl.className = 'agy-sa-pane';
-        paneEl.setAttribute('data-agy-subagent-pane', '1');
-        paneEl.addEventListener('click', handleClick);
-        paneEl.addEventListener('change', handleChange);
-        doc.body.appendChild(paneEl);
-        return paneEl;
-    };
-    function render() {
-        if (!paneEl)
-            return;
-        const prevInput = paneEl.querySelector('.agy-sa-pane-input')?.value ?? '';
-        const task = currentTask();
-        if (!task) {
-            paneEl.innerHTML =
-                `<div class="agy-sa-pane-head"><span class="agy-sa-pane-title">Loading subagent…</span>` +
-                    `<button class="agy-sa-icon-btn" data-agy-action="close" type="button" aria-label="Close">×</button></div>`;
-            return;
-        }
-        const row = (0, nativeSubagentRows_1.toNativeSubagentRowItem)(task);
-        const pct = (0, nativeSubagentRows_1.computeTaskContextPct)(task);
-        const running = isActive(task);
-        const worked = formatWorked(task.startedAt, task.endedAt);
-        const pool = snapshot?.state?.tasks?.length ? snapshot.state.tasks : [task];
-        const list = pool.some((t) => t.taskId === task.taskId) ? pool : [task, ...pool];
-        const options = list
-            .map((t) => `<option value="${(0, types_1.esc)(t.taskId)}"${t.taskId === task.taskId ? ' selected' : ''}>${(0, types_1.esc)((0, taskDrawer_1.taskTitle)(t))}</option>`)
-            .join('');
-        const head = `<div class="agy-sa-pane-head">` +
-            (0, nativeSubagentRows_1.renderStatusGlyph)(task.status) +
-            `<span class="agy-sa-pane-title" title="${(0, types_1.esc)((0, taskDrawer_1.taskTitle)(task))}">${(0, types_1.esc)((0, taskDrawer_1.taskTitle)(task))}</span>` +
-            `<button class="agy-sa-btn${fullView ? ' is-active' : ''}" data-agy-action="full-view" type="button">Full View</button>` +
-            `<select class="agy-sa-task-switch" data-agy-role="task-switch" aria-label="Switch subagent task">${options}</select>` +
-            `<button class="agy-sa-icon-btn" data-agy-action="close" type="button" aria-label="Close">×</button>` +
-            `</div>`;
-        const meta = `<div class="agy-sa-pane-meta"><span class="agy-sa-badge">${(0, types_1.esc)(row.badgeText)}</span>` +
-            `<span class="agy-sa-ctx" title="Context usage">${(0, nativeSubagentRows_1.renderContextRingSvg)(pct)}<span>${pct === null ? '—' : `${pct}%`}</span></span>` +
-            (worked ? `<span class="agy-sa-worked">${(0, types_1.esc)(worked)}</span>` : '') +
-            `</div>`;
-        const fold = (label, body, open = false) => `<details class="agy-sa-fold"${open ? ' open' : ''}><summary>${(0, types_1.esc)(label)}</summary><div class="agy-sa-fold-body">${formatInlineCode(body)}</div></details>`;
-        const prompt = task.prompt || detail?.task?.prompt || '';
-        const thinking = task.thinking || detail?.task?.thinking || detail?.thinkingUnavailableReason || task.thinkingUnavailableReason || '';
-        const logs = (task.logs ?? []).join('\n');
-        const folds = (prompt ? fold('Parent Message', prompt, true) : '') +
-            fold('Thinking', thinking || 'No reasoning captured.') +
-            fold(`Logs (${task.logs?.length ?? 0})`, logs || 'No logs yet.');
-        const msgs = detail?.task?.messages ?? task.messages ?? [];
-        const msgHtml = msgs.length
-            ? msgs
-                .map((m) => `<div class="agy-sa-msg is-${m.role}"><span class="agy-sa-msg-role">${(0, types_1.esc)(m.role)}</span>` +
-                `<div class="agy-sa-msg-text">${formatInlineCode(m.text)}</div></div>`)
-                .join('')
-            : '<div class="agy-sa-msgs-empty">No messages yet.</div>';
-        const files = detail?.changedFiles ?? task.changedFiles ?? [];
-        const ins = files.reduce((n, f) => n + (f.insertions || 0), 0);
-        const del = files.reduce((n, f) => n + (f.deletions || 0), 0);
-        const fileRows = files
-            .map((f) => `<div class="agy-sa-file-row"><span class="agy-sa-file-path">${(0, types_1.esc)(f.path)}</span>` +
-            `<span class="agy-sa-file-stat"><span class="agy-sa-ins">+${f.insertions || 0}</span> <span class="agy-sa-del">-${f.deletions || 0}</span></span></div>` +
-            (showReview && f.diff ? renderDiffHtml(f.diff) : ''))
-            .join('');
-        const filesCard = `<div class="agy-sa-files-card"><div class="agy-sa-files-head"><span>Changed Files (${files.length})</span>` +
-            `<span class="agy-sa-file-stat"><span class="agy-sa-ins">+${ins}</span> <span class="agy-sa-del">-${del}</span></span>` +
-            `<button class="agy-sa-btn${showReview ? ' is-active' : ''}" data-agy-action="toggle-review" type="button">Review Diff</button></div>` +
-            (fileRows || '<div class="agy-sa-files-empty">No file changes.</div>') +
-            `</div>`;
-        const body = `<div class="agy-sa-pane-body">${folds}<div class="agy-sa-pane-msgs">${msgHtml}</div>${filesCard}</div>`;
-        const canMsg = detail?.canMessage !== false && !sending;
-        const foot = `<div class="agy-sa-pane-foot">` +
-            (sendError ? `<div class="agy-sa-send-error">${(0, types_1.esc)(sendError)}</div>` : '') +
-            `<textarea class="agy-sa-pane-input" placeholder="Message subagent..."${canMsg ? '' : ' disabled'}>${(0, types_1.esc)(prevInput)}</textarea>` +
-            `<button class="agy-sa-btn agy-sa-send" data-agy-action="send" type="button"${canMsg ? '' : ' disabled'}>${sending ? 'Sending…' : 'Send'}</button>` +
-            (running ? `<button class="agy-sa-btn agy-sa-btn-danger" data-agy-action="abort" type="button">Stop</button>` : '') +
-            `</div>`;
-        paneEl.innerHTML = head + meta + body + foot;
-    }
     function open(taskId) {
         clearPoll();
         openTaskId = taskId;
         detail = null;
         sendError = '';
-        ensurePane();
-        paneEl?.classList.toggle('agy-sa-full', fullView);
+        showReview = false;
+        lastBodySig = '';
+        lastSwitchSig = '';
+        ensureShell();
         render();
         void load(taskId);
     }
     function close() {
-        clearPoll();
-        paneEl?.removeEventListener('click', handleClick);
-        paneEl?.removeEventListener('change', handleChange);
-        paneEl?.remove();
-        paneEl = null;
-        openTaskId = null;
-        detail = null;
-        sendError = '';
-        deps.onStateChange?.();
+        if (closing)
+            return;
+        closing = true;
+        try {
+            clearPoll();
+            doc.removeEventListener('keydown', handleKeyDown, true);
+            if (paneEl) {
+                paneEl.remove();
+            }
+            paneEl = null;
+            glyphWrapEl = null;
+            titleEl = null;
+            fullViewBtn = null;
+            switchEl = null;
+            closeBtn = null;
+            bodyEl = null;
+            errEl = null;
+            inputEl = null;
+            chipEl = null;
+            stopBtn = null;
+            sendBtn = null;
+            openTaskId = null;
+            detail = null;
+            sendError = '';
+            lastBodySig = '';
+            lastSwitchSig = '';
+            deps.onStateChange?.();
+        }
+        finally {
+            closing = false;
+        }
     }
     const updateSnapshot = (next) => {
         snapshot = next;
-        if (paneEl && openTaskId)
+        if (paneEl && openTaskId && !closing)
             render();
     };
     return {

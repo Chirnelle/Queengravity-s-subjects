@@ -11,15 +11,28 @@ import type {
   HubState,
   HubToolName,
   PolicyDecision,
+  ProviderComputedPriority,
+  ProviderComputedPriorityBreakdown,
   ProviderConfig,
   ProviderModelSpec,
   ProvidersConfigFile,
+  QuotaTier,
   ThinkingLevel,
   TierConfig,
   TiersConfigFile,
+  VisibleProviderSummary,
   WorkbuddyRoutingModel,
   WorkbuddySourceId,
 } from './types';
+import {
+  MAX_TEMP_BOOST,
+  QUOTA_TIER_BASE_SCORES,
+  QUOTA_TIER_LABELS,
+  TEMP_BOOST_LEVEL_VALUES,
+  resolveActiveTemporaryBoost,
+  resolveQuotaTier,
+  type ResolvedQuotaTier,
+} from './routing/quotaTierResolver';
 import { sharedNodeCircuitBreaker } from './state/circuitBreaker';
 import { sharedAdaptiveRateLimiter } from './quota/rateLimit';
 import { evaluateQuotaPreflight } from './quota/preflight';
@@ -84,6 +97,16 @@ export interface RoutingConfigs {
   tiers: TiersConfigFile;
 }
 
+/** Config bundle accepted by routing helpers (superset of RoutingConfigs). */
+export interface HubConfigs extends RoutingConfigs {
+  compaction?: unknown;
+}
+
+export type MemoryCandidateScorer = (
+  node: EligibleNode,
+  taskProfile: TaskProfile | null,
+) => PolicyScoreResult | null;
+
 export type RoutingPlanChannel = 'hub_mcp' | 'native_subagent';
 
 export type RoutingScopeSource =
@@ -91,7 +114,8 @@ export type RoutingScopeSource =
   | 'subagent_lock'
   | 'agent_explicit'
   | 'subagent_default'
-  | 'global_default';
+  | 'global_default'
+  | 'default_auto';
 
 export type RoutingStrategy =
   | 'single_target'
@@ -141,6 +165,13 @@ export interface RoutingPlanRequest {
   readOnly?: boolean;
   /** Optional dynamic EMA/Bandit candidate scorer from RouterMemoryMiddleware. */
   memoryScorer?: (node: EligibleNode, taskProfile: TaskProfile | null) => PolicyScoreResult | null;
+  /** Optional natural-language per-request temporary priority boosts. */
+  temporaryBoostProviders?: Array<{
+    providerId: string;
+    boost?: number;
+    level?: 'high' | 'max';
+    reason?: string;
+  }>;
 }
 
 export interface ScopeDecision {
@@ -174,6 +205,8 @@ export interface EligibleNode extends Candidate {
   pinOrder?: number;
   autoSwitched?: boolean;
   overwriteDefault?: boolean;
+  quotaTier?: QuotaTier;
+  quotaTierInfo?: ResolvedQuotaTier;
 }
 
 export interface WeightProfile {
@@ -228,6 +261,17 @@ export interface RankedCandidate extends EligibleNode {
   blendedCost: number;
   expiringSoon?: boolean;
   scoreBreakdown?: RankingBreakdown;
+  quotaTier?: QuotaTier;
+  quotaTierInfo?: ResolvedQuotaTier;
+  baseQuotaTierScore?: number;
+  temporaryBoostBonus?: number;
+  temporaryBoostReason?: string;
+  modePreferenceBonus?: number;
+  manualPriorityBonus?: number;
+  reliabilityScore?: number;
+  penalties?: number;
+  urgencyBonus?: number;
+  costScoreContribution?: number;
 }
 
 export interface RoutingDecisionMeta extends PolicyDecision {
@@ -277,6 +321,15 @@ export interface RankCandidatesOptions {
   prompt?: string;
   /** Optional dynamic EMA/Bandit candidate scorer from RouterMemoryMiddleware. */
   memoryScorer?: (node: EligibleNode, taskProfile: TaskProfile | null) => PolicyScoreResult | null;
+  /** Per-request temporary priority boosts (natural-language targeting). */
+  temporaryBoostProviders?: Array<{
+    providerId: string;
+    boost?: number;
+    level?: 'high' | 'max';
+    reason?: string;
+  }>;
+  /** Timestamp used for temporary boosts / expiring-credit calculations. */
+  now?: number;
 }
 
 export interface BuildPlanCandidatesResult {
@@ -471,14 +524,13 @@ export function isUnsupportedSubagentModel(
   const pid = canonicalProviderId(providerId);
   const id = String(model?.id || '').trim();
   if (!id) return 'invalid_model_id';
-  if (pid === 'openrouter_free') {
+  if (pid === 'openrouter_free' || pid.startsWith('openrouter_free_')) {
     const hasNonZeroPrice =
       (typeof model.price_per_1m_in === 'number' && model.price_per_1m_in > 0) ||
       (typeof model.price_per_1m_out === 'number' && model.price_per_1m_out > 0);
     const isFreeModel =
       !hasNonZeroPrice &&
-      (model.is_free === true ||
-        id.endsWith(':free') ||
+      (id.endsWith(':free') ||
         (model.price_per_1m_in === 0 && model.price_per_1m_out === 0));
     if (!isFreeModel) return 'paid_model_in_free_provider';
   }
@@ -561,22 +613,17 @@ export function computeMemoryFusionAdjustments(
     0.09 * clamp01(c.latency) +
     explore;
 
-  const NEUTRAL = 0.75;
+  void options?.providerPriorityEnabled;
+  // Capability weighting is now provider-priority agnostic: healthy nodes get a
+  // modest positive spread, genuinely degraded nodes are pushed well below zero.
   let memoryWeight: number;
   let memoryContribution: number;
-  if (options.providerPriorityEnabled) {
-    if (capabilityScore >= 0.65) {
-      // Healthy nodes: narrow nudge that respects user's explicit providerPriority drag order.
-      memoryWeight = 16;
-      memoryContribution = round2(Math.max(-4, Math.min(4, (capabilityScore - NEUTRAL) * 16)));
-    } else {
-      // Genuinely degraded nodes: steep penalty so failing top-priority providers are bypassed.
-      memoryWeight = 70;
-      memoryContribution = round2(Math.max(-48, -1.6 - (0.65 - capabilityScore) * 70));
-    }
+  if (capabilityScore >= 0.65) {
+    memoryWeight = 32;
+    memoryContribution = round2((capabilityScore - 0.5) * 32);
   } else {
-    memoryWeight = 55;
-    memoryContribution = round2(Math.max(-28, Math.min(22, (capabilityScore - NEUTRAL) * 55)));
+    memoryWeight = 90;
+    memoryContribution = round2(Math.max(-58, -12 - (0.65 - capabilityScore) * 90));
   }
 
   const mult = Number.isFinite(c.circuitMultiplier) ? c.circuitMultiplier : 1;
@@ -623,6 +670,13 @@ export function rankCandidatesWithBreakdown(
       ? classifyTaskProfile({ prompt: options.prompt, webAccess: options.webAccess === true })
       : null);
 
+  const now = options.now ?? Date.now();
+  const providerPriorityEnabled = Boolean(
+    state.providerPriority?.enabled &&
+      Array.isArray(state.providerPriority.order) &&
+      state.providerPriority.order.length > 0,
+  );
+
   const scored: ScoredCandidate[] = (nodes || []).map((node) => {
     const driver = String(node.provider.driver ?? '');
     const canonical = canonicalProviderId(node.provider.id);
@@ -660,55 +714,80 @@ export function rankCandidatesWithBreakdown(
     };
 
     const features: Record<string, RankingFeatureBreakdown> = {};
-    let totalScore = 0;
+    // Legacy weighted-feature table kept for diagnostics ONLY (no longer summed).
     for (const key of RANKING_FEATURE_KEYS) {
       const weight =
         key === 'isExpiring' && options.preferExpiring === false ? 0 : profile[key];
       const contribution = raw[key] * weight;
-      features[key] = { raw: raw[key], weight, contribution };
-      totalScore += contribution;
+      features[`legacy_${key}`] = { raw: raw[key], weight, contribution };
     }
     const healthPenalty = computeRecentModelHealthPenalty(state, canonical, node.model.id);
     const memoryScore =
       profileKey !== 'single_target' && typeof options.memoryScorer === 'function'
         ? options.memoryScorer(node, taskProfile)
         : null;
-    if (memoryScore) {
-      const providerPriorityEnabled = Boolean(
-        state.providerPriority?.enabled &&
-          Array.isArray(state.providerPriority.order) &&
-          state.providerPriority.order.length > 0,
-      );
-      const adj = computeMemoryFusionAdjustments(memoryScore, { providerPriorityEnabled });
-      features.routerMemory = {
-        raw: Math.round(adj.capabilityScore * 1000) / 1000,
-        weight: adj.memoryWeight,
-        contribution: adj.memoryContribution,
-      };
-      totalScore += adj.memoryContribution;
-      if (adj.circuitPenalty < 0) {
+    const memoryAdj = memoryScore
+      ? computeMemoryFusionAdjustments(memoryScore, { providerPriorityEnabled })
+      : null;
+
+    // ── Quota-tier base score + urgency (Step 3 unified ordering) ──
+    const nodeWithUrgency = node as EligibleNode & { resetUrgencyBonus?: number };
+    const quotaTierInfo =
+      node.quotaTierInfo ??
+      resolveQuotaTier({
+        provider: node.provider,
+        model: node.model,
+        quota: state.quotas?.[node.provider.id],
+        isWorkbuddyFreeModel: node.bucket === 0 && Boolean(node.workbuddySource),
+        workbuddyFreeQuotaExhausted: false,
+        workbuddyHasExpiringCredits: node.bucket === 1,
+        resetUrgencyBonus: nodeWithUrgency.resetUrgencyBonus ?? 0,
+      });
+    const baseQuotaTierScore = quotaTierInfo.baseScore;
+    const urgencyBonus =
+      quotaTierInfo.dailyUrgencyBonus +
+      quotaTierInfo.expiringBonus +
+      quotaTierInfo.rollingUrgencyBonus;
+
+    // ── Cost contribution (tier-weighted so paid tiers stay cost-sensitive) ──
+    const costRaw = 1 / (1 + Math.log1p(Math.max(0, effectiveCost) / costRef));
+    const costWeight =
+      quotaTierInfo.quotaTier === 'paid_payg'
+        ? 10
+        : quotaTierInfo.quotaTier === 'paid_rolling'
+          ? 8
+          : 2;
+    const costContribution = costRaw * costWeight;
+
+    // ── Capability (router memory / reliability) contribution ──
+    const capabilityContribution = memoryAdj ? memoryAdj.memoryContribution : 6.4;
+
+    // ── Penalties (all negative adjustments rolled into one field) ──
+    let penalties = 0;
+    if (memoryAdj) {
+      if (memoryAdj.circuitPenalty < 0) {
         features.routerMemoryCircuit = {
           raw: -1,
-          weight: Math.abs(adj.circuitPenalty),
-          contribution: adj.circuitPenalty,
+          weight: Math.abs(memoryAdj.circuitPenalty),
+          contribution: memoryAdj.circuitPenalty,
         };
-        totalScore += adj.circuitPenalty;
       }
-      if (adj.headroomRiskPenalty < 0) {
+      penalties += memoryAdj.circuitPenalty;
+      if (memoryAdj.headroomRiskPenalty < 0) {
         features.routerMemoryHeadroomRisk = {
-          raw: Math.round((adj.headroomRiskPenalty / 140) * 1000) / 1000,
+          raw: Math.round((memoryAdj.headroomRiskPenalty / 140) * 1000) / 1000,
           weight: 140,
-          contribution: adj.headroomRiskPenalty,
+          contribution: memoryAdj.headroomRiskPenalty,
         };
-        totalScore += adj.headroomRiskPenalty;
       }
+      penalties += memoryAdj.headroomRiskPenalty;
     } else if (healthPenalty < 0) {
       features.recentHealthPenalty = { raw: healthPenalty, weight: 1, contribution: healthPenalty };
-      totalScore += healthPenalty;
+      penalties += healthPenalty;
     }
     if (incidentMode && sharedNodeCircuitBreaker.getState(node.nodeKey) === 'HALF_OPEN') {
       features.incidentHalfOpenPenalty = { raw: -30, weight: 1, contribution: -30 };
-      totalScore -= 30;
+      penalties -= 30;
     }
     const quotaSnap = state.quotas?.[canonical];
     if (quotaSnap) {
@@ -720,17 +799,113 @@ export function rankCandidatesWithBreakdown(
       });
       if (pf.decision === 'warn') {
         features.quotaPreflightPenalty = { raw: -12, weight: 1, contribution: -12 };
-        totalScore -= 12;
-      }
-      if (pf.resetUrgencyBonus > 0) {
-        features.resetUrgencyBonus = {
-          raw: pf.resetUrgencyBonus,
-          weight: 1,
-          contribution: pf.resetUrgencyBonus,
-        };
-        totalScore += pf.resetUrgencyBonus;
+        penalties -= 12;
       }
     }
+
+    // ── Manual provider-priority bonus (drag order) ──
+    const manualPriorityBonus =
+      providerPriorityEnabled && priorityRank !== undefined ? 14 / (1 + 0.5 * priorityRank) : 0;
+
+    // ── Strategy-specific mode preference ──
+    const tierKey = quotaTierInfo.quotaTier;
+    let modePreferenceBonus = 0;
+    if (strategy === 'free_first' || strategy === 'free_then_cheap') {
+      modePreferenceBonus =
+        tierKey === 'daily_allowance'
+          ? 6
+          : tierKey === 'free_credits'
+            ? 8
+            : tierKey === 'paid_rolling'
+              ? -4
+              : tierKey === 'paid_payg'
+                ? -6
+                : 0;
+    } else if (strategy === 'cheap_workhorse' || strategy === 'workbuddy_or_workhorse') {
+      modePreferenceBonus =
+        (tierKey === 'paid_rolling' ? 6 : tierKey === 'paid_payg' ? 4 : 0) +
+        (memoryAdj ? (memoryAdj.capabilityScore - 0.5) * 16 : 0);
+    }
+
+    // ── Temporary priority boosts (state-level + per-request natural language) ──
+    const stateBoost = resolveActiveTemporaryBoost(
+      state.routing?.temporaryBoosts,
+      node.provider.id,
+      now,
+    );
+    let temporaryBoostBonus = Math.max(0, Number.isFinite(stateBoost.boost) ? stateBoost.boost : 0);
+    let temporaryBoostReason: string | undefined = stateBoost.reason;
+    const requestedBoosts = options.temporaryBoostProviders;
+    if (Array.isArray(requestedBoosts)) {
+      for (const entry of requestedBoosts) {
+        if (!entry || typeof entry.providerId !== 'string') continue;
+        if (canonicalProviderId(entry.providerId) !== canonical) continue;
+        const rawBoost =
+          typeof entry.boost === 'number' && Number.isFinite(entry.boost)
+            ? entry.boost
+            : entry.level
+              ? TEMP_BOOST_LEVEL_VALUES[entry.level]
+              : TEMP_BOOST_LEVEL_VALUES.high;
+        const clamped = Math.max(0, Math.min(MAX_TEMP_BOOST, rawBoost));
+        if (clamped > temporaryBoostBonus) {
+          temporaryBoostBonus = clamped;
+          if (typeof entry.reason === 'string' && entry.reason.trim()) {
+            temporaryBoostReason = entry.reason;
+          }
+        }
+      }
+    }
+
+    const totalScore =
+      baseQuotaTierScore +
+      urgencyBonus +
+      costContribution +
+      capabilityContribution +
+      penalties +
+      manualPriorityBonus +
+      modePreferenceBonus +
+      temporaryBoostBonus;
+
+    features.quotaTierBase = {
+      raw: baseQuotaTierScore,
+      weight: 1,
+      contribution: baseQuotaTierScore,
+    };
+    if (urgencyBonus !== 0) {
+      features.urgencyBonus = { raw: urgencyBonus, weight: 1, contribution: urgencyBonus };
+    }
+    features.costScore = { raw: costRaw, weight: costWeight, contribution: costContribution };
+    const capabilityKey = memoryAdj ? 'routerMemory' : 'capability';
+    features[capabilityKey] = {
+      raw: memoryAdj ? Math.round(memoryAdj.capabilityScore * 1000) / 1000 : 0.5,
+      weight: memoryAdj ? memoryAdj.memoryWeight : 1,
+      contribution: capabilityContribution,
+    };
+    if (penalties !== 0) {
+      features.penalties = { raw: penalties, weight: 1, contribution: penalties };
+    }
+    if (manualPriorityBonus !== 0) {
+      features.manualPriorityBonus = {
+        raw: Math.round(manualPriorityBonus * 1000) / 1000,
+        weight: 1,
+        contribution: manualPriorityBonus,
+      };
+    }
+    if (modePreferenceBonus !== 0) {
+      features.modePreferenceBonus = {
+        raw: Math.round(modePreferenceBonus * 1000) / 1000,
+        weight: 1,
+        contribution: modePreferenceBonus,
+      };
+    }
+    if (temporaryBoostBonus !== 0) {
+      features.temporaryBoostBonus = {
+        raw: temporaryBoostBonus,
+        weight: 1,
+        contribution: temporaryBoostBonus,
+      };
+    }
+
     const breakdown: RankingBreakdown = {
       profileKey,
       totalScore,
@@ -745,12 +920,29 @@ export function rankCandidatesWithBreakdown(
       blendedCost: node.bucket === 0 ? 0 : node.nativeCost,
       expiringSoon: node.bucket === 1,
       scoreBreakdown: breakdown,
+      quotaTier: quotaTierInfo.quotaTier,
+      quotaTierInfo,
+      baseQuotaTierScore,
+      reliabilityScore: capabilityContribution,
+      penalties,
+      urgencyBonus,
+      costScoreContribution: costContribution,
+      manualPriorityBonus,
+      modePreferenceBonus,
+      temporaryBoostBonus,
+      ...(temporaryBoostReason ? { temporaryBoostReason } : {}),
     };
     return { candidate, breakdown };
   });
 
   return scored.sort((a, b) => {
-    if (a.breakdown.pinOrder !== b.breakdown.pinOrder) {
+    // Pin order (source affinity) only dominates for explicit single-target
+    // pins or hard pin-0 locks; broad tiers rank purely on total score.
+    const comparePins =
+      strategy === 'single_target' ||
+      a.breakdown.pinOrder === 0 ||
+      b.breakdown.pinOrder === 0;
+    if (comparePins && a.breakdown.pinOrder !== b.breakdown.pinOrder) {
       return a.breakdown.pinOrder - b.breakdown.pinOrder;
     }
     const scoreDelta = b.breakdown.totalScore - a.breakdown.totalScore;
@@ -1917,7 +2109,8 @@ function pickApiModel(
       typeof m.id === 'string' &&
       m.id &&
       m.available !== false &&
-      isModelAllowedByWhitelist(state, provider.id, m.id),
+      isModelAllowedByWhitelist(state, provider.id, m.id) &&
+      isUnsupportedSubagentModel(provider.id, m) === null,
   );
   const selected = state.providerSettings?.[provider.id]?.selectedModel;
   if (selected) {
@@ -1926,6 +2119,70 @@ function pickApiModel(
   }
   if (usable.length > 0) return usable[0];
   return undefined;
+}
+
+/**
+ * Every eligible API model of a provider, in preference order: the explicitly
+ * requested model / persisted `selectedModel` first (only when it is itself
+ * eligible), then the remaining models in their original configured order.
+ * Excludes unavailable, non-whitelisted and unsupported models.
+ */
+function collectEligibleApiModels(
+  provider: ProviderConfig,
+  state: HubState,
+  requestedModel?: string,
+): ProviderModelSpec[] {
+  const models = Array.isArray(provider.models) ? provider.models : [];
+  const eligible = models.filter(
+    (m) =>
+      m &&
+      typeof m.id === 'string' &&
+      m.id &&
+      m.available !== false &&
+      isModelAllowedByWhitelist(state, provider.id, m.id) &&
+      isUnsupportedSubagentModel(provider.id, m) === null,
+  );
+  if (eligible.length === 0) return [];
+  const preferred = [requestedModel, state.providerSettings?.[provider.id]?.selectedModel].filter(
+    (id): id is string => typeof id === 'string' && id.length > 0,
+  );
+  const firstId = preferred.find((id) => eligible.some((m) => m.id === id));
+  if (!firstId) return eligible;
+  return [
+    ...eligible.filter((m) => m.id === firstId),
+    ...eligible.filter((m) => m.id !== firstId),
+  ];
+}
+
+/**
+ * Multi-model expansion for a bare/qualified provider API branch. Falls back to
+ * the single `pickApiModel` node so diagnostics still surface a lone candidate.
+ */
+function expandApiModelNodes(
+  provider: ProviderConfig,
+  state: HubState,
+  base: { chainIndex: number; pinOrder?: number },
+  requestedModel?: string,
+): RawNode[] {
+  const models = collectEligibleApiModels(provider, state, requestedModel);
+  if (models.length > 0) {
+    return models.map((model) => ({
+      provider,
+      model,
+      chainIndex: base.chainIndex,
+      ...(base.pinOrder !== undefined ? { pinOrder: base.pinOrder } : {}),
+    }));
+  }
+  const model = pickApiModel(provider, state, requestedModel);
+  if (!model) return [];
+  return [
+    {
+      provider,
+      model,
+      chainIndex: base.chainIndex,
+      ...(base.pinOrder !== undefined ? { pinOrder: base.pinOrder } : {}),
+    },
+  ];
 }
 
 function isChainProviderAvailable(provider: ProviderConfig, state: HubState): boolean {
@@ -1987,16 +2244,7 @@ function expandChainEntry(
     const provider = configs.providers.providers.find((p) => p.id === providerId);
     if (!provider) return [];
     if (!isChainProviderAvailable(provider, state)) return [];
-    const model = pickApiModel(provider, state);
-    if (!model) return [];
-    return [
-      {
-        provider,
-        model,
-        chainIndex: startChainIndex,
-        ...(pinOrder !== undefined ? { pinOrder } : {}),
-      },
-    ];
+    return expandApiModelNodes(provider, state, { chainIndex: startChainIndex, pinOrder });
   }
 
   const split = splitNodeKey(trimmed);
@@ -2016,16 +2264,12 @@ function expandChainEntry(
   const provider = configs.providers.providers.find((p) => p.id === providerId);
   if (!provider) return [];
   if (!isChainProviderAvailable(provider, state)) return [];
-  const model = pickApiModel(provider, state, split.modelId || undefined);
-  if (!model) return [];
-  return [
-    {
-      provider,
-      model,
-      chainIndex: startChainIndex,
-      ...(pinOrder !== undefined ? { pinOrder } : {}),
-    },
-  ];
+  return expandApiModelNodes(
+    provider,
+    state,
+    { chainIndex: startChainIndex, pinOrder },
+    split.modelId || undefined,
+  );
 }
 
 function expandChainEntries(
@@ -2091,9 +2335,7 @@ function expandSingleTarget(
   } else if (target.includes(':')) {
     explicitModelId = target.slice(target.indexOf(':') + 1) || undefined;
   }
-  const model = pickApiModel(provider, state, explicitModelId);
-  if (!model) return [];
-  return [{ provider, model, chainIndex: 0 }];
+  return expandApiModelNodes(provider, state, { chainIndex: 0 }, explicitModelId);
 }
 
 function buildConfiguredPool(
@@ -2241,25 +2483,19 @@ function expandForScope(
       return expandSingleTarget(scope, state, configs, request, now);
 
     case 'free_first': {
-      const tier = configs.tiers.tiers['free_first'];
-      if (!tier || !Array.isArray(tier.chain)) return buildConfiguredPool('all', state, configs, request);
-      return expandChainEntries(tier.chain, state, configs, request, now);
+      // Broad free-first preference: always consider the FULL configured pool so
+      // paid providers and custom/unchained providers are never excluded.
+      return buildConfiguredPool('all', state, configs, request);
     }
 
     case 'free_then_cheap': {
-      const pool = buildConfiguredPool('free_then_cheap', state, configs, request);
+      const pool = buildConfiguredPool('all', state, configs, request);
       return assignFreeThenCheapChainIndex(pool, state, configs, request, now);
     }
 
-    case 'cheap_workhorse':
-    case 'custom_tier': {
-      const tierId =
-        scope.tierId || (scope.strategy === 'cheap_workhorse' ? 'cheap_workhorse' : '');
-      const tier = tierId ? configs.tiers.tiers[tierId] : undefined;
-      const chainNodes =
-        tier && Array.isArray(tier.chain)
-          ? expandChainEntries(tier.chain, state, configs, request, now)
-          : buildConfiguredPool('lowcost', state, configs, request);
+    case 'cheap_workhorse': {
+      // Broad cheap-workhorse preference: always consider the FULL configured pool.
+      const chainNodes = buildConfiguredPool('all', state, configs, request);
       const legacyWorkbuddyCli =
         (typeof request.tier === 'string' && request.tier.trim() === 'workbuddy_cli') ||
         (typeof request.engine === 'string' && request.engine.trim() === 'workbuddy_cli');
@@ -2297,28 +2533,47 @@ function expandForScope(
       return Array.from(bestByKey.values());
     }
 
+    case 'custom_tier': {
+      const tierId = scope.tierId || '';
+      const tier = tierId ? configs.tiers.tiers[tierId] : undefined;
+      if (tier && Array.isArray(tier.chain)) {
+        return expandChainEntries(tier.chain, state, configs, request, now);
+      }
+      return buildConfiguredPool('all', state, configs, request);
+    }
+
     case 'workbuddy_or_workhorse': {
       const out: RawNode[] = [];
       const sourceOrder = getWorkbuddySourceOrder(state);
+      // Only pin WorkBuddy ahead of the pool when an explicit WorkBuddy model was requested.
+      const pinWorkbuddy = scope.isExplicitSingleTarget === true;
       for (let pin = 0; pin < 2; pin += 1) {
         const sourceId = sourceOrder[pin];
         if (!sourceId) continue;
         const provider = resolveWorkbuddyProviderForSource(configs.providers.providers, sourceId);
         if (!provider) continue;
         const nodes = expandWorkbuddySourceActive([sourceId], state, configs, request, 0, {
-          pinOrder: pin,
+          ...(pinWorkbuddy ? { pinOrder: pin } : {}),
           requestedModel: scope.requestedWorkbuddyModel,
           skipUnavailable: true,
         });
-        out.push(...nodes.map((node) => ({ ...node, pinOrder: pin, chainIndex: 0 })));
+        out.push(
+          ...nodes.map((node) => ({
+            ...node,
+            ...(pinWorkbuddy ? { pinOrder: pin } : {}),
+            chainIndex: 0,
+          })),
+        );
       }
-      const cheapTier = configs.tiers.tiers['cheap_workhorse'];
-      if (cheapTier && Array.isArray(cheapTier.chain)) {
-        out.push(...expandChainEntries(cheapTier.chain, state, configs, request, now, 2));
-      } else {
-        const pool = buildConfiguredPool('lowcost', state, configs, request);
-        out.push(...pool.map((node, index) => ({ ...node, pinOrder: 2, chainIndex: index })));
-      }
+      // Remainder pool: FULL configured pool (WorkBuddy + all API/CLI providers).
+      const pool = buildConfiguredPool('all', state, configs, request);
+      out.push(
+        ...pool.map((node, index) => ({
+          ...node,
+          ...(pinWorkbuddy ? { pinOrder: 2 } : {}),
+          chainIndex: index,
+        })),
+      );
       const bestByKey = new Map<string, RawNode>();
       for (const node of out) {
         const key = nodeKey(node.provider.id, node.model.id);
@@ -2404,7 +2659,7 @@ function gateNode(
     ? isProviderDisabled(state, provider.id) || isWorkbuddySourceDisabled(state, wbSource, provider.id)
     : isProviderDisabled(state, provider.id);
   if (disabled) {
-    if (scope.isExplicitSingleTarget || scope.isExplicitLock) {
+    if (scope.isExplicitSingleTarget) {
       const label = wbSource
         ? workbuddyDisabledLabel(state, [provider.id, wbSource, scope.target])
         : disabledLabelForProvider(state, provider.id);
@@ -2482,7 +2737,9 @@ function gateNode(
   // 5. Free quota stoploss
   let warning = raw.warning;
   if (wbSource && meta && bucket === 0 && isWorkbuddyFreeQuotaExhausted(meta, now)) {
-    if (scope.isExplicitLock || scope.isExplicitSingleTarget) {
+    // Only an explicit single-target CLI/WorkBuddy lock overrides the free-quota stoploss.
+    // Broad tier preferences skip the exhausted model so allowance/gifted/paid models take over.
+    if (scope.isExplicitSingleTarget || scope.isCliSingleLock) {
       const overrideWarning = workbuddyFreeQuotaOverrideWarning(meta, now);
       if (overrideWarning) warning = overrideWarning;
     } else {
@@ -2508,6 +2765,7 @@ function gateNode(
   if (sharedNodeCircuitBreaker.getState(key, now) === 'OPEN') {
     return addSkipped('cooldown');
   }
+  let resetUrgencyBonus = 0;
   if (!scope.isExplicitLock && !scope.isExplicitSingleTarget) {
     const quotaSnap = state.quotas?.[provider.id];
     if (quotaSnap) {
@@ -2518,6 +2776,7 @@ function gateNode(
         now,
         freeOrRollingReset: bucket <= 1,
       });
+      resetUrgencyBonus = preflight.resetUrgencyBonus ?? 0;
       if (preflight.decision === 'skip') {
         return addSkipped('cooldown');
       }
@@ -2542,6 +2801,18 @@ function gateNode(
     return addSkipped('context_window_too_small');
   }
 
+  const quotaTierInfo = resolveQuotaTier({
+    provider,
+    model,
+    quota: state.quotas?.[provider.id],
+    isWorkbuddyFreeModel: wbSource ? (meta ? isWorkbuddyModelFree(meta) : false) : false,
+    workbuddyFreeQuotaExhausted: false,
+    workbuddyHasExpiringCredits: wbSource
+      ? workbuddySourceHasExpiringCredits(state, wbSource, now)
+      : false,
+    resetUrgencyBonus,
+  });
+
   const node: EligibleNode = {
     nodeKey: key,
     provider,
@@ -2553,6 +2824,8 @@ function gateNode(
     bucket,
     costFamily,
     nativeCost,
+    quotaTier: quotaTierInfo.quotaTier,
+    quotaTierInfo,
     chainIndex: raw.chainIndex,
     ...(raw.pinOrder !== undefined ? { pinOrder: raw.pinOrder } : {}),
     ...(raw.autoSwitched ? { autoSwitched: true } : {}),
@@ -2929,7 +3202,7 @@ export function resolveRoutingPlan(
   }
 
   let built = buildEligible(scope, request, effectiveState, cfg, now);
-  if (!built.reject && built.pairs.length === 0 && !scope.isExplicitSingleTarget && !scope.isCliSingleLock && !scope.isExplicitLock && (scope.strategy === 'free_first' || scope.strategy === 'free_then_cheap')) {
+  if (!built.reject && built.pairs.length === 0 && !scope.isExplicitSingleTarget && !scope.isCliSingleLock) {
     const fallbackScope: ScopeDecision = { ...scope, strategy: 'free_then_cheap', target: 'free_then_cheap', tierId: 'free_then_cheap', isExplicitLock: false };
     const fallbackBuilt = buildEligible(fallbackScope, request, effectiveState, cfg, now);
     if (!fallbackBuilt.reject && fallbackBuilt.pairs.length > 0) { scope = fallbackScope; built = fallbackBuilt; }
@@ -3043,10 +3316,14 @@ export function resolveRoutingPlan(
     !scope.isCliSingleLock &&
     scope.strategy !== 'single_target';
   const ranked = rankCandidates(eligibleNodes, scope.strategy, effectiveState, {
+    now,
     ...(preferCliForLocalFiles ? { requiresLocalFiles: true } : {}),
     ...(preferApiForWebAccess ? { webAccess: true } : {}),
     ...(request.prompt ? { prompt: request.prompt } : {}),
     ...(request.memoryScorer ? { memoryScorer: request.memoryScorer } : {}),
+    ...(request.temporaryBoostProviders
+      ? { temporaryBoostProviders: request.temporaryBoostProviders }
+      : {}),
   });
   const first = ranked[0];
   const reason = buildAllowedReason(reasonHint, scope, first);
@@ -3114,4 +3391,193 @@ export function buildPlanCandidates(
       : pinnedNodes,
     skipped: built.skipped,
   };
+}
+
+// ───────────────────────────── Live provider priority snapshot (§4) ─────────────────────────────
+
+/** Round to 1 decimal place (priority snapshot scores are display values). */
+function roundPriority1(value: number): number {
+  const n = typeof value === 'number' && Number.isFinite(value) ? value : 0;
+  return Math.round(n * 10) / 10;
+}
+
+function emptyPriorityBreakdown(): ProviderComputedPriorityBreakdown {
+  return {
+    baseQuotaTierScore: 0,
+    reliabilityScore: 0,
+    urgencyBonus: 0,
+    costScore: 0,
+    manualPriorityBonus: 0,
+    modePreferenceBonus: 0,
+    temporaryBoostBonus: 0,
+    penalties: 0,
+  };
+}
+
+function unavailableProviderPriority(): ProviderComputedPriority {
+  return {
+    rank: 0,
+    score: -1000,
+    quotaTier: 'unavailable',
+    quotaTierLabel: QUOTA_TIER_LABELS.unavailable,
+    reliable: false,
+    routable: false,
+    manualBoost: 0,
+    breakdown: emptyPriorityBreakdown(),
+  };
+}
+
+interface ProviderPrioritySnapshotEntry {
+  id: string;
+  configured: boolean;
+  priority: ProviderComputedPriority;
+}
+
+/**
+ * Compute the live per-provider computed priority snapshot (rank/score/quota
+ * tier + breakdown) used by HUD diagnostics and provider-priority previews.
+ * Pure: resolves eligibility via the same Stage 2 gate + Stage 3 ranking as
+ * `resolveRoutingPlan`, in default auto mode.
+ */
+export function computeProviderPrioritySnapshot(
+  state: HubState,
+  configs: RoutingConfigs,
+  options?: {
+    now?: number;
+    sessionId?: string;
+    cliReady?: boolean;
+    memoryScorer?: MemoryCandidateScorer;
+    visibleProviders?: VisibleProviderSummary[];
+  },
+): Map<string, ProviderComputedPriority> {
+  const now = options?.now ?? Date.now();
+  const effectiveState = resolveEffectiveStateForSession(state, options?.sessionId);
+
+  let strategy: RoutingStrategy;
+  if (effectiveState.routing?.allowAgentPickEngine === false) {
+    const classified = classifyLockTarget(
+      normalizeRoutingTarget(effectiveState.routing.lockedTarget),
+      configs,
+    );
+    strategy =
+      classified.strategy === 'free_first'
+        ? 'free_first'
+        : classified.strategy === 'cheap_workhorse'
+          ? 'cheap_workhorse'
+          : 'free_then_cheap';
+  } else {
+    strategy = 'free_then_cheap';
+  }
+
+  const scope: ScopeDecision = {
+    source: 'default_auto',
+    strategy,
+    target: strategy,
+    isExplicitLock: false,
+    isExplicitSingleTarget: false,
+    isCliSingleLock: false,
+  };
+
+  const request: RoutingPlanRequest = {
+    channel: 'hub_mcp',
+    cliReady: options?.cliReady ?? true,
+    estimatedTokens: 0,
+    now,
+    ...(options?.sessionId ? { sessionId: options.sessionId } : {}),
+    ...(options?.visibleProviders
+      ? { visibleProviderIds: new Set(options.visibleProviders.map((p) => p.id)) }
+      : {}),
+  };
+
+  const built = buildEligible(scope, request, effectiveState, configs, now);
+  const ranked =
+    built.reject || built.pairs.length === 0
+      ? []
+      : rankCandidatesWithBreakdown(
+          built.pairs.map((pair) => pair.node),
+          strategy,
+          effectiveState,
+          { now, memoryScorer: options?.memoryScorer },
+        );
+
+  // Best (first) ranked entry per provider — keyed by canonical AND raw id.
+  const bestByProvider = new Map<string, ScoredCandidate>();
+  for (const entry of ranked) {
+    const rawId = entry.candidate.provider.id;
+    const canonical = canonicalProviderId(rawId);
+    if (canonical && !bestByProvider.has(canonical)) bestByProvider.set(canonical, entry);
+    if (rawId && !bestByProvider.has(rawId)) bestByProvider.set(rawId, entry);
+  }
+
+  const list = options?.visibleProviders ?? configs.providers.providers;
+  const entries: ProviderPrioritySnapshotEntry[] = [];
+
+  for (const p of list) {
+    if (!p || typeof p.id !== 'string' || !p.id) continue;
+    const meta = p as { category?: string; driver?: string; configured?: boolean };
+    const configured = meta.configured !== false;
+    const best = bestByProvider.get(p.id) ?? bestByProvider.get(canonicalProviderId(p.id));
+
+    // Native / escalation-only providers never participate in auto routing.
+    if (meta.category === 'native' || meta.driver === 'agy_official_native' || !best) {
+      entries.push({ id: p.id, configured, priority: unavailableProviderPriority() });
+      continue;
+    }
+
+    const c = best.candidate;
+    const quotaTier: QuotaTier = c.quotaTier ?? 'paid_payg';
+    const baseQuotaTierScore = roundPriority1(
+      c.baseQuotaTierScore ?? QUOTA_TIER_BASE_SCORES[quotaTier],
+    );
+    const reliabilityScore = roundPriority1(c.reliabilityScore ?? 6.4);
+    const urgencyBonus = roundPriority1(c.urgencyBonus ?? 0);
+    const costScore = roundPriority1(c.costScoreContribution ?? 0);
+    const manualPriorityBonus = roundPriority1(c.manualPriorityBonus ?? 0);
+    const modePreferenceBonus = roundPriority1(c.modePreferenceBonus ?? 0);
+    const temporaryBoostBonus = roundPriority1(c.temporaryBoostBonus ?? 0);
+    const penalties = roundPriority1(c.penalties ?? 0);
+    const score = roundPriority1(best.breakdown.totalScore);
+    const reliable = penalties > -30 && reliabilityScore >= 0;
+    const manualBoost = roundPriority1(manualPriorityBonus + modePreferenceBonus);
+    const breakdown: ProviderComputedPriorityBreakdown = {
+      baseQuotaTierScore,
+      reliabilityScore,
+      urgencyBonus,
+      costScore,
+      manualPriorityBonus,
+      modePreferenceBonus,
+      temporaryBoostBonus,
+      penalties,
+    };
+    const priority: ProviderComputedPriority = {
+      rank: 0,
+      score,
+      quotaTier,
+      quotaTierLabel: QUOTA_TIER_LABELS[quotaTier],
+      reliable,
+      routable: true,
+      manualBoost,
+      bestModelId: c.model.id,
+      breakdown,
+      ...(temporaryBoostBonus > 0 ? { temporaryBoost: temporaryBoostBonus } : {}),
+      ...(c.temporaryBoostReason ? { temporaryBoostReason: c.temporaryBoostReason } : {}),
+    };
+    entries.push({ id: p.id, configured, priority });
+  }
+
+  entries.sort((a, b) => {
+    const routableDelta = Number(b.priority.routable) - Number(a.priority.routable);
+    if (routableDelta !== 0) return routableDelta;
+    const scoreDelta = b.priority.score - a.priority.score;
+    if (Math.abs(scoreDelta) > SCORE_TIE_EPSILON) return scoreDelta;
+    const configuredDelta = Number(b.configured) - Number(a.configured);
+    if (configuredDelta !== 0) return configuredDelta;
+    return a.id.localeCompare(b.id);
+  });
+
+  const snapshot = new Map<string, ProviderComputedPriority>();
+  entries.forEach((entry, index) => {
+    snapshot.set(entry.id, { ...entry.priority, rank: index + 1 });
+  });
+  return snapshot;
 }

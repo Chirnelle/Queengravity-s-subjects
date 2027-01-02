@@ -346,6 +346,43 @@ export interface ProviderPriorityConfig {
     enabled: boolean;
     order: string[];
 }
+export type QuotaTier = 'daily_allowance' | 'free_credits' | 'paid_rolling' | 'paid_payg' | 'unavailable';
+export interface TemporaryPriorityBoost {
+    providerId: string;
+    /** Additive temporary priority boost (capped to [1, 80]). */
+    boost: number;
+    level?: 'high' | 'max';
+    reason?: string;
+    createdAt: number;
+    expiresAt?: number;
+    sessionId?: string;
+}
+export interface ProviderComputedPriorityBreakdown {
+    baseQuotaTierScore: number;
+    reliabilityScore: number;
+    urgencyBonus: number;
+    costScore: number;
+    manualPriorityBonus: number;
+    modePreferenceBonus: number;
+    temporaryBoostBonus: number;
+    penalties: number;
+}
+export interface ProviderComputedPriority {
+    /** 1-based rank among visible providers (sorted by routable DESC, score DESC). */
+    rank: number;
+    /** Current computed routing score (rounded to 1 decimal place). */
+    score: number;
+    quotaTier: QuotaTier;
+    quotaTierLabel: string;
+    reliable: boolean;
+    routable: boolean;
+    /** Net manual boost from Subagents Priority + Free First / Workhorse preference. */
+    manualBoost: number;
+    temporaryBoost?: number;
+    temporaryBoostReason?: string;
+    bestModelId?: string;
+    breakdown: ProviderComputedPriorityBreakdown;
+}
 export interface WorkbuddyCredentialManagerConflict {
     risk: boolean;
     targets: number;
@@ -499,6 +536,7 @@ export interface SessionRoutingPatch {
     lockedTarget?: string | null;
     paidFamilyOrder?: 'workbuddy_first' | 'api_first';
     nativeTierFallbackMode?: 'passthrough_with_warning' | 'block';
+    temporaryBoosts?: TemporaryPriorityBoost[];
 }
 export interface SessionSettingsPatch {
     architecture?: SessionArchitecturePatch;
@@ -677,12 +715,16 @@ export interface ProviderConcurrencyMemoryRecord {
 }
 export interface HubState {
     version: 1;
+    /** Policy epoch for providerAvailability / cooldown self-healing on startup. */
+    availabilityPolicyVersion?: number;
     updatedAt: string;
     routing: {
         allowAgentPickEngine: boolean;
         lockedTarget: string;
         paidFamilyOrder?: 'workbuddy_first' | 'api_first';
         nativeTierFallbackMode?: 'passthrough_with_warning' | 'block';
+        /** Temporary additive priority boosts (auto-expire via `expiresAt`). */
+        temporaryBoosts?: TemporaryPriorityBoost[];
     };
     deepseek: {
         selectedModel: string;
@@ -777,6 +819,8 @@ export interface VisibleProviderSummary {
     userAdded?: boolean;
     /** User-declared real billing profile for cost-aware routing. */
     billing?: ProviderBillingProfile;
+    /** Live computed routing priority (rank/score/quota tier + breakdown). */
+    computedPriority?: ProviderComputedPriority;
 }
 export interface ProviderStats {
     runTokens: number;

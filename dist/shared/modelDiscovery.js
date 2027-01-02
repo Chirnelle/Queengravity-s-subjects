@@ -88,6 +88,24 @@ exports.PROVIDER_DEFAULT_CURRENCY = {
     openrouter_free: 'USD',
     ollama: 'USD',
 };
+// ───────────────────────────── Free / chat filters ─────────────────────────────
+/** True when the provider hint/base URL points at an OpenRouter free pool. */
+function isOpenRouterFreeHint(providerHint, baseUrl) {
+    const hint = String(providerHint ?? '');
+    if (/openrouter[_-]?free/i.test(hint))
+        return true;
+    return /openrouter\.ai/i.test(String(baseUrl ?? '')) && /(?:^|[_-])free(?:$|[_-\d])/i.test(hint);
+}
+/** True when a discovered model is free (`:free` suffix or zero prompt+completion price). */
+function isDiscoveredFreeModel(m) {
+    if (m.is_free === true)
+        return true;
+    if (m.id.toLowerCase().endsWith(':free'))
+        return true;
+    return m.pricing?.promptUsd === 0 && m.pricing?.completionUsd === 0;
+}
+/** Non-chat modalities (TTS, image, embeddings, guards, video, robotics). */
+const NON_CHAT_DISCOVERY_RE = /(?:^|[-_/])(?:tts|audio|speech|imagen|veo|embedding|embed|aqa|lyria|robotics|computer-use|prompt-guard)(?:[-_/]|$)/i;
 // ───────────────────────────── Currency helpers ─────────────────────────────
 function normalizeCurrency(value) {
     const v = String(value ?? '').trim().toLowerCase();
@@ -675,6 +693,8 @@ async function fetchWithRedirects(startUrl, headers, context) {
 // ───────────────────────────── Entry point ─────────────────────────────
 async function discoverModels(input) {
     const warnings = [];
+    const enforceFreeOnly = input.freeOnly === true || isOpenRouterFreeHint(input.providerHint, input.baseUrl);
+    const isGoogleGemini = input.apiFormat === 'google' || /generativelanguage\.googleapis\.com/i.test(input.baseUrl || '');
     const secrets = [input.apiKey, ...Object.values(input.customHeaders ?? {})];
     let resolvedFormat = 'openai';
     const fail = (code, message, status) => ({
@@ -744,8 +764,21 @@ async function discoverModels(input) {
             const pageModels = isWorkersAi
                 ? parseCloudflareModelList(pageData)
                 : parseModelList(pageData, resolvedFormat);
-            for (const model of pageModels)
-                models.set(model.id, model);
+            for (const m of pageModels) {
+                if ((isGoogleGemini && NON_CHAT_DISCOVERY_RE.test(m.id)) ||
+                    /(?:^|[-_/])(?:tts|prompt-guard)(?:[-_/]|$)/i.test(m.id)) {
+                    continue;
+                }
+                if (enforceFreeOnly) {
+                    if (!isDiscoveredFreeModel(m))
+                        continue;
+                    m.is_free = true;
+                }
+                else if (isDiscoveredFreeModel(m)) {
+                    m.is_free = true;
+                }
+                models.set(m.id, m);
+            }
             if (models.size > 10000) {
                 warnings.push('Model catalog exceeds 10000 entries');
                 break;

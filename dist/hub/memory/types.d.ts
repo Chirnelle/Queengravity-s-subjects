@@ -14,6 +14,12 @@ export interface ProviderBillingProfile {
     costSensitivity?: number;
     /** Optional short user note (e.g., "company card", "prepaid credits"). */
     note?: string;
+    /** Explicit user declaration that this provider (free or paid) includes a daily-resetting allowance/quota. */
+    hasDailyAllowance?: boolean;
+    /** Optional IANA timezone for daily allowance reset (e.g. "Asia/Shanghai", "UTC"). */
+    dailyResetTimezone?: string;
+    /** Whether credit pools for this provider are gifted/free credits or paid credits ('auto' treats CLI credits as gifted). */
+    creditOrigin?: 'gifted' | 'paid' | 'auto';
     updatedAt?: string;
 }
 export type RouterTaskType = 'coding' | 'retrieval' | 'refactoring' | 'analysis' | 'reasoning' | 'web_research' | 'general';

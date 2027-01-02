@@ -172,6 +172,17 @@ export declare function computeQuotaUsageRatio(quota: FreeModelDailyQuota): numb
  */
 export declare function collectSanitizedFieldEntries(value: unknown, source?: string, maxEntries?: number): SanitizedFieldEntry[];
 export declare function buildSanitizedFieldTree(entries: SanitizedFieldEntry[]): SanitizedFieldNode[];
+/**
+ * Detects WorkBuddy daily free-quota / rate-limit exhaustion messages
+ * (Chinese and English variants).
+ */
+export declare function isWorkBuddyDailyQuotaExhaustedError(text: string): boolean;
+/**
+ * Parses WorkBuddy reset timestamps such as `将在 2027-01-03 02:05:14 UTC+8 重置`
+ * into epoch milliseconds. Defaults to `+08:00` when no explicit offset is given
+ * (Chinese payloads), and to `Z` when a bare `UTC`/`GMT` marker is present.
+ */
+export declare function parseWorkBuddyResetTimestamp(text: string): number | undefined;
 export declare function extractServerFreeQuotaFromText(text: string, options?: ExtractServerFreeQuotaOptions): ServerFreeQuotaExtraction | undefined;
 export declare function collectServerFreeQuotaExtractions(input: unknown, options?: ExtractServerFreeQuotaOptions): ServerFreeQuotaExtraction[];
 export declare function extractServerFreeQuota(input: unknown, options?: ExtractServerFreeQuotaOptions): ServerFreeQuotaExtraction | undefined;

@@ -14,15 +14,7 @@ export declare class ApiAgentError extends Error {
         cause?: unknown;
     });
 }
-/**
- * Apply a thinking level to a request body. Returns the (possibly new) model id
- * for `model_switch` mappings and mutates `body` for `field` mappings.
- *
- * For `api_format === 'google'`, `field` mappings are placed under
- * `generationConfig` (e.g. `thinkingConfig.thinkingBudget`) rather than at the
- * root of the body. For `api_format === 'openai'`, an `extra_body.` prefix is
- * stripped so the field lands at the root (OpenAI-compatible providers).
- */
+export declare function clearGoogleThinkingUnsupportedCache(): void;
 export declare function applyThinkingLevel(mapping: ThinkingMapping | undefined, level: ThinkingLevel, body: Record<string, unknown>, modelId: string, apiFormat?: ApiFormat): string;
 export interface PackContextOptions {
     cwd?: string;

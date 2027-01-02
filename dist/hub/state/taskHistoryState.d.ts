@@ -1,3 +1,9 @@
+/**
+ * Policy epoch for startup self-healing of persisted providerAvailability / cooldowns.
+ * Bump whenever failure-classification invariants tighten so stale lockouts from older
+ * builds never survive a restart.
+ */
+export declare const AVAILABILITY_POLICY_VERSION = 2;
 import type { AgentArchitectureMode, AgentAutoTuneMode, AgentAutoTuneState, ArchitectureState, AutoLevelState, AutoTuneChanges, CapsuleMetricId, CustomArchitectureRule, HubState, PeerReviewPolicy, ProviderPriorityConfig, SessionOverrideSettings, SessionSettingsPatch, SubagentDefaultPolicy, SubagentDefaultStrategy, SubagentOverridePolicy, TaskSnapshot, ThinkingLevel, VisibleProviderSummary } from '../types';
 export declare const MAX_PINNED_SLOTS = 8;
 export declare const MAX_TASKS = 50;

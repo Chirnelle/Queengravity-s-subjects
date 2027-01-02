@@ -1,4 +1,4 @@
-# Antigravity Subject Harness Rules (v0.4.5)
+# Antigravity Subject Harness Rules (v0.4.6)
 
 ## Mode Gates (Solo > BOSS > Demiurge/Orchestrator > Auto)
 - **Solo** (`solo`, `AGY_SOLO=1`, `AGY_DELEGATION_DEPTH>=1`, `409 SOLO_MODE_ACTIVE`): direct work; no Hub delegation. Main agent may execute bash directly (no subagents spawned).

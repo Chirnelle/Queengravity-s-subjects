@@ -165,6 +165,7 @@ async function discoverProviderModelsForHub(params, deps = {}) {
                 : undefined;
     }
     const secrets = [apiKey];
+    const freeOnly = Boolean((0, freeModelCurator_1.isFreePoolProvider)(rawId || providerHint || '') || /openrouter[_-]?free/i.test(rawId || providerHint || ''));
     const result = await (0, modelDiscovery_1.discoverModels)({
         baseUrl,
         apiFormat: apiFormat,
@@ -172,6 +173,7 @@ async function discoverProviderModelsForHub(params, deps = {}) {
         ...(providerHint ? { providerHint } : {}),
         kind,
         allowLan,
+        ...(freeOnly ? { freeOnly } : {}),
         ...(deps.requestFn ? { requestFn: deps.requestFn } : {}),
         ...(deps.dnsLookup ? { dnsLookup: deps.dnsLookup } : {}),
         ...(deps.now ? { now: deps.now } : {}),
@@ -204,6 +206,9 @@ async function discoverProviderModelsForHub(params, deps = {}) {
         ...(typeof m.supportsVision === 'boolean' ? { supportsVision: m.supportsVision } : {}),
         ...(typeof m.supportsThinking === 'boolean' ? { supportsThinking: m.supportsThinking } : {}),
         ...(m.pricing ? priceFieldsFromDiscovery(m.pricing, providerHint, nowMs, result.resolvedUrl) : {}),
+        ...(freeOnly || m.is_free === true || m.id.toLowerCase().endsWith(':free')
+            ? { is_free: true }
+            : {}),
     }));
     const models = rawId
         ? rawModels.filter((m) => !(0, routingPlan_1.isUnsupportedSubagentModel)(rawId, m))

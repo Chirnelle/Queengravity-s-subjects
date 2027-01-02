@@ -184,8 +184,15 @@ class QuotaManager {
         if (provider.driver === 'ide') {
             snapshot = this.ledger.snapshot(provider);
         }
-        else if (provider.driver === 'cli_subagent') {
+        else if (provider.driver === 'cli_subagent' &&
+            ((0, workbuddyProfiles_1.normalizeWorkbuddySourceId)(provider.id) !== null ||
+                (0, workbuddyProfiles_1.normalizeWorkbuddySourceId)(provider.workbuddySource) !== null)) {
             snapshot = this.workbuddySnapshot(provider, this.sourceIdForProvider(provider));
+        }
+        else if (provider.driver === 'cli_subagent') {
+            // Non-WorkBuddy cli_subagent providers (e.g. qoder/trae) are not WorkBuddy sources;
+            // never fall back to WORKBUDDY_SOURCE_CN — use the local ledger snapshot instead.
+            snapshot = this.ledger.snapshot(provider);
         }
         else if ((0, balanceApi_1.isOpenCodeProvider)(provider)) {
             let localUsedPct;

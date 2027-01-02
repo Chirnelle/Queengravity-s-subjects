@@ -45,6 +45,8 @@ export interface DiscoveredModelSpec {
     supportsVision?: boolean;
     supportsThinking?: boolean;
     pricing?: ModelPricing;
+    /** True when the model is discoverable on a free tier (zero price or `:free` suffix). */
+    is_free?: boolean;
 }
 export interface HttpResponse {
     status: number;
@@ -77,6 +79,8 @@ export interface DiscoverModelsInput {
     apiFormat: ApiFormat;
     apiKey?: string;
     providerHint?: string;
+    /** Restrict discovery to free models (OpenRouter `:free` / zero-price). */
+    freeOnly?: boolean;
     kind?: ProviderKind;
     customHeaders?: Record<string, string>;
     timeoutMs?: number;

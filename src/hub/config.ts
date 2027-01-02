@@ -824,24 +824,24 @@ function normalizeProviderEntry(
       ? p.profileDirName.trim()
       : undefined;
 
-  const normalizedModels =
-    id === 'openrouter_free'
-      ? (() => {
-          const freeOnly = models.filter(
-            (m) =>
-              m.is_free === true ||
-              m.id.endsWith(':free') ||
-              (typeof m.price_per_1m_in === 'number' &&
-                m.price_per_1m_in === 0 &&
-                typeof m.price_per_1m_out === 'number' &&
-                m.price_per_1m_out === 0),
-          );
-          if (freeOnly.length > 0) return freeOnly;
-          return [
-            model('qwen/qwen-2.5-72b-instruct:free', 32768, { is_free: true }),
-          ];
-        })()
-      : models;
+  const isOpenRouterFreePool =
+    id === 'openrouter_free' || /^openrouter[_-]?free(?:[_-]\d+)?$/i.test(id);
+  const normalizedModels = isOpenRouterFreePool
+    ? (() => {
+        const freeOnly = models.filter(
+          (m) =>
+            m.id.toLowerCase().endsWith(':free') ||
+            (typeof m.price_per_1m_in === 'number' &&
+              m.price_per_1m_in === 0 &&
+              typeof m.price_per_1m_out === 'number' &&
+              m.price_per_1m_out === 0),
+        );
+        if (freeOnly.length > 0) return freeOnly.map((m) => ({ ...m, is_free: true }));
+        return [
+          model('z-ai/glm-5.3:free', 131072, { is_free: true }),
+        ];
+      })()
+    : models;
 
   const normalizedApiKeys: ProviderApiKeySlot[] = [];
   if (Array.isArray(p.apiKeys)) {

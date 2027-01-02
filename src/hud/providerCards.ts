@@ -130,7 +130,22 @@ export type WorkbuddyCardDeps = ProviderCardDeps & {
 
 /** Left rail (dock) — adapts `ProviderCardDeps` to `SourceDockDeps`. */
 export function renderSourceRail(deps: WorkbuddyCardDeps): string {
-  const providers = deps.snapshot?.providers ?? [];
+  const rawProviders = deps.snapshot?.providers ?? [];
+  // Priority sort only kicks in when the routing engine actually emits
+  // `computedPriority`; otherwise the original order is preserved verbatim.
+  const hasComputedPriority = rawProviders.some(
+    (p) => readComputedPriority(p) !== undefined,
+  );
+  const providers = hasComputedPriority
+    ? rawProviders
+        .map((provider, index) => ({
+          provider,
+          index,
+          cp: readComputedPriority(provider),
+        }))
+        .sort((a, b) => compareComputedPriority(a.cp, b.cp) || a.index - b.index)
+        .map((entry) => entry.provider)
+    : rawProviders;
   let iconUrls: Map<string, string> | undefined;
   if (deps.iconUrls instanceof Map) {
     iconUrls = deps.iconUrls;
@@ -2557,18 +2572,142 @@ function renderProviderPricingCard(deps: ProviderCardDeps, provider: VisibleProv
     `</div>`
   );
 }
+/** Optional routing-engine priority attached to provider summaries. */
+export interface ProviderComputedPriorityBreakdown {
+  baseQuotaTierScore?: number;
+  reliabilityScore?: number;
+  urgencyBonus?: number;
+  costScore?: number;
+  temporaryBoostBonus?: number;
+  penalties?: number;
+}
+
+export interface ProviderComputedPriority {
+  rank: number;
+  score: number;
+  quotaTier?: string;
+  quotaTierLabel?: string;
+  routable?: boolean;
+  manualBoost?: number;
+  temporaryBoost?: number;
+  temporaryBoostReason?: string | null;
+  breakdown?: ProviderComputedPriorityBreakdown;
+}
+
+function finiteNumberOr(value: unknown, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+}
+
+function readComputedPriority(
+  provider: VisibleProviderSummary,
+): ProviderComputedPriority | undefined {
+  const cp = (
+    provider as VisibleProviderSummary & {
+      computedPriority?: ProviderComputedPriority | null;
+    }
+  ).computedPriority;
+  if (!cp || typeof cp !== 'object') return undefined;
+  if (typeof cp.rank !== 'number' || !Number.isFinite(cp.rank)) return undefined;
+  return cp;
+}
+
+/** Unified WorkBuddy collapsed row (virtual `workbuddy` / alias, not a canonical source). */
+function isUnifiedWorkbuddyRow(provider: VisibleProviderSummary): boolean {
+  return (
+    isWorkbuddyProviderId(provider.id) &&
+    provider.id !== WORKBUDDY_SOURCE_CN &&
+    provider.id !== WORKBUDDY_SOURCE_INTL
+  );
+}
+
+/** routable DESC → rank ASC → score DESC (0 = tie, keep original order). */
+function compareComputedPriority(
+  a: ProviderComputedPriority | undefined,
+  b: ProviderComputedPriority | undefined,
+): number {
+  const aRoutable = a?.routable === true ? 1 : 0;
+  const bRoutable = b?.routable === true ? 1 : 0;
+  if (aRoutable !== bRoutable) return bRoutable - aRoutable;
+  const aRank = finiteNumberOr(a?.rank, Number.MAX_SAFE_INTEGER);
+  const bRank = finiteNumberOr(b?.rank, Number.MAX_SAFE_INTEGER);
+  if (aRank !== bRank) return aRank - bRank;
+  return finiteNumberOr(b?.score, 0) - finiteNumberOr(a?.score, 0);
+}
+
+/**
+ * Unified WorkBuddy collapsed rows mirror the best per-source priority
+ * (`workbuddy-cn` / `workbuddy-intl`); every other provider uses its own.
+ */
+export function resolveEffectiveComputedPriority(
+  provider: VisibleProviderSummary,
+  allProviders: VisibleProviderSummary[],
+): ProviderComputedPriority | undefined {
+  const own = readComputedPriority(provider);
+  if (!isUnifiedWorkbuddyRow(provider)) return own;
+  const candidates: ProviderComputedPriority[] = [];
+  for (const p of allProviders) {
+    if (p.id !== WORKBUDDY_SOURCE_CN && p.id !== WORKBUDDY_SOURCE_INTL) continue;
+    const cp = readComputedPriority(p);
+    if (cp) candidates.push(cp);
+  }
+  if (candidates.length === 0) return own;
+  const routable = candidates.filter((c) => c.routable === true);
+  const pool = routable.length > 0 ? routable : candidates;
+  return pool.reduce((best, cur) =>
+    compareComputedPriority(cur, best) < 0 ? cur : best,
+  );
+}
+
+/** Compact priority badge with full breakdown tooltip. */
+export function renderComputedPriorityBadge(
+  cp: ProviderComputedPriority | undefined,
+): string {
+  if (!cp) return '';
+  const b = cp.breakdown ?? {};
+  const tooltip =
+    `当前计算优先级 #${cp.rank} | 总分 ${finiteNumberOr(cp.score, 0)} | 层级: ${cp.quotaTierLabel ?? ''}` +
+    ` (基础 ${finiteNumberOr(b.baseQuotaTierScore, 0)}, 可靠 ${finiteNumberOr(b.reliabilityScore, 0)}, ` +
+    `临期/重置 ${finiteNumberOr(b.urgencyBonus, 0)}, 性价比 ${finiteNumberOr(b.costScore, 0)}, ` +
+    `人工加权 ${finiteNumberOr(cp.manualBoost, 0)}, 临时提权 ${finiteNumberOr(b.temporaryBoostBonus, 0)}, ` +
+    `惩罚 ${finiteNumberOr(b.penalties, 0)})` +
+    (cp.temporaryBoostReason ? ` | 原因: ${cp.temporaryBoostReason}` : '');
+  const boost =
+    cp.temporaryBoost && finiteNumberOr(cp.temporaryBoost, 0) !== 0
+      ? ` \u26a1+${cp.temporaryBoost}`
+      : '';
+  return (
+    `<span class="agy-hub-prio-rank-badge agy-hub-prio-tier--${esc(cp.quotaTier || 'unknown')}" title="${esc(tooltip)}">` +
+    `#${cp.rank} · ${esc(cp.quotaTierLabel ?? '')}${boost}</span>`
+  );
+}
+
 /** Provider list rows (Overview) with cooldown-aware status. */
 export function renderProviderList(deps: ProviderCardDeps): string {
   const providers = deps.snapshot?.providers || [];
   if (providers.length === 0) {
     return `<div class="agy-hub-card agy-hub-providers-card"><div class="agy-hub-empty">No providers configured</div></div>`;
   }
-  const entries = collapseHudWorkbuddyOverviewProviders(
+  const collapsedEntries = collapseHudWorkbuddyOverviewProviders(
     providers,
     deps.selectedProviderId,
     (deps as { activeWorkbuddySourceId?: unknown }).activeWorkbuddySourceId,
     deps.snapshot,
   );
+  // Priority sort only applies when routing emitted `computedPriority`;
+  // otherwise legacy order is preserved exactly (stable by original index).
+  const hasComputedPriority = providers.some(
+    (p) => readComputedPriority(p) !== undefined,
+  );
+  const entries = hasComputedPriority
+    ? collapsedEntries
+        .map((entry, index) => ({
+          entry,
+          index,
+          cp: resolveEffectiveComputedPriority(entry.provider, providers),
+        }))
+        .sort((a, b) => compareComputedPriority(a.cp, b.cp) || a.index - b.index)
+        .map((wrapped) => wrapped.entry)
+    : collapsedEntries;
   const pinned = new Set(deps.snapshot?.state?.ui?.pinnedSlots || []);
   const icons = iconMap(deps);
   const rows = entries
@@ -2611,6 +2750,9 @@ export function renderProviderList(deps: ProviderCardDeps): string {
       const dotClass = !p.configured ? 'agy-hub-dot--idle' : cooling ? 'agy-hub-dot--cooldown agy-hub-cooldown' : 'agy-hub-dot--ok';
       const compaction = providerCompactionSummary(deps.snapshot, p.id);
       const compactionBadge = compaction ? renderCompactionBadge(compaction) : '';
+      const priorityBadge = renderComputedPriorityBadge(
+        resolveEffectiveComputedPriority(p, providers),
+      );
       const rowSource = p.source || (isPresetDockProvider(p.id) || isHudWorkbuddyAlias(p.id) ? 'builtin' : 'custom_config');
       const menuId = unifiedWorkbuddy ? valueId : p.id;
       const rowDeletable = p.deletable ?? rowSource === 'custom_config';
@@ -2620,6 +2762,7 @@ export function renderProviderList(deps: ProviderCardDeps): string {
         renderIconSlot(p.id, label, icons, p.endpoint, 'agy-hub-icon-slot--sm') +
         `<span class="agy-hub-prov-name">${esc(label)}</span>` +
         `<span class="agy-hub-prov-cat">${esc(CATEGORY_LABELS[cat] || cat)}</span>` +
+        priorityBadge +
         compactionBadge +
         `<span class="agy-hub-dot ${dotClass}" aria-hidden="true"></span>` +
         `<span class="agy-hub-prov-status">${esc(status)}</span>` +

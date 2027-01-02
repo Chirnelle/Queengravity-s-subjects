@@ -66,6 +66,8 @@ export interface DiscoveredModelSpec {
   supportsVision?: boolean;
   supportsThinking?: boolean;
   pricing?: ModelPricing;
+  /** True when the model is discoverable on a free tier (zero price or `:free` suffix). */
+  is_free?: boolean;
 }
 
 export interface HttpResponse {
@@ -104,6 +106,8 @@ export interface DiscoverModelsInput {
   apiFormat: ApiFormat;
   apiKey?: string;
   providerHint?: string;
+  /** Restrict discovery to free models (OpenRouter `:free` / zero-price). */
+  freeOnly?: boolean;
   kind?: ProviderKind;
   customHeaders?: Record<string, string>;
   timeoutMs?: number;
@@ -126,6 +130,26 @@ export interface DiscoverModelsResult {
   warnings: string[];
   error?: { code: string; message: string; status?: number };
 }
+
+// ───────────────────────────── Free / chat filters ─────────────────────────────
+
+/** True when the provider hint/base URL points at an OpenRouter free pool. */
+function isOpenRouterFreeHint(providerHint?: string, baseUrl?: string): boolean {
+  const hint = String(providerHint ?? '');
+  if (/openrouter[_-]?free/i.test(hint)) return true;
+  return /openrouter\.ai/i.test(String(baseUrl ?? '')) && /(?:^|[_-])free(?:$|[_-\d])/i.test(hint);
+}
+
+/** True when a discovered model is free (`:free` suffix or zero prompt+completion price). */
+function isDiscoveredFreeModel(m: DiscoveredModelSpec): boolean {
+  if (m.is_free === true) return true;
+  if (m.id.toLowerCase().endsWith(':free')) return true;
+  return m.pricing?.promptUsd === 0 && m.pricing?.completionUsd === 0;
+}
+
+/** Non-chat modalities (TTS, image, embeddings, guards, video, robotics). */
+const NON_CHAT_DISCOVERY_RE =
+  /(?:^|[-_/])(?:tts|audio|speech|imagen|veo|embedding|embed|aqa|lyria|robotics|computer-use|prompt-guard)(?:[-_/]|$)/i;
 
 // ───────────────────────────── Currency helpers ─────────────────────────────
 
@@ -749,6 +773,10 @@ async function fetchWithRedirects(
 
 export async function discoverModels(input: DiscoverModelsInput): Promise<DiscoverModelsResult> {
   const warnings: string[] = [];
+  const enforceFreeOnly =
+    input.freeOnly === true || isOpenRouterFreeHint(input.providerHint, input.baseUrl);
+  const isGoogleGemini =
+    input.apiFormat === 'google' || /generativelanguage\.googleapis\.com/i.test(input.baseUrl || '');
   const secrets = [input.apiKey, ...Object.values(input.customHeaders ?? {})];
   let resolvedFormat: ResolvedApiFormat = 'openai';
   const fail = (code: string, message: string, status?: number): DiscoverModelsResult => ({
@@ -820,7 +848,21 @@ export async function discoverModels(input: DiscoverModelsInput): Promise<Discov
       const pageModels = isWorkersAi
         ? parseCloudflareModelList(pageData)
         : parseModelList(pageData, resolvedFormat);
-      for (const model of pageModels) models.set(model.id, model);
+      for (const m of pageModels) {
+        if (
+          (isGoogleGemini && NON_CHAT_DISCOVERY_RE.test(m.id)) ||
+          /(?:^|[-_/])(?:tts|prompt-guard)(?:[-_/]|$)/i.test(m.id)
+        ) {
+          continue;
+        }
+        if (enforceFreeOnly) {
+          if (!isDiscoveredFreeModel(m)) continue;
+          m.is_free = true;
+        } else if (isDiscoveredFreeModel(m)) {
+          m.is_free = true;
+        }
+        models.set(m.id, m);
+      }
       if (models.size > 10_000) {
         warnings.push('Model catalog exceeds 10000 entries');
         break;

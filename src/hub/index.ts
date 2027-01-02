@@ -20,7 +20,8 @@ import {
   type IdleShutdownCategory,
 } from './localModelLifecycle';
 import { handleHubRequest } from './httpRoutes';
-import { RouterMemoryMiddleware } from './memory/middleware';
+import { RouterMemoryMiddleware, mapClassifierTaskType } from './memory/middleware';
+import type { MemoryCandidateScorer } from './routingPlan';
 import { FreeProviderAuthManager } from './freeProviderAuth';
 import { findFreeProviderBlueprint } from './freeProviderCatalog';
 import { enrollFreeProviderConfig } from './freeProviderOnboarding';
@@ -1981,7 +1982,23 @@ export async function createHubRuntime(options: HubRuntimeOptions): Promise<HubR
       lastSnapshotNowMs = nowMs;
       const deepseekStats = options.getDeepseekStats ? options.getDeepseekStats() : undefined;
       const liveDeepseek = extractDeepseekBalanceFromStats(deepseekStats);
-      const base = store.getPublicSnapshot(deepseekStats);
+      const memoryScorer: MemoryCandidateScorer = (node, taskProfile) => {
+        try {
+          const profile = taskProfile as { taskType?: string; complexity?: string } | null;
+          const locked = store.getState().routing?.lockedTarget;
+          return routerMemory.scoreCandidate({
+            provider: node.provider as never,
+            model: node.model as never,
+            taskType: mapClassifierTaskType(profile?.taskType),
+            complexity: (profile?.complexity ?? 'medium') as never,
+            estInputTokens: 2000,
+            strategy: typeof locked === 'string' && locked.includes('free') ? 'free_first' : 'balanced',
+          });
+        } catch {
+          return null;
+        }
+      };
+      const base = store.getPublicSnapshot(deepseekStats, { memoryScorer });
       base.advisor = advisorCoordinator.getSnapshotSummary();
       if (liveDeepseek) {
         const prevState = base.state;

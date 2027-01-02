@@ -138,7 +138,9 @@ export const FREE_PROVIDER_BLUEPRINTS: readonly FreeProviderBlueprint[] = [
     tierKind: 'permanent_free',
     noCardRequired: true,
     defaultModels: [
-      { id: 'deepseek/deepseek-r1:free', contextWindow: 163840, isFree: true },
+      { id: 'z-ai/glm-5.3:free', contextWindow: 131072, isFree: true },
+      { id: 'nvidia/nemotron-3.5-super-vl:free', contextWindow: 131072, isFree: true },
+      { id: 'scaledown/toolcall:free', contextWindow: 131072, isFree: true },
       { id: 'meta-llama/llama-3.3-70b-instruct:free', contextWindow: 131072, isFree: true },
     ],
     authSpec: OPENROUTER_AUTH_SPEC,

@@ -27,6 +27,12 @@ export interface ClassifiedProviderFailure {
     detail: string;
     actionHint: string;
     errorCode?: string;
+    /**
+     * `false` means the failure is model-scoped only (e.g. WorkBuddy per-model
+     * free limit) and MUST NOT mark the whole provider unavailable.
+     */
+    unavailable?: boolean;
+    scope?: 'provider' | 'model';
 }
 export interface PreflightAvailabilityResult {
     unavailable: boolean;
@@ -35,6 +41,11 @@ export interface PreflightAvailabilityResult {
     actionHint?: string;
     recoverAt?: string | null;
 }
+/**
+ * True when the failure is a per-model free-tier limit on a WorkBuddy-style
+ * credits provider, so other models (e.g. DeepSeek) remain usable.
+ */
+export declare function isPerModelSwitchableLimit(providerId: string, hay: string, kind?: string): boolean;
 export declare function isBusyOccupancyError(error: unknown, fallbackKind?: string): boolean;
 export declare function isExclusiveProvider(providerId: string, driver?: string): boolean;
 export declare function isProviderBusyInTasks(providerId: string, tasks: TaskSnapshot[] | undefined): boolean;
@@ -42,6 +53,7 @@ export declare function wasProviderRecentlyHealthy(providerId: string, tasks: Ta
 export declare function reasonLabelZh(reason: ProviderUnavailableReason): string;
 export declare function defaultActionHint(reason: ProviderUnavailableReason): string;
 export declare function classifyProviderFailure(error: unknown, opts?: {
+    providerId?: string;
     fallbackKind?: string;
     priorFailureCount?: number;
     retryAfterSec?: number;

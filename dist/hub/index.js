@@ -1795,7 +1795,24 @@ async function createHubRuntime(options) {
             lastSnapshotNowMs = nowMs;
             const deepseekStats = options.getDeepseekStats ? options.getDeepseekStats() : undefined;
             const liveDeepseek = extractDeepseekBalanceFromStats(deepseekStats);
-            const base = store.getPublicSnapshot(deepseekStats);
+            const memoryScorer = (node, taskProfile) => {
+                try {
+                    const profile = taskProfile;
+                    const locked = store.getState().routing?.lockedTarget;
+                    return routerMemory.scoreCandidate({
+                        provider: node.provider,
+                        model: node.model,
+                        taskType: (0, middleware_1.mapClassifierTaskType)(profile?.taskType),
+                        complexity: (profile?.complexity ?? 'medium'),
+                        estInputTokens: 2000,
+                        strategy: typeof locked === 'string' && locked.includes('free') ? 'free_first' : 'balanced',
+                    });
+                }
+                catch {
+                    return null;
+                }
+            };
+            const base = store.getPublicSnapshot(deepseekStats, { memoryScorer });
             base.advisor = advisorCoordinator.getSnapshotSummary();
             if (liveDeepseek) {
                 const prevState = base.state;

@@ -29,6 +29,8 @@ import {
   type SubagentReport,
 } from '../contractV1';
 import { AutoModeController, countDagWriteTasks } from '../autoMode';
+import type { MemoryCandidateScorer } from '../routingPlan';
+import { mapClassifierTaskType } from '../memory/middleware';
 import type {
   OrchestratorService,
   CreateOrchestratorRunInput,
@@ -77,7 +79,27 @@ export function handleOrchestratorRoutes(ctx: HubRouteContext): boolean {
       sendJson(res, 400, { ok: false, error: 'invalid_session_id', hint: 'Provide a valid sessionId (1-128 chars).' });
       return true;
     }
-    let snapshot = options.store.getPublicSnapshot(options.getDeepseekStats?.());
+    let snapshot = options.routerMemory
+      ? (() => {
+          const memoryScorer: MemoryCandidateScorer = (node, taskProfile) => {
+            try {
+              const profile = taskProfile as { taskType?: string; complexity?: string } | null;
+              return options.routerMemory!.scoreCandidate({
+                provider: node.provider as never,
+                model: node.model as never,
+                taskType: mapClassifierTaskType(profile?.taskType),
+                complexity: (profile?.complexity ?? 'medium') as never,
+                estInputTokens: 2000,
+                strategy:
+                  options.store.getState().routing?.lockedTarget === 'free_first' ? 'free_first' : 'balanced',
+              });
+            } catch {
+              return null;
+            }
+          };
+          return options.store.getPublicSnapshot(options.getDeepseekStats?.(), { memoryScorer });
+        })()
+      : options.store.getPublicSnapshot(options.getDeepseekStats?.());
     if (options.groupScheduler) {
       try {
         snapshot = { ...snapshot, providerGroupRuntime: options.groupScheduler.getRuntimeSnapshot(sessionLookup.sessionId ?? undefined) };
@@ -538,6 +560,109 @@ export async function handleOrchestratorPostRoutes(
             });
           }
           return;
+        }
+
+        if (pathname === '/_hub/routing/temporary-boost' || pathname === '/api/routing/temporary-boost') {
+          const sessionLookup = extractSessionIdFromRequest(req, url, body);
+          if (sessionLookup.provided && !sessionLookup.sessionId) {
+            return sendJson(res, 400, {
+              ok: false,
+              error: 'invalid_session_id',
+              hint: 'Provide a valid sessionId (1-128 chars).',
+            });
+          }
+          const sessionId = sessionLookup.sessionId ?? undefined;
+          const broadcast = () => {
+            try {
+              options.broadcastState?.();
+            } catch {
+              /* best-effort */
+            }
+          };
+          const providerRaw = body.providerId ?? body.provider;
+          if (providerRaw !== undefined && (typeof providerRaw !== 'string' || !providerRaw.trim())) {
+            return sendJson(res, 400, {
+              ok: false,
+              error: 'invalid_provider_id',
+              hint: 'providerId must be a non-empty string.',
+            });
+          }
+          const providerId = typeof providerRaw === 'string' ? providerRaw.trim() : undefined;
+          if (body.clear !== undefined && typeof body.clear !== 'boolean') {
+            return sendJson(res, 400, {
+              ok: false,
+              error: 'invalid_clear',
+              hint: 'clear must be a boolean.',
+            });
+          }
+          const action = typeof body.action === 'string' ? body.action.trim().toLowerCase() : '';
+          const clearRequested = body.clear === true || action === 'clear';
+          const levelRaw = body.level;
+          if (levelRaw !== undefined && levelRaw !== 'high' && levelRaw !== 'max') {
+            return sendJson(res, 400, {
+              ok: false,
+              error: 'invalid_level',
+              hint: "level must be 'high' or 'max'.",
+            });
+          }
+          const level = levelRaw === 'high' || levelRaw === 'max' ? levelRaw : undefined;
+          const boostRaw = body.boost;
+          if (boostRaw !== undefined) {
+            const boostNum = typeof boostRaw === 'number' ? boostRaw : Number(boostRaw);
+            if (!Number.isFinite(boostNum)) {
+              return sendJson(res, 400, {
+                ok: false,
+                error: 'invalid_boost',
+                hint: 'boost must be a finite number.',
+              });
+            }
+          }
+          const boost = boostRaw !== undefined ? Number(boostRaw) : undefined;
+          const ttlRaw = body.ttlMs ?? body.durationMs;
+          let ttlMs: number | undefined;
+          if (ttlRaw !== undefined) {
+            ttlMs = typeof ttlRaw === 'number' ? ttlRaw : Number(ttlRaw);
+            if (!Number.isFinite(ttlMs) || ttlMs <= 0) {
+              return sendJson(res, 400, {
+                ok: false,
+                error: 'invalid_ttl_ms',
+                hint: 'ttlMs (or durationMs) must be a positive number.',
+              });
+            }
+          }
+          const reason = typeof body.reason === 'string' && body.reason.trim() ? body.reason.trim() : undefined;
+          try {
+            let temporaryBoosts;
+            if (clearRequested) {
+              temporaryBoosts = options.store.clearTemporaryBoost(providerId, sessionId);
+            } else {
+              if (!providerId) {
+                return sendJson(res, 400, {
+                  ok: false,
+                  error: 'invalid_provider_id',
+                  hint: 'providerId is required to set a temporary boost.',
+                });
+              }
+              temporaryBoosts = options.store.setTemporaryBoost({
+                providerId,
+                ...(level ? { level } : {}),
+                ...(boost !== undefined ? { boost } : {}),
+                ...(ttlMs !== undefined ? { ttlMs } : {}),
+                ...(reason ? { reason } : {}),
+                ...(sessionId ? { sessionId } : {}),
+              });
+            }
+            broadcast();
+            return sendJson(res, 200, { ok: true, temporaryBoosts });
+          } catch (error) {
+            const routeError = error as { code?: string; hint?: string; message?: string };
+            return sendJson(res, 400, {
+              ok: false,
+              error: routeError.code ?? 'invalid_temporary_boost',
+              ...(routeError.hint ? { hint: routeError.hint } : {}),
+              ...(routeError.message ? { message: routeError.message } : {}),
+            });
+          }
         }
 
         if (pathname === '/_hub/architecture') {

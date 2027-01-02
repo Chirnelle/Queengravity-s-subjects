@@ -1,6 +1,6 @@
 {
   "name": "antigravity-subagent-hub",
   "displayName": "Antigravity Subject Harness",
-  "version": "0.4.5",
+  "version": "0.4.6",
   "description": "Subject Harness routing, HUD policy lock compliance, anti-recursion rules, and a self-contained plugin-bundled daemon (guardian, SessionStart hook, and runtime) bundled with Subjects of Queengravity."
 }

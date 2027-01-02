@@ -206,6 +206,36 @@ function acquireIdleWorkbuddyAccountSlot(params) {
     return { ok: false, ...(firstBusy ?? { holderTaskId: 'unknown' }) };
 }
 // ───────────────────────────── CLI candidate execution ─────────────────────────────
+const WORKBUDDY_CREDITS_DEEPSEEK_FALLBACKS = [
+    'deepseek-v4.1-flash',
+    'deepseek-v4-flash',
+    'deepseek-v4-pro',
+];
+/** Returns false only when `wb` explicitly reports zero (or negative) credits. */
+function hasWorkBuddyCreditsRemaining(wb) {
+    if (!wb)
+        return true;
+    for (const field of ['officialCredits', 'creditsRemaining']) {
+        const value = wb[field];
+        if (typeof value === 'number' && Number.isFinite(value) && value <= 0)
+            return false;
+    }
+    return true;
+}
+function pickWorkBuddyDeepSeekCreditsModel(wb, driver, nowMs) {
+    void wb;
+    let cooled = 0;
+    for (const model of WORKBUDDY_CREDITS_DEEPSEEK_FALLBACKS) {
+        if (driver?.isModelCoolingDown?.(model, nowMs) === true) {
+            cooled += 1;
+            continue;
+        }
+        return model;
+    }
+    return cooled >= WORKBUDDY_CREDITS_DEEPSEEK_FALLBACKS.length
+        ? undefined
+        : WORKBUDDY_CREDITS_DEEPSEEK_FALLBACKS[0];
+}
 async function runWorkbuddyCliCandidate(ctx) {
     const sourceId = ctx.effectiveSourceId;
     if (!sourceId)
@@ -219,14 +249,14 @@ async function runWorkbuddyCliCandidate(ctx) {
     const edition = (0, workbuddyProfiles_1.editionForSourceId)(sourceId);
     const resetTimezone = resolveResetTimezone(sourceId, freshState, freshProvider, manager);
     const profileDir = ctx.hubDir ? (0, workbuddyProfiles_1.getWorkbuddyProfileDir)(ctx.hubDir, sourceId) : undefined;
-    const cliModel = candidate.model.id || ctx.decision.modelId || request.workbuddy_model || wb.selectedModel || 'workbuddy-default';
+    let cliModel = candidate.model.id || ctx.decision.modelId || request.workbuddy_model || wb.selectedModel || 'workbuddy-default';
     const permissionMode = (0, cliSubagent_1.normalizeWorkbuddyPermissionMode)(request.permission_mode) ??
         (0, cliSubagent_1.normalizeWorkbuddyPermissionMode)(wb.permissionMode) ??
         'acceptEdits';
     const attemptNow = ctx.now();
     const attemptRoutingModels = getWorkbuddyRoutingModels(ctx.workbuddyModelsBySource, ctx.workbuddyModels, attemptNow);
     const wbModelMeta = (0, costRouter_1.findWorkbuddyRoutingModel)(cliModel, attemptRoutingModels, sourceId);
-    const isFreeModel = wbModelMeta
+    let isFreeModel = wbModelMeta
         ? wbModelMeta.multiplier === 0 ||
             wbModelMeta.badge === 'free_now' ||
             Boolean(wbModelMeta?.freeQuota) ||
@@ -244,6 +274,16 @@ async function runWorkbuddyCliCandidate(ctx) {
         (!wbModelMeta.resetAt ||
             !Number.isFinite(Date.parse(wbModelMeta.resetAt)) ||
             attemptNow < Date.parse(wbModelMeta.resetAt));
+    if (isFreeModel &&
+        (modelExhaustedNow || driver?.isModelCoolingDown?.(cliModel, ctx.now()) === true) &&
+        hasWorkBuddyCreditsRemaining(wb)) {
+        const dsFallback = pickWorkBuddyDeepSeekCreditsModel(wb, driver, ctx.now());
+        if (dsFallback && dsFallback !== cliModel) {
+            ctx.log(task.taskId, `workbuddy free daily quota exhausted -> auto-switching to credits model ${dsFallback}`);
+            cliModel = dsFallback;
+            isFreeModel = false;
+        }
+    }
     const lockWarning = ctx.explicitSingleTarget
         ? ctx.decision.warning ??
             candidate.warning ??
@@ -320,11 +360,11 @@ async function runWorkbuddyCliCandidate(ctx) {
         const cliTurnCandidates = [ctx.effectiveMaxTurns, wbMaxTurns].filter((value) => typeof value === 'number' && value >= 1);
         const cliMaxTurns = cliTurnCandidates.length > 0 ? Math.min(...cliTurnCandidates) : undefined;
         candidateBaseline = (0, fallbackGuard_1.captureCandidateBaseline)(ctx.isWriteTask, request.cwd, ctx.allowedPaths);
-        const cliResult = await ctx.runCliTask({
+        const runCliOnce = async (modelForRun) => ctx.runCliTask({
             prompt: ctx.effectivePrompt,
             ...(ctx.context ? { context: ctx.context } : {}),
             ...(request.cwd ? { cwd: request.cwd } : {}),
-            ...(cliModel ? { model: cliModel } : {}),
+            ...(modelForRun ? { model: modelForRun } : {}),
             permissionMode,
             ...(cliMaxTurns !== undefined ? { maxTurns: cliMaxTurns } : {}),
             ...(request.session_id ? { resumeSessionId: request.session_id } : {}),
@@ -368,6 +408,55 @@ async function runWorkbuddyCliCandidate(ctx) {
                 }
             },
         });
+        const cliResult = await (async () => {
+            try {
+                return await runCliOnce(cliModel);
+            }
+            catch (firstError) {
+                if (firstError instanceof cliSubagent_1.CliSubagentError) {
+                    const errText = firstError.message ?? '';
+                    const category = firstError.errorCategory;
+                    const quotaLike = category === 'model_rate_limited' ||
+                        category === 'quota_exhausted' ||
+                        (0, workbuddyFreeQuota_1.isWorkBuddyDailyQuotaExhaustedError)(errText);
+                    if (quotaLike && !/deepseek/i.test(cliModel) && hasWorkBuddyCreditsRemaining(wb)) {
+                        const retryNow = ctx.now();
+                        const resetMs = (0, workbuddyFreeQuota_1.parseWorkBuddyResetTimestamp)(errText);
+                        const cooldownMs = resetMs !== undefined && resetMs > retryNow
+                            ? Math.min(24 * 3600000, Math.max(60000, resetMs - retryNow))
+                            : 30 * 60000;
+                        const exhaustedModel = cliModel;
+                        driver.setModelCooldown(exhaustedModel, cooldownMs, 'workbuddy_daily_quota_exhausted');
+                        try {
+                            const errExtraction = (0, workbuddyFreeQuota_1.extractServerFreeQuotaFromText)(errText, {
+                                source: 'error_text',
+                                modelId: exhaustedModel,
+                                nowMs: retryNow,
+                                resetTimezone,
+                            });
+                            if (errExtraction) {
+                                driver.recordFreeQuotaHardLimit(exhaustedModel, errExtraction, {
+                                    nowMs: retryNow,
+                                    isFreeModel,
+                                });
+                            }
+                        }
+                        catch {
+                            /* best-effort free-quota exhaustion record */
+                        }
+                        const dsFallback = pickWorkBuddyDeepSeekCreditsModel(wb, driver, retryNow);
+                        if (dsFallback) {
+                            ctx.log(task.taskId, `workbuddy quota/rate-limit on ${exhaustedModel} -> retry once with credits model ${dsFallback} (cooldown ${Math.round(cooldownMs / 1000)}s)`);
+                            cliModel = dsFallback;
+                            isFreeModel = false;
+                            loop.chosenModelId = dsFallback;
+                            return await runCliOnce(dsFallback);
+                        }
+                    }
+                }
+                throw firstError;
+            }
+        })();
         const usage = {
             input: cliResult.usage.input,
             output: cliResult.usage.output,

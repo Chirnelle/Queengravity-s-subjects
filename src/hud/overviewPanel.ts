@@ -189,7 +189,7 @@ export const HUD_FREE_BLUEPRINTS: ReadonlyArray<{
   { id: 'cloudflare_workers_ai', label: 'Cloudflare Workers AI', apiFormat: 'openai', baseUrl: 'https://api.cloudflare.com/client/v4/accounts/{accountId}/ai/v1', defaultModel: '@cf/meta/llama-3.3-70b-instruct-fp8-fast' },
   { id: 'groq_free', label: 'Groq (Free)', apiFormat: 'openai', baseUrl: 'https://api.groq.com/openai/v1', defaultModel: 'llama-3.3-70b-versatile' },
   { id: 'zai_anthropic', label: 'Z.AI (GLM)', apiFormat: 'anthropic', baseUrl: 'https://api.z.ai/api/anthropic', defaultModel: 'glm-4.5-air' },
-  { id: 'openrouter_free', label: 'OpenRouter (:free)', apiFormat: 'openai', baseUrl: 'https://openrouter.ai/api/v1', defaultModel: 'deepseek/deepseek-r1:free' },
+  { id: 'openrouter_free', label: 'OpenRouter (:free)', apiFormat: 'openai', baseUrl: 'https://openrouter.ai/api/v1', defaultModel: 'z-ai/glm-5.3:free' },
   { id: 'modelscope_free', label: 'ModelScope (Free)', apiFormat: 'openai', baseUrl: 'https://api-inference.modelscope.cn/v1', defaultModel: 'Qwen/Qwen2.5-Coder-32B-Instruct' },
   { id: 'kilo_gateway', label: 'Kilo AI Gateway', apiFormat: 'openai', baseUrl: 'https://api.kilo.ai/api/gateway/v1', defaultModel: 'kilo/auto' },
   { id: 'vercel_ai_gateway', label: 'Vercel AI Gateway', apiFormat: 'openai', baseUrl: 'https://ai-gateway.vercel.sh/v1', defaultModel: 'openai/gpt-4o-mini' },
@@ -294,6 +294,34 @@ function normalizeRoutingTierTarget(raw: unknown): RoutingTierId | null {
   return null;
 }
 
+const ROUTING_TIER_TITLES: Record<RoutingTierId, string> = {
+  free_first: '软加权偏好：优先每日限额与免费积分，不阻断付费回退',
+  cheap_workhorse: '软加权偏好：偏向主力高能力模型，保留每日限额优势且不阻断免费/付费模型',
+};
+
+/**
+ * Broad tier preferences (`free_first` / `cheap_workhorse` / `workbuddy_cli` / `tier:*`,
+ * incl. hyphenated aliases) are soft weighting biases — they must never surface as a
+ * hard `Locked: <target>` lock.
+ */
+function isSoftRoutingPreferenceTarget(raw: unknown): boolean {
+  const value = String(raw ?? '').trim().toLowerCase();
+  if (!value) return false;
+  if (normalizeRoutingTierTarget(value) !== null) return true;
+  const normalized = value.replace(/^tier:/, '').replace(/[\s-]+/g, '_');
+  return [
+    'free',
+    'free_first',
+    'freefirst',
+    'prefer_free',
+    'workhorse',
+    'workhorse_cli',
+    'cheap_workhorse',
+    'cheap',
+    'workbuddy_cli',
+  ].includes(normalized);
+}
+
 /** Resolve the active routing tier (legacy `workbuddy_cli` maps to `cheap_workhorse`). */
 export function activeRoutingTier(snapshot: HubPublicSnapshot | null): RoutingTierId | null {
   const routing = snapshot?.state?.routing;
@@ -331,13 +359,22 @@ export function renderRoutingStrip(snapshot: HubPublicSnapshot | null, sessionId
     : true;
   const rawTarget = unlocked ? '' : String(routing?.lockedTarget ?? '').trim();
   const normalizedRaw = rawTarget.toLowerCase().replace(/^tier:/, '');
+  // Only a specific single provider / custom target is a hard lock; broad tier
+  // preferences are soft weighting modes and never render `Locked: ...`.
   const lockedTarget =
-    rawTarget && normalizedRaw !== 'auto' && normalizeRoutingTierTarget(rawTarget) === null ? rawTarget : '';
+    rawTarget &&
+    normalizedRaw !== 'auto' &&
+    normalizedRaw !== 'unlock' &&
+    normalizedRaw !== 'none' &&
+    !isSoftRoutingPreferenceTarget(rawTarget)
+      ? rawTarget
+      : '';
   const options = ROUTING_TIER_OPTIONS.map((tier) => {
     const isActive = tier.id === active;
     return (
       `<button type="button" class="agy-hub-tier-option${isActive ? ' agy-hub-active' : ''}" ` +
       `data-agy-hub-control="tier" data-agy-hub-value="${esc(tier.id)}" ` +
+      `title="${esc(ROUTING_TIER_TITLES[tier.id])}" ` +
       `aria-pressed="${isActive ? 'true' : 'false'}">${esc(tier.label)}</button>`
     );
   }).join('');
@@ -2126,11 +2163,19 @@ function renderPriorityModal(deps: ProviderCardDeps): string {
       const isFirst = idx === 0;
       const isLast = idx === ordered.length - 1;
       const displayLabel = p.id === 'trae-cn' ? 'Trae CN' : p.id === 'trae-global' ? 'Trae Global' : p.label || p.id;
+      const cp = p.computedPriority;
+      const computedHtml = cp
+        ? `<span class="agy-hub-priority-computed" data-agy-priority-computed="${esc(String(cp.rank))}" ` +
+          `style="font-size:10px;opacity:0.62;font-variant-numeric:tabular-nums;white-space:nowrap;" ` +
+          `title="Live computed priority (manual order is only a soft weighting)">` +
+          `#${esc(String(cp.rank))} \u00b7 ${esc(cp.quotaTierLabel || '')} (${esc(String(cp.score))})</span>`
+        : '';
       return (
         `<div class="agy-hub-priority-row" data-agy-hub-provider="${esc(p.id)}">` +
         `<span class="agy-hub-priority-rank">#${idx + 1}</span>` +
         renderIconSlot(p.id, displayLabel, icons, p.endpoint, 'agy-hub-icon-slot--sm') +
         `<span class="agy-hub-priority-name">${esc(displayLabel)}</span>` +
+        computedHtml +
         `<span class="agy-hub-priority-actions">` +
         `<button type="button" class="agy-hub-btn agy-hub-btn--sm agy-hub-priority-move-btn" ` +
         `data-agy-hub-control="priority-move-up" data-agy-hub-value="${esc(p.id)}" ` +
@@ -2156,6 +2201,8 @@ function renderPriorityModal(deps: ProviderCardDeps): string {
     `<button type="button" class="agy-hub-icon-btn agy-hub-wb-modal-close" ` +
     `data-agy-hub-control="priority-modal-close" aria-label="Close">&times;</button>` +
     `</div>` +
+    `<div class="agy-hub-priority-hint" data-agy-priority-hint="true" style="font-size:10px;opacity:0.78;margin-bottom:4px;">` +
+    `人工加权（仅影响同层/临近状态，不锁死最终优先级；大幅提权可通过自然语言临时提高）</div>` +
     `<div class="agy-hub-priority-toggle-row">` +
     `<span class="agy-hub-priority-toggle-label">Use Priority Order</span>` +
     `<button type="button" class="agy-hub-btn agy-hub-btn--sm agy-hub-priority-toggle-btn${enabled ? ' agy-hub-active' : ''}" ` +

@@ -285,7 +285,9 @@ export async function refreshBalanceApiQuota(
   localFallbackUsedPct?: number,
 ): Promise<ProviderQuotaSnapshot> {
   if (provider.id === 'deepseek') return refreshDeepseekQuota(provider, apiKey, fetchImpl);
-  if (provider.id === 'openrouter_free') return refreshOpenRouterQuota(provider, apiKey, fetchImpl);
+  if (provider.id === 'openrouter_free' || /^openrouter[_-]?free(?:[_-]\d+)?$/i.test(provider.id)) {
+    return refreshOpenRouterQuota(provider, apiKey, fetchImpl);
+  }
   if (isOpenCodeProvider(provider)) return refreshOpenCodeGoQuota(provider, apiKey, fetchImpl, localFallbackUsedPct);
   // Generic balance providers: no public balance endpoint, report configured state.
   return snapshot(provider.id, 'balance_api', {

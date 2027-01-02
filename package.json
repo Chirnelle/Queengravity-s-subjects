@@ -1,7 +1,7 @@
 {
   "name": "subjects-of-queengravity",
   "productName": "Subjects of Queengravity",
-  "version": "0.4.5",
+  "version": "0.4.6",
   "description": "Subjects of Queengravity — Antigravity >=2.41 Subject Harness, DeepSeek HUD, and Electron addon patch",
   "repository": {
     "type": "git",

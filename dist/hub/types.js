@@ -403,6 +403,16 @@ function resolveEffectiveStateForSession(state, sessionId, now) {
             routing.nativeTierFallbackMode === 'block') {
             merged.nativeTierFallbackMode = routing.nativeTierFallbackMode;
         }
+        const globalBoosts = Array.isArray(state.routing.temporaryBoosts)
+            ? state.routing.temporaryBoosts
+            : [];
+        const sessionBoosts = Array.isArray(routing.temporaryBoosts) ? routing.temporaryBoosts : [];
+        if (globalBoosts.length > 0 || sessionBoosts.length > 0) {
+            merged.temporaryBoosts = [...globalBoosts, ...sessionBoosts];
+        }
+        else {
+            delete merged.temporaryBoosts;
+        }
         out.routing = merged;
     }
     if (hasLowPrivacy)

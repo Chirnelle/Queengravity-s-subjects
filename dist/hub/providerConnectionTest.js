@@ -7,6 +7,7 @@ const workbuddyProfiles_1 = require("./workbuddyProfiles");
 const qoderTraeCli_1 = require("./drivers/qoderTraeCli");
 const agyOfficialCatalog_1 = require("./agyOfficialCatalog");
 const agyOfficialCoordinator_1 = require("./agyOfficialCoordinator");
+const routingPlan_1 = require("./routingPlan");
 const LOCAL_PROVIDER_IDS = new Set([
     'ollama',
     'lmstudio',
@@ -399,6 +400,7 @@ async function testApiProvider(provider, params, deps, timeoutMs, fetchImpl, now
         };
     }
     const modelId = (params.modelId ||
+        provider.models?.find((m) => m.available !== false && (0, routingPlan_1.isUnsupportedSubagentModel)(provider.id, m) === null)?.id ||
         provider.models?.find((m) => m.available !== false)?.id ||
         provider.models?.[0]?.id ||
         '').trim();

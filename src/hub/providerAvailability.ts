@@ -35,6 +35,12 @@ export interface ClassifiedProviderFailure {
   detail: string;
   actionHint: string;
   errorCode?: string;
+  /**
+   * `false` means the failure is model-scoped only (e.g. WorkBuddy per-model
+   * free limit) and MUST NOT mark the whole provider unavailable.
+   */
+  unavailable?: boolean;
+  scope?: 'provider' | 'model';
 }
 
 export interface PreflightAvailabilityResult {
@@ -55,10 +61,37 @@ const NO_CREDITS_RE =
   /\b(insufficient[_\s-]?(?:balance|credits?|funds?)|no[_\s-]?resource[_\s-]?package|out[_\s-]?of[_\s-]?credits?|no[_\s-]?credits?|payment[_\s-]?required|credit[_\s-]?balance|402)\b|\[1113\]|余额不足|无可用资源包|积分不足|欠费|资源包已用完/i;
 
 const QUOTA_EXHAUSTED_RE =
-  /\b(quota[_\s-]?exhausted|exceeded[^\n]{0,30}quota|usage[_\s-]?limit|daily[_\s-]?limit|weekly[_\s-]?limit|monthly[_\s-]?limit|resource[_\s-]?exhausted|quota[_\s-]?limit)\b|额度已用尽|额度不足|配额耗尽|配额已满/i;
+  /\b(quota[_\s-]?exhausted|exceeded[^\n]{0,30}quota|usage[_\s-]?limit|daily[_\s-]?limit|weekly[_\s-]?limit|monthly[_\s-]?limit|resource[_\s-]?exhausted|quota[_\s-]?limit)\b|额度已用尽|额度不足|配额耗尽|配额已满|每日[^\n]{0,20}额度/i;
 
 const RATE_LIMIT_RE =
-  /\b(429|rate[_\s-]?limit(?:ed)?|too[_\s-]?many[_\s-]?requests|throttl(?:ed|ing)?)\b|限流|请求过于频繁|频率超限/i;
+  /\b(429|rate[_\s-]?limit(?:ed)?|too[_\s-]?many[_\s-]?requests|throttl(?:ed|ing)?)\b|限流|请求过于频繁|频率超限|使用量已超出频率限制|超出频率限制|频率限制/i;
+
+/**
+ * WorkBuddy (credits-based, multi-model) per-model free limit phrases where
+ * switching to another (credit) model is still possible. Such failures are
+ * model-scoped and MUST NOT blacklist the whole provider.
+ */
+const MODEL_SWITCH_HINT_RE = /切换其他模型|切换模型|更换模型|其他模型/i;
+
+const WORKBUDDY_PER_MODEL_LIMIT_RE =
+  /切换其他模型|使用量已超出频率限制|超出频率限制|频率限制|每日[^\n]{0,20}额度|daily[_\s-]?limit|usage[_\s-]?limit/i;
+
+function isWorkBuddyProvider(providerId: string): boolean {
+  return normalizeProviderKey(providerId).startsWith('workbuddy');
+}
+
+/**
+ * True when the failure is a per-model free-tier limit on a WorkBuddy-style
+ * credits provider, so other models (e.g. DeepSeek) remain usable.
+ */
+export function isPerModelSwitchableLimit(providerId: string, hay: string, kind?: string): boolean {
+  if (!isWorkBuddyProvider(providerId)) return false;
+  const k = String(kind || '').toLowerCase();
+  if (k === 'model_rate_limited' || k === 'model_quota_exhausted' || k === 'model_daily_limit') return true;
+  const text = String(hay || '');
+  if (MODEL_SWITCH_HINT_RE.test(text)) return true;
+  return WORKBUDDY_PER_MODEL_LIMIT_RE.test(text);
+}
 
 const BUSY_OCCUPANCY_RE =
   /\b(channel[_\s-]?busy|already[_\s-]?(?:running|in[_\s-]?use|occupied)|profile[_\s-]?lock|concurrent[_\s-]?(?:limit|conflict|busy)|resource[_\s-]?busy|single[_\s-]?flight)\b|正在运行|已被占用|被占用/i;
@@ -183,7 +216,13 @@ export function defaultActionHint(reason: ProviderUnavailableReason): string {
 
 export function classifyProviderFailure(
   error: unknown,
-  opts?: { fallbackKind?: string; priorFailureCount?: number; retryAfterSec?: number; recentlyHealthy?: boolean },
+  opts?: {
+    providerId?: string;
+    fallbackKind?: string;
+    priorFailureCount?: number;
+    retryAfterSec?: number;
+    recentlyHealthy?: boolean;
+  },
 ): ClassifiedProviderFailure {
   const errObj = (error && typeof error === 'object' ? error : {}) as Record<string, unknown>;
   const rawMessage =
@@ -231,6 +270,18 @@ export function classifyProviderFailure(
       detail,
       actionHint: defaultActionHint('no_credits'),
       errorCode: code || (status === 402 ? 'HTTP_402' : 'NO_CREDITS'),
+    };
+  }
+
+  if (opts?.providerId && isPerModelSwitchableLimit(opts.providerId, hay, kind)) {
+    return {
+      reason: 'rate_limited',
+      recoverAfterSec: retryAfterSec ?? DEFAULT_RATE_LIMIT_SEC,
+      detail,
+      actionHint: '该免费模型已达每日限流，已自动切换至积分模型（如 DeepSeek），无需禁用整个供应商。',
+      errorCode: code || 'MODEL_RATE_LIMITED',
+      unavailable: false,
+      scope: 'model',
     };
   }
 

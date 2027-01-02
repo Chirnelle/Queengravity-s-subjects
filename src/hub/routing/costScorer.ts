@@ -6,8 +6,9 @@
  *  - `computeEffectiveBlendedCost`: fold nominal per-1M pricing with a historical
  *    cache-hit rate (and a cache discount factor) into the real effective price.
  *  - `scoreCandidateMultiFactor`: combine six normalized dimensions into a single
- *    ranking score, with a strictly-dominant free tier so a genuinely free node is
- *    never overtaken by a marginally faster paid node.
+ *    ranking score, with a bounded (non-dominant) free-tier weight so a genuinely
+ *    free node is preferred by default but a paid node with materially better
+ *    reliability/health/cost can still win.
  */
 
 // ───────────────────────────── Constants ─────────────────────────────
@@ -51,12 +52,13 @@ export interface MultiFactorWeights {
 }
 
 /**
- * Default weights. `freeTier` strictly dominates the sum of every other weight
- * (100 > 25 + 30 + 15 + 12 + 8 = 90), so a free candidate can never be overtaken
- * by a paid candidate regardless of latency/health/cost.
+ * Default weights. `freeTier` is bounded (35) rather than dominant: it stays the
+ * single heaviest factor, but 35 < 25 + 30 + 15 + 12 + 8 = 90, so a paid candidate
+ * with materially better reliability, health stability, reset urgency and cost can
+ * still outrank a free one instead of being mathematically locked out.
  */
 export const DEFAULT_FACTOR_WEIGHTS: MultiFactorWeights = {
-  freeTier: 100,
+  freeTier: 35,
   resetUrgency: 25,
   effectiveCostInv: 30,
   latencyInv: 15,
@@ -221,7 +223,7 @@ function resetUrgencyRaw(resetUrgencyBonus: number | undefined, expiringSoon: bo
  * together with the effective cost and a per-factor breakdown.
  *
  * Factors:
- *  - `freeTier`        strict-freeness (highest weight; never overtaken by latency)
+ *  - `freeTier`        strict-freeness (largest weight, but bounded/overridable)
  *  - `resetUrgency`    reset-urgency bonus + expiring 5h/day free quota / 48h credits
  *  - `effectiveCostInv` log-inverse of the effective blended cost
  *  - `latencyInv`      inverse of p95 latency (neutral 0.6 with no sample)
