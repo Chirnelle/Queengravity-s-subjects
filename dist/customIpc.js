@@ -50,6 +50,8 @@ const types_1 = require("./hub/providers/types");
 const providerDelete_1 = require("./hub/providerDelete");
 const providerDiscovery_1 = require("./hub/providerDiscovery");
 const providerConnectionTest_1 = require("./hub/providerConnectionTest");
+const agyOfficialCoordinator_1 = require("./hub/agyOfficialCoordinator");
+const agyOfficialCatalog_1 = require("./hub/agyOfficialCatalog");
 const providerPricing_1 = require("./hub/providerPricing");
 const deepseekMonitor_1 = require("./proxy/deepseekMonitor");
 function normalizeWorkbuddyEdition(value) {
@@ -1837,6 +1839,36 @@ function registerCustomModelHandlers(hubOrGetter) {
             ...(hub.traeWorker ? { traeWorker: hub.traeWorker } : {}),
         });
         return { success: result.ok, ...result };
+    });
+    handle('hub:agy-official-action', async (input) => {
+        const raw = input && typeof input === 'object' ? input : {};
+        const action = typeof raw.action === 'string' ? raw.action.trim() : '';
+        if (action === 'toggle') {
+            agyOfficialCoordinator_1.sharedAgyOfficialCoordinator.setEnabled(Boolean(raw.enabled));
+        }
+        else if (action === 'refresh') {
+            await agyOfficialCatalog_1.sharedAgyOfficialCatalog.refresh({ force: true });
+        }
+        else if (action === 'select-model') {
+            const slug = typeof raw.modelSlug === 'string' ? raw.modelSlug.trim() : '';
+            agyOfficialCoordinator_1.sharedAgyOfficialCoordinator.updateSettings(slug ? { selectionMode: 'pinned', pinnedModelSlug: slug } : { selectionMode: 'auto_highest', pinnedModelSlug: undefined });
+        }
+        else if (action === 'revoke') {
+            agyOfficialCoordinator_1.sharedAgyOfficialCoordinator.revokeActiveGrantAndStop({ emergencyStop: false });
+        }
+        else if (action === 'emergency-stop') {
+            agyOfficialCoordinator_1.sharedAgyOfficialCoordinator.revokeActiveGrantAndStop({ emergencyStop: true });
+        }
+        else if (action === 'clear-emergency-stop') {
+            agyOfficialCoordinator_1.sharedAgyOfficialCoordinator.clearEmergencyStop();
+        }
+        else {
+            return { success: false, ok: false, error: 'unknown_agy_official_action' };
+        }
+        const hub = getHub();
+        if (hub && typeof hub.broadcastState === 'function')
+            hub.broadcastState(true);
+        return { success: true, ok: true, status: agyOfficialCoordinator_1.sharedAgyOfficialCoordinator.getStatusSnapshot() };
     });
     handle('hub:refresh-provider-pricing', async (input) => {
         const hub = getHub();

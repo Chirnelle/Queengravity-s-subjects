@@ -15,6 +15,22 @@ export const AGY_OFFICIAL_PROVIDER_ID = 'agy_official' as const;
 export const DEFAULT_CATALOG_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
 
 export type AgyOfficialSelectionMode = 'auto_highest' | 'pinned';
+export type AgyDiscoveredModelInput = AgyNativeModel;
+
+/**
+ * Antigravity Desktop native model slots, used when the standalone `agy` CLI
+ * is absent (`AGY_NOT_FOUND`). `pro` is the high-end read-only advisor;
+ * `flash_lite`/`flash` are the low-end official slots toggled from the HUD.
+ */
+export const DESKTOP_NATIVE_OFFICIAL_MODELS: AgyDiscoveredModelInput[] = [
+  { slug: 'pro', displayName: 'Antigravity Pro (High-End Read-Only Advisor)', tier: 'pro' },
+  { slug: 'flash', displayName: 'Antigravity Flash (Low-End Official)', tier: 'flash' },
+  {
+    slug: 'flash_lite',
+    displayName: 'Antigravity Flash Lite / Helium (Low-End Official)',
+    tier: 'flash_lite',
+  },
+];
 
 export interface AgyOfficialDiscoveredModel {
   slug: string;
@@ -24,6 +40,8 @@ export interface AgyOfficialDiscoveredModel {
   advisorScore: number;
   source: 'agy_cli' | 'runtime_snapshot';
 }
+
+export type AgyOfficialModel = AgyOfficialDiscoveredModel;
 
 export interface AgyOfficialCatalogSnapshot {
   available: boolean;
@@ -155,6 +173,23 @@ export function resolveHighEndOfficialModel(
 }
 
 /**
+ * Resolve low-end official model slots (`flash_lite`/`flash`) from the
+ * discovered catalog, falling back to Desktop native low-end slots when empty.
+ */
+export function resolveLowEndOfficialModels(
+  snapshot?: AgyOfficialCatalogSnapshot | null,
+): AgyOfficialModel[] {
+  const models = (snapshot?.models ?? []).filter(
+    (m) => m.tier === 'flash_lite' || m.tier === 'flash',
+  );
+  if (models.length > 0) return models;
+  return normalizeDiscoveredModels(
+    DESKTOP_NATIVE_OFFICIAL_MODELS.filter((m) => m.tier !== 'pro'),
+    'runtime_snapshot',
+  );
+}
+
+/**
  * Compliance guard: `agy_official` must NEVER enter multi-account Google Pool
  * failover (`googlePoolFailover.ts`) or private token extraction paths.
  */
@@ -213,6 +248,16 @@ export class AgyOfficialCatalog {
     }
     const result = await this.discoverFn(options.binPath, options.env, options.timeoutMs);
     const models = normalizeDiscoveredModels(result.models ?? [], 'agy_cli');
+    if (models.length === 0 && result.error === 'AGY_NOT_FOUND') {
+      const fallbackModels = normalizeDiscoveredModels(DESKTOP_NATIVE_OFFICIAL_MODELS, 'runtime_snapshot');
+      this.snapshot = {
+        available: true,
+        models: fallbackModels,
+        fetchedAt: this.now(),
+        source: 'runtime_snapshot',
+      };
+      return this.snapshot;
+    }
     this.snapshot = {
       available: result.available && models.length > 0,
       models,

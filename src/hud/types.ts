@@ -9,7 +9,7 @@
 export type ThinkingLevel = 'off' | 'low' | 'medium' | 'high';
 
 /** contract_v2 §1 — provider grouping for the Left-Rail popover. */
-export type ProviderCategory = 'official' | 'cli' | 'relay' | 'local' | 'ide';
+export type ProviderCategory = 'native' | 'official' | 'cli' | 'relay' | 'local' | 'ide';
 
 export type AnomalyKind =
   | 'tool_loop'
@@ -2334,6 +2334,7 @@ export const HUB_CHANNELS = {
   deleteProvider: 'hub:delete-provider',
   discoverProviderModels: 'hub:discover-provider-models',
   testProviderConnection: 'hub:test-provider-connection',
+  agyOfficialAction: 'hub:agy-official-action',
   refreshProviderPricing: 'hub:refresh-provider-pricing',
   setLocalModelIdle: 'hub:set-local-model-idle',
   setWebAccess: 'hub:set-web-access',
@@ -2382,6 +2383,7 @@ export type HubIpcAction =
   | 'delete-provider'
   | 'discover-provider-models'
   | 'test-provider-connection'
+  | 'agy-official-action'
   | 'refresh-provider-pricing'
   | 'set-local-model-idle'
   | 'set-web-access'

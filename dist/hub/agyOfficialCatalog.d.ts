@@ -13,6 +13,13 @@ import { discoverAgyModels, type AgyNativeModel } from './drivers/agyNativeDrive
 export declare const AGY_OFFICIAL_PROVIDER_ID: "agy_official";
 export declare const DEFAULT_CATALOG_TTL_MS: number;
 export type AgyOfficialSelectionMode = 'auto_highest' | 'pinned';
+export type AgyDiscoveredModelInput = AgyNativeModel;
+/**
+ * Antigravity Desktop native model slots, used when the standalone `agy` CLI
+ * is absent (`AGY_NOT_FOUND`). `pro` is the high-end read-only advisor;
+ * `flash_lite`/`flash` are the low-end official slots toggled from the HUD.
+ */
+export declare const DESKTOP_NATIVE_OFFICIAL_MODELS: AgyDiscoveredModelInput[];
 export interface AgyOfficialDiscoveredModel {
     slug: string;
     displayName?: string;
@@ -21,6 +28,7 @@ export interface AgyOfficialDiscoveredModel {
     advisorScore: number;
     source: 'agy_cli' | 'runtime_snapshot';
 }
+export type AgyOfficialModel = AgyOfficialDiscoveredModel;
 export interface AgyOfficialCatalogSnapshot {
     available: boolean;
     models: AgyOfficialDiscoveredModel[];
@@ -53,6 +61,11 @@ export declare function normalizeDiscoveredModels(rawModels: AgyNativeModel[], s
  * catalog. Fail-closed if no models are available (never guesses a codename).
  */
 export declare function resolveHighEndOfficialModel(snapshot: AgyOfficialCatalogSnapshot | null | undefined, config?: AgyOfficialResolveConfig): AgyOfficialModelResolution;
+/**
+ * Resolve low-end official model slots (`flash_lite`/`flash`) from the
+ * discovered catalog, falling back to Desktop native low-end slots when empty.
+ */
+export declare function resolveLowEndOfficialModels(snapshot?: AgyOfficialCatalogSnapshot | null): AgyOfficialModel[];
 /**
  * Compliance guard: `agy_official` must NEVER enter multi-account Google Pool
  * failover (`googlePoolFailover.ts`) or private token extraction paths.

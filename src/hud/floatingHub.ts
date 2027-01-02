@@ -1798,6 +1798,8 @@ export function createFloatingHub(deps: FloatingHubDeps): FloatingHub {
     sig += `|rt:${routing?.allowAgentPickEngine ? 1 : 0},${routing?.lockedTarget ?? ''}`;
     const architecture = snap.state?.architecture;
     sig += `|arch:${architecture?.mode ?? ''},${architecture?.previousNonSoloMode ?? ''},${hashUnknown(architecture?.customRule)},${architecture?.strictRestrictions ? '1' : '0'}`;
+    const agyOfficial = (snap.state as unknown as Record<string, unknown> | undefined)?.agyOfficial;
+    sig += `|agyo:${hashUnknown(agyOfficial)}`;
     sig += `|web:${snap.state?.webAccess?.enabled !== false ? 1 : 0}`;
     sig += `|at:${hashUnknown(snap.state?.agentAutoTune)}`;
     sig += `|pa:${hashUnknown(snap.state?.providerAvailability)}`;
@@ -6321,6 +6323,43 @@ export function createFloatingHub(deps: FloatingHubDeps): FloatingHub {
             };
           }
           void pullHubState();
+          renderPopover();
+          return;
+        }
+        case 'agy-official-toggle': {
+          const enabled = value === 'true';
+          await ipc.invoke(hubIpcChannel('agy-official-action'), { action: 'toggle', enabled });
+          await pullHubState();
+          renderPopover();
+          return;
+        }
+        case 'agy-official-refresh': {
+          await ipc.invoke(hubIpcChannel('agy-official-action'), { action: 'refresh' });
+          await pullHubState();
+          renderPopover();
+          return;
+        }
+        case 'agy-official-model-select': {
+          await ipc.invoke(hubIpcChannel('agy-official-action'), { action: 'select-model', modelSlug: value });
+          await pullHubState();
+          renderPopover();
+          return;
+        }
+        case 'agy-official-revoke': {
+          await ipc.invoke(hubIpcChannel('agy-official-action'), { action: 'revoke' });
+          await pullHubState();
+          renderPopover();
+          return;
+        }
+        case 'agy-official-emergency-stop': {
+          await ipc.invoke(hubIpcChannel('agy-official-action'), { action: 'emergency-stop' });
+          await pullHubState();
+          renderPopover();
+          return;
+        }
+        case 'agy-official-clear-emergency-stop': {
+          await ipc.invoke(hubIpcChannel('agy-official-action'), { action: 'clear-emergency-stop' });
+          await pullHubState();
           renderPopover();
           return;
         }

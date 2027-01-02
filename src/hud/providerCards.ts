@@ -192,6 +192,7 @@ export function renderRouting(snapshot: HubPublicSnapshot | null): string {
 }
 
 const CATEGORY_LABELS: Record<string, string> = {
+  native: 'Native',
   official: 'Official API',
   cli: 'Agent CLI',
   relay: 'Relays',
@@ -200,6 +201,7 @@ const CATEGORY_LABELS: Record<string, string> = {
 };
 
 function categoryOf(provider: VisibleProviderSummary): string {
+  if (provider.id === 'agy_official' || provider.category === 'native') return 'native';
   if (provider.driver === 'ide' || provider.category === 'ide') return 'ide';
   if (provider.category) return provider.category;
   if (provider.driver === 'cli_subagent') return 'cli';
@@ -744,7 +746,7 @@ function renderProviderHeader(deps: ProviderCardDeps, provider: VisibleProviderS
   const loginLabel = isWorkbuddy && wbLoggedIn ? 'Switch Account \u2197' : 'Login \u2197';
   const checkinLoggedIn =
     isCheckin && deps.snapshot?.providerCheckins?.[provider.id]?.loggedIn === true;
-  const checkinLoginLabel = checkinLoggedIn ? 'Re-login \u2197' : 'Authorize \u2197';
+  const checkinLoginLabel = checkinLoggedIn ? 'Switch Account \u2197' : 'Login \u2197';
   const loginBtn =
     kind === 'cli' && isCheckin && !isWorkbuddy
       ? `<button type="button" class="agy-hub-btn agy-hub-btn--sm" ` +
@@ -786,7 +788,7 @@ function renderProviderHeader(deps: ProviderCardDeps, provider: VisibleProviderS
     `<span class="agy-hub-head-rate agy-hub-tabular" title="Live tok/s rate" aria-label="Token rate" data-agy-head-rate="${esc(provider.id)}">${esc(rate)}</span>` +
     `</div>` +
     `<div class="agy-hub-provider-type-row">` +
-    `<span class="agy-hub-cat-pill">${esc(CATEGORY_LABELS[cat] || cat)}</span>` +
+    `<span class="agy-hub-cat-pill${cat === 'native' ? ' agy-hub-cat-pill--native' : ''}">${esc(CATEGORY_LABELS[cat] || cat)}</span>` +
     `<span class="agy-hub-dot ${statusDotClass(provider, deps.snapshot)}" aria-hidden="true"></span>` +
     `<span class="agy-hub-head-spacer"></span>` +
     pinBtn +
@@ -2160,36 +2162,47 @@ export function renderAgyOfficialCard(deps: WorkbuddyCardDeps): string {
       return `<option value="${esc(m.slug)}"${sel}>${label}</option>`;
     }),
   ].join('');
-  const badgeText = enabled ? 'Escalation Only' : 'Disabled · Saving Quota';
+  const icons = iconMap(deps);
+  const emergencyStop = Boolean((agyState as { emergencyStop?: boolean } | undefined)?.emergencyStop);
+  const active = enabled && !emergencyStop;
+  const pinned = (deps.snapshot?.state?.ui?.pinnedSlots || []).includes('agy_official');
+  const badgeText = emergencyStop ? 'Emergency Stopped' : active ? 'ON · Low-End Native Active' : 'Disabled · Saving Quota';
+  const badgeClass = active ? 'agy-hub-badge agy-hub-badge--active-red' : 'agy-hub-badge';
   const grantBanner = agyState?.activeGrant
-    ? `<div class="agy-hub-banner agy-hub-banner--warn">Active Verbal Grant (${esc(agyState.activeGrant.grantId)}) <button type="button" class="agy-hub-btn agy-hub-btn--xs" data-action="agy-official-revoke">Revoke</button></div>`
+    ? `<div class="agy-hub-banner agy-hub-banner--warn"><span>Active Verbal Grant (<code>${esc(agyState.activeGrant.grantId)}</code>)</span><button type="button" class="agy-hub-btn agy-hub-btn--xs" data-agy-hub-control="agy-official-revoke">Revoke</button></div>`
     : '';
+  const stopBanner = emergencyStop
+    ? `<div class="agy-hub-banner agy-hub-banner--warn"><span>Emergency Stop active — calls paused.</span><button type="button" class="agy-hub-btn agy-hub-btn--xs" data-agy-hub-control="agy-official-clear-emergency-stop">Resume</button></div>`
+    : '';
+  const pinBtn = `<button type="button" class="agy-hub-btn agy-hub-btn--sm${pinned ? ' agy-hub-active' : ''}" data-agy-hub-control="pin" data-agy-hub-value="agy_official" aria-pressed="${pinned ? 'true' : 'false'}">${pinned ? 'Pinned' : 'Pin'}</button>`;
   return (
     `<div class="agy-hub-panel-head">` +
-    `<div class="agy-hub-panel-title"><strong>${esc(provider?.label || 'Agy Official')}</strong> <span class="agy-hub-badge">${badgeText}</span></div>` +
-    `<div class="agy-hub-panel-sub">Official native path only · Zero token extraction · Zero multi-account pool</div>` +
-    `</div>` +
-    `<div class="agy-hub-panel-body">` +
-    grantBanner +
-    `<div class="agy-hub-card">` +
-    `<div class="agy-hub-row"><span>Enable for Loop-Deadlock Escalation (default OFF)</span>` +
-    `<button type="button" class="agy-hub-btn agy-hub-btn--sm" data-action="agy-official-toggle" data-enabled="${enabled ? 'false' : 'true'}">${enabled ? 'Disable' : 'Enable'}</button></div>` +
-    `<div class="agy-hub-note">Never joins auto / free_first pools. Unlocks only when main agent + faithful cheap subagents hit a loop, or on explicit user verbal authorization.</div>` +
-    `</div>` +
-    `<div class="agy-hub-card">` +
-    `<div class="agy-hub-row"><label>High-End Advisor Slot (Dynamic)</label>` +
-    `<button type="button" class="agy-hub-btn agy-hub-btn--xs" data-action="agy-official-refresh">Refresh Models</button></div>` +
-    `<select class="agy-hub-select" data-action="agy-official-model-select">${optionsHtml}</select>` +
-    `<div class="agy-hub-note">Resolved target: <code>${esc(previewModel)}</code> (no hardcoded codenames).</div>` +
-    `</div>` +
-    `<div class="agy-hub-card">` +
-    `<div class="agy-hub-row"><span>Minimal-Context Advisory Budget</span><code>&le; ${maxInputTokens} input tokens</code></div>` +
-    `<div class="agy-hub-row"><span>Quota Guardrails</span><code>concurrency=1 · session=${maxPerSession} · day=${maxPerDay}</code></div>` +
-    `<div class="agy-hub-row"><span>Emergency Kill Switch</span><button type="button" class="agy-hub-btn agy-hub-btn--xs agy-hub-btn--danger" data-action="agy-official-emergency-stop">Emergency Stop</button></div>` +
-    `<div class="agy-hub-conn-actions">${renderTestConnectionBtn('agy_official')}</div>` +
-    renderTestConnectionFeedback(deps, 'agy_official') +
-    `</div>` +
-    `</div>`
+    `<div class="agy-hub-provider-title-row">` +
+    renderIconSlot('agy_official', 'Agy Official', icons, undefined, 'agy-hub-icon-slot--sm') +
+    `<div class="agy-hub-panel-title agy-hub-provider-name">${esc(provider?.label || 'Agy Official')}</div>` +
+    `<span class="agy-hub-head-spacer"></span><span class="${badgeClass}">${badgeText}</span></div>` +
+    `<div class="agy-hub-provider-type-row"><span class="agy-hub-cat-pill agy-hub-cat-pill--native">Native</span>` +
+    `<span class="agy-hub-panel-sub">Official native path · Zero token extraction</span>` +
+    `<span class="agy-hub-head-spacer"></span>${pinBtn}</div></div>` +
+    `<div class="agy-hub-panel-body agy-hub-card-stack">${grantBanner}${stopBanner}` +
+    `<div class="agy-hub-card agy-hub-native-hero${active ? ' agy-hub-native-hero--active' : ''}">` +
+    `<div class="agy-hub-row"><span>${active ? '<span class="agy-hub-dot-live" aria-hidden="true"></span>' : ''}<strong>Low-End Official Proxy</strong></span>` +
+    `<button type="button" class="agy-hub-btn agy-hub-btn--sm${active ? ' agy-hub-btn--active-red' : ''}" data-agy-hub-control="agy-official-toggle" data-agy-hub-value="${enabled ? 'false' : 'true'}" aria-pressed="${enabled ? 'true' : 'false'}">${active ? 'ON · Active (Click to Disable)' : 'OFF · Click to Enable'}</button></div>` +
+    `<div class="agy-hub-chip-row"><span class="agy-hub-pill agy-hub-pill--sub">Helium / flash_lite</span><span class="agy-hub-pill agy-hub-pill--sub">flash</span><span class="agy-hub-pill agy-hub-pill--sub">Excluded from auto</span></div>` +
+    `<div class="agy-hub-note">Default OFF — manually turn ON (button turns red) to proxy low-end official models.</div></div>` +
+    `<div class="agy-hub-card"><div class="agy-hub-row"><strong>High-End Advisor Slot (Dynamic)</strong>` +
+    `<button type="button" class="agy-hub-btn agy-hub-btn--xs" data-agy-hub-control="agy-official-refresh">Refresh Models</button></div>` +
+    `<div class="agy-hub-banner agy-hub-banner--readonly" style="margin:8px 0;">Read-Only Advisor · Direct code edits FORBIDDEN (Carbon / pro). Unlocks only on user verbal auth or genuine loop deadlock.</div>` +
+    `<select class="agy-hub-select" data-agy-hub-control="agy-official-model-select">${optionsHtml}</select>` +
+    `<div class="agy-hub-note">Resolved target: <code>${esc(previewModel)}</code> (no hardcoded codenames).</div></div>` +
+    `<div class="agy-hub-card"><div class="agy-hub-card-title">Quota Guardrails &amp; Connection</div>` +
+    `<div class="agy-hub-kpi-grid">` +
+    `<div class="agy-hub-kpi-cell"><span class="agy-hub-kpi-label">Input Budget</span><span class="agy-hub-kpi-val">&le; ${maxInputTokens} tok</span></div>` +
+    `<div class="agy-hub-kpi-cell"><span class="agy-hub-kpi-label">Concurrency</span><span class="agy-hub-kpi-val">1 (Serial)</span></div>` +
+    `<div class="agy-hub-kpi-cell"><span class="agy-hub-kpi-label">Quota Cap</span><span class="agy-hub-kpi-val">${maxPerSession}/sess · ${maxPerDay}/day</span></div></div>` +
+    `<div class="agy-hub-conn-actions">${renderTestConnectionBtn('agy_official')}` +
+    `<button type="button" class="agy-hub-btn agy-hub-btn--sm agy-hub-btn--danger" data-agy-hub-control="agy-official-emergency-stop">Emergency Stop</button></div>` +
+    renderTestConnectionFeedback(deps, 'agy_official') + `</div></div>`
   );
 }
 

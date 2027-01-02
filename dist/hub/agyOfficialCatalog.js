@@ -1,9 +1,10 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.sharedAgyOfficialCatalog = exports.AgyOfficialCatalog = exports.DEFAULT_CATALOG_TTL_MS = exports.AGY_OFFICIAL_PROVIDER_ID = void 0;
+exports.sharedAgyOfficialCatalog = exports.AgyOfficialCatalog = exports.DESKTOP_NATIVE_OFFICIAL_MODELS = exports.DEFAULT_CATALOG_TTL_MS = exports.AGY_OFFICIAL_PROVIDER_ID = void 0;
 exports.scoreOfficialModelForAdvisor = scoreOfficialModelForAdvisor;
 exports.normalizeDiscoveredModels = normalizeDiscoveredModels;
 exports.resolveHighEndOfficialModel = resolveHighEndOfficialModel;
+exports.resolveLowEndOfficialModels = resolveLowEndOfficialModels;
 exports.assertNotAgyOfficialPoolTarget = assertNotAgyOfficialPoolTarget;
 /**
  * Dynamic official model catalog for `Agy Official` (`agy_official`).
@@ -19,6 +20,20 @@ exports.assertNotAgyOfficialPoolTarget = assertNotAgyOfficialPoolTarget;
 const agyNativeDriver_1 = require("./drivers/agyNativeDriver");
 exports.AGY_OFFICIAL_PROVIDER_ID = 'agy_official';
 exports.DEFAULT_CATALOG_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
+/**
+ * Antigravity Desktop native model slots, used when the standalone `agy` CLI
+ * is absent (`AGY_NOT_FOUND`). `pro` is the high-end read-only advisor;
+ * `flash_lite`/`flash` are the low-end official slots toggled from the HUD.
+ */
+exports.DESKTOP_NATIVE_OFFICIAL_MODELS = [
+    { slug: 'pro', displayName: 'Antigravity Pro (High-End Read-Only Advisor)', tier: 'pro' },
+    { slug: 'flash', displayName: 'Antigravity Flash (Low-End Official)', tier: 'flash' },
+    {
+        slug: 'flash_lite',
+        displayName: 'Antigravity Flash Lite / Helium (Low-End Official)',
+        tier: 'flash_lite',
+    },
+];
 /**
  * Score a discovered official model for high-end advisory duty using generic
  * capability/tier signals only (no hardcoded release codenames).
@@ -116,6 +131,16 @@ function resolveHighEndOfficialModel(snapshot, config = {}) {
     };
 }
 /**
+ * Resolve low-end official model slots (`flash_lite`/`flash`) from the
+ * discovered catalog, falling back to Desktop native low-end slots when empty.
+ */
+function resolveLowEndOfficialModels(snapshot) {
+    const models = (snapshot?.models ?? []).filter((m) => m.tier === 'flash_lite' || m.tier === 'flash');
+    if (models.length > 0)
+        return models;
+    return normalizeDiscoveredModels(exports.DESKTOP_NATIVE_OFFICIAL_MODELS.filter((m) => m.tier !== 'pro'), 'runtime_snapshot');
+}
+/**
  * Compliance guard: `agy_official` must NEVER enter multi-account Google Pool
  * failover (`googlePoolFailover.ts`) or private token extraction paths.
  */
@@ -157,6 +182,16 @@ class AgyOfficialCatalog {
         }
         const result = await this.discoverFn(options.binPath, options.env, options.timeoutMs);
         const models = normalizeDiscoveredModels(result.models ?? [], 'agy_cli');
+        if (models.length === 0 && result.error === 'AGY_NOT_FOUND') {
+            const fallbackModels = normalizeDiscoveredModels(exports.DESKTOP_NATIVE_OFFICIAL_MODELS, 'runtime_snapshot');
+            this.snapshot = {
+                available: true,
+                models: fallbackModels,
+                fetchedAt: this.now(),
+                source: 'runtime_snapshot',
+            };
+            return this.snapshot;
+        }
         this.snapshot = {
             available: result.available && models.length > 0,
             models,

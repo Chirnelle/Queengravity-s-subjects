@@ -623,6 +623,16 @@ function validateArguments(name, args) {
       throw fail('Provide the exact task_id returned by a previous hub call.');
     return;
   }
+  if (name === 'request_agy_official_advisory') {
+    if (args.trigger !== 'user_verbal_auth' && args.trigger !== 'loop_deadlock') throw fail('trigger must be user_verbal_auth or loop_deadlock.');
+    if (!isPlainObject(args.brief)) throw fail('brief must be an object.');
+    return;
+  }
+  if (name === 'settle_agy_official_advisory') {
+    if (typeof args.ticket_id !== 'string' || !args.ticket_id.trim()) throw fail('ticket_id is required.');
+    if (!['success','error','aborted','rate_limited'].includes(args.outcome)) throw fail('Invalid outcome.');
+    return;
+  }
   if (name === 'get_task_status') {
     const allowed = ['task_id'];
     if (Object.keys(args).some((key) => !allowed.includes(key))) throw fail('Unsupported tool argument.');
@@ -748,7 +758,7 @@ function buildCheckpointHttpBody(checkpoint) {
 function buildServerHubTools(profile, snapshot, sessionId) {
   const tools = buildHubToolsForProfile(profile, snapshot, sessionId);
   if (!Array.isArray(tools)) return tools;
-  return tools.map((tool) => {
+  const mapped = tools.map((tool) => {
     if (!tool || typeof tool !== 'object') return tool;
     if (tool.name === 'read_manifest') {
       const inputSchema = isPlainObject(tool.inputSchema) ? tool.inputSchema : {};
@@ -815,6 +825,39 @@ function buildServerHubTools(profile, snapshot, sessionId) {
     }
     return tool;
   });
+  const existingNames = new Set(mapped.map((tool) => tool?.name));
+  if (!existingNames.has('request_agy_official_advisory')) {
+    mapped.push({
+      name: 'request_agy_official_advisory',
+      description: 'Request a strictly READ-ONLY advisory ticket for Agy Official high-end model (e.g. Carbon / native pro slot). Unlocks ONLY via user_verbal_auth or loop_deadlock. High-end official models are FORBIDDEN from direct edits; always invoke invoke_subagent(TypeName="research", Model="pro") with compiledPrompt, then delegate implementation to cheap Hub workers.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          trigger: { type: 'string', enum: ['user_verbal_auth', 'loop_deadlock'] },
+          user_authorization_quote: { type: 'string' },
+          session_id: { type: 'string' },
+          brief: { type: 'object' },
+        },
+        required: ['trigger', 'brief'],
+      },
+    });
+  }
+  if (!existingNames.has('settle_agy_official_advisory')) {
+    mapped.push({
+      name: 'settle_agy_official_advisory',
+      description: 'Settle an Agy Official advisory ticket after the read-only invoke_subagent(TypeName="research", Model="pro") finishes.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          ticket_id: { type: 'string' },
+          outcome: { type: 'string', enum: ['success', 'error', 'aborted', 'rate_limited'] },
+          summary: { type: 'string' },
+        },
+        required: ['ticket_id', 'outcome'],
+      },
+    });
+  }
+  return mapped;
 }
 
 function validateOrchestratorId(value, field) {
@@ -967,6 +1010,19 @@ async function handleOrchestratorTool(name, args, extra, options, timeoutMs) {
     const resolvedSessionId = configuredSessionId ?? argSid ?? null;
     const capsSessionOpt = resolvedSessionId ? { sessionId: resolvedSessionId } : {};
     const result = await requestJson(runtime, '/_hub/orchestrator/capabilities', { signal, limit: 65536, ...capsSessionOpt });
+    const agyStatus = await requestJson(runtime, '/_hub/agy-official/status', { signal, limit: 16384 }).catch(() => null);
+    if (result && typeof result === 'object') {
+      result.agyOfficial = {
+        lowEndEnabled: Boolean(agyStatus?.settings?.enabled ?? agyStatus?.enabled),
+        lowEndNativeModels: ['flash_lite', 'flash'],
+        highEndAdvisor: {
+          readOnly: true,
+          directEditsForbidden: true,
+          nativeSubagent: { typeName: 'research', model: 'pro' },
+          unlockVia: 'request_agy_official_advisory',
+        },
+      };
+    }
     return textResult(capOrchestratorText(JSON.stringify(sanitizeHubValue(result, runtime.token))));
   }
   if (name === 'swarm_control') {
@@ -1618,6 +1674,37 @@ export function createHubServer(
         const result = await requestJson(runtime, '/_hub/abort', { signal, body: { task_id: args.task_id }, limit: 65536 });
         const text = JSON.stringify({ ok: Boolean(result?.ok), taskId: result?.taskId ?? args.task_id, status: result?.status ?? 'unknown' });
         return textResult(`${text}\n${formatHubRoutingStatus(snapshot)}`);
+      }
+      if (params.name === 'request_agy_official_advisory') {
+        const result = await requestJson(runtime, '/_hub/agy-official/advisory/request', {
+          signal,
+          body: {
+            sessionId: args.session_id || resolveConfiguredSessionId(options) || 'default',
+            trigger: args.trigger,
+            ...(args.user_authorization_quote ? { userAuthorizationQuote: args.user_authorization_quote } : {}),
+            brief: args.brief,
+          },
+          limit: 65536,
+        });
+        if (result?.ok) {
+          return textResult(JSON.stringify({
+            ...sanitizeHubValue(result, runtime.token),
+            nativeSubagent: { typeName: 'research', model: 'pro', readOnly: true, directEditsForbidden: true },
+          }));
+        }
+        return textResult(JSON.stringify(sanitizeHubValue(result, runtime.token)), true);
+      }
+      if (params.name === 'settle_agy_official_advisory') {
+        const result = await requestJson(runtime, '/_hub/agy-official/advisory/settle', {
+          signal,
+          body: {
+            ticketId: args.ticket_id,
+            outcome: args.outcome,
+            ...(args.summary ? { summary: args.summary } : {}),
+          },
+          limit: 65536,
+        });
+        return textResult(JSON.stringify(sanitizeHubValue(result, runtime.token)), !result?.ok);
       }
       if (params.name === 'get_task_status') {
         const snap = snapshot;

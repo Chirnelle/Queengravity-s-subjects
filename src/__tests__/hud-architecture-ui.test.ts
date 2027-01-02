@@ -264,7 +264,8 @@ describe('Batch 1 — HUD architecture bar rendering', () => {
     const soloHtml = renderSoloShortcut(snapshot);
     expect(soloHtml).toContain('agy-hub-solo-btn--active');
     expect(soloHtml).toContain('aria-pressed="true"');
-    expect(soloHtml).toContain('Solo · Restore Orchestrator');
+    expect(soloHtml).toContain('>Solo</button>');
+    expect(soloHtml).toContain('Restore Orchestrator');
     expect(soloHtml).toContain('data-agy-hub-value="restore"');
 
     const peerHtml = renderPeerReviewRow(snapshot);
@@ -395,7 +396,8 @@ describe('Batch 1 — floatingHub architecture control dispatch', () => {
     expect(ipc.invoke).not.toHaveBeenCalledWith('hub:set-peer-review', expect.anything());
 
     const soloBtn = popover.querySelector<HTMLElement>('[data-agy-hub-control="toggle-solo"]')!;
-    expect(soloBtn.textContent).toContain('Restore Custom');
+    expect(soloBtn.textContent).toBe('Solo');
+    expect(soloBtn.getAttribute('title')).toContain('Restore Custom');
     soloBtn.click();
     await flush();
     expect(ipc.invoke).toHaveBeenCalledWith('hub:set-architecture', { restorePrevious: true });

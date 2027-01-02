@@ -1570,7 +1570,7 @@ export interface HubRuntimeInfo {
  * Contract v2 §1 — Telemetry, anomalies, analytics
  * ------------------------------------------------------------------ */
 
-export type ProviderCategory = 'official' | 'cli' | 'relay' | 'local' | 'ide';
+export type ProviderCategory = 'native' | 'official' | 'cli' | 'relay' | 'local' | 'ide';
 
 export type AnomalyKind =
   | 'tool_loop'

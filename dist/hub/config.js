@@ -505,7 +505,7 @@ function createDefaultProvidersConfig() {
         {
             id: 'agy_official',
             label: 'Agy Official',
-            category: 'official',
+            category: 'native',
             driver: 'agy_official_native',
             quota_driver: 'agy_official_ledger',
             dynamic_models: true,
@@ -794,12 +794,15 @@ function normalizeProviderEntry(p, onLegacyMigrated) {
         ...((0, types_1.isThinkingLevel)(p.thinking_level) ? { thinking_level: p.thinking_level } : {}),
         ...(typeof p.cli_command === 'string' ? { cli_command: p.cli_command } : {}),
         ...(typeof p.dynamic_models === 'boolean' ? { dynamic_models: p.dynamic_models } : {}),
-        ...(p.category === 'official' ||
+        ...(p.category === 'native' ||
+            p.category === 'official' ||
             p.category === 'cli' ||
             p.category === 'relay' ||
             p.category === 'local' ||
             p.category === 'ide'
-            ? { category: p.category }
+            ? p.id === 'agy_official'
+                ? { category: 'native' }
+                : { category: p.category }
             : {}),
         ...(typeof p.ideType === 'string' && p.ideType.trim() ? { ideType: p.ideType.trim() } : {}),
         ...(workbuddySource ? { workbuddySource } : {}),
@@ -1365,7 +1368,7 @@ function isBuiltinProviderId(providerId) {
 }
 /** Contract v2 §4 — category tagging for the default provider set. */
 const DEFAULT_PROVIDER_CATEGORIES = {
-    agy_official: 'official',
+    agy_official: 'native',
     deepseek: 'official',
     google_gemini: 'official',
     zhipu: 'official',
@@ -1393,7 +1396,10 @@ const LOCAL_PROVIDER_IDS = new Set([
     'aphrodite',
 ]);
 function categoryForProvider(provider) {
-    if (provider.category === 'official' ||
+    if (provider.id === 'agy_official')
+        return 'native';
+    if (provider.category === 'native' ||
+        provider.category === 'official' ||
         provider.category === 'cli' ||
         provider.category === 'relay' ||
         provider.category === 'local' ||

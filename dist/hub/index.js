@@ -66,6 +66,7 @@ const traeWorkerManager_1 = require("./ide/traeWorkerManager");
 const swarm_1 = require("./swarm");
 const contractV1_1 = require("./contractV1");
 const hudVisualState_1 = require("./hudVisualState");
+const agyOfficialCoordinator_1 = require("./agyOfficialCoordinator");
 const IDLE_CLI_PROVIDER_IDS = new Set([
     'workbuddy-cn',
     'workbuddy-intl',
@@ -2079,6 +2080,15 @@ async function createHubRuntime(options) {
                 base.freeAuthSession = freeAuthSession;
             base.traeWorker = traeWorker.getPublicStatus();
             base.swarm = swarm.getPublicSnapshot();
+            const agySnap = agyOfficialCoordinator_1.sharedAgyOfficialCoordinator.getStatusSnapshot();
+            base.state.agyOfficial = {
+                ...agySnap.settings,
+                activeGrant: agySnap.activeGrant,
+                emergencyStop: agySnap.emergencyStop,
+                discoveredModels: agySnap.catalog?.models ?? [],
+                resolvedModelPreview: agySnap.resolvedPreviewModel,
+                resolvedPreviewModel: agySnap.resolvedPreviewModel,
+            };
             let snapshotChanged = false;
             try {
                 snapshotHasher.writeObjectExcludingKey(base, 'revision');

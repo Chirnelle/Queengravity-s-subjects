@@ -1150,7 +1150,7 @@ export interface HubRuntimeInfo {
     /** Single-authority owner: Antigravity desktop built-in Hub always takes precedence over standalone daemon. */
     owner?: 'desktop' | 'daemon';
 }
-export type ProviderCategory = 'official' | 'cli' | 'relay' | 'local' | 'ide';
+export type ProviderCategory = 'native' | 'official' | 'cli' | 'relay' | 'local' | 'ide';
 export type AnomalyKind = 'tool_loop' | 'retry_storm' | 'hanging' | 'awaiting_approval' | 'provider_auth_401' | 'provider_billing_402' | 'provider_rate_limit_429' | 'context_high' | 'fatal' | 'circuit_broken';
 export type AnomalySeverity = 'urgent_loop' | 'blocking' | 'hanging' | 'context' | 'fatal_transient';
 export interface SubagentAnomaly {

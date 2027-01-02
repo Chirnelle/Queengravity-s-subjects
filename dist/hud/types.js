@@ -1023,6 +1023,7 @@ exports.HUB_CHANNELS = {
     deleteProvider: 'hub:delete-provider',
     discoverProviderModels: 'hub:discover-provider-models',
     testProviderConnection: 'hub:test-provider-connection',
+    agyOfficialAction: 'hub:agy-official-action',
     refreshProviderPricing: 'hub:refresh-provider-pricing',
     setLocalModelIdle: 'hub:set-local-model-idle',
     setWebAccess: 'hub:set-web-access',

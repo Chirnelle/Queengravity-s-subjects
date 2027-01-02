@@ -22,6 +22,10 @@ function evaluateProviderReadiness(input) {
     if (!provider || !providerId) {
         return block('disabled', 'Provider is missing an id');
     }
+    // 0. Agy Official is native-only (manual HUD toggle for low-end models; read-only escalation for high-end).
+    if (normId === 'agy_official' || provider.driver === 'agy_official_native') {
+        return block('escalation_only', 'Agy Official is native-only: low-end official models (flash_lite/flash) require manual HUD toggle ON; high-end read-only advisor (pro) unlocks on user verbal auth or loop deadlock via request_agy_official_advisory + invoke_subagent(TypeName="research", Model="pro")');
+    }
     // 1. Manually disabled providers.
     const disabled = input.disabledProviders ?? [];
     if (disabled.some((entry) => {

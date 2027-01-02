@@ -149,6 +149,7 @@ function hudProviderMatchesFreeBlueprint(blueprintId, providerId) {
     return Boolean(bp && normalizeHudFreeId(bp.label) === provNorm);
 }
 const CATEGORY_LABELS = {
+    native: 'Native',
     official: 'Official API',
     cli: 'Agent CLI',
     relay: 'Relays',
@@ -171,6 +172,8 @@ function iconMap(deps) {
     return toIconMap(deps.iconUrls);
 }
 function categoryOf(provider) {
+    if (provider.id === 'agy_official' || provider.category === 'native')
+        return 'native';
     if (provider.driver === 'ide' || provider.category === 'ide')
         return 'ide';
     if (provider.category)
@@ -393,7 +396,7 @@ function renderSoloShortcut(snapshot, opts) {
     const isSolo = arch.mode === 'solo';
     const restoreMode = arch.previousNonSoloMode ?? 'demiurge';
     const restoreLabel = architectureLabel(restoreMode);
-    const label = isSolo ? `Solo \u00b7 Restore ${restoreLabel}` : 'Solo';
+    const label = 'Solo';
     const title = isSolo
         ? `Restore ${restoreLabel} architecture`
         : 'Switch to Solo mode (subagent dispatch disabled)';

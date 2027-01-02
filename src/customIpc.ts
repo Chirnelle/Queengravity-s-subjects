@@ -25,6 +25,8 @@ import { parseProviderId } from './hub/providers/types';
 import { deleteProviderForHub } from './hub/providerDelete';
 import { discoverProviderModelsForHub } from './hub/providerDiscovery';
 import { testProviderConnectionForHub } from './hub/providerConnectionTest';
+import { sharedAgyOfficialCoordinator } from './hub/agyOfficialCoordinator';
+import { sharedAgyOfficialCatalog } from './hub/agyOfficialCatalog';
 import { autoRefreshProviderPricingForHub, refreshProviderPricingForHub } from './hub/providerPricing';
 import type { HudVisualTelemetry } from './hub/hudVisualState';
 import {
@@ -1762,6 +1764,31 @@ export function registerCustomModelHandlers(hubOrGetter?: any): void {
       },
     );
     return { success: result.ok, ...result };
+  });
+  handle('hub:agy-official-action', async (input: unknown) => {
+    const raw = input && typeof input === 'object' ? (input as Record<string, unknown>) : {};
+    const action = typeof raw.action === 'string' ? raw.action.trim() : '';
+    if (action === 'toggle') {
+      sharedAgyOfficialCoordinator.setEnabled(Boolean(raw.enabled));
+    } else if (action === 'refresh') {
+      await sharedAgyOfficialCatalog.refresh({ force: true });
+    } else if (action === 'select-model') {
+      const slug = typeof raw.modelSlug === 'string' ? raw.modelSlug.trim() : '';
+      sharedAgyOfficialCoordinator.updateSettings(
+        slug ? { selectionMode: 'pinned', pinnedModelSlug: slug } : { selectionMode: 'auto_highest', pinnedModelSlug: undefined },
+      );
+    } else if (action === 'revoke') {
+      sharedAgyOfficialCoordinator.revokeActiveGrantAndStop({ emergencyStop: false });
+    } else if (action === 'emergency-stop') {
+      sharedAgyOfficialCoordinator.revokeActiveGrantAndStop({ emergencyStop: true });
+    } else if (action === 'clear-emergency-stop') {
+      sharedAgyOfficialCoordinator.clearEmergencyStop();
+    } else {
+      return { success: false, ok: false, error: 'unknown_agy_official_action' };
+    }
+    const hub = getHub();
+    if (hub && typeof hub.broadcastState === 'function') hub.broadcastState(true);
+    return { success: true, ok: true, status: sharedAgyOfficialCoordinator.getStatusSnapshot() };
   });
   handle('hub:refresh-provider-pricing', async (input: unknown) => {
     const hub = getHub();

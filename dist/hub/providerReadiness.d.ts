@@ -5,7 +5,7 @@
  * reminder hook and diagnostics so the "Free Workers Ready" count reflects what
  * can actually be dispatched right now.
  */
-export type ProviderBlockReason = 'disabled' | 'unavailable' | 'not_logged_in' | 'missing_api_key' | 'no_models' | 'all_models_unavailable' | 'provider_cooldown';
+export type ProviderBlockReason = 'disabled' | 'unavailable' | 'not_logged_in' | 'missing_api_key' | 'no_models' | 'all_models_unavailable' | 'provider_cooldown' | 'escalation_only';
 export interface ProviderReadinessResult {
     providerId: string;
     ready: boolean;

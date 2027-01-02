@@ -7,7 +7,7 @@
  */
 export type ThinkingLevel = 'off' | 'low' | 'medium' | 'high';
 /** contract_v2 §1 — provider grouping for the Left-Rail popover. */
-export type ProviderCategory = 'official' | 'cli' | 'relay' | 'local' | 'ide';
+export type ProviderCategory = 'native' | 'official' | 'cli' | 'relay' | 'local' | 'ide';
 export type AnomalyKind = 'tool_loop' | 'retry_storm' | 'hanging' | 'awaiting_approval' | 'provider_auth_401' | 'provider_billing_402' | 'provider_rate_limit_429' | 'context_high' | 'fatal' | 'circuit_broken';
 export type AnomalySeverity = 'urgent_loop' | 'blocking' | 'hanging' | 'context' | 'fatal_transient';
 export type AgentAutoTuneMode = 'off' | 'approve' | 'auto_safe';
@@ -1372,6 +1372,7 @@ export declare const HUB_CHANNELS: {
     readonly deleteProvider: "hub:delete-provider";
     readonly discoverProviderModels: "hub:discover-provider-models";
     readonly testProviderConnection: "hub:test-provider-connection";
+    readonly agyOfficialAction: "hub:agy-official-action";
     readonly refreshProviderPricing: "hub:refresh-provider-pricing";
     readonly setLocalModelIdle: "hub:set-local-model-idle";
     readonly setWebAccess: "hub:set-web-access";
@@ -1382,7 +1383,7 @@ export declare const HUB_CHANNELS: {
     readonly advisorControl: "hub:advisor-control";
 };
 /** Every `hub:*` invoke action understood by the HUD. */
-export type HubIpcAction = 'get-state' | 'set-routing' | 'set-architecture' | 'advisor-control' | 'set-peer-review' | 'set-workbuddy' | 'set-provider-setting' | 'set-pinned-slots' | 'ack-provider-alerts' | 'recheck-provider' | 'set-capsule-metric' | 'refresh-quota' | 'reload-config' | 'abort-task' | 'get-task' | 'send-task-message' | 'get-analytics' | 'abort-activity' | 'recover-activity' | 'set-active-subagent' | 'set-subagent-override' | 'set-provider-priority' | 'get-icon' | 'reconcile-workbuddy-credits' | 'set-provider-disabled' | 'set-low-privacy' | 'open-provider-login' | 'install-workbuddy-cli' | 'workbuddy-snapshot' | 'workbuddy-action' | 'provider-checkin-action' | 'update-provider-config' | 'add-provider' | 'delete-provider' | 'discover-provider-models' | 'test-provider-connection' | 'refresh-provider-pricing' | 'set-local-model-idle' | 'set-web-access' | 'open-browser-login' | 'auto-tune' | 'unload-local-model' | 'trae-worker-action' | 'swarm-action';
+export type HubIpcAction = 'get-state' | 'set-routing' | 'set-architecture' | 'advisor-control' | 'set-peer-review' | 'set-workbuddy' | 'set-provider-setting' | 'set-pinned-slots' | 'ack-provider-alerts' | 'recheck-provider' | 'set-capsule-metric' | 'refresh-quota' | 'reload-config' | 'abort-task' | 'get-task' | 'send-task-message' | 'get-analytics' | 'abort-activity' | 'recover-activity' | 'set-active-subagent' | 'set-subagent-override' | 'set-provider-priority' | 'get-icon' | 'reconcile-workbuddy-credits' | 'set-provider-disabled' | 'set-low-privacy' | 'open-provider-login' | 'install-workbuddy-cli' | 'workbuddy-snapshot' | 'workbuddy-action' | 'provider-checkin-action' | 'update-provider-config' | 'add-provider' | 'delete-provider' | 'discover-provider-models' | 'test-provider-connection' | 'agy-official-action' | 'refresh-provider-pricing' | 'set-local-model-idle' | 'set-web-access' | 'open-browser-login' | 'auto-tune' | 'unload-local-model' | 'trae-worker-action' | 'swarm-action';
 export declare function hubIpcChannel(name: HubIpcAction): string;
 export declare function esc(value: unknown): string;
 export declare function formatTokens(value: number): string;

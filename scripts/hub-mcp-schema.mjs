@@ -9,7 +9,7 @@
  * `[Hub Routing: ...]` (see formatHubRoutingStatus).
  */
 
-export const HUB_TOOL_NAMES = ['offload_fast_task', 'delegate_heavy_subagent', 'abort_subagent', 'get_task_status', 'offload_file_analysis', 'hub_inspect_health', 'hub_propose_or_apply_tuning'];
+export const HUB_TOOL_NAMES = ['offload_fast_task', 'delegate_heavy_subagent', 'abort_subagent', 'get_task_status', 'offload_file_analysis', 'hub_inspect_health', 'hub_propose_or_apply_tuning', 'request_agy_official_advisory', 'settle_agy_official_advisory'];
 
 export const HUB_ADVISOR_TOOL_NAMES = [
   'boss_advisor_status',

@@ -39,6 +39,7 @@ import {
   SETTLED_DURATION_MS,
   type HudVisualSignals,
 } from './hudVisualState';
+import { sharedAgyOfficialCoordinator } from './agyOfficialCoordinator';
 
 const IDLE_CLI_PROVIDER_IDS: ReadonlySet<string> = new Set([
   'workbuddy-cn',
@@ -2291,6 +2292,15 @@ export async function createHubRuntime(options: HubRuntimeOptions): Promise<HubR
       if (freeAuthSession) base.freeAuthSession = freeAuthSession;
       base.traeWorker = traeWorker.getPublicStatus();
       base.swarm = swarm.getPublicSnapshot();
+      const agySnap = sharedAgyOfficialCoordinator.getStatusSnapshot();
+      (base.state as unknown as Record<string, unknown>).agyOfficial = {
+        ...agySnap.settings,
+        activeGrant: agySnap.activeGrant,
+        emergencyStop: agySnap.emergencyStop,
+        discoveredModels: agySnap.catalog?.models ?? [],
+        resolvedModelPreview: agySnap.resolvedPreviewModel,
+        resolvedPreviewModel: agySnap.resolvedPreviewModel,
+      };
       let snapshotChanged = false;
       try {
         snapshotHasher.writeObjectExcludingKey(base as unknown as object, 'revision');

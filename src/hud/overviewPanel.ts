@@ -247,6 +247,7 @@ export function hudProviderMatchesFreeBlueprint(blueprintId: string, providerId:
 }
 
 const CATEGORY_LABELS: Record<ProviderCategory, string> = {
+  native: 'Native',
   official: 'Official API',
   cli: 'Agent CLI',
   relay: 'Relays',
@@ -269,6 +270,7 @@ function iconMap(deps: ProviderCardDeps): Map<string, string> | undefined {
 }
 
 function categoryOf(provider: VisibleProviderSummary): ProviderCategory {
+  if (provider.id === 'agy_official' || provider.category === 'native') return 'native';
   if (provider.driver === 'ide' || provider.category === 'ide') return 'ide';
   if (provider.category) return provider.category;
   if (provider.driver === 'cli_subagent') return 'cli';
@@ -565,7 +567,7 @@ export function renderSoloShortcut(
   const isSolo = arch.mode === 'solo';
   const restoreMode = arch.previousNonSoloMode ?? 'demiurge';
   const restoreLabel = architectureLabel(restoreMode);
-  const label = isSolo ? `Solo \u00b7 Restore ${restoreLabel}` : 'Solo';
+  const label = 'Solo';
   const title = isSolo
     ? `Restore ${restoreLabel} architecture`
     : 'Switch to Solo mode (subagent dispatch disabled)';

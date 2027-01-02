@@ -157,7 +157,7 @@ const PRESET_ICON_SLUGS: Record<string, string> = {
   huggingface: 'huggingface-color',
 };
 
-const OVERVIEW_ALIASES = new Set(['overview', 'antigravity']);
+const OVERVIEW_ALIASES = new Set(['overview', 'antigravity', 'agy_official']);
 
 const ALLOWED_CONTENT_TYPES = new Set([
   'image/svg+xml',
