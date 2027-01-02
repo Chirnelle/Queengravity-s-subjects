@@ -469,6 +469,12 @@ export interface TaskContextUsageView {
     cachedTokens?: number;
     reasoningTokens?: number;
 }
+export interface TaskChangedFileView {
+    path: string;
+    insertions: number;
+    deletions: number;
+    diff?: string;
+}
 export interface TaskSnapshot {
     taskId: string;
     /** REQ-041 — concise human-readable title; never the raw taskId. */
@@ -500,6 +506,7 @@ export interface TaskSnapshot {
     /** Contract UI v3.6 §1 — context compaction observability. */
     compactionCount?: number;
     savedTokensEst?: number;
+    changedFiles?: TaskChangedFileView[];
     logs: string[];
     error?: string;
 }
@@ -507,6 +514,7 @@ export interface TaskDetailPayload {
     success?: boolean;
     ok?: boolean;
     task?: TaskSnapshot;
+    changedFiles?: TaskChangedFileView[];
     canMessage?: boolean;
     messageUnsupportedReason?: string;
     thinkingUnavailableReason?: string;

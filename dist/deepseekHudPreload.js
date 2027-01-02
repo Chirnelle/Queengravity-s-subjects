@@ -1437,6 +1437,8 @@ const providerCards_1 = __agyRequire("providerCards");
 const iconHydrator_1 = __agyRequire("iconHydrator");
 const taskDrawer_1 = __agyRequire("taskDrawer");
 const inlineSubagentView_1 = __agyRequire("inlineSubagentView");
+const sidebarSubagentMirror_1 = __agyRequire("sidebarSubagentMirror");
+const subagentDetailPane_1 = __agyRequire("subagentDetailPane");
 const themeSampler_1 = __agyRequire("themeSampler");
 const sourceDock_1 = __agyRequire("sourceDock");
 const liveMotion_1 = __agyRequire("liveMotion");
@@ -1542,6 +1544,8 @@ function createFloatingHub(deps) {
     let capsuleFrameRev = 0;
     let capsuleLiveDriver = null;
     let inlineSubagentView = null;
+    let sidebarSubagentMirror = null;
+    let subagentDetailPane = null;
     let lastAnimationFrames = 0;
     let lastLiveMotionPausedReason = 'idle';
     let liveMotionAttachDirty = false;
@@ -1687,15 +1691,41 @@ function createFloatingHub(deps) {
     /* ------------------------------ geometry ------------------------------ */
     const COMPOSER_HOST_SELECTOR = '[data-testid="agent-input-box"], .no-focus-agent-input';
     const COMPOSER_EDITOR_SELECTOR = 'textarea, [contenteditable="true"], [role="textbox"]';
-    const IGNORED_COMPOSER_ANCESTOR = '.agy-hub-root, #agy-deepseek-hud, #agy-deepseek-popover, [data-agy-inline-subagent], [role="dialog"]';
+    const IGNORED_COMPOSER_ANCESTOR = '.agy-hub-root, #agy-deepseek-hud, #agy-deepseek-popover, [data-agy-inline-subagent], [data-agy-subagent-pane], [data-agy-sidebar-subagents], [role="dialog"]';
     const isUsableComposerRect = (rect, vh) => rect.width >= 160 && rect.height >= 20 && rect.bottom >= vh * 0.25;
+    const isSubagentComposerElement = (el) => {
+        if (el.closest?.('[data-agy-subagent-pane], [data-agy-sidebar-subagents]'))
+            return true;
+        const hint = (el.getAttribute('placeholder') ||
+            el.getAttribute('aria-label') ||
+            el.getAttribute('data-placeholder') ||
+            el.textContent ||
+            '').trim();
+        if (/message\s+subagent/i.test(hint))
+            return true;
+        const shell = el.closest?.(COMPOSER_HOST_SELECTOR) || el.parentElement;
+        if (shell && /message\s+subagent/i.test(shell.textContent || ''))
+            return true;
+        const winWidth = win.innerWidth;
+        let ancestor = el.parentElement;
+        for (let depth = 0; ancestor && depth < 6; depth += 1) {
+            const rect = ancestor.getBoundingClientRect();
+            const text = ancestor.textContent || '';
+            if (rect.width < winWidth * 0.55 &&
+                (text.includes('Message from Parent Agent') || text.includes('Full View'))) {
+                return true;
+            }
+            ancestor = ancestor.parentElement;
+        }
+        return false;
+    };
     const findComposer = () => {
         const vh = win.innerHeight;
         // Priority 1: real Antigravity chat composer input inside `[data-testid="agent-input-box"]` / `.no-focus-agent-input`.
         try {
             const shells = doc.querySelectorAll(COMPOSER_HOST_SELECTOR);
             let bestPrimary = null;
-            let bestPrimaryBottom = -1;
+            let bestPrimaryScore = -1;
             for (let i = 0; i < shells.length; i++) {
                 const shell = shells[i];
                 if (shell.closest?.(IGNORED_COMPOSER_ANCESTOR))
@@ -1705,14 +1735,17 @@ function createFloatingHub(deps) {
                     : shell.querySelector(COMPOSER_EDITOR_SELECTOR);
                 if (!inner)
                     continue;
+                if (isSubagentComposerElement(inner))
+                    continue;
                 const rect = inner.getBoundingClientRect();
                 if (!isUsableComposerRect(rect, vh))
                     continue;
                 const cs = getComputedStyleFn(inner);
                 if (cs.display === 'none' || cs.visibility === 'hidden')
                     continue;
-                if (rect.bottom > bestPrimaryBottom) {
-                    bestPrimaryBottom = rect.bottom;
+                const score = rect.bottom * 1000 + Math.min(rect.width, 900);
+                if (score > bestPrimaryScore) {
+                    bestPrimaryScore = score;
                     bestPrimary = inner;
                 }
             }
@@ -1729,6 +1762,8 @@ function createFloatingHub(deps) {
         for (let i = 0; i < candidates.length; i++) {
             const el = candidates[i];
             if (el.closest?.(IGNORED_COMPOSER_ANCESTOR))
+                continue;
+            if (isSubagentComposerElement(el))
                 continue;
             if (el.closest?.('.monaco-editor, .xterm, [data-testid="conversation-view"] [role="article"]'))
                 continue;
@@ -8672,6 +8707,25 @@ function createFloatingHub(deps) {
         }
         snapshot = resolvedNext && resolvedNext.state ? resolvedNext : null;
         invalidateSnapshotDerivedCaches();
+        if (!subagentDetailPane && snapshot) {
+            subagentDetailPane = (0, subagentDetailPane_1.createSubagentDetailPane)({
+                doc,
+                win,
+                fetchTaskDetail: async (tid) => (await ipc.invoke((0, types_1.hubIpcChannel)('get-task'), tid)),
+                onSendMessage: async (tid, msg) => (await ipc.invoke((0, types_1.hubIpcChannel)('send-task-message'), tid, msg)),
+                onAbortTask: async (tid) => {
+                    try {
+                        await ipc.invoke((0, types_1.hubIpcChannel)('abort-task'), tid);
+                    }
+                    catch {
+                        /* ignore abort errors */
+                    }
+                },
+                onStateChange: () => {
+                    sidebarSubagentMirror?.scanNow();
+                },
+            });
+        }
         if (!inlineSubagentView && snapshot) {
             inlineSubagentView = (0, inlineSubagentView_1.createInlineSubagentView)({
                 doc,
@@ -8682,10 +8736,7 @@ function createFloatingHub(deps) {
                     const clean = String(taskId || '').trim();
                     if (!clean)
                         return;
-                    openPopoverImpl?.();
-                    taskDetailState = { taskId: clean, loading: true, draft: '' };
-                    renderPopover({ force: true });
-                    void fetchTaskDetail(clean);
+                    subagentDetailPane?.open(clean);
                 },
                 onAbortTask: async (taskId) => {
                     try {
@@ -8697,7 +8748,17 @@ function createFloatingHub(deps) {
                 },
             });
         }
+        if (!sidebarSubagentMirror && snapshot) {
+            sidebarSubagentMirror = (0, sidebarSubagentMirror_1.createSidebarSubagentMirror)({
+                doc,
+                win,
+                onOpenTask: (tid) => subagentDetailPane?.open(tid),
+                getSelectedTaskId: () => subagentDetailPane?.getOpenTaskId() ?? null,
+            });
+        }
         inlineSubagentView?.updateSnapshot(snapshot);
+        sidebarSubagentMirror?.updateSnapshot(snapshot);
+        subagentDetailPane?.updateSnapshot(snapshot);
         if (snapshot) {
             lastHubStateAt = nowFn();
             subscribeLiveDelta();
@@ -9175,6 +9236,10 @@ function createFloatingHub(deps) {
         capsuleLiveDriver = null;
         inlineSubagentView?.destroy();
         inlineSubagentView = null;
+        sidebarSubagentMirror?.destroy();
+        sidebarSubagentMirror = null;
+        subagentDetailPane?.destroy();
+        subagentDetailPane = null;
         sessionBinder?.stop();
         sessionBinder = null;
         unsubscribeLiveDelta();
@@ -9924,6 +9989,7 @@ exports.createInlineSubagentView = createInlineSubagentView;
  */
 const types_1 = __agyRequire("types");
 const taskDrawer_1 = __agyRequire("taskDrawer");
+const nativeSubagentRows_1 = __agyRequire("nativeSubagentRows");
 const CONVERSATION_ROOT_SELECTOR = '[data-testid="conversation-view"], [data-testid="cascade-view"], [data-testid="autoscroll-viewport"], [role="log"], main';
 const COMPOSER_ANCHOR_SELECTOR = '[data-testid="agent-input-box"], .no-focus-agent-input, [role="combobox"][contenteditable="true"][aria-label="Message input"]';
 const IGNORED_ANCESTOR_SELECTOR = '.agy-hub-root, #agy-deepseek-hud, #agy-deepseek-popover, [data-agy-inline-subagent]';
@@ -9938,6 +10004,13 @@ const TITLE_MATCH_MIN_LEN = 6;
 const TITLE_MATCH_MAX_LEN = 260;
 const LIVE_LINGER_MS = 180000;
 const DEFAULT_DEBOUNCE_MS = 150;
+function isRawMcpArgumentsStep(el) {
+    const txt = (el.textContent || '').trim();
+    if (txt.length < 40 || txt.length > 16000)
+        return false;
+    return (/\bArguments\b/.test(txt) &&
+        (/"(?:permission_mode|packetId|allowedPaths|writeDomain|toolSummary)"/.test(txt) || SUBAGENT_TOOL_RE.test(txt)));
+}
 const FIBER_NESTED_KEYS = ['step', 'toolCall', 'mcpTool', 'invocation', 'item', 'data', 'node'];
 function extractHintFromPropsObject(obj) {
     if (!obj || typeof obj !== 'object')
@@ -10257,6 +10330,12 @@ function createInlineSubagentView(deps) {
     const detailCache = new Map();
     const detailLoading = new Set();
     let tickTimer;
+    const foldedHosts = new Set();
+    let liveGroupEl = null;
+    let liveGroupAnchor = null;
+    let liveGroupExpanded = false;
+    let liveGroupShowAll = false;
+    let liveGroupLastSig = '';
     function collectTasks(snap) {
         if (!snap)
             return [];
@@ -10390,11 +10469,16 @@ function createInlineSubagentView(deps) {
         const elapsed = formatElapsed(task.startedAt, task.endedAt, nowMs);
         const active = isTaskActive(task.status);
         const kind = statusKind(task.status);
+        const ctxPct = (0, nativeSubagentRows_1.computeTaskContextPct)(task);
+        const ctxHtml = ctxPct !== null
+            ? `<span class="agy-inline-ctx">${(0, nativeSubagentRows_1.renderContextRingSvg)(ctxPct)}<span>${ctxPct.toFixed(1)}%</span></span>`
+            : '';
         const header = `<button type="button" class="agy-inline-head" data-agy-inline-action="toggle" data-status="${kind}" aria-expanded="${expanded ? 'true' : 'false'}">` +
             `${renderStatusIcon(kind)}` +
             `<span class="agy-inline-title">${(0, types_1.esc)(title)}</span>` +
             (routePill ? `<span class="agy-inline-meta">${(0, types_1.esc)(routePill)}</span>` : '') +
             `<span class="agy-inline-snippet">${(0, types_1.esc)(snippet)}</span>` +
+            ctxHtml +
             `<span class="agy-inline-right">` +
             (elapsed ? `<span class="agy-inline-elapsed">${(0, types_1.esc)(elapsed)}</span>` : '') +
             `${renderChevronIcon()}` +
@@ -10501,6 +10585,10 @@ function createInlineSubagentView(deps) {
             card.setAttribute('data-agy-inline-key', binding.key);
             if (binding.task)
                 card.setAttribute('data-agy-task-id', binding.task.taskId);
+            if (isRawMcpArgumentsStep(el)) {
+                el.setAttribute('data-agy-subagent-folded', '1');
+                foldedHosts.add(el);
+            }
             el.after(card);
             entry = { host: el, card, key: binding.key, lastSig: '' };
             mountedByHost.set(el, entry);
@@ -10610,39 +10698,64 @@ function createInlineSubagentView(deps) {
                 liveMountedByTaskId.delete(tid);
             }
         }
-        if (liveCandidates.length > 0) {
+        if (liveCandidates.length === 0) {
+            liveGroupEl?.remove();
+            liveGroupEl = null;
+            liveGroupAnchor = null;
+            liveGroupLastSig = '';
+        }
+        else {
             const anchor = findLatestThinkingAnchor(roots[0]);
             if (anchor) {
-                for (const task of liveCandidates.slice(0, 4)) {
-                    const toolKind = (SUBAGENT_TOOL_RE.exec(task.tool || '')?.[1]?.toLowerCase() ??
-                        'offload_fast_task');
-                    const binding = {
-                        key: `live:${task.taskId}`,
-                        kind: 'task',
-                        tool: toolKind,
-                        task,
-                    };
-                    const expanded = expandedKeys.has(binding.key);
-                    const sig = `${computeSig(binding, expanded)}|${isTaskActive(task.status) ? Math.floor(nowMs / 1000) : 0}`;
-                    let entry = liveMountedByTaskId.get(task.taskId);
-                    if (!entry || entry.host !== anchor) {
-                        entry?.card.remove();
-                        const card = doc.createElement('div');
-                        card.className = 'agy-inline-subagent agy-inline-subagent--live';
-                        card.setAttribute('data-agy-inline-subagent', '1');
-                        card.setAttribute('data-agy-inline-live', '1');
-                        card.setAttribute('data-agy-inline-tier', '3');
-                        card.setAttribute('data-agy-inline-key', binding.key);
-                        card.setAttribute('data-agy-task-id', task.taskId);
-                        anchor.after(card);
-                        entry = { host: anchor, card, key: binding.key, lastSig: '' };
-                        liveMountedByTaskId.set(task.taskId, entry);
+                const items = liveCandidates.slice(0, 12).map(nativeSubagentRows_1.toNativeSubagentRowItem);
+                const sig = items.map((i) => `${i.taskId}:${i.status}:${i.contextPct ?? ''}`).join('|') +
+                    `|${liveGroupExpanded ? 1 : 0}|${liveGroupShowAll ? 1 : 0}`;
+                if (!liveGroupEl || liveGroupAnchor !== anchor || !liveGroupEl.isConnected) {
+                    liveGroupEl?.remove();
+                    const groupEl = doc.createElement('div');
+                    groupEl.className = 'agy-inline-sa-group';
+                    groupEl.setAttribute('data-agy-inline-subagent', '1');
+                    groupEl.setAttribute('data-agy-inline-live', '1');
+                    groupEl.setAttribute('data-agy-inline-group', '1');
+                    groupEl.setAttribute('data-agy-inline-tier', '3');
+                    anchor.after(groupEl);
+                    liveGroupEl = groupEl;
+                    liveGroupAnchor = anchor;
+                    liveGroupLastSig = '';
+                    groupEl.addEventListener('click', (ev) => {
+                        const target = ev.target;
+                        if (target?.closest?.('[data-agy-sa-toggle-group]')) {
+                            liveGroupExpanded = !liveGroupExpanded;
+                            scanNow();
+                            return;
+                        }
+                        if (target?.closest?.('[data-agy-sa-show-all]')) {
+                            liveGroupShowAll = true;
+                            scanNow();
+                            return;
+                        }
+                        const openBtn = target?.closest?.('[data-agy-sa-open]');
+                        if (openBtn) {
+                            const tid = openBtn.getAttribute('data-agy-sa-open');
+                            if (tid)
+                                onOpenTaskDetail?.(tid);
+                        }
+                    });
+                }
+                const groupElRef = liveGroupEl;
+                if (groupElRef) {
+                    groupElRef.setAttribute('data-agy-task-id', liveCandidates[0].taskId);
+                    if (liveGroupLastSig !== sig) {
+                        liveGroupLastSig = sig;
+                        groupElRef.innerHTML = (0, nativeSubagentRows_1.renderNativeSubagentGroup)({
+                            groupId: 'inline-thinking-tasks',
+                            heading: 'Subagent Tasks',
+                            items,
+                            expanded: liveGroupExpanded,
+                            showAll: liveGroupShowAll,
+                            maxVisible: 6,
+                        });
                     }
-                    if (entry.lastSig !== sig) {
-                        entry.lastSig = sig;
-                        entry.card.innerHTML = renderCardHtml(binding, expanded);
-                    }
-                    bindCardEvents(entry.card, binding);
                 }
             }
         }
@@ -10716,6 +10829,14 @@ function createInlineSubagentView(deps) {
             }
             liveMountedByTaskId.clear();
             liveSeenAtByTaskId.clear();
+            liveGroupEl?.remove();
+            liveGroupEl = null;
+            liveGroupAnchor = null;
+            for (const el of foldedHosts) {
+                el.removeAttribute('data-agy-subagent-folded');
+                el.removeAttribute('data-agy-raw-open');
+            }
+            foldedHosts.clear();
             expandedKeys.clear();
             detailCache.clear();
             detailLoading.clear();
@@ -12017,6 +12138,144 @@ function createLiveMotion(options = {}) {
     };
 }
 //# sourceMappingURL=liveMotion.js.map
+  },
+  "nativeSubagentRows": function (module, exports, __agyRequire) {
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.computeTaskContextPct = computeTaskContextPct;
+exports.toNativeSubagentRowItem = toNativeSubagentRowItem;
+exports.renderContextRingSvg = renderContextRingSvg;
+exports.renderStatusGlyph = renderStatusGlyph;
+exports.renderNativeSubagentRow = renderNativeSubagentRow;
+exports.renderNativeSubagentGroup = renderNativeSubagentGroup;
+/**
+ * Native Subagent Rows.
+ *
+ * Pure, dependency-light render helpers for the sidebar "Subagent Tasks"
+ * mirror. Only relative imports are allowed here (bundle-hud.mjs constraint).
+ */
+const types_1 = __agyRequire("types");
+const taskDrawer_1 = __agyRequire("taskDrawer");
+const DEFAULT_CONTEXT_WINDOW = 128000;
+const RING_CIRCUMFERENCE = 37.7;
+function clampPct(value) {
+    if (!Number.isFinite(value))
+        return 0;
+    if (value < 0)
+        return 0;
+    if (value > 100)
+        return 100;
+    return value;
+}
+function round1(value) {
+    return Math.round(value * 10) / 10;
+}
+function computeTaskContextPct(task) {
+    const usage = task.contextUsage;
+    if (usage && typeof usage.pct === 'number' && Number.isFinite(usage.pct)) {
+        return round1(clampPct(usage.pct));
+    }
+    if (usage &&
+        typeof usage.usedTokens === 'number' &&
+        typeof usage.limitTokens === 'number' &&
+        usage.limitTokens > 0) {
+        return round1(clampPct((usage.usedTokens / usage.limitTokens) * 100));
+    }
+    const input = task.tokens?.input;
+    if (typeof input === 'number' && input > 0) {
+        return round1(clampPct((input / DEFAULT_CONTEXT_WINDOW) * 100));
+    }
+    return null;
+}
+function toNativeSubagentRowItem(task) {
+    const providerLabel = task.provider ? (0, types_1.providerDisplayLabel)(task.provider) : 'Hub';
+    const modelLabel = task.model ? (0, types_1.shortName)(task.model) : '';
+    const badgeText = modelLabel && modelLabel.toLowerCase() !== providerLabel.toLowerCase()
+        ? `${providerLabel} · ${modelLabel}`
+        : modelLabel || providerLabel;
+    return {
+        taskId: task.taskId,
+        title: (0, taskDrawer_1.taskTitle)(task),
+        status: task.status,
+        providerLabel,
+        modelLabel,
+        badgeText,
+        contextPct: computeTaskContextPct(task),
+        isRunning: task.status === 'running' || task.status === 'queued',
+        startedAt: task.startedAt,
+        endedAt: task.endedAt,
+    };
+}
+function renderContextRingSvg(pct) {
+    const clamped = pct === null ? 0 : clampPct(pct);
+    const dash = (clamped / 100) * RING_CIRCUMFERENCE;
+    const offset = Math.max(0, RING_CIRCUMFERENCE - dash);
+    return (`<svg class="agy-native-sa-ring" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">` +
+        `<circle cx="8" cy="8" r="6" fill="none" stroke="rgba(148,163,184,0.28)" stroke-width="2"></circle>` +
+        `<circle cx="8" cy="8" r="6" fill="none" stroke="#3b82f6" stroke-width="2" stroke-linecap="round" ` +
+        `stroke-dasharray="${RING_CIRCUMFERENCE}" stroke-dashoffset="${offset.toFixed(2)}" transform="rotate(-90 8 8)"></circle>` +
+        `</svg>`);
+}
+function renderStatusGlyph(status) {
+    if (status === 'running' || status === 'queued') {
+        return (`<svg class="agy-native-sa-glyph agy-native-sa-spin" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">` +
+            `<circle cx="8" cy="8" r="6" fill="none" stroke="rgba(148,163,184,0.3)" stroke-width="2"></circle>` +
+            `<path d="M8 2a6 6 0 0 1 6 6" fill="none" stroke="#3b82f6" stroke-width="2" stroke-linecap="round"></path>` +
+            `</svg>`);
+    }
+    if (status === 'completed') {
+        return (`<svg class="agy-native-sa-glyph agy-native-sa-ok" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">` +
+            `<circle cx="8" cy="8" r="6" fill="none" stroke="#22c55e" stroke-width="1.6"></circle>` +
+            `<path d="M5.2 8.2l1.9 1.9 3.7-3.9" fill="none" stroke="#22c55e" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"></path>` +
+            `</svg>`);
+    }
+    return (`<svg class="agy-native-sa-glyph agy-native-sa-err" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">` +
+        `<circle cx="8" cy="8" r="6" fill="none" stroke="#ef4444" stroke-width="1.6"></circle>` +
+        `<path d="M5.6 5.6l4.8 4.8M10.4 5.6l-4.8 4.8" fill="none" stroke="#ef4444" stroke-width="1.6" stroke-linecap="round"></path>` +
+        `</svg>`);
+}
+function renderNativeSubagentRow(item, opts) {
+    const ctxHtml = item.contextPct !== null
+        ? `<span class="agy-native-sa-ctx">${renderContextRingSvg(item.contextPct)}<span>${item.contextPct.toFixed(1)}%</span></span>`
+        : '';
+    return (`<button type="button" class="agy-native-sa-row${opts?.selected ? ' is-selected' : ''}" ` +
+        `data-agy-sa-open="${(0, types_1.esc)(item.taskId)}" title="${(0, types_1.esc)(item.title)} (${(0, types_1.esc)(item.badgeText)})">` +
+        `<span class="agy-native-sa-row-left">${renderStatusGlyph(item.status)}` +
+        `<span class="agy-native-sa-title">${(0, types_1.esc)(item.title)}</span></span>` +
+        `<span class="agy-native-sa-row-right">${ctxHtml}` +
+        `<span class="agy-native-sa-badge">${(0, types_1.esc)(item.badgeText)}</span></span>` +
+        `</button>`);
+}
+function renderNativeSubagentGroup(opts) {
+    const heading = opts.heading && opts.heading.trim() ? opts.heading : 'Subagent Tasks';
+    const runningCount = opts.items.filter((item) => item.isRunning).length;
+    const runningPill = runningCount > 0 ? `<span class="agy-native-sa-running-pill">${runningCount} running</span>` : '';
+    const head = `<button type="button" class="agy-native-sa-head" ` +
+        `data-agy-sa-toggle-group="${(0, types_1.esc)(opts.groupId)}" aria-expanded="${opts.expanded ? 'true' : 'false'}">` +
+        `<span class="agy-native-sa-head-left">${runningCount > 0 ? renderStatusGlyph('running') : ''}` +
+        `<span class="agy-native-sa-heading">${(0, types_1.esc)(heading)}</span>` +
+        `<span class="agy-native-sa-count">${opts.items.length}</span>${runningPill}</span>` +
+        `<svg class="agy-native-sa-chevron" width="12" height="12" viewBox="0 0 16 16" aria-hidden="true">` +
+        `<path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"></path>` +
+        `</svg></button>`;
+    if (!opts.expanded) {
+        return `<div class="agy-native-sa-group" data-agy-sa-group="${(0, types_1.esc)(opts.groupId)}">${head}</div>`;
+    }
+    const maxVisible = opts.maxVisible ?? 6;
+    const visible = opts.showAll ? opts.items : opts.items.slice(0, maxVisible);
+    const hiddenCount = opts.items.length - visible.length;
+    const rows = visible
+        .map((item) => renderNativeSubagentRow(item, {
+        selected: opts.selectedTaskId != null && opts.selectedTaskId === item.taskId,
+    }))
+        .join('');
+    const more = hiddenCount > 0
+        ? `<button type="button" class="agy-native-sa-more" data-agy-sa-show-all="${(0, types_1.esc)(opts.groupId)}">Show ${hiddenCount} more subagent${hiddenCount === 1 ? '' : 's'}</button>`
+        : '';
+    return (`<div class="agy-native-sa-group" data-agy-sa-group="${(0, types_1.esc)(opts.groupId)}">` +
+        `${head}<div class="agy-native-sa-body">${rows}${more}</div></div>`);
+}
+//# sourceMappingURL=nativeSubagentRows.js.map
   },
   "overviewPanel": function (module, exports, __agyRequire) {
 "use strict";
@@ -17475,6 +17734,290 @@ function createSessionBinder(options) {
 }
 //# sourceMappingURL=sessionBinding.js.map
   },
+  "sidebarSubagentMirror": function (module, exports, __agyRequire) {
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.findNativeSubagentsAnchor = findNativeSubagentsAnchor;
+exports.selectSidebarSubagentTasks = selectSidebarSubagentTasks;
+exports.createSidebarSubagentMirror = createSidebarSubagentMirror;
+const nativeSubagentRows_1 = __agyRequire("nativeSubagentRows");
+const MIRROR_CLASS = 'agy-sidebar-sa-mirror';
+const MIRROR_ATTR = 'data-agy-sidebar-subagents';
+const ANCHOR_EXCLUDE_SELECTOR = '.agy-hub-root, #agy-deepseek-hud, #agy-deepseek-popover, [data-agy-inline-subagent], ' +
+    '[data-agy-subagent-pane], [data-agy-sidebar-subagents]';
+const SUBAGENTS_HEADER_RE = /^Subagents(?:\s+\d+)?$/i;
+const MAX_HEADER_TEXT_LEN = 24;
+const MAX_SECTION_CHILDREN = 4;
+const MAX_SECTION_HEIGHT = 900;
+const DEFAULT_DEBOUNCE_MS = 150;
+const MAX_TASKS = 20;
+const MAX_VISIBLE_ROWS = 6;
+const GROUP_ID = 'sidebar-subagents';
+const GROUP_HEADING = 'Subagent Tasks';
+function isElementLike(node) {
+    return !!node && typeof node.closest === 'function';
+}
+function safeHeight(el) {
+    if (typeof el.getBoundingClientRect !== 'function')
+        return 0;
+    const rect = el.getBoundingClientRect();
+    return rect && typeof rect.height === 'number' && Number.isFinite(rect.height) ? rect.height : 0;
+}
+/**
+ * Locates the native sidebar "Subagents" header (or its small section wrapper)
+ * while ignoring anything rendered by the hub itself.
+ */
+function findNativeSubagentsAnchor(doc) {
+    if (!doc || typeof doc.querySelectorAll !== 'function')
+        return null;
+    const candidates = doc.querySelectorAll('button, [role="button"], summary, div');
+    for (let i = 0; i < candidates.length; i += 1) {
+        const el = candidates[i];
+        const rawText = el.textContent ?? '';
+        const text = rawText.trim().replace(/\s+/g, ' ');
+        if (!text || text.length > MAX_HEADER_TEXT_LEN)
+            continue;
+        if (!SUBAGENTS_HEADER_RE.test(text))
+            continue;
+        if (isElementLike(el) && el.closest(ANCHOR_EXCLUDE_SELECTOR))
+            continue;
+        const parent = el.parentElement;
+        if (parent && parent.children.length <= MAX_SECTION_CHILDREN && safeHeight(parent) < MAX_SECTION_HEIGHT) {
+            return parent;
+        }
+        return el;
+    }
+    return null;
+}
+function isActiveTask(task) {
+    return task.status === 'running' || task.status === 'queued';
+}
+function taskTime(task) {
+    const raw = task.updatedAt || task.startedAt || '';
+    const parsed = Date.parse(raw);
+    return Number.isFinite(parsed) ? parsed : 0;
+}
+/** Active (running/queued) tasks first, then newest activity first; capped at 20. */
+function selectSidebarSubagentTasks(snapshot) {
+    const tasks = snapshot?.state?.tasks ?? [];
+    if (!Array.isArray(tasks) || tasks.length === 0)
+        return [];
+    return tasks
+        .slice()
+        .sort((a, b) => {
+        const aRank = isActiveTask(a) ? 0 : 1;
+        const bRank = isActiveTask(b) ? 0 : 1;
+        if (aRank !== bRank)
+            return aRank - bRank;
+        return taskTime(b) - taskTime(a);
+    })
+        .slice(0, MAX_TASKS);
+}
+function createSidebarSubagentMirror(deps) {
+    const doc = deps.doc;
+    const win = deps.win;
+    const debounceMs = typeof deps.debounceMs === 'number' && Number.isFinite(deps.debounceMs) && deps.debounceMs >= 0
+        ? deps.debounceMs
+        : DEFAULT_DEBOUNCE_MS;
+    let snapshot = null;
+    let expanded = false; // folded by default
+    let showAll = false;
+    let mountedEl = null;
+    let anchorHost = null;
+    let lastSig = '';
+    let destroyed = false;
+    let observer = null;
+    let debounceTimer = null;
+    const setTimer = (fn, ms) => {
+        if (win && typeof win.setTimeout === 'function')
+            return win.setTimeout(fn, ms);
+        return setTimeout(fn, ms);
+    };
+    const clearTimer = (id) => {
+        if (win && typeof win.clearTimeout === 'function')
+            win.clearTimeout(id);
+        else
+            clearTimeout(id);
+    };
+    const unmountMounted = () => {
+        if (mountedEl) {
+            const parent = mountedEl.parentNode;
+            if (parent)
+                parent.removeChild(mountedEl);
+            else if (typeof mountedEl.remove === 'function')
+                mountedEl.remove();
+            mountedEl = null;
+        }
+        anchorHost = null;
+        lastSig = '';
+    };
+    const computeSignature = (items, selectedTaskId) => JSON.stringify({
+        rows: items.map((item) => [
+            item.taskId,
+            item.status,
+            item.title,
+            item.badgeText,
+            item.contextPct,
+            item.startedAt ?? '',
+            item.endedAt ?? '',
+        ]),
+        expanded,
+        showAll,
+        selectedTaskId,
+    });
+    const renderIntoTarget = (target, tasks) => {
+        const items = tasks.map(nativeSubagentRows_1.toNativeSubagentRowItem);
+        const selectedTaskId = deps.getSelectedTaskId ? deps.getSelectedTaskId() ?? null : null;
+        const sig = computeSignature(items, selectedTaskId);
+        if (sig === lastSig)
+            return;
+        lastSig = sig;
+        target.innerHTML = (0, nativeSubagentRows_1.renderNativeSubagentGroup)({
+            groupId: GROUP_ID,
+            heading: GROUP_HEADING,
+            items,
+            expanded,
+            showAll,
+            maxVisible: MAX_VISIBLE_ROWS,
+            selectedTaskId,
+        });
+    };
+    const handleClick = (ev) => {
+        const target = ev.target;
+        if (!isElementLike(target))
+            return;
+        const toggle = target.closest('[data-agy-sa-toggle-group]');
+        if (toggle) {
+            if (typeof ev.preventDefault === 'function')
+                ev.preventDefault();
+            expanded = !expanded;
+            if (!expanded)
+                showAll = false;
+            scanNow();
+            return;
+        }
+        const showAllBtn = target.closest('[data-agy-sa-show-all]');
+        if (showAllBtn) {
+            if (typeof ev.preventDefault === 'function')
+                ev.preventDefault();
+            showAll = true;
+            scanNow();
+            return;
+        }
+        const openBtn = target.closest('[data-agy-sa-open]');
+        if (openBtn) {
+            if (typeof ev.preventDefault === 'function')
+                ev.preventDefault();
+            const taskId = openBtn.getAttribute('data-agy-sa-open') ?? '';
+            if (taskId && typeof deps.onOpenTask === 'function')
+                deps.onOpenTask(taskId);
+            scanNow();
+        }
+    };
+    const ensureObserver = () => {
+        if (destroyed || observer)
+            return;
+        const ObserverCtor = win.MutationObserver;
+        const body = doc.body;
+        if (!ObserverCtor || !body)
+            return;
+        observer = new ObserverCtor((records) => {
+            let relevant = false;
+            for (let i = 0; i < records.length; i += 1) {
+                const record = records[i];
+                const targetNode = record.target;
+                if (mountedEl && targetNode && (targetNode === mountedEl || mountedEl.contains(targetNode))) {
+                    continue;
+                }
+                const added = record.addedNodes ? Array.from(record.addedNodes) : [];
+                if (mountedEl && added.length > 0 && added.every((node) => node === mountedEl || mountedEl === null)) {
+                    continue;
+                }
+                relevant = true;
+                break;
+            }
+            if (relevant)
+                scheduleScan();
+        });
+        observer.observe(body, { childList: true, subtree: true });
+    };
+    const scheduleScan = () => {
+        if (destroyed)
+            return;
+        if (debounceTimer !== null)
+            clearTimer(debounceTimer);
+        debounceTimer = setTimer(() => {
+            debounceTimer = null;
+            scanNow();
+        }, debounceMs);
+    };
+    function scanNow() {
+        if (destroyed)
+            return;
+        ensureObserver();
+        const tasks = selectSidebarSubagentTasks(snapshot);
+        if (tasks.length === 0) {
+            unmountMounted();
+            return;
+        }
+        const anchor = findNativeSubagentsAnchor(doc);
+        if (!anchor) {
+            unmountMounted();
+            return;
+        }
+        if (!mountedEl || anchorHost !== anchor || !mountedEl.isConnected) {
+            unmountMounted();
+            const el = doc.createElement('div');
+            el.className = MIRROR_CLASS;
+            el.setAttribute(MIRROR_ATTR, '1');
+            el.addEventListener('click', handleClick);
+            if (typeof anchor.after === 'function')
+                anchor.after(el);
+            else if (anchor.parentNode)
+                anchor.parentNode.insertBefore(el, anchor.nextSibling);
+            mountedEl = el;
+            anchorHost = anchor;
+        }
+        if (!mountedEl)
+            return;
+        renderIntoTarget(mountedEl, tasks);
+    }
+    ensureObserver();
+    return {
+        updateSnapshot(next) {
+            if (destroyed)
+                return;
+            snapshot = next ?? null;
+            ensureObserver();
+            scanNow();
+        },
+        scanNow,
+        destroy() {
+            if (destroyed)
+                return;
+            destroyed = true;
+            if (debounceTimer !== null) {
+                clearTimer(debounceTimer);
+                debounceTimer = null;
+            }
+            if (observer) {
+                try {
+                    observer.disconnect();
+                }
+                catch {
+                    /* ignore disconnect failures */
+                }
+                observer = null;
+            }
+            unmountMounted();
+            snapshot = null;
+            expanded = false;
+            showAll = false;
+        },
+    };
+}
+//# sourceMappingURL=sidebarSubagentMirror.js.map
+  },
   "sourceDock": function (module, exports, __agyRequire) {
 "use strict";
 /**
@@ -18460,6 +19003,55 @@ const HUD_COMPONENT_CSS = [
     '.agy-inline-btn--danger{color:var(--destructive,#dc2626);border-color:color-mix(in srgb,var(--destructive,#dc2626) 35%,transparent);}',
     '.agy-inline-btn--danger:hover{background:color-mix(in srgb,var(--destructive,#dc2626) 12%,transparent);border-color:var(--destructive,#dc2626);color:var(--destructive,#dc2626);}',
     '@media (prefers-reduced-motion:reduce){.agy-inline-spinner{animation:none;}.agy-inline-chevron,.agy-inline-head,.agy-inline-btn{transition:none;}}',
+    /* --- subagent native group / sidebar mirror / inline group --- */
+    '[data-agy-subagent-folded="1"]:not([data-agy-raw-open="1"]){display:none!important;}',
+    '.agy-inline-sa-group,.agy-sidebar-sa-mirror{margin:6px 0;font-family:system-ui,-apple-system,sans-serif;}',
+    '.agy-native-sa-group{border:1px solid var(--agy-hairline,rgba(127,127,127,.22));border-radius:10px;background:var(--agy-bg,transparent);overflow:hidden;}',
+    '.agy-native-sa-head{width:100%;display:flex;align-items:center;gap:6px;padding:7px 10px;border:0;background:transparent;color:var(--agy-text);font-size:12px;font-weight:500;cursor:pointer;text-align:left;}',
+    '.agy-native-sa-head:hover{background:var(--agy-surface-hover,rgba(127,127,127,.08));}',
+    '.agy-native-sa-count{display:inline-flex;align-items:center;justify-content:center;min-width:18px;height:18px;padding:0 5px;border-radius:999px;font-size:10.5px;background:var(--agy-surface,rgba(127,127,127,.14));color:var(--agy-muted);}',
+    '.agy-native-sa-running-pill{font-size:10.5px;color:#3b82f6;font-weight:500;}',
+    '.agy-native-sa-list{display:flex;flex-direction:column;border-top:1px solid var(--agy-hairline,rgba(127,127,127,.14));padding:3px 4px;}',
+    '.agy-native-sa-row{width:100%;display:flex;align-items:center;gap:7px;padding:5px 7px;border:0;border-radius:7px;background:transparent;color:var(--agy-text);font-size:12px;cursor:pointer;text-align:left;min-width:0;}',
+    '.agy-native-sa-row:hover,.agy-native-sa-row.is-selected{background:var(--agy-surface-hover,rgba(127,127,127,.1));}',
+    '.agy-native-sa-title{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}',
+    '.agy-native-sa-ctx,.agy-inline-ctx{display:inline-flex;align-items:center;gap:4px;font-size:11px;font-weight:500;color:#2563eb;font-variant-numeric:tabular-nums;flex:none;}',
+    '.agy-native-sa-badge{flex:none;max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:1px 6px;border-radius:6px;font-size:10.5px;background:var(--agy-surface,rgba(127,127,127,.12));color:var(--agy-muted);}',
+    '.agy-native-sa-more{padding:5px 8px;border:0;background:transparent;color:var(--agy-muted);font-size:11.5px;text-align:left;cursor:pointer;}',
+    '.agy-native-sa-more:hover{color:var(--agy-text);}',
+    '.agy-native-sa-spin{animation:agy-spin 1s linear infinite;color:#3b82f6;flex:none;}',
+    '.agy-native-sa-ok{color:var(--agy-muted,#6b7280);flex:none;}',
+    '.agy-native-sa-err{color:#dc2626;flex:none;}',
+    /* --- docked right-side detail pane --- */
+    '.agy-sa-pane{position:fixed;top:38px;right:12px;bottom:14px;width:410px;max-width:calc(100vw - 24px);z-index:2147483000;display:flex;flex-direction:column;border-radius:14px;background:var(--agy-popover-bg,var(--agy-bg,#fff));color:var(--agy-text,#18181b);border:1px solid var(--agy-border,rgba(127,127,127,.26));box-shadow:0 16px 40px rgba(0,0,0,.22);overflow:hidden;font-family:system-ui,-apple-system,sans-serif;}',
+    '.agy-sa-pane.is-full{width:min(760px,calc(100vw - 24px));}',
+    '.agy-sa-pane-head{display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid var(--agy-hairline);font-size:13px;font-weight:600;}',
+    '.agy-sa-pane-title{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}',
+    '.agy-sa-pane-switch{max-width:130px;font-size:11px;padding:3px 6px;border-radius:6px;border:1px solid var(--agy-hairline);background:var(--agy-surface);color:var(--agy-text);}',
+    '.agy-sa-pane-meta{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:6px 12px;font-size:11px;color:var(--agy-muted);border-bottom:1px solid var(--agy-hairline);}',
+    '.agy-sa-pane-body{flex:1;min-height:0;overflow-y:auto;padding:10px 12px;display:flex;flex-direction:column;gap:8px;font-size:12px;line-height:1.5;}',
+    '.agy-sa-fold{border:1px solid var(--agy-hairline);border-radius:9px;padding:6px 9px;background:var(--agy-surface);}',
+    '.agy-sa-fold summary{cursor:pointer;font-size:11.5px;font-weight:500;color:var(--agy-muted);}',
+    '.agy-sa-fold pre{margin:6px 0 0;white-space:pre-wrap;word-break:break-word;font-size:11px;max-height:220px;overflow:auto;color:var(--agy-text);}',
+    '.agy-sa-pane-msgs{display:flex;flex-direction:column;gap:8px;}',
+    '.agy-sa-msg{padding:8px 10px;border-radius:9px;border:1px solid var(--agy-hairline);background:var(--agy-surface);}',
+    '.agy-sa-msg--user{background:rgba(59,130,246,.08);border-color:rgba(59,130,246,.24);}',
+    '.agy-sa-msg code{padding:1px 4px;border-radius:4px;background:rgba(127,127,127,.14);font-size:11px;}',
+    '.agy-sa-files-card{border:1px solid var(--agy-hairline);border-radius:10px;padding:9px 10px;background:var(--agy-surface);}',
+    '.agy-sa-ins{color:#16a34a;font-weight:600;}',
+    '.agy-sa-del{color:#dc2626;font-weight:600;}',
+    '.agy-sa-diff{margin:6px 0 0;padding:6px;border-radius:7px;background:rgba(127,127,127,.07);font-size:10.5px;max-height:200px;overflow:auto;white-space:pre;}',
+    '.agy-sa-diff-add{display:block;color:#15803d;background:rgba(22,163,74,.10);}',
+    '.agy-sa-diff-del{display:block;color:#b91c1c;background:rgba(220,38,38,.10);}',
+    '.agy-sa-diff-hunk{display:block;color:#2563eb;}',
+    '.agy-sa-pane-foot{padding:8px 10px;border-top:1px solid var(--agy-hairline);display:flex;flex-direction:column;gap:6px;background:var(--agy-surface);}',
+    '.agy-sa-pane-input{width:100%;box-sizing:border-box;resize:none;border:1px solid var(--agy-hairline);border-radius:9px;padding:7px 9px;font-size:12px;background:var(--agy-bg,transparent);color:var(--agy-text);outline:none;}',
+    '.agy-sa-pane-input:focus{border-color:#3b82f6;}',
+    '.agy-sa-pane-foot-row{display:flex;align-items:center;justify-content:space-between;gap:8px;}',
+    '.agy-sa-pane-stop{padding:4px 10px;border-radius:7px;border:1px solid #b91c1c;background:#dc2626;color:#fff;font-size:11.5px;font-weight:600;cursor:pointer;}',
+    '.agy-sa-pane-send{padding:4px 10px;border-radius:7px;border:1px solid #2563eb;background:#2563eb;color:#fff;font-size:11.5px;font-weight:600;cursor:pointer;}',
+    '.agy-sa-pane-send:disabled{opacity:.45;cursor:not-allowed;}',
+    '.agy-sa-err{font-size:11px;color:#dc2626;}',
 ].join('');
 exports.HUD_CSS = stylesBase_1.HUD_BASE_CSS + HUD_COMPONENT_CSS;
 const STYLE_ID = 'agy-deepseek-hud-style';
@@ -18804,6 +19396,264 @@ exports.HUD_BASE_CSS = [
     '@media (prefers-reduced-motion: reduce){*,*::before,*::after{animation:none !important;transition:none !important;will-change:auto !important;scroll-behavior:auto !important;}}',
 ].join('');
 //# sourceMappingURL=stylesBase.js.map
+  },
+  "subagentDetailPane": function (module, exports, __agyRequire) {
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.formatWorked = formatWorked;
+exports.formatInlineCode = formatInlineCode;
+exports.renderDiffHtml = renderDiffHtml;
+exports.createSubagentDetailPane = createSubagentDetailPane;
+const types_1 = __agyRequire("types");
+const taskDrawer_1 = __agyRequire("taskDrawer");
+const nativeSubagentRows_1 = __agyRequire("nativeSubagentRows");
+function formatWorked(startedAt, endedAt) {
+    const start = startedAt ? Date.parse(startedAt) : NaN;
+    if (!Number.isFinite(start))
+        return '';
+    const parsedEnd = endedAt ? Date.parse(endedAt) : NaN;
+    const end = Number.isFinite(parsedEnd) ? parsedEnd : Date.now();
+    const total = Math.max(0, Math.floor((end - start) / 1000));
+    const m = Math.floor(total / 60);
+    const s = total % 60;
+    return m > 0 ? `Worked for ${m}m ${s}s` : `Worked for ${s}s`;
+}
+function formatInlineCode(text) {
+    const src = (text ?? '').replace(/\r\n/g, '\n');
+    const parts = src.split('`');
+    const html = parts.map((p, i) => (i % 2 === 1 ? `<code>${(0, types_1.esc)(p)}</code>` : (0, types_1.esc)(p))).join('');
+    return html.replace(/\n/g, '<br>');
+}
+function renderDiffHtml(diff) {
+    const rows = (diff ?? '').replace(/\r\n/g, '\n').split('\n').map((line) => {
+        const cls = line.startsWith('@@')
+            ? 'agy-sa-diff-hunk'
+            : line.startsWith('+')
+                ? 'agy-sa-diff-add'
+                : line.startsWith('-')
+                    ? 'agy-sa-diff-del'
+                    : 'agy-sa-diff-ctx';
+        return `<span class="agy-sa-diff-line ${cls}">${(0, types_1.esc)(line) || ' '}</span>`;
+    });
+    return `<div class="agy-sa-diff">${rows.join('')}</div>`;
+}
+function createSubagentDetailPane(deps) {
+    const { doc, win } = deps;
+    let openTaskId = null;
+    let fullView = false;
+    let showReview = false;
+    let snapshot = null;
+    let detail = null;
+    let sending = false;
+    let sendError = '';
+    let pollTimer = null;
+    let paneEl = null;
+    const currentTask = () => detail?.task ?? snapshot?.state?.tasks?.find((t) => t.taskId === openTaskId) ?? null;
+    const isActive = (t) => !!t && (t.status === 'running' || t.status === 'queued');
+    const clearPoll = () => {
+        if (pollTimer !== null) {
+            win.clearTimeout(pollTimer);
+            pollTimer = null;
+        }
+    };
+    const load = async (taskId) => {
+        let payload = null;
+        try {
+            payload = await deps.fetchTaskDetail(taskId);
+        }
+        catch {
+            payload = null;
+        }
+        if (openTaskId !== taskId)
+            return;
+        detail = payload;
+        render();
+        clearPoll();
+        if (isActive(currentTask())) {
+            pollTimer = win.setTimeout(() => {
+                pollTimer = null;
+                if (openTaskId)
+                    void load(openTaskId);
+            }, 1500);
+        }
+    };
+    const handleClick = (ev) => {
+        const action = ev.target?.closest?.('[data-agy-action]')?.getAttribute('data-agy-action');
+        const taskId = openTaskId;
+        if (!action || !taskId)
+            return;
+        if (action === 'close')
+            return void close();
+        if (action === 'full-view') {
+            fullView = !fullView;
+            paneEl?.classList.toggle('agy-sa-full', fullView);
+            return render();
+        }
+        if (action === 'toggle-review') {
+            showReview = !showReview;
+            return render();
+        }
+        if (action === 'abort') {
+            void (async () => {
+                await deps.onAbortTask(taskId);
+                deps.onStateChange?.();
+                if (openTaskId === taskId)
+                    void load(taskId);
+            })();
+            return;
+        }
+        if (action === 'send') {
+            const ta = paneEl?.querySelector('.agy-sa-pane-input');
+            const msg = (ta?.value ?? '').trim();
+            if (!msg || sending)
+                return;
+            sending = true;
+            sendError = '';
+            render();
+            void (async () => {
+                let res = null;
+                try {
+                    res = await deps.onSendMessage(taskId, msg);
+                }
+                catch {
+                    res = { ok: false, error: 'Failed to send message' };
+                }
+                sending = false;
+                if (res && res.ok === false)
+                    sendError = res.error || 'Failed to send message';
+                else if (ta)
+                    ta.value = '';
+                deps.onStateChange?.();
+                if (openTaskId === taskId)
+                    void load(taskId);
+            })();
+        }
+    };
+    const handleChange = (ev) => {
+        const el = ev.target;
+        if (!el || el.getAttribute('data-agy-role') !== 'task-switch')
+            return;
+        const next = el.value;
+        if (next && next !== openTaskId)
+            open(next);
+    };
+    const ensurePane = () => {
+        if (paneEl)
+            return paneEl;
+        paneEl = doc.createElement('aside');
+        paneEl.className = 'agy-sa-pane';
+        paneEl.setAttribute('data-agy-subagent-pane', '1');
+        paneEl.addEventListener('click', handleClick);
+        paneEl.addEventListener('change', handleChange);
+        doc.body.appendChild(paneEl);
+        return paneEl;
+    };
+    function render() {
+        if (!paneEl)
+            return;
+        const prevInput = paneEl.querySelector('.agy-sa-pane-input')?.value ?? '';
+        const task = currentTask();
+        if (!task) {
+            paneEl.innerHTML =
+                `<div class="agy-sa-pane-head"><span class="agy-sa-pane-title">Loading subagent…</span>` +
+                    `<button class="agy-sa-icon-btn" data-agy-action="close" type="button" aria-label="Close">×</button></div>`;
+            return;
+        }
+        const row = (0, nativeSubagentRows_1.toNativeSubagentRowItem)(task);
+        const pct = (0, nativeSubagentRows_1.computeTaskContextPct)(task);
+        const running = isActive(task);
+        const worked = formatWorked(task.startedAt, task.endedAt);
+        const pool = snapshot?.state?.tasks?.length ? snapshot.state.tasks : [task];
+        const list = pool.some((t) => t.taskId === task.taskId) ? pool : [task, ...pool];
+        const options = list
+            .map((t) => `<option value="${(0, types_1.esc)(t.taskId)}"${t.taskId === task.taskId ? ' selected' : ''}>${(0, types_1.esc)((0, taskDrawer_1.taskTitle)(t))}</option>`)
+            .join('');
+        const head = `<div class="agy-sa-pane-head">` +
+            (0, nativeSubagentRows_1.renderStatusGlyph)(task.status) +
+            `<span class="agy-sa-pane-title" title="${(0, types_1.esc)((0, taskDrawer_1.taskTitle)(task))}">${(0, types_1.esc)((0, taskDrawer_1.taskTitle)(task))}</span>` +
+            `<button class="agy-sa-btn${fullView ? ' is-active' : ''}" data-agy-action="full-view" type="button">Full View</button>` +
+            `<select class="agy-sa-task-switch" data-agy-role="task-switch" aria-label="Switch subagent task">${options}</select>` +
+            `<button class="agy-sa-icon-btn" data-agy-action="close" type="button" aria-label="Close">×</button>` +
+            `</div>`;
+        const meta = `<div class="agy-sa-pane-meta"><span class="agy-sa-badge">${(0, types_1.esc)(row.badgeText)}</span>` +
+            `<span class="agy-sa-ctx" title="Context usage">${(0, nativeSubagentRows_1.renderContextRingSvg)(pct)}<span>${pct === null ? '—' : `${pct}%`}</span></span>` +
+            (worked ? `<span class="agy-sa-worked">${(0, types_1.esc)(worked)}</span>` : '') +
+            `</div>`;
+        const fold = (label, body, open = false) => `<details class="agy-sa-fold"${open ? ' open' : ''}><summary>${(0, types_1.esc)(label)}</summary><div class="agy-sa-fold-body">${formatInlineCode(body)}</div></details>`;
+        const prompt = task.prompt || detail?.task?.prompt || '';
+        const thinking = task.thinking || detail?.task?.thinking || detail?.thinkingUnavailableReason || task.thinkingUnavailableReason || '';
+        const logs = (task.logs ?? []).join('\n');
+        const folds = (prompt ? fold('Parent Message', prompt, true) : '') +
+            fold('Thinking', thinking || 'No reasoning captured.') +
+            fold(`Logs (${task.logs?.length ?? 0})`, logs || 'No logs yet.');
+        const msgs = detail?.task?.messages ?? task.messages ?? [];
+        const msgHtml = msgs.length
+            ? msgs
+                .map((m) => `<div class="agy-sa-msg is-${m.role}"><span class="agy-sa-msg-role">${(0, types_1.esc)(m.role)}</span>` +
+                `<div class="agy-sa-msg-text">${formatInlineCode(m.text)}</div></div>`)
+                .join('')
+            : '<div class="agy-sa-msgs-empty">No messages yet.</div>';
+        const files = detail?.changedFiles ?? task.changedFiles ?? [];
+        const ins = files.reduce((n, f) => n + (f.insertions || 0), 0);
+        const del = files.reduce((n, f) => n + (f.deletions || 0), 0);
+        const fileRows = files
+            .map((f) => `<div class="agy-sa-file-row"><span class="agy-sa-file-path">${(0, types_1.esc)(f.path)}</span>` +
+            `<span class="agy-sa-file-stat"><span class="agy-sa-ins">+${f.insertions || 0}</span> <span class="agy-sa-del">-${f.deletions || 0}</span></span></div>` +
+            (showReview && f.diff ? renderDiffHtml(f.diff) : ''))
+            .join('');
+        const filesCard = `<div class="agy-sa-files-card"><div class="agy-sa-files-head"><span>Changed Files (${files.length})</span>` +
+            `<span class="agy-sa-file-stat"><span class="agy-sa-ins">+${ins}</span> <span class="agy-sa-del">-${del}</span></span>` +
+            `<button class="agy-sa-btn${showReview ? ' is-active' : ''}" data-agy-action="toggle-review" type="button">Review Diff</button></div>` +
+            (fileRows || '<div class="agy-sa-files-empty">No file changes.</div>') +
+            `</div>`;
+        const body = `<div class="agy-sa-pane-body">${folds}<div class="agy-sa-pane-msgs">${msgHtml}</div>${filesCard}</div>`;
+        const canMsg = detail?.canMessage !== false && !sending;
+        const foot = `<div class="agy-sa-pane-foot">` +
+            (sendError ? `<div class="agy-sa-send-error">${(0, types_1.esc)(sendError)}</div>` : '') +
+            `<textarea class="agy-sa-pane-input" placeholder="Message subagent..."${canMsg ? '' : ' disabled'}>${(0, types_1.esc)(prevInput)}</textarea>` +
+            `<button class="agy-sa-btn agy-sa-send" data-agy-action="send" type="button"${canMsg ? '' : ' disabled'}>${sending ? 'Sending…' : 'Send'}</button>` +
+            (running ? `<button class="agy-sa-btn agy-sa-btn-danger" data-agy-action="abort" type="button">Stop</button>` : '') +
+            `</div>`;
+        paneEl.innerHTML = head + meta + body + foot;
+    }
+    function open(taskId) {
+        clearPoll();
+        openTaskId = taskId;
+        detail = null;
+        sendError = '';
+        ensurePane();
+        paneEl?.classList.toggle('agy-sa-full', fullView);
+        render();
+        void load(taskId);
+    }
+    function close() {
+        clearPoll();
+        paneEl?.removeEventListener('click', handleClick);
+        paneEl?.removeEventListener('change', handleChange);
+        paneEl?.remove();
+        paneEl = null;
+        openTaskId = null;
+        detail = null;
+        sendError = '';
+        deps.onStateChange?.();
+    }
+    const updateSnapshot = (next) => {
+        snapshot = next;
+        if (paneEl && openTaskId)
+            render();
+    };
+    return {
+        open,
+        close,
+        updateSnapshot,
+        getOpenTaskId: () => openTaskId,
+        destroy() {
+            close();
+            snapshot = null;
+        },
+    };
+}
+//# sourceMappingURL=subagentDetailPane.js.map
   },
   "taskDrawer": function (module, exports, __agyRequire) {
 "use strict";

@@ -7,6 +7,8 @@ const providerCards_1 = require("./providerCards");
 const iconHydrator_1 = require("./iconHydrator");
 const taskDrawer_1 = require("./taskDrawer");
 const inlineSubagentView_1 = require("./inlineSubagentView");
+const sidebarSubagentMirror_1 = require("./sidebarSubagentMirror");
+const subagentDetailPane_1 = require("./subagentDetailPane");
 const themeSampler_1 = require("./themeSampler");
 const sourceDock_1 = require("./sourceDock");
 const liveMotion_1 = require("./liveMotion");
@@ -112,6 +114,8 @@ function createFloatingHub(deps) {
     let capsuleFrameRev = 0;
     let capsuleLiveDriver = null;
     let inlineSubagentView = null;
+    let sidebarSubagentMirror = null;
+    let subagentDetailPane = null;
     let lastAnimationFrames = 0;
     let lastLiveMotionPausedReason = 'idle';
     let liveMotionAttachDirty = false;
@@ -257,15 +261,41 @@ function createFloatingHub(deps) {
     /* ------------------------------ geometry ------------------------------ */
     const COMPOSER_HOST_SELECTOR = '[data-testid="agent-input-box"], .no-focus-agent-input';
     const COMPOSER_EDITOR_SELECTOR = 'textarea, [contenteditable="true"], [role="textbox"]';
-    const IGNORED_COMPOSER_ANCESTOR = '.agy-hub-root, #agy-deepseek-hud, #agy-deepseek-popover, [data-agy-inline-subagent], [role="dialog"]';
+    const IGNORED_COMPOSER_ANCESTOR = '.agy-hub-root, #agy-deepseek-hud, #agy-deepseek-popover, [data-agy-inline-subagent], [data-agy-subagent-pane], [data-agy-sidebar-subagents], [role="dialog"]';
     const isUsableComposerRect = (rect, vh) => rect.width >= 160 && rect.height >= 20 && rect.bottom >= vh * 0.25;
+    const isSubagentComposerElement = (el) => {
+        if (el.closest?.('[data-agy-subagent-pane], [data-agy-sidebar-subagents]'))
+            return true;
+        const hint = (el.getAttribute('placeholder') ||
+            el.getAttribute('aria-label') ||
+            el.getAttribute('data-placeholder') ||
+            el.textContent ||
+            '').trim();
+        if (/message\s+subagent/i.test(hint))
+            return true;
+        const shell = el.closest?.(COMPOSER_HOST_SELECTOR) || el.parentElement;
+        if (shell && /message\s+subagent/i.test(shell.textContent || ''))
+            return true;
+        const winWidth = win.innerWidth;
+        let ancestor = el.parentElement;
+        for (let depth = 0; ancestor && depth < 6; depth += 1) {
+            const rect = ancestor.getBoundingClientRect();
+            const text = ancestor.textContent || '';
+            if (rect.width < winWidth * 0.55 &&
+                (text.includes('Message from Parent Agent') || text.includes('Full View'))) {
+                return true;
+            }
+            ancestor = ancestor.parentElement;
+        }
+        return false;
+    };
     const findComposer = () => {
         const vh = win.innerHeight;
         // Priority 1: real Antigravity chat composer input inside `[data-testid="agent-input-box"]` / `.no-focus-agent-input`.
         try {
             const shells = doc.querySelectorAll(COMPOSER_HOST_SELECTOR);
             let bestPrimary = null;
-            let bestPrimaryBottom = -1;
+            let bestPrimaryScore = -1;
             for (let i = 0; i < shells.length; i++) {
                 const shell = shells[i];
                 if (shell.closest?.(IGNORED_COMPOSER_ANCESTOR))
@@ -275,14 +305,17 @@ function createFloatingHub(deps) {
                     : shell.querySelector(COMPOSER_EDITOR_SELECTOR);
                 if (!inner)
                     continue;
+                if (isSubagentComposerElement(inner))
+                    continue;
                 const rect = inner.getBoundingClientRect();
                 if (!isUsableComposerRect(rect, vh))
                     continue;
                 const cs = getComputedStyleFn(inner);
                 if (cs.display === 'none' || cs.visibility === 'hidden')
                     continue;
-                if (rect.bottom > bestPrimaryBottom) {
-                    bestPrimaryBottom = rect.bottom;
+                const score = rect.bottom * 1000 + Math.min(rect.width, 900);
+                if (score > bestPrimaryScore) {
+                    bestPrimaryScore = score;
                     bestPrimary = inner;
                 }
             }
@@ -299,6 +332,8 @@ function createFloatingHub(deps) {
         for (let i = 0; i < candidates.length; i++) {
             const el = candidates[i];
             if (el.closest?.(IGNORED_COMPOSER_ANCESTOR))
+                continue;
+            if (isSubagentComposerElement(el))
                 continue;
             if (el.closest?.('.monaco-editor, .xterm, [data-testid="conversation-view"] [role="article"]'))
                 continue;
@@ -7242,6 +7277,25 @@ function createFloatingHub(deps) {
         }
         snapshot = resolvedNext && resolvedNext.state ? resolvedNext : null;
         invalidateSnapshotDerivedCaches();
+        if (!subagentDetailPane && snapshot) {
+            subagentDetailPane = (0, subagentDetailPane_1.createSubagentDetailPane)({
+                doc,
+                win,
+                fetchTaskDetail: async (tid) => (await ipc.invoke((0, types_1.hubIpcChannel)('get-task'), tid)),
+                onSendMessage: async (tid, msg) => (await ipc.invoke((0, types_1.hubIpcChannel)('send-task-message'), tid, msg)),
+                onAbortTask: async (tid) => {
+                    try {
+                        await ipc.invoke((0, types_1.hubIpcChannel)('abort-task'), tid);
+                    }
+                    catch {
+                        /* ignore abort errors */
+                    }
+                },
+                onStateChange: () => {
+                    sidebarSubagentMirror?.scanNow();
+                },
+            });
+        }
         if (!inlineSubagentView && snapshot) {
             inlineSubagentView = (0, inlineSubagentView_1.createInlineSubagentView)({
                 doc,
@@ -7252,10 +7306,7 @@ function createFloatingHub(deps) {
                     const clean = String(taskId || '').trim();
                     if (!clean)
                         return;
-                    openPopoverImpl?.();
-                    taskDetailState = { taskId: clean, loading: true, draft: '' };
-                    renderPopover({ force: true });
-                    void fetchTaskDetail(clean);
+                    subagentDetailPane?.open(clean);
                 },
                 onAbortTask: async (taskId) => {
                     try {
@@ -7267,7 +7318,17 @@ function createFloatingHub(deps) {
                 },
             });
         }
+        if (!sidebarSubagentMirror && snapshot) {
+            sidebarSubagentMirror = (0, sidebarSubagentMirror_1.createSidebarSubagentMirror)({
+                doc,
+                win,
+                onOpenTask: (tid) => subagentDetailPane?.open(tid),
+                getSelectedTaskId: () => subagentDetailPane?.getOpenTaskId() ?? null,
+            });
+        }
         inlineSubagentView?.updateSnapshot(snapshot);
+        sidebarSubagentMirror?.updateSnapshot(snapshot);
+        subagentDetailPane?.updateSnapshot(snapshot);
         if (snapshot) {
             lastHubStateAt = nowFn();
             subscribeLiveDelta();
@@ -7745,6 +7806,10 @@ function createFloatingHub(deps) {
         capsuleLiveDriver = null;
         inlineSubagentView?.destroy();
         inlineSubagentView = null;
+        sidebarSubagentMirror?.destroy();
+        sidebarSubagentMirror = null;
+        subagentDetailPane?.destroy();
+        subagentDetailPane = null;
         sessionBinder?.stop();
         sessionBinder = null;
         unsubscribeLiveDelta();

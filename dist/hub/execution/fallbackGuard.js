@@ -63,6 +63,7 @@ exports.finalizeRunFailure = finalizeRunFailure;
 exports.executeCandidateLoop = executeCandidateLoop;
 exports.finalizeRunSuccess = finalizeRunSuccess;
 exports.resolveResumeTargetForTask = resolveResumeTargetForTask;
+exports.collectTaskChangedFiles = collectTaskChangedFiles;
 exports.buildTaskDetailView = buildTaskDetailView;
 exports.sendTaskMessageImpl = sendTaskMessageImpl;
 exports.resolveSourceIdForProvider = resolveSourceIdForProvider;
@@ -82,6 +83,7 @@ exports.buildMultiAccountCliPlanState = buildMultiAccountCliPlanState;
  * - Error classification, cooldown, candidate-list and failure-finalization helpers
  *   shared by TaskManager and the four execution driver modules.
  */
+const node_child_process_1 = require("node:child_process");
 const node_crypto_1 = require("node:crypto");
 const fs = __importStar(require("node:fs"));
 const path = __importStar(require("node:path"));
@@ -1322,6 +1324,103 @@ function resolveResumeTargetForTask(store, task) {
     }
     return { ok: false, reason: 'This provider does not support session resume, so follow-up messages cannot be sent.' };
 }
+const CHANGED_FILE_LIMIT = 16;
+const CHANGED_DIFF_CHAR_BUDGET = 48000;
+const CHANGED_DIFF_SLICE = 12000;
+/** Pull `changedPaths` out of the `<subagent_report>` trailer of the last assistant message. */
+function extractReportChangedPaths(task) {
+    const messages = Array.isArray(task.messages) ? task.messages : [];
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+        const entry = messages[i];
+        if (!entry || entry.role !== 'assistant')
+            continue;
+        const text = typeof entry.content === 'string'
+            ? entry.content
+            : typeof entry.text === 'string'
+                ? entry.text
+                : '';
+        if (!text)
+            continue;
+        const open = text.lastIndexOf('<subagent_report>');
+        const close = open >= 0 ? text.indexOf('</subagent_report>', open) : -1;
+        if (open < 0 || close < 0)
+            return [];
+        try {
+            const parsed = JSON.parse(text.slice(open + '<subagent_report>'.length, close).trim());
+            if (!Array.isArray(parsed.changedPaths))
+                return [];
+            return parsed.changedPaths
+                .filter((p) => typeof p === 'string' && p.trim().length > 0)
+                .map((p) => p.trim());
+        }
+        catch {
+            return [];
+        }
+    }
+    return [];
+}
+/**
+ * Bounded per-file change summary for a task's git worktree.
+ *
+ * Best-effort only: returns an already-populated `task.changedFiles`, or `[]`
+ * whenever the task is not a cwd-scoped `delegate_heavy_subagent` run or git
+ * cannot be invoked. Numeric stats come from `git diff --numstat` (narrowed to
+ * the report's `changedPaths` when the worker reported any), and each file gets
+ * a capped diff snippet while a shared character budget lasts.
+ */
+function collectTaskChangedFiles(task) {
+    if (Array.isArray(task.changedFiles) && task.changedFiles.length > 0) {
+        return task.changedFiles;
+    }
+    const cwd = task.cwd;
+    if (!cwd || task.tool !== 'delegate_heavy_subagent')
+        return [];
+    const reportPaths = extractReportChangedPaths(task);
+    let numstat = '';
+    try {
+        numstat = (0, node_child_process_1.execFileSync)('git', ['diff', '--numstat', ...(reportPaths.length ? ['--', ...reportPaths] : [])], { cwd, timeout: 1200, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+    }
+    catch {
+        return [];
+    }
+    const files = [];
+    let totalDiffChars = 0;
+    for (const line of String(numstat).split('\n')) {
+        if (files.length >= CHANGED_FILE_LIMIT)
+            break;
+        const parts = line.trim().split('\t');
+        if (parts.length < 3)
+            continue;
+        const filePath = parts.slice(2).join('\t').trim();
+        if (!filePath)
+            continue;
+        const entry = {
+            path: filePath,
+            insertions: Number.parseInt(parts[0], 10) || 0,
+            deletions: Number.parseInt(parts[1], 10) || 0,
+        };
+        if (totalDiffChars < CHANGED_DIFF_CHAR_BUDGET) {
+            try {
+                const diff = (0, node_child_process_1.execFileSync)('git', ['diff', '--', filePath], {
+                    cwd,
+                    timeout: 800,
+                    encoding: 'utf8',
+                    stdio: ['ignore', 'pipe', 'ignore'],
+                });
+                const sliced = String(diff).slice(0, CHANGED_DIFF_SLICE);
+                if (sliced) {
+                    entry.diff = sliced;
+                    totalDiffChars += sliced.length;
+                }
+            }
+            catch {
+                /* per-file diff is best-effort */
+            }
+        }
+        files.push(entry);
+    }
+    return files;
+}
 function buildTaskDetailView(params) {
     const { store, taskId, now, isActive } = params;
     const raw = store.getState().tasks.find((t) => t.taskId === taskId);
@@ -1331,11 +1430,15 @@ function buildTaskDetailView(params) {
     const active = task.status === 'queued' || task.status === 'running' || isActive(task.taskId);
     const resume = resolveResumeTargetForTask(store, task);
     const canMessage = !active && resume.ok;
+    const changedFiles = collectTaskChangedFiles(task);
+    if (changedFiles.length > 0)
+        task.changedFiles = changedFiles;
     const thinkingReason = task.thinking
         ? ''
         : task.thinkingUnavailableReason || taskMetadata_1.THINKING_UNAVAILABLE_REASON;
     return {
         task,
+        ...(changedFiles.length > 0 ? { changedFiles } : {}),
         canMessage,
         ...(canMessage
             ? {}

@@ -20,6 +20,12 @@ import {
   shortName,
 } from './types';
 import { taskStatusLabel, taskTitle } from './taskDrawer';
+import {
+  computeTaskContextPct,
+  renderContextRingSvg,
+  renderNativeSubagentGroup,
+  toNativeSubagentRowItem,
+} from './nativeSubagentRows';
 
 export interface InlineSubagentViewDeps {
   doc: Document;
@@ -86,6 +92,15 @@ const TITLE_MATCH_MIN_LEN = 6;
 const TITLE_MATCH_MAX_LEN = 260;
 const LIVE_LINGER_MS = 180_000;
 const DEFAULT_DEBOUNCE_MS = 150;
+
+function isRawMcpArgumentsStep(el: Element): boolean {
+  const txt = (el.textContent || '').trim();
+  if (txt.length < 40 || txt.length > 16000) return false;
+  return (
+    /\bArguments\b/.test(txt) &&
+    (/"(?:permission_mode|packetId|allowedPaths|writeDomain|toolSummary)"/.test(txt) || SUBAGENT_TOOL_RE.test(txt))
+  );
+}
 
 const FIBER_NESTED_KEYS = ['step', 'toolCall', 'mcpTool', 'invocation', 'item', 'data', 'node'] as const;
 
@@ -404,6 +419,12 @@ export function createInlineSubagentView(deps: InlineSubagentViewDeps): InlineSu
   const detailCache = new Map<string, TaskDetailPayload>();
   const detailLoading = new Set<string>();
   let tickTimer: ReturnType<typeof setInterval> | undefined;
+  const foldedHosts = new Set<Element>();
+  let liveGroupEl: HTMLElement | null = null;
+  let liveGroupAnchor: Element | null = null;
+  let liveGroupExpanded = false;
+  let liveGroupShowAll = false;
+  let liveGroupLastSig = '';
 
   function collectTasks(snap: HubPublicSnapshot | null): TaskSnapshot[] {
     if (!snap) return [];
@@ -547,6 +568,11 @@ export function createInlineSubagentView(deps: InlineSubagentViewDeps): InlineSu
     const elapsed = formatElapsed(task.startedAt, task.endedAt, nowMs);
     const active = isTaskActive(task.status);
     const kind = statusKind(task.status);
+    const ctxPct = computeTaskContextPct(task);
+    const ctxHtml =
+      ctxPct !== null
+        ? `<span class="agy-inline-ctx">${renderContextRingSvg(ctxPct)}<span>${ctxPct.toFixed(1)}%</span></span>`
+        : '';
 
     const header =
       `<button type="button" class="agy-inline-head" data-agy-inline-action="toggle" data-status="${kind}" aria-expanded="${expanded ? 'true' : 'false'}">` +
@@ -554,6 +580,7 @@ export function createInlineSubagentView(deps: InlineSubagentViewDeps): InlineSu
       `<span class="agy-inline-title">${esc(title)}</span>` +
       (routePill ? `<span class="agy-inline-meta">${esc(routePill)}</span>` : '') +
       `<span class="agy-inline-snippet">${esc(snippet)}</span>` +
+      ctxHtml +
       `<span class="agy-inline-right">` +
       (elapsed ? `<span class="agy-inline-elapsed">${esc(elapsed)}</span>` : '') +
       `${renderChevronIcon()}` +
@@ -667,6 +694,10 @@ export function createInlineSubagentView(deps: InlineSubagentViewDeps): InlineSu
       card.setAttribute('data-agy-inline-replaces', '1');
       card.setAttribute('data-agy-inline-key', binding.key);
       if (binding.task) card.setAttribute('data-agy-task-id', binding.task.taskId);
+      if (isRawMcpArgumentsStep(el)) {
+        el.setAttribute('data-agy-subagent-folded', '1');
+        foldedHosts.add(el);
+      }
       el.after(card);
       entry = { host: el, card, key: binding.key, lastSig: '' };
       mountedByHost.set(el, entry);
@@ -779,39 +810,63 @@ export function createInlineSubagentView(deps: InlineSubagentViewDeps): InlineSu
       }
     }
 
-    if (liveCandidates.length > 0) {
+    if (liveCandidates.length === 0) {
+      liveGroupEl?.remove();
+      liveGroupEl = null;
+      liveGroupAnchor = null;
+      liveGroupLastSig = '';
+    } else {
       const anchor = findLatestThinkingAnchor(roots[0]);
       if (anchor) {
-        for (const task of liveCandidates.slice(0, 4)) {
-          const toolKind = (SUBAGENT_TOOL_RE.exec(task.tool || '')?.[1]?.toLowerCase() ??
-            'offload_fast_task') as MatchedToolKind;
-          const binding: ResolvedBinding = {
-            key: `live:${task.taskId}`,
-            kind: 'task',
-            tool: toolKind,
-            task,
-          };
-          const expanded = expandedKeys.has(binding.key);
-          const sig = `${computeSig(binding, expanded)}|${isTaskActive(task.status) ? Math.floor(nowMs / 1000) : 0}`;
-          let entry = liveMountedByTaskId.get(task.taskId);
-          if (!entry || entry.host !== anchor) {
-            entry?.card.remove();
-            const card = doc.createElement('div');
-            card.className = 'agy-inline-subagent agy-inline-subagent--live';
-            card.setAttribute('data-agy-inline-subagent', '1');
-            card.setAttribute('data-agy-inline-live', '1');
-            card.setAttribute('data-agy-inline-tier', '3');
-            card.setAttribute('data-agy-inline-key', binding.key);
-            card.setAttribute('data-agy-task-id', task.taskId);
-            anchor.after(card);
-            entry = { host: anchor, card, key: binding.key, lastSig: '' };
-            liveMountedByTaskId.set(task.taskId, entry);
+        const items = liveCandidates.slice(0, 12).map(toNativeSubagentRowItem);
+        const sig =
+          items.map((i) => `${i.taskId}:${i.status}:${i.contextPct ?? ''}`).join('|') +
+          `|${liveGroupExpanded ? 1 : 0}|${liveGroupShowAll ? 1 : 0}`;
+        if (!liveGroupEl || liveGroupAnchor !== anchor || !liveGroupEl.isConnected) {
+          liveGroupEl?.remove();
+          const groupEl = doc.createElement('div');
+          groupEl.className = 'agy-inline-sa-group';
+          groupEl.setAttribute('data-agy-inline-subagent', '1');
+          groupEl.setAttribute('data-agy-inline-live', '1');
+          groupEl.setAttribute('data-agy-inline-group', '1');
+          groupEl.setAttribute('data-agy-inline-tier', '3');
+          anchor.after(groupEl);
+          liveGroupEl = groupEl;
+          liveGroupAnchor = anchor;
+          liveGroupLastSig = '';
+          groupEl.addEventListener('click', (ev: Event) => {
+            const target = ev.target as Element | null;
+            if (target?.closest?.('[data-agy-sa-toggle-group]')) {
+              liveGroupExpanded = !liveGroupExpanded;
+              scanNow();
+              return;
+            }
+            if (target?.closest?.('[data-agy-sa-show-all]')) {
+              liveGroupShowAll = true;
+              scanNow();
+              return;
+            }
+            const openBtn = target?.closest?.('[data-agy-sa-open]');
+            if (openBtn) {
+              const tid = openBtn.getAttribute('data-agy-sa-open');
+              if (tid) onOpenTaskDetail?.(tid);
+            }
+          });
+        }
+        const groupElRef = liveGroupEl;
+        if (groupElRef) {
+          groupElRef.setAttribute('data-agy-task-id', liveCandidates[0].taskId);
+          if (liveGroupLastSig !== sig) {
+            liveGroupLastSig = sig;
+            groupElRef.innerHTML = renderNativeSubagentGroup({
+              groupId: 'inline-thinking-tasks',
+              heading: 'Subagent Tasks',
+              items,
+              expanded: liveGroupExpanded,
+              showAll: liveGroupShowAll,
+              maxVisible: 6,
+            });
           }
-          if (entry.lastSig !== sig) {
-            entry.lastSig = sig;
-            entry.card.innerHTML = renderCardHtml(binding, expanded);
-          }
-          bindCardEvents(entry.card, binding);
         }
       }
     }
@@ -880,6 +935,14 @@ export function createInlineSubagentView(deps: InlineSubagentViewDeps): InlineSu
       }
       liveMountedByTaskId.clear();
       liveSeenAtByTaskId.clear();
+      liveGroupEl?.remove();
+      liveGroupEl = null;
+      liveGroupAnchor = null;
+      for (const el of foldedHosts) {
+        el.removeAttribute('data-agy-subagent-folded');
+        el.removeAttribute('data-agy-raw-open');
+      }
+      foldedHosts.clear();
       expandedKeys.clear();
       detailCache.clear();
       detailLoading.clear();

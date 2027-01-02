@@ -337,7 +337,10 @@ describe('hud inlineSubagentView (Scheme B)', () => {
     const liveCard = worked.nextElementSibling as HTMLElement | null;
     expect(liveCard?.getAttribute('data-agy-inline-live')).toBe('1');
     expect(liveCard?.getAttribute('data-agy-inline-tier')).toBe('3');
-    expect(liveCard?.textContent).toContain('Inspecting composer-relative root');
+    expect(liveCard?.textContent).toContain('Subagent Tasks');
+    liveCard?.querySelector<HTMLElement>('[data-agy-sa-toggle-group]')?.click();
+    expect(liveCard?.textContent).toContain('Analyze inline thinking DOM');
+    expect(liveCard?.textContent).toContain('WorkBuddy CN · Hy4 flash');
 
     // Completes -> still lingers on Tier 3 within 3 minutes
     nowMs = Date.parse('2026-12-27T13:05:25Z');

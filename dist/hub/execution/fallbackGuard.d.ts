@@ -4,7 +4,7 @@ import type { LocalToolSwarmBridge, LocalToolWebBridge } from '../drivers/apiAge
 import type { TraeWorkerManager } from '../ide/traeWorkerManager';
 import { type Candidate } from '../fallbackRouter';
 import { type WorkbuddyRoutingModelsInput } from '../costRouter';
-import { type HubState, type HubToolName, type ProviderConfig, type ProviderModelSpec, type TaskDetailView, type TaskFailedAttempt, type TaskSnapshot, type WorkbuddyAuthInfo, type WorkbuddySourceId } from '../types';
+import { type HubState, type HubToolName, type ProviderConfig, type ProviderModelSpec, type TaskChangedFileView, type TaskDetailView, type TaskFailedAttempt, type TaskSnapshot, type WorkbuddyAuthInfo, type WorkbuddySourceId } from '../types';
 import type { HubStateStore } from '../stateStore';
 import type { QuotaManager } from '../quota';
 import type { WorkbuddyProfileLock } from '../workspaceLock';
@@ -440,6 +440,16 @@ export declare function resolveResumeTargetForTask(store: HubStateStore, task: T
     ok: false;
     reason: string;
 };
+/**
+ * Bounded per-file change summary for a task's git worktree.
+ *
+ * Best-effort only: returns an already-populated `task.changedFiles`, or `[]`
+ * whenever the task is not a cwd-scoped `delegate_heavy_subagent` run or git
+ * cannot be invoked. Numeric stats come from `git diff --numstat` (narrowed to
+ * the report's `changedPaths` when the worker reported any), and each file gets
+ * a capped diff snippet while a shared character budget lasts.
+ */
+export declare function collectTaskChangedFiles(task: TaskSnapshot): TaskChangedFileView[];
 export declare function buildTaskDetailView(params: {
     store: HubStateStore;
     taskId: string;

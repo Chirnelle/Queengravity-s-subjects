@@ -186,6 +186,13 @@ export interface TaskFailedAttempt {
   at: string;
 }
 
+export interface TaskChangedFileView {
+  path: string;
+  insertions: number;
+  deletions: number;
+  diff?: string;
+}
+
 export interface TaskSnapshot {
   taskId: string;
   /** Concise human-readable title; never the raw taskId. */
@@ -219,6 +226,8 @@ export interface TaskSnapshot {
   savedTokensEst?: number;
   /** The project's verification of this task's changes; `completed` only means the worker stopped. */
   verification?: { status: 'running' | VerificationResult['status']; command?: string; message?: string };
+  /** Bounded per-file change summary (path/insertions/deletions + capped diff). */
+  changedFiles?: TaskChangedFileView[];
   logs: string[];
   error?: string;
   /** Per-candidate failures followed by a successful fallback attempt. */
@@ -1452,6 +1461,8 @@ export interface HubLiveTaskSummary {
 
 export interface TaskDetailView {
   task: TaskSnapshot;
+  /** Bounded per-file change summary, mirrored for detail-view consumers. */
+  changedFiles?: TaskChangedFileView[];
   canMessage: boolean;
   messageUnsupportedReason?: string;
   thinkingUnavailableReason: string;
